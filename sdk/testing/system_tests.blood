@@ -6,14 +6,72 @@ priv fn test_cart_subscription() -> Subscription<TestEnvelope> {
     sub
 }
 
-priv fn pending_work(data: TestData, timeout_ms: u64 = 0) -> (i64, i64)
+priv fn timeout_counts(data: TestData, timeout_ms: u64 = 0) -> Option<(i64, i64)>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { pg.Error, TestError } {
     data.settled_with(timeout_ms) catch {
-        TestError.Timeout { requests, deliveries } => return (requests, deliveries),
+        TestError.Timeout { requests, deliveries } => return .Some((requests, deliveries)),
         _ => ?,
     }
-    (0, 0)
+    .None
+}
+
+test "settlement measures 60 ms from the first empty sample, not the start of the wait" {
+    provide { std.sys.Clock.Test } {
+        let window = SettleWindow { start_ns: std.sys.Clock.now(), timeout_ms: 100 }
+        std.sys.Clock.Test.advance(std.time.nanos(999_999))
+        assert !settlement_sample(mut window, std.sys.Clock.now(), 0, 0)?
+        std.sys.Clock.Test.advance(std.time.millis(59))
+        assert !settlement_sample(mut window, std.sys.Clock.now(), 0, 0)?
+        std.sys.Clock.Test.advance(std.time.nanos(999_999))
+        assert !settlement_sample(mut window, std.sys.Clock.now(), 0, 0)?
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert settlement_sample(mut window, std.sys.Clock.now(), 0, 0)?
+    }
+}
+
+test "an empty poll can still time out and quiet wins at the deadline" {
+    provide { std.sys.Clock.Test } {
+        let timeouts: Vec<u64> = [0, 40, 60]
+        for timeout_ms in timeouts {
+            std.sys.Clock.Test.reset()
+            let window = SettleWindow { start_ns: std.sys.Clock.now(), timeout_ms }
+            let calls: u64 = 0
+            let result = try wait_for_settlement(mut window) {
+                assert std.sys.Clock.Test.reading() == calls * 10_000_000
+                calls += 1
+                (0, 0)
+            }
+            assert calls == timeout_ms / 10 + 1
+            if timeout_ms == 60 {
+                assert result.is_ok()
+            } else {
+                assert result is .Err(.Timeout { requests: 0, deliveries: 0 })
+            }
+        }
+    }
+}
+
+test "a late request or delivery restarts the quiet window without extending the deadline" {
+    provide { std.sys.Clock.Test } {
+        let timeouts: Vec<u64> = [120, 130]
+        let counts: Vec<i64> = [0, 1]
+        for requests in counts {
+            for timeout_ms in timeouts {
+                std.sys.Clock.Test.reset()
+                let window = SettleWindow { start_ns: std.sys.Clock.now(), timeout_ms }
+                let result = try wait_for_settlement(mut window) {
+                    if std.sys.Clock.Test.reading() == 60_000_000 { (requests, 1 - requests) } else { (0, 0) }
+                }
+                assert std.sys.Clock.Test.reading() == timeout_ms * 1_000_000
+                if timeout_ms == 120 {
+                    assert result is .Err(.Timeout { requests: 0, deliveries: 0 })
+                } else {
+                    assert result.is_ok()
+                }
+            }
+        }
+    }
 }
 
 test "settled tracks in-flight requests, queued, leased and retrying events but excludes unrelated work" {
@@ -40,25 +98,97 @@ test "settled tracks in-flight requests, queued, leased and retrying events but 
             _ => ?,
         }
         assert wrong
-        let during = data.track() { pending_work(data)? }?
-        assert during == (1, 0)
-        assert pending_work(data)? == (0, 0)
+        let during = data.track() { timeout_counts(data)? }?
+        assert during == .Some((1, 0))
+        assert timeout_counts(data)? == .Some((0, 0))
+        provide { std.sys.Clock.Test } {
+            assert timeout_counts(data, 40)? == .Some((0, 0))
+            assert std.sys.Clock.Test.reading() == 40_000_000
+        }
         let _ = sub.topic.publish(mut db, event)?
-        assert pending_work(data)? == (0, 1)
+        assert timeout_counts(data)? == .Some((0, 1))
         let .Some(active) = sub.claim(mut db)? else { assert false; return }
-        assert pending_work(data)? == (0, 1)
+        assert timeout_counts(data)? == .Some((0, 1))
         assert active.retry(mut db, "busy")?
         let start = std.sys.Clock.now()
-        let retrying = data.track() { pending_work(data, 25)? }?
-        assert retrying == (1, 1)
+        let retrying = data.track() { timeout_counts(data, 25)? }?
+        assert retrying == .Some((1, 1))
         assert std.sys.Clock.now() - start >= 25_000_000
-        unrelated.settled_with(0)?
+        assert timeout_counts(unrelated)? == .Some((0, 0))
+        unrelated.settled_with(5000)?
         let _ = db.simple_query("UPDATE senketsu_deliveries SET available_at = now()")?
         let .Some(last) = sub.claim(mut db)? else { assert false; return }
         assert last.attempt == 2
-        assert pending_work(data)? == (0, 1)
+        assert timeout_counts(data)? == .Some((0, 1))
         assert last.retry(mut db, "done")?
         data.settled()?
+    }
+}
+
+test "settlement catches a tracked publication committed after an empty PostgreSQL snapshot" {
+    provide { std.sys.Host } {
+        if !test_services_available() { return }
+        let owner = TestScope.create(Database { name: "shop" })?
+        defer owner.close()?
+        let data = owner.data()?
+        let observer = data.open()?
+        defer observer.close()
+        let producer = data.open()?
+        defer producer.close()
+        let sub = test_cart_subscription()
+        sub.register(mut producer)?
+        let _ = producer.simple_query("BEGIN")?
+        data.track() {
+            let _ = sub.topic.publish(mut producer, data.envelope("late"))?
+            assert test_work_counts(mut observer)? == (1, 0)
+        }?
+        provide { std.sys.Clock.Test } {
+            let window = SettleWindow { start_ns: std.sys.Clock.now(), timeout_ms: 200 }
+            wait_for_settlement(mut window) {
+                let now = std.sys.Clock.Test.reading()
+                if now == 50_000_000 { let _ = producer.simple_query("COMMIT")? }
+                if now == 70_000_000 {
+                    let .Some(item) = sub.claim(mut producer)? else { fail pg.Error.Codec("missing publication") }
+                    assert item.ack(mut producer)?
+                }
+                let counts = test_work_counts(mut observer)?
+                if now >= 50_000_000 && now < 70_000_000 {
+                    assert counts == (0, 1)
+                } else {
+                    assert counts == (0, 0)
+                }
+                counts
+            }?
+            assert std.sys.Clock.Test.reading() == 130_000_000
+        }
+    }
+}
+
+test "settlement skips paused subscriptions and expired rows but counts an unexpired lease" {
+    provide { std.sys.Host } {
+        if !test_services_available() { return }
+        let owner = TestScope.create(Database { name: "shop" })?
+        defer owner.close()?
+        let data = owner.data()?
+        let db = data.open()?
+        defer db.close()
+        let sub = test_cart_subscription()
+        sub.register(mut db)?
+        let _ = sub.topic.publish(mut db, data.envelope("waiting"))?
+        sub.set_paused(mut db, true)?
+        data.settled_with(5000)?
+        sub.set_paused(mut db, false)?
+        assert timeout_counts(data)? == .Some((0, 1))
+        let .Some(active) = sub.claim(mut db)? else { assert false; return }
+        let _ = sub.topic.publish(mut db, data.envelope("expired"))?
+        assert timeout_counts(data)? == .Some((0, 2))
+        let _ = db.simple_query("UPDATE senketsu_deliveries SET expires_at = now()")?
+        assert timeout_counts(data)? == .Some((0, 1))
+        sub.set_paused(mut db, true)?
+        assert timeout_counts(data)? == .Some((0, 0))
+        sub.set_paused(mut db, false)?
+        assert active.ack(mut db)?
+        data.settled_with(5000)?
     }
 }
 
@@ -186,15 +316,16 @@ test "a background worker on shared data cannot delay or mutate a separate test"
         let independent = scope {
             let worker = fork { background_write(background, entered, release) ?? false }
             let seen = entered.wait_timeout(std.time.millis(5000))
-            let idle = (pending_work(current) ?? (-1, -1)) == (0, 0)
-            let busy = (pending_work(background) ?? (-1, -1)) == (1, 0)
+            let idle: Option<()> = try current.settled_with(1000)
+            let busy = (timeout_counts(background) ?? .None) == .Some((1, 0))
             release.count_down()
             let updated = worker.join_ok()
-            seen && idle && busy && updated
+            seen && idle.is_some() && busy && updated
         }
         assert independent
         let reader = shared.data()?
-        reader.settled_with(0)?
+        assert timeout_counts(reader)? == .Some((0, 0))
+        reader.settled_with(5000)?
         let db = reader.open()?
         defer db.close()
         let other = current.open()?
