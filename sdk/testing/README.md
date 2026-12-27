@@ -94,15 +94,36 @@ Provide `SystemTestPeer(move plan, active)` instead of `Gateway` on an isolated 
    retry policy. Return `true` after persisting the effect, `false` to
    retry. Keep effects idempotent. Set the shared atomic boolean `stop`
    and join the task before teardown; inspect worker errors.
-3. `data.settled()` waits up to 30 seconds; `settled_with(ms)` changes the
-   polling deadline, with `0` for one observation. `TestError.Timeout`
-   reports outstanding request and delivery counts. The query includes
-   queued, leased and retrying rows, but not terminal dead letters.
-   Settled does not mean successful: check persisted effects. The deadline
-   cannot interrupt a blocked database operation.
+3. `data.settled()` waits for **60 ms of observed quiet** with a 30-second
+   deadline. `data.settled_with(ms)` changes that deadline, not the quiet
+   interval. The first empty snapshot starts the interval. Each incomplete
+   poll sleeps 10 ms, and any observed work resets the interval. For example,
+   if a delivery appears at 50 ms and the next empty snapshot is at 70 ms,
+   the earliest success is at 130 ms.
+
+Each poll counts tracked requests and queued, leased or retrying deliveries
+in one PostgreSQL statement. It excludes paused subscriptions, terminal dead
+letters and expired rows without a live lease. Pausing doesn't cancel work.
+Check persisted effects: settled does not mean successful.
+
+`TestError.Timeout` reports the last `(requests, deliveries)` counts. Even
+`(0, 0)` is a timeout if there hasn't been enough quiet. A zero deadline takes
+one snapshot and cannot succeed; use a longer deadline to wait for quiet.
+The poll checks for a completed quiet interval **before** checking the
+deadline. A sleep or database operation can run past it. Query failures
+propagate as `pg.Error`, not as empty snapshots.
+
+The [Rust API](https://encore.dev/docs/rs/runtime/testing-system#settled)
+describes the wait. The [timing](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_cli/src/daemon/test/system.rs#L45-L59)
+and [poll order](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_cli/src/daemon/test/system.rs#L1816-L1851)
+come from Encore v2.0.6. Unlike this local zero-deadline probe, the
+[Rust SDK](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_sdk_core/src/system_test/mod.rs#L216-L224)
+sends at least 1 ms. Senketsu does not detect failed service starts or
+aggregate work across an app-wide shared suite.
 
 There is no automatic application instrumentation, process discovery or
 implicit task context. Only explicitly tracked calls and the selected
-database's local broker are observed. Detached work is not tracked. See
+database's local broker are observed. Detached work and activity entirely
+between samples may go unseen. See
 [parallel data tests](scope_tests.blood) and the [loopback HTTP, worker
 and settlement tests](system_tests.blood).
