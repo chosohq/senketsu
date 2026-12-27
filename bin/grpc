@@ -12,12 +12,15 @@ usage() {
     cat <<'EOF'
 Usage: bin/senketsu generate grpc setup
        bin/senketsu generate grpc --protos DIR --out DIR [--include DIR]...
-           [--service package.Service]... [--streaming]
-           [--gateway --expose package.Service[.Method] ...]
+           [--service package.Service]... [OPTIONS]
+       bin/senketsu generate grpc --spec SERVICE.json [--api NAME] [--app APP.json]
+           --out DIR [OPTIONS]
 
 Generate typed gRPC clients and dispatchers. Only unary RPCs are accepted by default.
+--spec selects a service-relative gRPC api.specs entry (default name: grpc).
+--app supplies shared import roots from api.protos. No protoc is required.
 --streaming also permits server, client and bidirectional streaming RPCs.
---gateway requires one or more --expose options and emits only exposed RPCs.
+--gateway requires --expose package.Service[.Method] and emits only exposed RPCs.
 EOF
 }
 
@@ -31,7 +34,7 @@ if [[ $1 == setup && $# == 1 ]]; then
     exec "$blood" pkg fetch
 fi
 
-protos='' out='' gateway=false streaming=false
+protos='' out='' gateway=false streaming=false spec='' app='' api=''
 includes=() services=() expose=()
 while (( $# )); do
     if [[ $1 == --gateway && $gateway == false ]]; then gateway=true; shift; continue; fi
@@ -44,6 +47,9 @@ while (( $# )); do
     [[ -n ${2:-} && $2 != --* ]] || die "missing value or invalid option: $1"
     case $1 in
         --protos) [[ -z $protos ]] || die 'duplicate --protos'; protos=$2 ;;
+        --spec) [[ -z $spec ]] || die 'duplicate --spec'; spec=$2 ;;
+        --app) [[ -z $app ]] || die 'duplicate --app'; app=$2 ;;
+        --api) [[ -z $api ]] || die 'duplicate --api'; api=$2 ;;
         --out) [[ -z $out ]] || die 'duplicate --out'; out=$2 ;;
         --include) includes+=("$2") ;;
         --service|--expose)
@@ -54,14 +60,21 @@ while (( $# )); do
     esac
     shift 2
 done
-[[ -n $protos && -n $out ]] || die '--protos and --out are required'
-(( ${#services[@]} + ${#expose[@]} <= 256 )) || die 'too many selectors'
+[[ -n $out ]] || die '--out is required'
+if [[ $spec ]]; then
+    [[ -z $protos && ${#services[@]} == 0 && ${#includes[@]} == 0 ]] ||
+        die '--spec cannot be combined with --protos, --include or --service'
+    api=${api:-grpc}
+    [[ $api =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ ]] || die 'invalid API name'
+else
+    [[ -n $protos ]] || die '--protos or --spec is required'
+    [[ -z $api && -z $app ]] || die '--app and --api require --spec'
+fi
 if [[ $gateway == true ]]; then
     (( ${#expose[@]} )) || die '--gateway requires --expose'
 else
     (( ! ${#expose[@]} )) || die '--expose requires --gateway'
 fi
-command -v protoc >/dev/null || die 'install the official protobuf compiler (protoc)'
 
 directory() {
     [[ $1 != *[[:cntrl:]]* && /$1/ != */../* ]] || die 'unsafe directory'
@@ -84,8 +97,32 @@ cleanup() {
     rm -rf -- "$scratch"
 }
 trap cleanup EXIT
+(cd "$tool" && "$blood" --frozen build --dev rpcgen.main -o "$scratch/generate")
+manifest() {
+    local path
+    path=$(directory "$1")
+    [[ -f $path && $path != "$out/"* && $(stat -c %s -- "$path") -le 1048576 ]] ||
+        die 'expected a regular manifest of at most 1 MiB outside the output'
+    printf '%s\n' "$path"
+}
+if [[ $spec ]]; then
+    spec=$(manifest "$spec")
+    if [[ $app ]]; then
+        app=$(manifest "$app")
+        app_root=$(dirname "$app")
+        [[ $spec == "$app_root/"* ]] || die 'expected service manifest within the app'
+    fi
+    "$scratch/generate" "$spec" "$app" "$api" > "$scratch/plan"
+    protos=$(dirname "$spec")/$(jq -er .protos "$scratch/plan")
+    jq -r '.services[]' "$scratch/plan" > "$scratch/services"
+    mapfile -t services < "$scratch/services"
+    jq -r '.includes[]' "$scratch/plan" > "$scratch/includes"
+    while IFS= read -r dir; do includes+=("$app_root/$dir"); done < "$scratch/includes"
+fi
+(( ${#services[@]} + ${#expose[@]} <= 256 )) || die 'too many selectors'
 mkdir "$scratch/schemas"
 roots=() shared=()
+declare -A origins=()
 size=0
 for input in "$protos" "${includes[@]}"; do
     dir=$(directory "$input")
@@ -95,7 +132,8 @@ for input in "$protos" "${includes[@]}"; do
     while IFS= read -r -d '' name; do
         [[ $name =~ ^([A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.proto$ &&
             -f $dir/$name && ! -L $dir/$name ]] || die 'unsafe schema path, link or special file'
-        [[ ! -e $scratch/schemas/$name ]] || die "ambiguous import: $name"
+        [[ ! -e $scratch/schemas/$name ]] || die "ambiguous import: $name under ${origins[$name]:-a directory} and $dir"
+        origins[$name]=$dir
         bytes=$(stat -c %s -- "$dir/$name")
         size=$((size + bytes))
         (( size <= 4194304 && ${#roots[@]} + ${#shared[@]} < 256 )) ||
@@ -106,17 +144,27 @@ for input in "$protos" "${includes[@]}"; do
 done
 (( ${#roots[@]} )) || die 'no .proto files in --protos'
 
-array() { jq -cn --args '$ARGS.positional' -- "$@"; }
+if [[ $spec ]]; then
+    mkdir -p "$scratch/schemas/google/protobuf"
+    for file in "$tool"/well-known/google/protobuf/*.proto; do
+        name=google/protobuf/${file##*/}
+        if [[ ! -e $scratch/schemas/$name ]]; then
+            cp -- "$file" "$scratch/schemas/$name"
+            shared+=("$name")
+        fi
+    done
+fi
+
+array() { printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(length > 0))'; }
 cd "$scratch"
-jq -n --argjson roots "$(array "${roots[@]}")" --argjson shared "$(array "${shared[@]}")" \
-    --argjson services "$(array "${services[@]}")" --argjson expose "$(array "${expose[@]}")" \
-    --argjson gateway "$gateway" --argjson streaming "$streaming" \
-    '{roots:$roots, shared:$shared, services:$services, expose:$expose, gateway:$gateway, streaming:$streaming}' \
+{
+    array "${roots[@]}"
+    array "${shared[@]}"
+    array "${services[@]}"
+    array "${expose[@]}"
+} | jq -s --argjson gateway "$gateway" --argjson streaming "$streaming" \
+    '{roots:.[0], shared:.[1], services:.[2], expose:.[3], gateway:$gateway, streaming:$streaming}' \
     > selection.json
-protoc --proto_path=schemas --include_imports --descriptor_set_out=schema.pb "${roots[@]}"
-bytes=$(stat -c %s schema.pb)
-(( bytes <= 4194304 )) || die 'descriptor set exceeds 4 MiB'
-(cd "$tool" && "$blood" --frozen build --dev rpcgen.main -o "$scratch/generate")
 ./generate
 
 checksum() (
