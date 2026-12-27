@@ -33,6 +33,8 @@ builds and tests run with `--frozen`.
 
 Use `bin/senketsu secret list --settings examples/storefront --missing` to find unconfigured names. `bin/senketsu secret set reports.ReportsKey --settings examples/storefront` reads from a pipe or file and updates the private, Git-ignored `secrets.user.toml`. It does not contact a cloud service.
 
+`bin/senketsu secret check development stage` checks actual environment bindings for that target without reading local files. `bin/senketsu test --settings ROOT` explicitly loads [test secret layers](../docs/settings.md#service-secrets). Use synthetic inputs only.
+
 `bin/senketsu discover ROOT --locations` prints a [static infrastructure catalog](../codegen/discovery/README.md) for a package with service roots. Use `SENKETSU_SOURCES=ROOT` to cross-check a compiled plan. The ordinary explicit-catalog workflow does not require a manifest.
 
 `bin/senketsu run --redact` removes application text from local spans and paths before storage. Use it before `--watch` or `--detach`. Run `bin/senketsu mcp` in another process to connect a [read-only stdio client](../cli/mcp/README.md) to the same loopback `PORT`.

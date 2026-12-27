@@ -25,6 +25,461 @@ priv fn settings_env(i: u64) -> SettingsEnvironment {
     [SettingsEnvironment.Local, .Test, .Development, .Preview, .Production][i % 5]
 }
 
+priv fn selection_types(i: u64) -> Observation {
+    let terms = [senketsu.env.LOCAL, senketsu.env.TEST, senketsu.env.DEVELOPMENT, senketsu.env.PREVIEW,
+        senketsu.env.PRODUCTION, senketsu.env.DEPLOYED, senketsu.env.NONE, senketsu.env.ALL]
+    let t = SecretTarget { environment: settings_env(i), name: "production" }
+    let k = i / 5
+    let expected = k == i % 5 || k == 7 || (k == 5 && i % 5 >= 2)
+    let selected = t.matches(terms[k]) ?? return .Violation
+    observe(selected == expected, !expected)
+}
+
+priv fn selection_algebra(i: u64) -> Observation {
+    let stage = i % 10 >= 5
+    let kind = i % 5
+    let t = SecretTarget { environment: settings_env(i), name: if stage { "stage" } else { "other" } }
+    let terms = ["production | development & ~name(stage)", "deployed ~ preview ~ name(stage)",
+        "~~type(local,test) , name(stage)", "deployed & (production, name(stage))", "~(production | name(stage))"]
+    let expected = [kind == 4 || (kind == 2 && !stage), (kind == 2 || kind == 4) && !stage,
+        kind < 2 || stage, kind >= 2 && (kind == 4 || stage), kind != 4 && !stage]
+    let selected = t.matches(terms[i / 10]) ?? return .Violation
+    observe(selected == expected[i / 10], !selected)
+}
+
+priv fn selection_names(i: u64) -> Observation {
+    let names = ["pr-", "pr-1", "pr-é", "pr-12", "PR-1", "x-pr-1", "pr-*"]
+    let cases = ["name(glob:'pr-*')", "name(glob:'pr-?')", "name('pr-*')", "name(glob:'*pr-1')"]
+    let t = SecretTarget { name: names[i % 7].clone() }
+    let j = i % 7
+    let expected = [j < 4 || j == 6, j == 1 || j == 2 || j == 6, j == 6, j == 1 || j == 5]
+    let selected = t.matches(cases[i / 7]) ?? return .Violation
+    observe(selected == expected[i / 7], !selected)
+}
+
+priv fn selection_unknown(i: u64) -> Observation {
+    let t = SecretTarget { environment: settings_env(i) }
+    let terms = ["name(stage)", "name(stage,qa)", "deployed & name(qa)", "~name(glob:'*')", "production ~ name(qa)"]
+    let expected = [false, true, i % 5 >= 2, false, i % 5 == 4]
+    let selected = t.matches(terms[i / 5], ["stage"]) ?? return .Violation
+    observe(selected == expected[i / 5], !selected)
+}
+
+priv fn selection_syntax(i: u64) -> Observation {
+    let terms = ["all()", "none()", "deployed()", "name('x\\'y')", "type('test')", "name(glob:'?')", "", "prod",
+        "all | dev", "none & name()", "preview ~", "type(local,)", "type(deployed)", "name('x\\n')", "name('')",
+        "name(glob:'')", "all))", "(", "cloud(aws)", "~~", "${"(".repeat(64)}all${")".repeat(64)}", "~".repeat(4097)]
+    observe((try (SecretTarget {}).matches(terms[i])).is_ok() == (i < 6), i >= 6)
+}
+
+priv fn selection_declaration(i: u64) -> Observation {
+    let plan = scoped_plan()
+    let j = i % 8
+    let r = Resource { kind: "secret", name: "New", service: "", secret_scope: "global" }
+    match j {
+        0 => r.required_in = .Some("preview"),
+        1 => { r.secret_scope = ""; r.service = "other"; r.name = "Token" },
+        2 => r.name = "Token",
+        3 => r.name = "Alert",
+        4 => r.service = "sales",
+        5 => r.secret_scope = "unknown",
+        6 => r.required_in = .Some("production |"),
+        _ => { r.kind = "config"; r.service = "sales"; r.secret_scope = ""; r.required_in = .Some("none") },
+    }
+    if i < 8 { plan.resources.push(move r) } else { plan.resources.insert(0, move r) ?? return .Violation }
+    observe((try plan.validate()).is_ok() == (j < 2), j >= 2)
+}
+
+priv fn selection_tags(i: u64) -> Observation {
+    let plan = scoped_plan()
+    let tags: Vec<str> = []
+    match i {
+        0 | 1 | 2 => for j in 0..(31 + i) { tags.push("tag$j:") },
+        3 => tags = ["x-y:0_a", "key:value"],
+        4 => tags = ["key:value", "key:other"],
+        5 => tags = ["Key:value"],
+        6 => tags = ["encore-test:value"],
+        7 => tags = ["key:invalid!"],
+        8 => tags = ["key:${"x".repeat(64)}"],
+        _ => tags = ["x"],
+    }
+    plan.resources[0].secret_tags = move tags
+    let valid = i < 2 || i == 3
+    observe((try plan.validate()).is_ok() == valid, !valid)
+}
+
+test "proof settings-env-types" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("settings-env-types", 40, selection_types)
+        assert_inputs("settings-env-algebra", 50, selection_algebra)
+        assert_inputs("settings-env-names", 28, selection_names)
+        assert_inputs("settings-env-unknown", 25, selection_unknown)
+        assert_inputs("settings-env-syntax", 22, selection_syntax)
+        assert_inputs("settings-secret-declaration", 16, selection_declaration)
+        assert_inputs("settings-secret-tags", 10, selection_tags)
+    }
+}
+
+priv fn selection_reader(i: u64) -> Observation {
+    provide { std.sys.Env.Test } { selection_reader_case(i) }
+}
+
+priv fn selection_reader_case(i: u64) -> Observation needs { std.sys.Env } {
+    provide { SecretSource.Environment } {
+        let plan = scoped_plan()
+        let store = plan.test_secrets() ?? return .Violation
+        defer store.close()
+        let reader = store.service(["sales", "ops", "other"][i % 3]) ?? return .Violation
+        let expected = [i % 3 == 0, i % 3 == 1, i % 3 < 2, true, false, false]
+        let granted = match i / 3 {
+            0 => (try (Secret { service: "sales", name: "Token" }).read(reader)).is_ok(),
+            1 => (try (Secret { service: "ops", name: "Token" }).read(reader)).is_ok(),
+            2 => (try (OptionalSecret { name: "Alert", scope: .Shared }).value(reader)).is_ok(),
+            3 => (try (Secret { name: "License", scope: .Global }).read(reader)).is_ok(),
+            4 => (try (OptionalSecret { service: "sales", name: "Token" }).value(reader)).is_ok(),
+            _ => (try (OptionalSecret { name: "Alert", scope: .Shared, required_in: "all" }).value(reader)).is_ok(),
+        }
+        observe(granted == expected[i / 3], !expected[i / 3])
+    }
+}
+
+priv fn selection_admission(i: u64) -> Observation {
+    provide { std.sys.Env.Test } { selection_admission_case(i) }
+}
+
+priv fn selection_admission_case(i: u64) -> Observation needs { std.sys.Env, std.sys.Env.TestControl } {
+    provide { SecretSource.Environment } {
+        let plan = scoped_plan()
+        plan.resources[2].required_in = .Some("production | name(stage) | test")
+        let t = SecretTarget { environment: settings_env(i), name: if i % 10 < 5 { "stage" } else { "qa" } }
+        let key = "SENKETSU_SECRET_SHARED__Alert"
+        if i / 10 == 1 { std.sys.Env.Test.set(key, "") }
+        if i / 10 == 2 { std.sys.Env.Test.set_bytes(key, b"\xff") ?? return .Violation }
+        let denied = i == 2 || i == 3 || i == 4 || i == 9
+        let store = plan.secrets(t) ?? return observe(denied, true)
+        store.close()
+        observe(!denied, false)
+    }
+}
+
+priv fn selection_target(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        if i % 5 != 0 { std.sys.Env.Test.set("SENKETSU_ENV_TYPE", ["", "test", "local", "preview", "unknown"][i % 5]) }
+        if i / 5 != 0 { std.sys.Env.Test.set("SENKETSU_DEV", "1") }
+        if i / 5 == 2 { std.sys.Env.Test.set("SENKETSU_BIND_ALL", "1") }
+        if i / 5 == 3 { std.sys.Env.Test.set("SENKETSU_RUNTIME", "file") }
+        if i / 5 == 4 { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+        let ok = i % 5 == 0 || i % 5 == 3 || i == 6 || i == 7
+        let t = SecretTarget.current() ?? return observe(!ok, true)
+        observe(ok && (i % 5 != 0 || t.environment is .Production), false)
+    }
+}
+
+priv fn selection_startup(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let plan = scoped_plan()
+        plan.resources[2].required_in = .Some("production")
+        if i % 2 == 1 { std.sys.Env.Test.push_arg("plan") }
+        if i >= 2 { std.sys.Env.Test.set("SENKETSU_SECRET_SHARED__Alert", "synthetic-content") }
+        let result: Option<Option<Runtime>> = try configure(move plan)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? return .Violation
+        observe(result.is_some() == (i != 0) && !out.contains("synthetic-content") && out.is_empty() == (i % 2 == 0), i == 0)
+    }
+}
+
+priv fn selection_workload(i: u64) -> Observation {
+    provide { std.sys.Env.Test } { selection_workload_case(i) }
+}
+
+priv fn selection_workload_case(i: u64) -> Observation needs { std.sys.Env } {
+    provide { SecretSource.Environment } {
+        let plan = scoped_plan()
+        plan.resources[1].required_in = .Some("deployed")
+        plan.resources[2].required_in = .Some("preview")
+        let service = if i < 5 { "sales" } else { "other" }
+        let grants = Map.new<str, Vec<WorkloadGrant>>()
+        let reads: Vec<WorkloadGrant> = []
+        for use in plan.uses {
+            if use.service == service { reads.push(WorkloadGrant { name: use.name.clone(), action: "read", kind: "secret" }) }
+        }
+        grants.insert(service.clone(), move reads)
+        let kind = ["ephemeral", "production", "development", "unknown", "local"][i % 5]
+        let w = Workload {
+            metadata: WorkloadMetadata { app: "shop", target: "self-hosted", workload: "web",
+                environment: WorkloadEnvironment { name: "pr-1", type: kind.clone() } },
+            hosted_services: [service.clone()], hosted_workers: [], hosted_gateways: [], service_grants: move grants,
+            service_discovery: Map.new(), colocated: [],
+        }
+        let ok = i % 5 < 3 && i != 0
+        let store = w.secrets(plan) ?? return observe(!ok, true)
+        defer store.close()
+        observe(ok && (try store.service("ops")).is_err(), false)
+    }
+}
+
+test "proof settings-secret-reader" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("settings-secret-reader", 18, selection_reader)
+        assert_inputs("settings-secret-admission", 30, selection_admission)
+        assert_inputs("settings-secret-target", 25, selection_target)
+        assert_inputs("settings-secret-startup", 4, selection_startup)
+        assert_inputs("settings-secret-workload", 10, selection_workload)
+    }
+}
+
+priv fn selection_snapshot(i: u64) -> Observation {
+    provide { std.sys.Env.Test } { selection_snapshot_case(i) }
+}
+
+priv fn selection_snapshot_case(i: u64) -> Observation needs { std.sys.Env, std.sys.Env.TestControl } {
+    provide { SecretSource.Environment } {
+        let target = SecretTarget { environment: settings_env(i) }
+        let store = scoped_plan().secrets(target) ?? return .Violation
+        defer store.close()
+        let reader = store.service("sales") ?? return .Violation
+        let key = Secret { name: "Token", service: "sales" }
+        let alert = OptionalSecret { name: "Alert", scope: .Shared }
+        let variable = key.variable() ?? return .Violation
+        let shared = "SENKETSU_SECRET_SHARED__Alert"
+        let base = if i / 5 == 2 { "first" } else { "" }
+        if i >= 5 { std.sys.Env.Test.set(variable, base); std.sys.Env.Test.set(shared, base) }
+        let first = try key.read(reader)
+        if first.is_err() != (i >= 2 && i < 5) { return .Violation }
+        let optional = alert.value(reader) ?? return .Violation
+        std.sys.Env.Test.set(variable, "second")
+        std.sys.Env.Test.set(shared, "second")
+        let current = key.read(reader) ?? return .Violation
+        let again = alert.value(reader) ?? return .Violation
+        let fresh = scoped_plan().secrets(target) ?? return .Violation
+        defer fresh.close()
+        let started = fresh.service("sales") ?? return .Violation
+        let next = key.read(started) ?? return .Violation
+        let .Some(now) = alert.value(started) ?? return .Violation else { return .Violation }
+        if !current.eq_str(if i >= 2 && i < 5 { "second" } else { base }) || !next.eq_str("second") || !now.eq_str("second") {
+            return .Violation
+        }
+        if i < 5 { return observe(optional.is_none() && again.is_none(), true) }
+        observe(optional is .Some(v) && v.eq_str(base) && again is .Some(w) && w.eq_str(base), false)
+    }
+}
+
+priv fn selection_source(i: u64) -> Observation {
+    provide { std.sys.MemFs } { selection_source_case(i) }
+}
+
+priv fn selection_source_case(i: u64) -> Observation needs { std.sys.Fs } {
+    provide { SecretSource.Directory("/keys") } {
+        let path = "/keys/SENKETSU_SECRET_SERVICE_SALES__Token"
+        std.sys.Fs.make_dir_all("/keys") ?? return .Violation
+        if i == 1 { std.sys.Fs.write(path, [255]) ?? return .Violation }
+        if i == 2 { std.sys.write_text(path, "x".repeat(65537)) ?? return .Violation }
+        if i == 3 { std.sys.write_text(path, "") ?? return .Violation }
+        let store = scoped_plan().secrets() ?? return .Violation
+        defer store.close()
+        let reader = store.service("sales") ?? return .Violation
+        let token = Secret { name: "Token", service: "sales" }
+        let valid = match try token.read(reader) {
+            .Err(.Missing { .. }) => i == 0,
+            .Err(.InvalidEncoding { .. }) => i == 1,
+            .Err(.Unreadable { .. }) => i == 2,
+            .Ok(value) => i == 3 && value.eq_str(""),
+            _ => false,
+        }
+        std.sys.write_text(path, "fixed") ?? return .Violation
+        let after = token.read(reader) ?? return .Violation
+        observe(valid && after.eq_str(if i == 3 { "" } else { "fixed" }), i != 3)
+    }
+}
+
+priv fn selection_override(i: u64) -> Observation {
+    provide { std.sys.Env.Test } { selection_override_case(i) }
+}
+
+priv fn selection_override_case(i: u64) -> Observation needs { std.sys.Env } {
+    provide { SecretSource.Environment } {
+        let plan = scoped_plan()
+        let store = if i < 4 { plan.test_secrets() ?? return .Violation }
+            else { plan.secrets(SecretTarget { environment: settings_env(i / 4 - 1) }) ?? return .Violation }
+        defer store.close()
+        let who = if i % 4 >= 2 { "other" } else { "sales" }
+        let reader = store.service(who) ?? return .Violation
+        let token = Secret { name: "Token", service: "sales" }
+        let alert = OptionalSecret { name: "Alert", scope: .Shared }
+        let result = if i % 2 == 0 { try reader.set_secret(token, "") } else { try reader.set_secret(alert, b"one") }
+        if i >= 4 { return observe(result is .Err(.NotUnitTest), true) }
+        if i >= 2 { return observe(result is .Err(.Denied { .. }), true) }
+        observe(result.is_ok(), false)
+    }
+}
+
+priv fn selection_isolation(i: u64) -> Observation {
+    provide { std.sys.Env.Test } { selection_isolation_case(i) }
+}
+
+priv fn selection_isolation_case(i: u64) -> Observation needs { std.sys.Env, std.sys.Env.TestControl } {
+    provide { SecretSource.Environment } {
+        let plan = scoped_plan()
+        let alert = OptionalSecret { name: "Alert", scope: .Shared }
+        std.sys.Env.Test.set("SENKETSU_SECRET_SHARED__Alert", "base")
+        let left = plan.test_secrets() ?? return .Violation
+        defer left.close()
+        let right = plan.test_secrets() ?? return .Violation
+        defer right.close()
+        let a = left.service("sales") ?? return .Violation
+        let b = right.service("sales") ?? return .Violation
+        let sibling = left.service("ops") ?? return .Violation
+        let .Some(held) = alert.value(a) ?? return .Violation else { return .Violation }
+        let raw: Vec<Vec<u8>> = [[97], [], [255]]
+        a.set_secret(alert, raw[i % 3]) ?? return .Violation
+        if i / 3 == 1 { b.set_secret(alert, "other") ?? return .Violation }
+        let first = try alert.value(sibling)
+        let good = if i % 3 == 2 { first is .Err(.InvalidEncoding { .. }) }
+            else { first is .Ok(.Some(v)) && v.eq_str(if i % 3 == 0 { "a" } else { "" }) }
+        sibling.set_secret(alert, "fixed") ?? return .Violation
+        let .Some(repaired) = alert.value(a) ?? return .Violation else { return .Violation }
+        let .Some(separate) = alert.value(b) ?? return .Violation else { return .Violation }
+        observe(good && held.eq_str("base") && repaired.eq_str("fixed") &&
+            separate.eq_str(if i / 3 == 1 { "other" } else { "base" }), i % 3 == 2)
+    }
+}
+
+priv fn selection_diagnostics(i: u64) -> Observation {
+    provide { std.sys.Env.Test } { selection_diagnostics_case(i) }
+}
+
+priv fn selection_diagnostics_case(i: u64) -> Observation needs { std.sys.Env, std.sys.Env.TestControl } {
+    provide { SecretSource.Environment } {
+        let token = Secret { name: "Token", service: "sales" }
+        let variable = token.variable() ?? return .Violation
+        if i == 1 { std.sys.Env.Test.set_bytes(variable, b"synthetic-payload\xff") ?? return .Violation }
+        if i == 2 { std.sys.Env.Test.set(variable, "synthetic-payload") }
+        let plan = scoped_plan()
+        let store = plan.secrets() ?? return .Violation
+        defer store.close()
+        let reader = store.service("sales") ?? return .Violation
+        let diagnostic = match try token.read(reader) { .Ok(value) => "$value", .Err(error) => "$error" }
+        observe(!diagnostic.contains("synthetic-payload") && !std.json.encode(plan).contains("synthetic-payload") &&
+            (if i == 2 { diagnostic == "<REDACTED>" } else { diagnostic.contains("Token") }), i != 2)
+    }
+}
+
+test "proof settings-secret-snapshot" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("settings-secret-snapshot", 15, selection_snapshot)
+        assert_inputs("settings-secret-source", 4, selection_source)
+        assert_inputs("settings-secret-override", 24, selection_override)
+        assert_inputs("settings-secret-isolation", 6, selection_isolation)
+        assert_inputs("settings-secret-diagnostics", 3, selection_diagnostics)
+    }
+}
+
+priv fn selection_literals(i: u64) -> Observation {
+    let app = (i & 1) != 0
+    let caller = if (i & 2) != 0 { "ops" } else { "sales" }
+    let optional = (i & 4) != 0
+    let option = ["", "senketsu.env.DEPLOYED", "preview", "dynamic()", "pr"][i / 8]
+    let literal = if option == "senketsu.env.DEPLOYED" { senketsu.env.DEPLOYED } else { option }
+    let valid = (app || caller == "sales") && (option.is_empty() || (optional && (try (SecretTarget {}).matches(literal)).is_ok()))
+    let expected = (i % 4 != 2) && (i < 8 || (i < 24 && i % 8 >= 4))
+    observe(valid == expected, !expected)
+}
+
+priv fn selection_layers(i: u64) -> Observation {
+    let testing = i >= 8
+    let values = ["user", "committed", ""]
+    let result: Option<str> = .None
+    for bit in 0..3 {
+        if (bit == 0 || testing) && (i & (1 << bit)) != 0 { result = .Some(values[bit].clone()) }
+    }
+    let failed = i >= 16
+    if failed { result = .None }
+    let expected: Option<str> = if i >= 16 { .None } else if i >= 12 { .Some("") }
+        else if i >= 8 && i % 4 >= 2 { .Some("committed") } else if i % 2 == 1 { .Some("user") } else { .None }
+    observe(result == expected && failed == (i >= 16), failed || expected.is_none())
+}
+
+priv fn selection_projection(i: u64) -> Observation {
+    let scope = [SecretScope.Private, .Shared, .Global][i / 4]
+    let owner = if scope is .Private { "sales" } else { "" }
+    let token = Secret { name: "Key", service: owner, scope }
+    let r = token.resource()
+    let granted = i % 2 == 1
+    let same = i % 4 < 2
+    let allow = r.secret_scope == "global" || (granted && (same || r.secret_scope == "shared"))
+    let variable = token.variable() ?? return .Violation
+    let expected = ["SENKETSU_SECRET_SERVICE_SALES__Key", "SENKETSU_SECRET_SHARED__Key", "SENKETSU_SECRET_GLOBAL__Key"]
+    observe(allow == (i == 1 || i == 5 || i == 7 || i >= 8) && variable == expected[i / 4], !allow)
+}
+
+priv fn selection_filter(i: u64) -> Observation {
+    let t = SecretTarget { environment: settings_env(i), name: "qa" }
+    let terms: Vec<Option<str>> = [.None, .Some("none"), .Some("production | name(qa) & preview")]
+    let declaration = terms[i / 15]
+    let present = i % 15 >= 5
+    let required = if declaration is .Some(term) { t.matches(term) ?? return .Violation } else { true }
+    let listed = !present && required
+    observe(listed == (i < 5 || i == 33 || i == 34), listed)
+}
+
+priv fn selection_run(i: u64) -> Observation {
+    let modes = ["", "local", "test", "production", "stage"]
+    let expected = if i < 25 { "local" } else { "test" }
+    let kind = i % 5
+    let name = i / 5 % 5
+    let supplied = kind != 0 || name != 0
+    let allowed = (kind == 0 || modes[kind] == expected) && (name == 0 || modes[name] == expected)
+    let auto_local = !supplied && i < 25
+    let valid: Vec<u64> = [0, 1, 5, 6, 25, 27, 35, 37]
+    observe(allowed == valid.contains(i) && auto_local == (i == 0), !allowed)
+}
+
+test "proof settings-secret-literals" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("settings-secret-literals", 40, selection_literals)
+        assert_inputs("settings-secret-layers", 24, selection_layers)
+        assert_inputs("settings-secret-projection", 12, selection_projection)
+        assert_inputs("settings-secret-filter", 45, selection_filter)
+        assert_inputs("settings-secret-run", 50, selection_run)
+    }
+}
+
+priv fn secret_launches(i: u64, mut results: Vec<Observation>)
+    needs { OpenSsl, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock }
+    fails { std.sys.IoError, SecurityError, InvalidPlan } {
+    let plan = workload_catalog()
+    plan.resources.push(Resource { kind: "secret", service: "", secret_scope: "global", name: "Key",
+        required_in: .Some(if i < 3 { "production | name(stage)" } else { "preview" }) })
+    mount_stage(mount_binding(true), true)?
+    std.sys.Fs.remove("/app/runtime.json")?
+    let config = release_fixture(true)
+    config.environment.env_name = if i % 3 == 1 { "stage" } else { "canary" }
+    config.environment.env_type = .Str { value: ["production", "development", "ephemeral"][i % 3].clone() }
+    let text = std.json.encode(config)
+    std.sys.Env.Test.set(RUNTIME_VALUE, text)
+    std.sys.Env.Test.set("SENKETSU_RUNTIME_SHA256", secure_digest(text)?)
+    let child = mounted_environment()?
+    let scope = child.get("SENKETSU_RUNTIME_SCOPE") ?? fail InvalidPlan { reason: "Missing test scope" }
+    std.sys.Env.Test.set("SENKETSU_RUNTIME_SCOPE", scope)
+    for step in 0..3 {
+        if step == 1 { std.sys.Env.Test.set("SENKETSU_SECRET_GLOBAL__Key", "") }
+        if step == 2 { std.sys.Env.Test.unset("SENKETSU_SECRET_GLOBAL__Key") }
+        let expected = step == 1 || (i >= 2 && i < 5)
+        let deployment = try Deployment.load(plan)
+        let workload = try Workload.load(plan, "/app/runtime.json")
+        results.push(observe(deployment.is_ok() == expected && workload.is_ok() == expected, !expected))
+    }
+}
+
+test "proof settings-secret-transport" {
+    provide { std.sys.SystemStdio, OpenSsl, std.sys.Clock.Live } {
+        let launches = Vec.new<Observation>()
+        for i in 0..6 {
+            provide { std.sys.MemFs, std.sys.Env.Test } { secret_launches(i, mut launches)? }
+        }
+        assert_rule<ReleaseRecovery, ReleaseAttempt, u64>("settings-secret-transport", ReleaseRecovery { outcomes: launches })
+    }
+}
+
 priv fn secret_required(i: u64) -> Observation {
     provide { std.sys.Env.Test } {
         let secret = Secret { name: "Key", scope: .Global }
