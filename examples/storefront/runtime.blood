@@ -2,7 +2,7 @@ namespace storefront
 
 layer Shop(pool: sql.pg.Pool, cache: senketsu.CachePool, key: Option<std.Redacted<str>>, move runner: senketsu.JobRunner):
     senketsu.Application, senketsu.Inspector, senketsu.Lifecycle
-    needs { Pricing, senketsu.Telemetry, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns,
+    needs { Pricing, senketsu.Telemetry, senketsu.OpenSsl, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns,
         std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     let jobs: std.sync.Mutex<senketsu.JobRunner> = std.sync.Mutex.new(move runner)
 
@@ -13,7 +13,7 @@ layer Shop(pool: sql.pg.Pool, cache: senketsu.CachePool, key: Option<std.Redacte
             "reports" => {
                 if key is .Some(token) {
                     let .Some(bearer) = req.bearer() else { return http.Response.status_json(401) }
-                    if !token.eq_str(bearer) { return http.Response.status_json(401) }
+                    if !senketsu.secure_equal(token, bearer) { return http.Response.status_json(401) }
                 }
                 read_reports(pool, mut ctx) ?? http.Response.status_json(503)
             }
@@ -32,7 +32,7 @@ layer Shop(pool: sql.pg.Pool, cache: senketsu.CachePool, key: Option<std.Redacte
 
     fn bucket(name: str) -> http.Response {
         if name != invoices().name { return http.Response.status_json(404) }
-        let list = invoices().list("") ?? return http.Response.status_json(503)
+        let list = invoices().profiled().list("") ?? return http.Response.status_json(503)
         http.Response.json(200, list)
     }
 
@@ -76,8 +76,36 @@ fn problem(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
+fn prepare_database(db: senketsu.Database)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns } fails { pg.Error } {
+    let _ = db.migrate()?
+    let conn = db.open()?
+    defer conn.close()
+    senketsu.broker_schema(mut conn)?
+    receipts().register(mut conn)?
+}
+
+fn runtime_access(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    senketsu.verify_database_provider(mut conn) ?? return false
+    let result = conn.query(r"
+        SELECT 1 FROM senketsu_subscriptions
+        WHERE topic = $1 AND name = $2 AND current_user = 'senketsu_app'
+          AND NOT has_schema_privilege('public', 'CREATE')
+          AND NOT has_database_privilege(current_database(), 'CREATE')
+          AND has_table_privilege('orders', 'INSERT') AND has_table_privilege('orders', 'SELECT')
+          AND has_table_privilege('reports', 'INSERT') AND has_table_privilege('reports', 'SELECT')
+          AND has_table_privilege('senketsu_deliveries', 'SELECT')
+          AND has_table_privilege('senketsu_deliveries', 'INSERT')
+          AND has_table_privilege('senketsu_deliveries', 'UPDATE')
+          AND has_table_privilege('senketsu_deliveries', 'DELETE')
+          AND has_sequence_privilege('senketsu_broker_seq', 'USAGE')",
+        [pg.Param.text(placed().name), pg.Param.text(receipts().name)], 0, .None) ?? return false
+    result.rows.len() == 1
+}
+
 fn serve(move runtime: senketsu.Runtime) -> u8
-    needs { senketsu.Telemetry, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    needs { senketsu.Telemetry, senketsu.OpenSsl, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals,
         std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let config: senketsu.Config<Checkout> = senketsu.Config { path: "examples/storefront/checkout.json" }
     let policy = config.get_validated(invalid_checkout) ?? return problem("Invalid checkout configuration")
@@ -89,12 +117,15 @@ fn serve(move runtime: senketsu.Runtime) -> u8
     let db = orders_db()
     let pool = db.pool(8) ?? return problem("Invalid SENKETSU_DB_ORDERS")
     defer pool.close()
-    let _ = db.migrate() ?? return problem("Cannot migrate orders database")
-    {
+    if senketsu.external_security() {
         let lease = pool.acquire() ?? return problem("Cannot connect to orders database")
         defer pool.release(move lease)
-        senketsu.broker_schema(mut lease.conn) ?? return problem("Cannot prepare message broker")
-        receipts().register(mut lease.conn) ?? return problem("Cannot register receipt subscription")
+        if !runtime_access(mut lease.conn) { return problem("Check migrations and runtime database permissions") }
+        let client = cache.acquire() ?? return problem("Cannot connect to cache provider")
+        defer client.release()
+        let _ = client.conn.command(["PING"]) ?? return problem("Cache provider not ready")
+    } else {
+        prepare_database(db) ?? return problem("Cannot prepare orders database")
     }
     provide { Policy(policy), Shop(pool, cache, key, move runner) } {
         runtime.run() ?? return problem("HTTP server failed")

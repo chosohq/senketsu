@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | M1–M4 · app model | A compiled Blood catalog, ownership and reference checks, explicit exposure, compiled HTTP route matching, domain and call graph | Automatic source scanning, automatic use-site permissions, complete Encore route and manifest semantics, arbitrary service process groups |
 | M5–M9 · calls and policy | Typed JSON client with bounded calls, declared edges, configured peer discovery, W3C context, limited typed fields, explicit pub/sub opt-in map | OpenAPI/GraphQL/gRPC code generation, authenticated inter-service transport, full gateway middleware and policy engine. Context fields are not identity proofs. |
-| D1–D2 · SQL | PostgreSQL migrations with advisory locking, drift detection and transaction rollback, raw and pooled connections, explorer | Separate read-only identities, managed replicas and failover, ClickHouse |
+| D1–D2 · SQL | PostgreSQL migrations with advisory locking, drift detection and transaction rollback, separate migration and runtime identities in the external profile, raw and pooled connections, explorer | Separate read-only identities, managed replicas and failover, ClickHouse |
 | D3–D4 · objects | Binary files, ETags, conditional writes and metadata, byte ranges, cursor pages and versioned reads | S3/GCS/R2 runtime adapters, signed URLs, lifecycle and retention policies, cross-host concurrency |
 | D5 · Redis | Real Redis, bounded reuse, atomic updates, expiry, pipelining and transactions | Cluster routing, IAM refresh, full optimistic transaction retry policy and complete typed command groups |
 | D6–D8 · events | Typed JSON, transactional PostgreSQL fanout, per-key ordering, lease fencing, backoff, failed delivery replay | Cloud broker integration, full message attributes/filtering and encodings, managed retention, exactly-once mode. Consumers must tolerate redelivery. |
@@ -22,15 +22,16 @@ Use the [root instructions](../README.md#verify) on a clean checkout. The contai
 
 ```sh
 bash tests/container.sh
+bash tests/external.sh
 ```
 
-It creates a disposable network, volume, PostgreSQL and Redis. It starts the service with a read-only root filesystem and no Linux capabilities, checks readiness and that the developer API isn't mounted, submits an order, verifies its receipt and checks clean shutdown. It restarts the container and verifies both the order and object persisted. Cleanup runs on exit. For Terraform validation, run the [offline plan and mock tests](../deploy/README.md#verification). `bin/senketsu plan` emits the same document as `/dev/catalog` without opening the HTTP listener.
+The first test creates a disposable network, volume, PostgreSQL and Redis. It starts the service with a read-only root filesystem and no Linux capabilities, checks readiness and that the developer API isn't mounted, submits an order, verifies its receipt and checks clean shutdown. It restarts the container and verifies both the order and object persisted. The second exercises the [external security profile](../deploy/secure/README.md) against certificate-authenticated PostgreSQL, Redis and ingress. Cleanup runs on exit. For Terraform validation, run the [offline plan and mock tests](../deploy/README.md#verification). `bin/senketsu plan` emits the same document as `/dev/catalog` without opening the HTTP listener.
 
 ## Performance methodology
 
 Build with `BLOOD_CPU=generic bin/senketsu build`, then `docker build -t senketsu-storefront .`. With `wrk` installed, run `SENKETSU_BENCH=1 bash tests/container.sh`. This measures an order read after cache warm-up and a PostgreSQL list with one order, each for ten seconds at 16 keep-alive connections and two client threads. Watch for errors and verify data before interpreting throughput. It is not an internet or TLS benchmark and is not a comparison with Encore.
 
-One run on 2026-12-27, Linux x86-64, two vCPUs and 8 GiB shared by `wrk`, the storefront and Docker services, Blood 0.0.25, PostgreSQL 17, Redis 7:
+One run on 2026-12-27 of the original local alpha (before external providers), Linux x86-64, two vCPUs and 8 GiB shared by `wrk`, the storefront and Docker services, Blood 0.0.25, PostgreSQL 17, Redis 7:
 
 | Request | Responses | Requests/s | Median | p99 |
 | --- | ---: | ---: | ---: | ---: |
@@ -43,7 +44,7 @@ The HTTP router is compiled once. Database and Redis leases are bounded, timed o
 
 ## Production gates
 
-1. **Toolchain and security.** Address the [upstream limitations](blood.md) with independently reviewed runtime, crypto and transport choices. Validate the entire chain, including Postgres SCRAM and service identity, not just TLS termination. Get a security review of secret distribution, redaction, data handling and ingress.
+1. **Toolchain and security.** The external profile avoids Blood TLS and PostgreSQL SCRAM on the reference path. It does not resolve the [upstream compiler limitations](blood.md). Independently review the native boundary, network isolation, service identity, certificate rotation, secret distribution, redaction and ingress.
 2. **Access and isolation.** Separate migration privileges from runtime roles, scope each service to required resources, authenticate internal calls, test tenant isolation and keep administrative APIs off the public plane. Replace the sample's optional reports token and public order routes before handling real data.
 3. **Provider evidence.** Choose the deployment target and use an authorized staging account. Test real permissions, key rotation, failover, backups, restores, retries, dead letters, rolling migration compatibility and rollback. A Terraform plan is not that evidence.
 4. **Operations.** Define SLOs, data retention, support boundaries, on-call ownership and recovery objectives. Collect load, soak and fault-injection results against representative workloads and audit the build/release supply chain. Independent approval is required before serving customer traffic.

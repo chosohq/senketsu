@@ -17,13 +17,13 @@ provide { sql.pg.Pooled(pool) } {
 
 Use `sql.query_one<T>` or `sql.query_as<T>` with `@derive(sql.Row)` for records. For a dedicated `pg.Conn`, use `let conn = db.open()?` and `defer conn.close()`. Use `conn.tx`, `conn.listen` and `conn.notify` directly. For a short transaction on the pool, use `let lease = pool.acquire()?`, `defer pool.release(move lease)` and `lease.conn.tx`. Do not return a listening connection to the pool. The Blood dependencies are `pg`, `sql` and `sql.pg`; Blood 0.0.25's TLS and SCRAM implementations are pre-alpha, not for production.
 
-Pooled connections use a 15-second PostgreSQL statement timeout and a 5-second lock timeout unless the supplied URL sets `options`. These are server-side limits, not network deadlines. Dedicated connections and migrations do not inherit these pool defaults.
+Local pooled connections use a 15-second PostgreSQL statement timeout and a 5-second lock timeout unless the supplied URL sets `options`. These are server-side limits, not network deadlines. Dedicated connections and migrations do not inherit these pool defaults. The [external profile](../../deploy/secure/README.md) sets the timeouts on the runtime role, requires a loopback PgBouncer URL with no password and checks for a TLS client identity on dedicated connections. For a raw pool call `senketsu.verify_database_provider(mut lease.conn)?` when checking readiness.
 
 ## Migrations
 
 `migrations` is relative to the process working directory unless absolute. Omit it to skip migrations. Name files `2_create_orders.up.sql`, `10_index_orders.up.sql`, etc. Numeric versions must be unique; zero padding is allowed. Down files are ignored. Scripts must be UTF-8, trusted and transaction-safe; omit transaction control and commands such as `CREATE INDEX CONCURRENTLY`.
 
-`migrate()` returns the number applied. It serializes runners using a PostgreSQL transaction advisory lock, verifies the file names and SHA-256 digests in `senketsu_internal.migrations`, then applies pending scripts as one transaction. Restore modified or missing files and append a higher version. The migration role needs schema creation rights.
+`migrate()` returns the number applied. It serializes runners using a PostgreSQL transaction advisory lock, verifies the file names and SHA-256 digests in `senketsu_internal.migrations`, then applies pending scripts as one transaction. PostgreSQL computes the checksum over the script's UTF-8 bytes. Restore modified or missing files and append a higher version. The migration role needs schema creation rights.
 
 ## Development explorer
 

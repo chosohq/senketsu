@@ -1,0 +1,112 @@
+namespace senketsu
+
+test "profiled bucket isolates SHA-256 paths, ETags and revisions from local BLAKE3 files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, OpenSsl } {
+        let bucket = Bucket { name: "docs", versioned: true }
+        let store = bucket.profiled()
+        let local = bucket.upload("report", b"local")?
+        assert local.etag == std.enc.hex_32(std.hash.blake3(b"local"))
+        assert store.attrs("report")?.revision == local.revision
+        assert store.download("report")? == std.bytes.of_str("local")
+        let path = ".senketsu/storage/${bucket_leaf(bucket, "report")}"
+        let original = std.sys.Fs.read(path)?
+
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        assert (try bucket.upload("report", b"no")) is .Err(.SecurityProvider)
+        assert (try bucket.download("report")) is .Err(.SecurityProvider)
+        assert (try bucket.list("")) is .Err(.SecurityProvider)
+        assert (try bucket.delete("report")) is .Err(.SecurityProvider)
+        assert !store.exists("report")?
+        assert store.list("")?.is_empty()
+        let saved = store.upload_if_absent("report", b"abc")?
+        let leaf = "docs.845e91831319e89c4d656bdb80c278ac09a7230d61e5dfd2e1b1fbb436ac8917.obj"
+        assert std.sys.Fs.exists(".senketsu/storage/sha256/$leaf")?
+        assert saved.etag == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert saved.revision == "4ea0954ed36d0bf18eef58fbd806127a96ab29b739eee6edb00e206336adf3d1"
+        assert store.download("report")? == std.bytes.of_str("abc")
+        assert store.list("")?.len() == 1
+        assert store.list_page("rep", 1, .None)?.items[0].revision == saved.revision
+        assert std.sys.Fs.read(path)? == original
+
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "local")
+        assert store.download("report")? == std.bytes.of_str("local")
+        assert bucket.list("")?.len() == 1
+        assert bucket.attrs("report")?.revision == local.revision
+    }
+}
+
+test "external bucket enforces conditional operations and reads archived SHA-256 objects" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-sha-versions")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        let bucket = (Bucket { name: "docs", versioned: true }).profiled()
+        let first = bucket.upload_if_absent("invoice", b"v1")?
+        assert (try bucket.upload_if_absent("invoice", b"no")) is .Err(.PreconditionFailed)
+        let second = bucket.upload_if_match("invoice", b"v2", first.revision)?
+        assert first.revision != second.revision
+        assert (try bucket.upload_if_match("invoice", b"no", first.revision)) is .Err(.PreconditionFailed)
+        assert (try bucket.delete_if_match("invoice", first.revision)) is .Err(.PreconditionFailed)
+        assert (try bucket.download_range_if_match("invoice", 0, 2, first.revision)) is .Err(.PreconditionFailed)
+        assert bucket.download_range_if_match("invoice", 0, 2, second.revision)? == std.bytes.of_str("v2")
+        assert bucket.download_range("invoice", 1, 1)? == std.bytes.of_str("2")
+        bucket.delete_if_match("invoice", second.revision)?
+        assert !bucket.exists("invoice")?
+        assert bucket.download_version("invoice", first.revision)? == std.bytes.of_str("v1")
+        assert bucket.download_version("invoice", second.revision)? == std.bytes.of_str("v2")
+        let empty = bucket.upload("empty", b"")?
+        let updated = bucket.replace_metadata_if_match("empty", Map.new(), empty.revision)?
+        assert updated.etag == empty.etag
+        assert bucket.download("empty")?.is_empty()
+        bucket.delete("empty")?
+    }
+}
+
+test "external metadata replacement verifies SHA-256 in bounded chunks and never publishes corrupt content" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-sha-copy")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        let bucket = (Bucket { name: "media" }).profiled()
+        let bytes: Vec<u8> = Vec.filled(150000, 255)
+        let saved = bucket.upload_with("binary", bytes, content_type: "image/png")?
+        let tags: Map<str, str> = Map.new()
+        tags.insert("owner", "billing")
+        provide { BucketBoundedFs(1024) } {
+            assert (try bucket.replace_metadata_if_match("binary", tags, saved.revision)) is .Err(.Io { .. })
+        }
+        let updated = provide { BucketBoundedFs(65536) } {
+            bucket.replace_metadata_if_match("binary", tags, saved.revision)?
+        }
+        assert updated.etag == secure_digest(bytes)?
+        assert updated.revision != saved.revision
+        assert updated.content_type == "image/png"
+        assert bucket.attrs("binary")?.metadata.get("owner")? == "billing"
+        assert bucket.download("binary")? == bytes
+        let path = temp.join("sha256/media.${secure_digest("binary")?}.obj")?
+        let raw = std.sys.Fs.read(path)?
+        raw[raw.len() - 1] = 0
+        std.sys.Fs.write(path, raw)?
+        assert (try bucket.download("binary")) is .Err(.Corrupt)
+        assert (try bucket.replace_metadata_if_match("binary", Map.new(), updated.revision)) is .Err(.Corrupt)
+        assert bucket.attrs("binary")?.revision == updated.revision
+        assert std.sys.Fs.read(path)? == raw
+    }
+}
+
+test "external storage refuses a symlink in the SHA-256 namespace" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-sha-links")?
+        defer std.r#test.TempDir.close(move temp)?
+        let outside = temp.join("outside")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.symlink(outside, temp.join("sha256")?)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        let bucket = (Bucket { name: "docs" }).profiled()
+        assert (try bucket.upload("key", b"secret")) is .Err(.InvalidRoot)
+        assert std.sys.Fs.list(outside)?.is_empty()
+    }
+}

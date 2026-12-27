@@ -1,6 +1,6 @@
 # Local storage and settings
 
-Use `provide { std.sys.Host }` at the application boundary. All three APIs use Blood's standard library only.
+Use `provide { std.sys.Host }` at the application boundary for local data. For the [external profile](../../deploy/secure/README.md), provide `senketsu.OpenSsl` there too and use `bucket.profiled()` with the same operations. The external implementation stores SHA-256 objects under `SENKETSU_STORAGE/sha256`; the default local implementation keeps its BLAKE3 layout. Direct non-profiled operations are refused in external mode. These are separate data sets, not an implicit conversion. Use a private trusted volume for each environment.
 
 ## Objects
 

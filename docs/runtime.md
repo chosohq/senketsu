@@ -8,6 +8,8 @@ A service entry has a name, an optional domain, folder and description, the serv
 
 `configure` returns `None` after printing the validated `plan` and `Some(runtime)` to serve. It resolves `PORT` (default 9400), `SENKETSU_DEV=1` and `SENKETSU_BIND_ALL=1`. Development and binding all interfaces together are refused. Without development mode the dashboard routes and assets are not loaded. `SENKETSU_DASHBOARD` selects an alternative local asset directory.
 
+The [external profile](../deploy/secure/README.md) sets `SENKETSU_SECURITY_PROFILE=external`, prevents both developer mode and wildcard binding, and limits discovered peers and the database and cache adapters to dedicated loopback providers. The storefront runs migrations separately under a different PostgreSQL identity in this mode. Do not use the development CLI to start that stack.
+
 An app can supply `Lifecycle.Idle` and `Inspector.None` if it needs no background actions or management operations. `Runtime.run` composes the service router, optional dashboard and HTTP listener. `Server.listen` is available separately for an existing `http.App`. `/healthz` is liveness; `/readyz` calls `Lifecycle.ready`. The storefront checks PostgreSQL and Redis. The default server limits requests to 64 KiB, accepts up to 512 open connections and allows five seconds to drain on SIGTERM or SIGINT. Background handlers should have explicit work and time limits. An inline handler executing a blocking operation can still delay shutdown.
 
 ## Calling another service

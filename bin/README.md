@@ -13,7 +13,7 @@ bin/senketsu plan                  # build and print JSON without Docker
 bin/senketsu run --watch           # omit --watch to run once
 ```
 
-Use Linux with Bash, Clang 16+, curl 7.76+, jq, GNU coreutils, findutils, tar,
+Use Linux with Bash, Clang 16+, OpenSSL 3 headers and `libcrypto`, curl 7.76+, jq, GNU coreutils, findutils, tar,
 `flock` and a local Docker daemon. `setup` uses Blood 0.0.25 on `PATH` if
 available. Otherwise, on Linux x86-64 it downloads the official release,
 checks its pinned SHA-256 before extraction and installs it under
@@ -55,6 +55,7 @@ bin/senketsu cron NAME             # POST /dev/cron/NAME
 - `run` sets `SENKETSU_DEV=1`. Set `SENKETSU_SQL=1` to enable local SQL controls.
 - `SENKETSU_STORAGE` overrides file storage with an absolute directory.
 - `SENKETSU_ENTRY` selects a Blood entry other than `storefront.main`.
+- `run`, `inspect` and `cron` are development commands. Use the [external profile](../deploy/secure/README.md) separately, never as a flag on a local dashboard.
 
 ## Isolated tests
 
