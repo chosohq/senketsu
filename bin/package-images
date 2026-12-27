@@ -4,6 +4,7 @@ umask 077
 unset "${!SENKETSU_DB_@}" "${!SENKETSU_CACHE_@}" "${!SENKETSU_SECRET_@}"
 scratch=$(realpath "$1")
 out=$2
+mode=$3
 tag=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 app=$(jq -er .metadata.app "$scratch/plan.json")
 parent=$(dirname -- "$out")
@@ -22,6 +23,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir "$scratch/compiled"
 cp "$scratch/plan.json" "$stage/"
+if [[ $mode == mounted ]]; then
+    mkdir -p "$scratch/src/examples" "$scratch/src/bin"
+    cp workspace.blood package.lock "$scratch/src/"
+    cp -R sdk "$scratch/src/"
+    cp bin/senketsu "$scratch/src/bin/"
+    cp -R deploy/workloads/launcher "$scratch/src/examples/"
+    (cd "$scratch/src" && BLOOD_CPU=generic SENKETSU_ENTRY=launcher.main bin/senketsu build -o "$scratch/launcher")
+fi
 while IFS=$'\t' read -r group entry; do
     compiled=$scratch/compiled/$entry
     if [[ ! -f $compiled ]]; then
@@ -31,18 +40,35 @@ while IFS=$'\t' read -r group entry; do
     mkdir -p "$ctx/data/sha256"
     chmod 0700 "$ctx/data" "$ctx/data/sha256"
     cp "$compiled" "$ctx/app"
-    jq -eS --arg group "$group" '.workloads[$group]' "$scratch/plan.json" >"$ctx/runtime.json"
-    cp "$ctx/runtime.json" "$stage/$group.runtime.json"
+    runtime=$stage/$group.runtime.json
+    jq -eS --arg group "$group" '.workloads[$group]' "$scratch/plan.json" >"$runtime"
+    pin=''
+    if [[ $mode == mounted ]]; then
+        (( $(wc -c <"$runtime") <= 16777216 )) || { printf 'runtime exceeds 16 MiB\n' >&2; exit 1; }
+        chmod 0444 "$runtime"
+        pin=$(sha256sum <"$runtime")
+        pin=${pin%% *}
+        cp "$scratch/launcher" "$ctx/launcher"
+        jq -eS --slurpfile catalog "$scratch/catalog.json" '
+            .hosted_services as $hosts |
+            {app:.metadata.app, workload:.metadata.workload, hosted_workers, hosted_gateways,
+             services: [$catalog[0].services[] | select(.name as $s | $hosts | index($s)) | {name, calls:(.calls // [])}],
+             uses: [$catalog[0].uses[]? | select(.service as $s | $hosts | index($s)) | {service,kind,name,action}]}
+        ' "$runtime" >"$ctx/placement.json"
+    else
+        cp "$runtime" "$ctx/runtime.json"
+    fi
     while read -r bucket; do
         : >"$ctx/data/$bucket.lock"
         : >"$ctx/data/sha256/$bucket.lock"
-    done < <(jq -r '.workload_grants[] | select(.kind=="bucket") | .name' "$ctx/runtime.json")
+    done < <(jq -r '.workload_grants[] | select(.kind=="bucket") | .name' "$runtime")
     image="senketsu-$app-$group:$tag"
-    docker build --quiet --network=none -f deploy/workloads/Blood.Dockerfile -t "$image" "$ctx"
+    docker build --quiet --network=none --target "$mode" -f deploy/workloads/Blood.Dockerfile -t "$image" "$ctx"
     printf '%s\n' "$image" >>"$stage/images"
-    printf '%s\t%s\t%s\n' "$group" "$entry" "$image" >>"$scratch/index"
+    printf '%s\t%s\t%s\t%s\n' "$group" "$entry" "$image" "$pin" >>"$scratch/index"
 done < <(jq -r 'to_entries[] | [.key,.value] | @tsv' "$scratch/entries.json")
-jq -RnS '[inputs | split("\t") | {key:.[0],value:{entry:.[1],image:.[2]}}] | from_entries' \
+jq -RnS '[inputs | split("\t") | {key:.[0],value:({entry:.[1],image:.[2]} +
+    if .[3] == "" then {} else {runtime_sha256:.[3]} end)}] | from_entries' \
     <"$scratch/index" >"$stage/images.json"
 jq -eS --slurpfile images "$stage/images.json" -f deploy/workloads/runtime.jq "$stage/plan.json" >"$stage/compose.json"
 mv -nT -- "$stage" "$out"

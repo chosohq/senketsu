@@ -2,7 +2,7 @@
 
 ## Assumptions and limits
 
-The boundary is the local projection in bin/permissions.jq, reached through bin/package:65. The packager has selected AWS or GCP, checked JSON file size, syntax and unique keys, validated identifiers, and built a plan with workload grants and filtered bindings. The model uses the SDK's workload grant lookup over hosted services to represent the union in bin/package.jq:122. A permission is evaluated for the whole workload, not one HTTP caller. The reviewed storefront operation map is narrower than those declarations.
+The boundary is the local projection in bin/permissions.jq, reached through bin/package:69. The packager has selected AWS or GCP, checked JSON file size, syntax and unique keys, validated identifiers, and built a plan with workload grants and filtered bindings. The model uses the SDK's workload grant lookup over hosted services to represent the union in bin/package.jq:122. A permission is evaluated for the whole workload, not one HTTP caller. The reviewed storefront operation map is narrower than those declarations.
 
 The pure Blood model represents jq objects as collections of logical requests, bindings and per-resource decisions. It explores finite role, kind, name, action and grant partitions, and histories of up to three operations in varying orders before publishing or rejecting the preview. Provider checks compare exact actions, conditions and resource identifiers, including leading-zero account numbers. The storefront check decodes an embedded copy of deploy/roles/grants.json and checks it against an independent role matrix. Keep that fixture synchronized when the reviewed map changes.
 
