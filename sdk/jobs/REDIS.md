@@ -68,13 +68,47 @@ Use `pipeline_exec` for the [Encore Rust execution contract](https://github.com/
 
 For example, if `visits` holds a string, `pipeline_exec([["HGET", "visits", "name"], ["SET", "seen", "yes"]])` fails with `.Server([(0, .WrongType)])` **and still sets `seen`**. As elsewhere in this SDK, errors carry no server text or values. The older `pipeline` returns `[.Err(.WrongType), .Ok(.SimpleString("OK"))]` for the same input. Use it only if you also want valid neighbors sent around **local** errors: `[["BLPOP", "jobs", "1"], ["SET", "seen", "yes"]]` returns `[.Err(.InvalidCommand), .Ok(.SimpleString("OK"))]` there, but `pipeline_exec` rejects slot zero and sends neither command.
 
+## Redis Pub/Sub
+
+[Redis channels](https://encore.dev/docs/rs/runtime/storage-redis-pubsub) deliver to **current subscribers only**. A publication with zero recipients is successful and is not retained. For retries, replay or durable work, use [broker topics](../broker/README.md) instead.
+
+The runner sets `SENKETSU_REDIS_APP` from the validated app plan. Outside `bin/senketsu run` or `test`, set it to the application name on every producer and consumer. Missing or malformed names disable channel operations, never ordinary key access. With `SENKETSU_REDIS_APP=shop` and `SENKETSU_CACHE_SESSIONS=redis://127.0.0.1:6379/0`, the physical channel for `room:1` is `senketsu:channel:shop:0:senketsu:sessions:room:1`. Redis channels ignore `SELECT`, so this includes the logical DB number too. Fixture connections use their private test ID and cache name. Names are always logical inputs; `*` can match only inside that scope. Use separate Redis deployments or channel ACLs for separate trust boundaries. Configure Redis 7 ACL channel rules (`&pattern`) in addition to command grants; the managed storefront's GET/SET-only proxy is not a channel provider.
+
+Inside `provide { std.sys.Host, std.tasks.PoolTasks }`:
+
+```blood
+let cache = senketsu.Cache { name: "sessions" }
+let channels = cache.pubsub()?
+let reader = channels.read()
+let rooms = reader.psubscribe(["room:*", "notice:?"])?
+defer rooms.close()
+let listeners = channels.publish("room:1", 42i64)?
+if rooms.next() is .Some(message) {
+    let visits = message.decode<i64>()?
+}
+```
+
+- `channels` offers `publish`, `subscribe` and `psubscribe`. `read()` and `read_primary()` return a copyable-by-cloning `CacheSubscriptions` handle with **only** `subscribe` and `psubscribe`. Ordinary calls borrow either handle. An optional `SENKETSU_CACHE__READ_SESSIONS` URL selects a reader for `read()`; absent means primary. It must use the same numbered DB and satisfy the same security profile. A configured invalid endpoint is not ignored. `read_primary()` stays on the primary. No automatic replica discovery or failover.
+- For repeated writes use `conn.publish(channel, value)` on a direct connection or pooled lease; the group convenience method opens a short-lived connection. `conn.subscriptions()?`, `pool.subscriptions()` and the `CacheRead` inside WATCH (`read.subscriptions()?`) bind listeners to the same primary scope. Each subscription opens a separate socket, never consuming or repurposing a lease. Exact `subscribe(["room:1", "room:2"])` and Redis glob `psubscribe` take nonempty slices. All unique names must be acknowledged before return. Multiple distinct matching patterns can each contribute a delivery to the `u64` count.
+- `next()` waits for the next message, including across idle periods longer than the request timeout. Call it in a scoped task to receive concurrently. Cancel the waiting task or use `with_timeout` for a bounded wait; interruption ends the subscription. `cancel()` stops a handle between waits. EOF, malformed or foreign data and cancellation close the socket and leave `next()` returning `.None`; resubscribe explicitly. Always `defer sub.close()` after opening: Blood requires the linear handle to be consumed, including on early returns. The connect and acknowledgment deadlines still apply. RESP2 arrays and RESP3 pushes use Blood's bounded Redis decoder.
+- `message.channel` is the actual logical channel, `message.pattern` the matched logical glob or `.None`. Their UTF-8 display forms replace malformed sequences; `channel_bytes` and `pattern_bytes` preserve exact names. The `payload` is always the original `Vec<u8>`. `decode<T>()` supports text, binary, integers, floats, `bool` (`1` or `0`), optional values, `redis.Value` and `CacheJson<T>`. `decode_json<T>()` decodes a JSON body directly. Conversions are fallible and do not consume the message or the subscription. Implement `CacheArgument` and `CachePayload` for application-specific encodings.
+
+`CacheBatch` queues typed publications alongside allowlisted commands on an existing connection. Nothing is sent until execution. Use `batch.pipeline_exec(mut conn)` for the strict pipeline contract above or `batch.transaction(mut conn)` for ordered transaction results. Drop the unsent batch to discard it. In WATCH, call `tx.publish(channel, value)?` to queue a publication on the current attempt; a conflict does not deliver it. Neither queue can subscribe. Raw `PUBLISH`, subscription commands, administrative and blocking verbs remain refused, including in compatibility pipelines.
+
+```blood
+let batch = senketsu.CacheBatch.new()
+batch.command(["INCR", "visits"])
+batch.publish("room:1", "updated")
+let results = batch.transaction(mut lease.conn)?
+```
+
 ## Limits and testing
 
-Typed operations prefix **every** source and destination, including logical keys already resembling physical keys. `copy_key` does not accept Redis `DB` options; raw `COPY` remains disabled. The sorted-set stores accept only the exact source count, without trailing options. This is not full Encore parity: no typed blocking commands, Redis Pub/Sub, stream consumers, scripts, cluster routing, replica selection or automatic call-site permission tracking.
+Typed operations prefix **every** source and destination, including logical keys already resembling physical keys. `copy_key` does not accept Redis `DB` options; raw `COPY` remains disabled. The sorted-set stores accept only the exact source count, without trailing options. This is not full Encore parity: no typed blocking pops, stream consumers, scripts, cluster routing, general key-command replica selection or automatic call-site permission tracking.
 
 Run `bin/senketsu test` for disposable Redis and PostgreSQL integration tests. To run only the cache tests after `bin/senketsu setup`, use Blood 0.0.25 and point `SENKETSU_CACHE_TEST_REDIS` at a disposable Redis 7 URL (`redis://127.0.0.1:PORT/0`, optionally `?protocol=2` for RESP2):
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native \
-  sdk/jobs/cache_tests.blood sdk/jobs/cache_typed_tests.blood
+  sdk/jobs/cache_tests.blood sdk/jobs/cache_typed_tests.blood sdk/jobs/cache_pubsub_tests.blood
 ```
