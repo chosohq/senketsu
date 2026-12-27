@@ -1,0 +1,218 @@
+namespace senketsu
+
+@derive(std.Json)
+priv struct GraphqlFrame {
+    @std.Json(rename: "type")
+    kind: str,
+    id: Option<str> = .None,
+    payload: std.json.Value = .Null,
+}
+
+priv enum GraphqlStep {
+    Ignore,
+    Pong,
+    Acknowledge,
+    Next(std.json.Value),
+    Error(std.json.Value),
+    Complete,
+}
+
+priv fn graphql_step(active: bool, text: str) -> GraphqlStep fails { GraphqlCallError } {
+    let frame = std.json.decode<GraphqlFrame>(text) ?? fail graphql_failed(.Internal)
+    if frame.kind == "ping" { return .Pong }
+    if !active { return if frame.kind == "connection_ack" { .Acknowledge } else { .Ignore } }
+    if frame.id != .Some("1") { return .Ignore }
+    match frame.kind {
+        "next" => .Next(frame.payload),
+        "error" => .Error(frame.payload),
+        "complete" => .Complete,
+        _ => .Ignore,
+    }
+}
+
+priv enum GraphqlItem<T> {
+    Ready(GraphqlInfo),
+    Value(T),
+    Failed(GraphqlInfo, GraphqlCallError),
+}
+
+pub struct GraphqlSubscription<T: std.Portable> {
+    priv inbox: std.sync.Channel<GraphqlItem<T>>,
+    priv canceled: std.sync.Atomic<bool>,
+    priv done: std.sync.Latch,
+}
+
+pub fn GraphqlSubscription.close<T: std.Portable>(stream: GraphqlSubscription<T>) {
+    stream.canceled.store(true, .Release)
+    stream.inbox.close()
+    stream.done.wait()
+}
+
+pub fn GraphqlSubscription.next<T: std.Portable>(stream: GraphqlSubscription<T>) -> Option<Result<T, GraphqlCallError>> {
+    if stream.canceled.load(.Acquire) { return .None }
+    let item = stream.inbox.recv() ?? return .None
+    match move item {
+        .Value(value) => .Some(.Ok(move value)),
+        .Failed(_, error) => .Some(.Err(move error)),
+        .Ready(_) => .Some(.Err(graphql_failed(.Internal))),
+    }
+}
+
+pub fn GraphqlSubscription.message<T: std.Portable>(stream: GraphqlSubscription<T>) -> Option<T> fails { GraphqlCallError } {
+    match move stream.next() {
+        .None => .None,
+        .Some(.Ok(value)) => .Some(move value),
+        .Some(.Err(error)) => fail move error,
+    }
+}
+
+@derive(Copy)
+pub struct GraphqlItems<T: std.Portable> {
+    priv stream: view GraphqlSubscription<T>,
+}
+
+pub fn GraphqlSubscription.items<T: std.Portable>(stream: view GraphqlSubscription<T>) -> GraphqlItems<T> from { stream } {
+    GraphqlItems { stream }
+}
+
+impl<T: std.Portable> std.Iter<Result<T, GraphqlCallError>> for GraphqlItems<T> {
+    fn next(mut items: Self) -> Option<Result<T, GraphqlCallError>> {
+        items.stream.next()
+    }
+}
+
+priv fn GraphqlSubscription.release<T: std.Portable>(move stream: GraphqlSubscription<T>) {
+    let GraphqlSubscription { inbox, canceled, .. } = move stream
+    let _ = canceled.into_inner()
+    inbox.release()
+}
+
+priv fn graphql_deadline(active: bool, handshake: u64) -> u64 needs { std.sys.Clock } {
+    if active { http.read_deadline(std.sys.Clock.now(), 1000) } else { handshake }
+}
+
+priv fn graphql_consume<T: std.Json + std.Portable>(
+    mut wire: GraphqlWire, stream: GraphqlSubscription<T>, deadline: u64, info: GraphqlInfo, subscribe: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { GraphqlCallError } {
+    let rx = std.bytes.Bytes.new()
+    while !stream.inbox.is_closed() {
+        let events = std.mem.replace(mut wire.events, [])
+        for event in events {
+            if stream.inbox.is_closed() { return }
+            if !wire.subscribed && std.sys.Clock.now() >= deadline { fail graphql_failed(.DeadlineExceeded) }
+            if event is .Closed(close) {
+                if wire.subscribed && (close is .Clean(.NoStatus) | .Clean(.Status { code: 1000, .. })) { return }
+                if close is .Clean(.Status { code, reason }) {
+                    fail GraphqlCallError { code: .Unavailable, close_code: .Some(code),
+                        message: if reason.is_empty() { "GraphQL WebSocket closed ($code)" } else { reason.clone() } }
+                }
+                fail graphql_failed(.Unavailable)
+            }
+            let .Message(.Text(text)) = event else { continue }
+            match graphql_step(wire.subscribed, text)? {
+                .Ignore => {},
+                .Pong => {
+                    if wire.codec.phase() is .Open {
+                        let until = graphql_deadline(wire.subscribed, deadline)
+                        graphql_send(mut wire, r#"{"type":"pong"}"#, until)?
+                    }
+                },
+                .Acknowledge => {
+                    graphql_send(mut wire, subscribe, deadline)?
+                    wire.subscribed = true
+                    if stream.inbox.send(.Ready(info.clone())).is_err() { return }
+                },
+                .Next(envelope) => {
+                    let value = graphql_data<T>(envelope, 0, b"")?
+                    if stream.inbox.send(.Value(move value)).is_err() { return }
+                },
+                .Error(errors) => {
+                    if errors.is_null() { fail GraphqlCallError { code: .Unknown, status: 500, message: "" } }
+                    fail graphql_error(errors, 0, .Null)
+                },
+                .Complete => {
+                    wire.subscribed = false
+                    return
+                },
+            }
+        }
+        if wire.broken { fail graphql_failed(.Unavailable) }
+        if std.tasks.scope_cancelled() { fail graphql_failed(.Canceled) }
+        let now = std.sys.Clock.now()
+        if !wire.subscribed && now >= deadline { fail graphql_failed(.DeadlineExceeded) }
+        let until = if wire.subscribed { http.read_deadline(now, 50) } else { deadline }
+        rx.clear()
+        let n = wire.socket.read(mut rx, 16384, until) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                if wire.subscribed { continue }
+                fail graphql_failed(.DeadlineExceeded)
+            },
+            _ => fail graphql_transport(until),
+        }
+        if n == 0 { fail graphql_failed(.Unavailable) }
+        let valid = (try wire.codec.receive(rx.view_of(), mut wire.events)).is_ok()
+        let flush_deadline = graphql_deadline(wire.subscribed, deadline)
+        graphql_flush(mut wire, flush_deadline)?
+        if !valid { wire.broken = true }
+    }
+}
+
+priv fn graphql_session<T: std.Json + std.Portable>(
+    request: http.ClientRequest, dial: GraphqlDial, stream: GraphqlSubscription<T>, mut info: GraphqlInfo,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { GraphqlCallError } {
+    let .Json { data } = request.body else { fail graphql_failed(.InvalidArgument) }
+    let subscribe = "{\"type\":\"subscribe\",\"id\":\"1\",\"payload\":$data}"
+    let url = http.parse_url(request.url) ?? fail graphql_failed(.InvalidArgument)
+    let codec = graphql_codec(url, request.headers)?
+    let socket = graphql_socket(url, dial)?
+    let wire = GraphqlWire { socket, codec }
+    defer graphql_finish(move wire)
+    graphql_upgrade(mut wire, mut info, dial.deadline)?
+    graphql_send(mut wire, r#"{"type":"connection_init"}"#, dial.deadline)?
+    graphql_consume(mut wire, stream, dial.deadline, info, subscribe)?
+}
+
+priv fn graphql_worker<T: std.Json + std.Portable>(request: http.ClientRequest, dial: GraphqlDial, stream: GraphqlSubscription<T>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    defer stream.done.count_down()
+    defer stream.inbox.close()
+    let info = GraphqlInfo {}
+    graphql_session(request, dial, stream, mut info) catch {
+        err => { let _ = stream.inbox.send(.Failed(info, err)) }
+    }
+}
+
+pub fn GraphqlCall.subscribe<T: std.Json + std.Portable, R>(
+    mut call: GraphqlCall, peer: Client, mut ctx: Context, path: str, move document: GraphqlDocument,
+    handle: GraphqlSubscription<T> -> R from { handle } fails E,
+) -> R needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { GraphqlCallError, E } {
+    call.response = GraphqlInfo {}
+    ctx.begin(Operation { service: peer.target.clone(), kind: "client", name: "GET ${peer.target}", resource: peer.target.clone() })
+    let started = false
+    defer { if !started { ctx.end(false) } }
+    let request = graphql_request(peer, ctx, call, path, move document)?
+    let dial = GraphqlDial { deadline: http.read_deadline(std.sys.Clock.now(), call.timeout_ms),
+        allow_http: call.allow_http, allow_private_ips: call.allow_private_ips }
+    let stream = GraphqlSubscription<T> { inbox: std.sync.Channel.new(16),
+        canceled: std.sync.Atomic.new(false), done: std.sync.Latch.new(1) }
+    defer stream.release()
+    scope {
+        let task = fork { graphql_worker(request, dial, stream) }
+        defer task.join_ok()
+        defer stream.close()
+        let first = stream.inbox.recv() ?? fail graphql_failed(.Canceled)
+        match move first {
+            .Ready(info) => call.response = move info,
+            .Failed(info, error) => {
+                call.response = move info
+                fail move error
+            },
+            .Value(_) => fail graphql_failed(.Internal),
+        }
+        started = true
+        ctx.end(true)
+        handle(stream)?
+    }
+}
