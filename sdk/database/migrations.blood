@@ -112,11 +112,6 @@ priv fn migration_prefix(mut conn: pg.Conn, db: Database, files: Vec<MigrationFi
     history.rows.len()
 }
 
-priv fn migration_lock(mut conn: pg.Conn, per_file: bool) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    let lock = if per_file { "pg_advisory_lock" } else { "pg_advisory_xact_lock" }
-    let _ = conn.simple_query("SELECT $lock(hashtext('senketsu_internal'), hashtext('migrations'))")?
-}
-
 priv fn complete_batch(status: pg.TxStatus, results: Vec<pg.QueryResult>) -> bool {
     if !(status is .Idle) || results.is_empty() { return false }
     for result in results {
@@ -158,6 +153,20 @@ priv fn apply_migration_file(mut conn: pg.Conn, file: MigrationFile, script: str
     })?
 }
 
+priv fn apply_migrations(mut conn: pg.Conn, db: Database, files: Vec<MigrationFile>, per_file: bool) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
+    if per_file {
+        migration_session(mut conn)?
+        return apply_locked_migrations(mut conn, db, files, true)?
+    }
+    migration_transaction(mut conn, db, files, .None)?
+}
+
+priv fn apply_locked_migrations(mut conn: pg.Conn, db: Database, files: Vec<MigrationFile>, per_file: bool) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    apply_selected_migrations(mut conn, db, files, per_file, .Up(0))?.steps
+}
+
 priv fn migration_tables(mut conn: pg.Conn, per_file: bool) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let _ = conn.simple_query("""
         CREATE SCHEMA IF NOT EXISTS senketsu_internal;
@@ -193,10 +202,9 @@ priv fn migration_tables(mut conn: pg.Conn, per_file: bool) needs { std.sys.Net,
     }
 }
 
-priv fn apply_migrations(mut conn: pg.Conn, db: Database, files: Vec<MigrationFile>, per_file: bool,
-    action: MigrationAction = .Up(0)) -> MigrationResult
+priv fn apply_selected_migrations(mut conn: pg.Conn, db: Database, files: Vec<MigrationFile>, per_file: bool,
+    action: MigrationAction) -> MigrationResult
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    migration_lock(mut conn, per_file)?
     migration_tables(mut conn, per_file)?
     if read_dirty(mut conn, db.name)? is .Some(dirty) {
         fail pg.Error.Config("Migration ${dirty.version} is dirty for ${db.name}; inspect and repair before retrying")
@@ -231,14 +239,17 @@ pub fn Database.migrate(db: Database) -> u64
     let files = migration_files(db.migrations)?
     let conn = db.open()?
     defer conn.close()
-    conn.tx<u64>(|mut tx: pg.Conn| -> u64 { apply_migrations(mut tx, db, files, false)?.steps })?
+    apply_migrations(mut conn, db, files, false)?
 }
 
 pub fn Database.migrate_per_file(db: Database) -> u64
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { pg.Error } {
     if db.migrations.is_empty() { return 0 }
-    db.migrate_selected(.Up(0))?.steps
+    let files = list_migrations(db.migrations, true)?
+    let conn = db.open()?
+    defer conn.close()
+    apply_migrations(mut conn, db, files, true)?
 }
 
 priv fn repair_matches(dirty: DirtyMigration, expected: DirtyMigration, file: MigrationFile) -> bool {
@@ -252,15 +263,17 @@ pub fn Database.repair_migration(db: Database, expected: DirtyMigration)
     let files = list_migrations(db.migrations, true)?
     let conn = db.open()?
     defer conn.close()
-    conn.tx<()>(|mut tx: pg.Conn| {
-        migration_lock(mut tx, false)?
-        let .Some(dirty) = read_dirty(mut tx, db.name)? else { fail pg.Error.Config("No dirty migration for ${db.name}") }
-        let applied = migration_prefix(mut tx, db, files)?
-        validate_migration_head(files, applied, migration_head(mut tx, db.name)?)?
-        let _ = validate_dirty_file(db, files, applied, dirty, expected)?
-        if tx.exec("DELETE FROM senketsu_internal.dirty_migrations WHERE resource = $1 AND attempt = $2",
-            [pg.Param.text(db.name), pg.Param.text("${dirty.attempt}")], 0, .None)? != 1 {
-            fail pg.Error.Config("Could not clear dirty migration")
-        }
-    })?
+    let _ = migration_transaction(mut conn, db, files, .Some(expected.clone()))?
+}
+
+priv fn repair_locked_migration(mut tx: pg.Conn, db: Database, files: Vec<MigrationFile>, expected: DirtyMigration)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let .Some(dirty) = read_dirty(mut tx, db.name)? else { fail pg.Error.Config("No dirty migration for ${db.name}") }
+    let applied = migration_prefix(mut tx, db, files)?
+    validate_migration_head(files, applied, migration_head(mut tx, db.name)?)?
+    let _ = validate_dirty_file(db, files, applied, dirty, expected)?
+    if tx.exec("DELETE FROM senketsu_internal.dirty_migrations WHERE resource = $1 AND attempt = $2",
+        [pg.Param.text(db.name), pg.Param.text("${dirty.attempt}")], 0, .None)? != 1 {
+        fail pg.Error.Config("Could not clear dirty migration")
+    }
 }

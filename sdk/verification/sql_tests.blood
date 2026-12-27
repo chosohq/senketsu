@@ -730,7 +730,7 @@ priv fn sql_pg_file_selection(i: u64) -> Observation {
     }
 }
 
-priv fn sql_pg_ledger(mut reply: Vec<u8>, columns: Vec<str>, values: Vec<str>, count: u64) {
+priv fn sql_pg_ledger(mut reply: Vec<u8>, columns: Vec<str>, values: Vec<str>, count: u64, status: u8) {
     sql_frame(mut reply, '1', [])
     sql_frame(mut reply, '2', [])
     let desc: Vec<u8> = []
@@ -742,7 +742,7 @@ priv fn sql_pg_ledger(mut reply: Vec<u8>, columns: Vec<str>, values: Vec<str>, c
         desc.push_str("$name\0")
         desc.push_u32_be(0)
         desc.push_u16_be(0)
-        desc.push_u32_be(if name == "version" || name == "attempt" || name == "revision" { pg.INT8 } else { pg.TEXT })
+        desc.push_u32_be(if name == "version" || name == "attempt" || name == "millis" || name == "revision" { pg.INT8 } else { pg.TEXT })
         desc.push_u16_be(0xffff)
         desc.push_u32_be(0xffffffff)
         desc.push_u16_be(0)
@@ -751,7 +751,7 @@ priv fn sql_pg_ledger(mut reply: Vec<u8>, columns: Vec<str>, values: Vec<str>, c
     }
     sql_frame(mut reply, 'T', desc)
     for _ in 0..count { sql_frame(mut reply, 'D', row) }
-    sql_done(mut reply, "SELECT $count", 'I')
+    sql_done(mut reply, "SELECT $count", status)
 }
 
 priv fn sql_pg_file_prefix(i: u64) -> Observation {
@@ -765,7 +765,7 @@ priv fn sql_pg_file_prefix(i: u64) -> Observation {
         sql_pg_ledger(mut reply, ["version", "filename", "checksum"], [
             if i & 1 == 0 { "2" } else { "3" }, if i & 2 == 0 { "2_create.up.sql" } else { "2_other.up.sql" },
             if i & 4 == 0 { "digest" } else { "edited" },
-        ], 1)
+        ], 1, 'I')
         sql_rows(mut reply, "encode", pg.TEXT, .Some("digest"), 1, 'I')
         let (conn, server) = sql_connect(reply) ?? return .Violation
         defer conn.close()
@@ -776,10 +776,10 @@ priv fn sql_pg_file_prefix(i: u64) -> Observation {
     }
 }
 
-priv fn sql_pg_dirty_reply(mut reply: Vec<u8>, count: u64, invalid: bool) {
-    sql_rows(mut reply, "present", pg.INT4, .Some("1"), 1, 'I')
+priv fn sql_pg_dirty_reply(mut reply: Vec<u8>, count: u64, invalid: bool, status: u8) {
+    sql_rows(mut reply, "present", pg.INT4, .Some("1"), 1, status)
     sql_pg_ledger(mut reply, ["resource", "version", "filename", "checksum", "attempt"],
-        ["orders", "10", "10_insert.up.sql", "digest", if invalid { "x" } else { "3" }], count)
+        ["orders", "10", "10_insert.up.sql", "digest", if invalid { "x" } else { "3" }], count, status)
 }
 
 priv fn sql_pg_file_inspection(i: u64) -> Observation {
@@ -788,7 +788,7 @@ priv fn sql_pg_file_inspection(i: u64) -> Observation {
         let reply: Vec<u8> = []
         if i == 0 { sql_rows(mut reply, "present", pg.INT4, .Some("1"), 0, 'I') }
         else if i == 5 { sql_fail(mut reply, "42501", 'I') }
-        else { sql_pg_dirty_reply(mut reply, if i == 4 { 1 } else { i - 1 }, i == 4) }
+        else { sql_pg_dirty_reply(mut reply, if i == 4 { 1 } else { i - 1 }, i == 4, 'I') }
         let (conn, server) = sql_connect(reply) ?? return .Violation
         defer conn.close()
         defer std.sys.Net.close_quiet(move server)
@@ -807,31 +807,153 @@ priv fn sql_pg_file_inspection(i: u64) -> Observation {
     }
 }
 
+priv fn sql_pg_lock_probe(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let session = i % 2 == 0
+        let case = i / 2
+        let reply: Vec<u8> = []
+        let status = if session != (case == 6) { 'I' } else { 'T' }
+        if case == 7 { sql_fail(mut reply, "40P01", if session { 'I' } else { 'E' }) }
+        else if case < 7 {
+            let value: Option<str> = match case { 1 => .Some("f"), 2 => .None, 3 => .Some("x"), _ => .Some("t") }
+            sql_rows(mut reply, "acquired", pg.BOOL, value, match case { 4 => 0, 5 => 2, _ => 1 }, status)
+        }
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let result = try try_migration_lock(mut conn, session)
+        let wire = sql_sent(server) ?? return .Violation
+        let lock = if session { "pg_try_advisory_lock" } else { "pg_try_advisory_xact_lock" }
+        let valid = match result {
+            .Ok(granted) => case < 2 && granted == (case == 0),
+            .Err(.Server(e)) => case == 7 && e.code == "40P01",
+            .Err(_) => case >= 2 && case != 7,
+        }
+        observe(valid && std.text.count(wire, "$lock(hashtext('senketsu_internal'), hashtext('migrations'))") == 1, case != 0)
+    }
+}
+
+priv fn sql_pg_granted(mut reply: Vec<u8>, session: bool, dirty: bool) {
+    let status = if session { 'I' } else { 'T' }
+    sql_rows(mut reply, "acquired", pg.BOOL, .Some("t"), 1, status)
+    sql_done(mut reply, "CREATE TABLE", status)
+    if session { sql_done(mut reply, "CREATE TABLE", 'I') }
+    sql_pg_dirty_reply(mut reply, if dirty { 1 } else { 0 }, false, status)
+    if !dirty {
+        sql_rows(mut reply, "version", pg.INT8, .Some("1"), 0, status)
+        sql_rows(mut reply, "present", pg.INT4, .Some("1"), 0, status)
+        sql_rows(mut reply, "present", pg.INT4, .Some("1"), 0, status)
+    }
+    if !session { sql_done(mut reply, if dirty { "ROLLBACK" } else { "COMMIT" }, 'I') }
+}
+
+priv fn sql_pg_lock_wait(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let session = i % 2 == 0
+        let case = i / 2
+        let busy: u64 = if case == 1 { 2 } else { 1 }
+        let status = if session { 'I' } else { 'T' }
+        let reply: Vec<u8> = []
+        for step in 0..busy {
+            if !session { sql_done(mut reply, "BEGIN", 'T') }
+            sql_rows(mut reply, "acquired", pg.BOOL, .Some("f"), 1, status)
+            if !session { sql_done(mut reply, "COMMIT", 'I') }
+            if step == 0 {
+                if case == 2 { sql_fail(mut reply, "42501", 'I') }
+                else { sql_pg_ledger(mut reply, ["name", "millis"], ["lock_timeout", "0"], 0, 'I') }
+            }
+        }
+        if case != 2 {
+            if !session { sql_done(mut reply, "BEGIN", 'T') }
+            if case < 2 { sql_pg_granted(mut reply, session, false) }
+            else if case == 3 { sql_fail(mut reply, "40P01", if session { 'I' } else { 'E' }) }
+            else {
+                sql_rows(mut reply, "acquired", pg.BOOL, .Some("t"), 1, status)
+                sql_fail(mut reply, "42P06", if session { 'I' } else { 'E' })
+            }
+            if !session && case >= 3 { sql_done(mut reply, "ROLLBACK", 'I') }
+        }
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let result = provide { std.sys.Clock.Fixed } {
+            try apply_migrations(mut conn, Database.named("orders"), [], session)
+        }
+        let wire = sql_sent(server) ?? return .Violation
+        let code = match case { 2 => "42501", 3 => "40P01", _ => "42P06" }
+        let probes = busy + (if case == 2 { 0 } else { 1 })
+        let settings = wire.find("pg_catalog.pg_settings") ?? return .Violation
+        if !session && (wire.find("COMMIT") ?? return .Violation) > settings { return .Violation }
+        let outcome = if case < 2 { result is .Ok(0) } else { result is .Err(.Server(e)) && e.code == code }
+        let valid = outcome &&
+            std.text.count(wire, "pg_try_advisory_") == probes && std.text.count(wire, "pg_catalog.pg_settings") == 1 &&
+            std.text.count(wire, "BEGIN") == (if session { 0 } else { probes }) &&
+            std.text.count(wire, "COMMIT") == (if session { 0 } else if case < 2 { probes } else { busy }) &&
+            std.text.count(wire, "CREATE SCHEMA") == (if case < 2 || case == 4 { 1 } else { 0 })
+        observe(valid, case >= 2)
+    }
+}
+
+priv fn sql_pg_lock_budget(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let name = ["lock_timeout", "statement_timeout", "transaction_timeout"][i % 3]
+        let value = ["1", "10", "11", "20", "21", "0", "-1", "2147483648", "bad"][i / 3]
+        let reply: Vec<u8> = []
+        sql_pg_ledger(mut reply, ["name", "millis"], [name.clone(), value.clone()], 1, 'I')
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        provide { std.sys.Clock.Test } {
+            let wait = MigrationWait { start: std.sys.Clock.now() }
+            let first = try migration_busy(mut wait, mut conn)
+            let advanced = first.is_ok()
+            let second = if advanced { try migration_busy(mut wait, mut conn) } else { first }
+            let wire = sql_sent(server) ?? return .Violation
+            let code = ["55P03", "57014", "25P04"][i % 3]
+            let valid = match second {
+                .Ok(_) => i / 3 == 4,
+                .Err(.Server(e)) => i / 3 < 4 && e.code == code && advanced == (i / 3 >= 2),
+                .Err(.Codec(_)) => i / 3 >= 5,
+                _ => false,
+            }
+            observe(valid && std.text.count(wire, "pg_catalog.pg_settings") == 1, i / 3 != 4)
+        }
+    }
+}
+
+test "proof sql-pg-lock-probe" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-pg-lock-probe", 18, sql_pg_lock_probe)
+        assert_inputs("sql-pg-lock-wait", 10, sql_pg_lock_wait)
+        assert_inputs("sql-pg-lock-budget", 27, sql_pg_lock_budget)
+    }
+}
+
 priv fn sql_pg_file_admission(i: u64) -> Observation {
     provide { std.sys.MemFs, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
         std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
         let per_file = i % 2 == 0
         let dirty = i >= 2
         let reply: Vec<u8> = []
-        sql_done(mut reply, "SELECT 1", 'I')
-        sql_done(mut reply, "CREATE TABLE", 'I')
-        if per_file { sql_done(mut reply, "CREATE TABLE", 'I') }
-        sql_pg_dirty_reply(mut reply, if dirty { 1 } else { 0 }, false)
-        sql_rows(mut reply, "version", pg.INT8, .Some("1"), 0, 'I')
-        sql_rows(mut reply, "present", pg.INT4, .Some("1"), 0, 'I')
-        sql_rows(mut reply, "present", pg.INT4, .Some("1"), 0, 'I')
+        if !per_file { sql_done(mut reply, "BEGIN", 'T') }
+        sql_pg_granted(mut reply, per_file, dirty)
         let (conn, server) = sql_connect(reply) ?? return .Violation
         defer conn.close()
         defer std.sys.Net.close_quiet(move server)
         std.sys.Net.shutdown_write(server) ?? return .Violation
         let result = try apply_migrations(mut conn, Database.named("orders"), [], per_file)
         let wire = sql_sent(server) ?? return .Violation
-        let lock = if per_file { "pg_advisory_lock" } else { "pg_advisory_xact_lock" }
+        let lock = if per_file { "pg_try_advisory_lock" } else { "pg_try_advisory_xact_lock" }
         let start = wire.find("$lock(hashtext('senketsu_internal'), hashtext('migrations'))") ?? return .Violation
         let probe = wire.find("SELECT resource, version, filename, checksum, attempt") ?? return .Violation
         let read = wire.contains("SELECT version, filename, checksum FROM senketsu_internal.migrations")
-        let valid = if dirty { result is .Err(.Config(message)) && message.contains("10 is dirty") }
-            else { result is .Ok(done) && done.steps == 0 && done.version == -1 }
+        let valid = if dirty { result is .Err(.Config(message)) && message.contains("10 is dirty") } else { result is .Ok(0) }
         observe(valid && start < probe && read != dirty, dirty)
     }
 }
@@ -1040,11 +1162,11 @@ priv fn sql_pg_history(i: u64) -> Observation {
         let fields: Vec<str> = ["version", "revision", "action"]
         if i == 5 { sql_fail(mut reply, "42501", 'I') }
         else if i >= 2 {
-            sql_pg_ledger(mut reply, fields, ["37", if i == 4 { "bad" } else { "7" }, "set"], if i == 2 { 0 } else { 1 })
+            sql_pg_ledger(mut reply, fields, ["37", if i == 4 { "bad" } else { "7" }, "set"], if i == 2 { 0 } else { 1 }, 'I')
         }
         if i < 3 {
             sql_rows(mut reply, "present", pg.INT4, .Some("1"), if i == 0 { 0 } else { 1 }, 'I')
-            if i != 0 { sql_pg_ledger(mut reply, fields, ["2", "0", "legacy"], 1) }
+            if i != 0 { sql_pg_ledger(mut reply, fields, ["2", "0", "legacy"], 1, 'I') }
         }
         let (conn, server) = sql_connect(reply) ?? return .Violation
         defer conn.close()
@@ -1094,7 +1216,7 @@ priv fn sql_pg_version(i: u64) -> Observation {
         let reply: Vec<u8> = []
         sql_rows(mut reply, "present", pg.INT4, .Some("1"), 1, 'I')
         sql_pg_ledger(mut reply, ["resource", "version", "filename", "checksum", "attempt"],
-            ["db", "10", if i < 2 { "10.up.sql" } else { "10.down.sql" }, "digest", "9"], if i == 0 { 0 } else { 1 })
+            ["db", "10", if i < 2 { "10.up.sql" } else { "10.down.sql" }, "digest", "9"], if i == 0 { 0 } else { 1 }, 'I')
         if i >= 2 { sql_rows(mut reply, "version", pg.INT8, .Some(if i == 2 { "2" } else { "-1" }), if i == 4 { 0 } else { 1 }, 'I') }
         let (conn, server) = sql_connect(reply) ?? return .Violation
         defer conn.close()
