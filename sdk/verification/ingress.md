@@ -16,7 +16,7 @@ The access example's startup options and strict JSON queue handler are modeled i
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| ingress-public-mount | sdk/catalog.blood:203 | The default gateway mounts only public routes and dispatches a match to its declaring service, including when another service has private routes. |
+| ingress-public-mount | sdk/catalog.blood:217 | The default gateway mounts only public routes and dispatches a match to its declaring service, including when another service has private routes. |
 | ingress-method-match | sdk/gateway.blood:15 | A default gateway miss returns 404 and a method mismatch returns 405 with the allowed methods, without invoking the application. |
 | ingress-reserved-paths | sdk/routing/paths.blood:50 | Neither public gateway forwards /healthz, /readyz, /dev or its descendants to application code, even through a wildcard. |
 | ingress-path-form | sdk/routing/paths.blood:46 | Both gateways reject non-origin-form, non-ASCII, control, space, backslash, fragment, duplicate-separator or dot-segment paths before hooks and handlers. |
@@ -61,12 +61,12 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-client-result | sdk/gateway.blood:91 | A call succeeds only on decodable typed 2xx output, terminates on transport errors or redirects and closes its client span with the result. |
 | ingress-plan-only | sdk/server.blood:32 | Configuration validates catalog and security before emitting a plan or returning a runtime; plan emits only the catalog without serving and other commands fail. |
 | ingress-runtime-endpoint | sdk/server.blood:39 | Serving requires a port from 1 through 65535, default 9400, and forbids a development runtime binding all interfaces. |
-| ingress-dev-visibility | sdk/server.blood:85 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
-| ingress-redaction-selection | sdk/server.blood:66 | Only development plus explicit redaction selects the configured redacted gateway telemetry layer. |
-| ingress-probes | sdk/server.blood:107 | Liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
-| ingress-server-limits | sdk/server.blood:124 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
-| ingress-server-drain | sdk/server.blood:129 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
-| ingress-server-release | sdk/server.blood:121 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
+| ingress-dev-visibility | sdk/server.blood:86 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
+| ingress-redaction-selection | sdk/server.blood:67 | Only development plus explicit redaction selects the configured redacted gateway telemetry layer. |
+| ingress-probes | sdk/server.blood:108 | Liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
+| ingress-server-limits | sdk/server.blood:125 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
+| ingress-server-drain | sdk/server.blood:130 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
+| ingress-server-release | sdk/server.blood:122 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
 | ingress-dashboard-host | sdk/dashboard.blood:90 | Dashboard-wrapped requests require an exact localhost or IPv4 loopback Host with configured port, or an exact configured preview host. |
 | ingress-dashboard-origin | sdk/dashboard.blood:91 | Except for preview-enabled HTML and assets, the dashboard requires absent, same-origin or none fetch metadata and any Origin must match local HTTP or configured preview HTTPS. |
 | ingress-dashboard-dispatch | sdk/dashboard.blood:38 | Only registered method and path pairs reach their designated developer operations, with matched application routes delegated and no dashboard catch-all. |

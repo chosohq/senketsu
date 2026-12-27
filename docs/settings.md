@@ -8,7 +8,7 @@ bin/senketsu run --settings examples/storefront --watch
 
 The root is an existing directory inside the checkout, relative to its top level or absolute. Use the same root as `SENKETSU_SOURCES` for a [discovered app](../codegen/discovery/README.md). The loader matches service roots from `senketsu.app.json` and `senketsu.service.json` to the compiled catalog. For an explicit catalog without a manifest, the service directories are optional `<root>/<service-name>` subdirectories. The catalog's `folder` field is dashboard metadata, not a filesystem path. `--detach` passes the selected root to the session through `SENKETSU_SETTINGS_ROOT`.
 
-Without opt-in, no settings files are loaded by the runner. Only local loopback `run` injects them into a process, not `plan`, dashboard builds, tests, preview, packaged workloads or deployment. The app receives settings at launch; the runner doesn't export them into the shell, compiler or provisioning commands. Use synthetic data only.
+Without opt-in, no settings files are loaded by the runner. Only local loopback `run` injects dotenv settings. An explicit `test --settings ROOT` loads just the secret files described below. Explicit `SENKETSU_ENV_TYPE` and `SENKETSU_ENV_NAME` must match the local command (`local`, or `test` for tests) to load files. The runner does not export file values to the calling shell, dashboard build or provisioning commands. Use synthetic data only.
 
 ## Environment layers
 
@@ -48,11 +48,23 @@ printf '%s\n' 'synthetic-example-only' | bin/senketsu secret set reports.Reports
 bin/senketsu secret list --settings examples/storefront
 ```
 
-These commands compile the local catalog without starting the app. `list` reports the service, name and source (`environment`, `file` or `missing`), never the value. `--missing` lists **all** unconfigured declarations and exits with status 1 if any are missing, 0 if none are missing. It doesn't infer which are optional. `set` accepts UTF-8 from a pipe or file, removes one final line ending, and permits empty input. It validates the declaration, requires the destination to be ignored and untracked in Git checkouts, and replaces the file atomically. Concurrent CLI writes in one checkout are serialized. Use simple `[service]` tables and one quoted assignment per line for automatic edits. Edit more complex TOML manually. Never put real credentials in command arguments or shell history.
+These commands compile the local catalog without starting the app. `list` reports the service, name, source (`environment`, `file` or `missing`) and applicable scope/selector metadata, never the value. `--missing` lists absent required keys and optional keys selected for local, exiting 1 for any missing and 0 otherwise. `set` accepts UTF-8 from a pipe or file, removes one final line ending, and permits empty input. It validates the declaration, requires the destination to be ignored and untracked in Git checkouts, and replaces the file atomically. Concurrent CLI writes in one checkout are serialized. Use simple `[service]` tables and one quoted assignment per line for automatic edits. Edit more complex TOML manually. Never put real credentials in command arguments or shell history.
 
 The catalog must declare a private `secret` with that exact service and case-sensitive name. Another service can declare its own `ReportsKey` without sharing this value. Blood's `senketsu.Secret { service: "reports", name: "ReportsKey" }` reads `SENKETSU_SECRET_SERVICE_REPORTS__ReportsKey`. An exported variable with that exact name takes precedence. Missing keys stay unset, distinct from explicit empty strings. The application chooses whether to accept either; see [SDK secret semantics](../sdk/storage/CONFIG.md#secrets). For example, the storefront rejects a configured empty `ReportsKey`.
 
-A service dotenv value can reference its own earlier TOML assignment as `${secret:ReportsKey}`. This syntax cannot read shell secrets, another service's table, or an undeclared key. Like other file references, it expands **before** shell overrides; prefer `Secret` for redaction and to honor shell-provided credentials. Treat interpolated variables as sensitive. There is no shared/global file fallback, secret sync, test-secret fallback or credential storage service.
+For an app-wide declaration use a bare name with `set` and the `[shared]` table for either shared or global values. The declaration selects `SENKETSU_SECRET_SHARED__Name` or `SENKETSU_SECRET_GLOBAL__Name`; it cannot coexist with another scope for that name. A service dotenv value can reference its own earlier private TOML assignment as `${secret:ReportsKey}`. This syntax cannot read shell secrets, app-wide secrets, another service's table, or an undeclared key. Like other file references, it expands **before** shell overrides; prefer [scoped readers](../sdk/storage/CONFIG.md#secrets) for redaction and to honor shell-provided credentials. Treat interpolated variables as sensitive.
+
+```sh
+export SENKETSU_ENTRY=alerts.main
+bin/senketsu discover examples/alerts --locations
+bin/senketsu secret list --settings examples/alerts --missing
+bin/senketsu secret check development stage
+bin/senketsu test --settings examples/alerts
+```
+
+`secret check TYPE [NAME]` checks only the launch environment, not local files. It lists missing required keys plus keys matched by `required_in` and returns nonzero when any are missing. Omit `NAME` to include possible name matches. This is an offline preflight, not a vault query. Startup enforces selected optional declarations; a missing ordinary required key fails on access, so its caller can handle the error without stopping unrelated requests.
+
+`test --settings ROOT` opts the native test command and test app into `secrets.test.user.toml` over `secrets.test.toml` over `secrets.user.toml`. Files use the same tables as `run`. Both user files must be private (0600); keep them ignored. The test file can contain shareable synthetic placeholders. This checkout ignores `secrets*.toml` by default; review any placeholder file before explicitly adding it. Empty strings override lower layers. Invalid files stop the test run, not silently fall through. The test runner still discards inherited secret variables, keeps the storefront's generated E2E key and does not use `SENKETSU_SETTINGS_ROOT` as an implicit test opt-in. The whole test command can access the selected files' values, including local fallback entries. Use a separate synthetic root. The SDK's per-unit overrides take precedence over all file values. There is no hosted secret sync.
 
 ## Reload and verification
 
@@ -60,4 +72,4 @@ With `--watch`, an environment or secret edit automatically restarts the local a
 
 Keep the checkout and directory ancestors trusted. Use regular UTF-8 files without NUL bytes, not links. Each settings file and its expanded values are limited to 64 KiB, dotenv assignment lines to 8,192 characters, and the combined additional environment to 256 KiB. Publish edits by atomic replacement. Errors report a location or category, never the input values.
 
-Run `bin/senketsu setup`, `bash tests/settings.sh` and `bash tests/settings-watch.sh` with Bun 1.5.0. The tests compile Blood fixtures in temporary checkouts and exercise the launch helper, precedence, service secrets, safe edits, startup failures and replacement snapshots without a database or cloud account.
+Run `bin/senketsu setup`, `bash tests/settings.sh`, `bash tests/settings-watch.sh` and `bash tests/secrets.sh` with Bun 1.5.0. They compile Blood fixtures in temporary checkouts and exercise the launch helper, precedence, service secrets, safe edits, startup failures and replacement snapshots without a database or cloud account.

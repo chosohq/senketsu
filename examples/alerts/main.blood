@@ -1,0 +1,81 @@
+namespace alerts
+
+fn plan() -> senketsu.Catalog {
+    senketsu.Catalog {
+        app: "alerts",
+        services: [
+            senketsu.Service { name: "mail", routes: [senketsu.Route { method: "GET", path: "/mail", public: true }] },
+            senketsu.Service { name: "ops", routes: [senketsu.Route { method: "GET", path: "/ops", public: true }] },
+        ],
+        resources: [mail_key().resource(), webhook().resource(), ops_key().resource(), license().resource()],
+        uses: [
+            senketsu.ResourceUse { service: "mail", kind: "secret", name: "Key", action: "read" },
+            senketsu.ResourceUse { service: "mail", kind: "secret", name: "Webhook", action: "read" },
+            senketsu.ResourceUse { service: "ops", kind: "secret", name: "Key", action: "read" },
+            senketsu.ResourceUse { service: "ops", kind: "secret", name: "Webhook", action: "read" },
+            senketsu.ResourceUse { service: "ops", kind: "secret", name: "License", action: "read" },
+        ],
+    }
+}
+
+layer Alerts(move mail: Option<senketsu.SecretReader>, move ops: Option<senketsu.SecretReader>): senketsu.Application needs { senketsu.SecretSource } {
+    fn handle(service: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {
+        let available = if service == "mail" {
+            let .Some(reader) = mail else { return http.Response.status(403) }
+            mail_status(reader) ?? false
+        } else {
+            let .Some(reader) = ops else { return http.Response.status(403) }
+            ops_status(reader) ?? false
+        }
+        if available { http.Response.ok("ready") } else { http.Response.status(503) }
+    }
+}
+
+pub fn main() fails { senketsu.InvalidPlan, senketsu.SecretError, std.sys.IoError, std.Malformed, http.RouteConflict } {
+    provide { std.sys.Host, senketsu.SecretSource.Environment, senketsu.Telemetry.Local, senketsu.Lifecycle.Idle, senketsu.Inspector.None } {
+        let catalog = plan()
+        let .Some(app) = senketsu.configure(catalog.clone()) catch {
+            senketsu.InvalidPlan { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                fail senketsu.InvalidPlan { reason }
+            },
+            _ => ?,
+        } else { return }
+        let store = if std.sys.Env.var("SENKETSU_RUNTIME") is .Some(path) {
+            senketsu.Workload.load(catalog, path)?.secrets(catalog)?
+        } else { catalog.secrets(senketsu.SecretTarget.current()?)? }
+        defer store.close()
+        let mail = (try store.service("mail")).ok()
+        let ops = (try store.service("ops")).ok()
+        provide { Alerts(move mail, move ops) } { app.run()? }
+    }
+}
+
+test "alert routes consume test overrides without recording secret material" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, senketsu.Telemetry.Local } {
+        provide { senketsu.SecretSource.Environment } {
+            let store = plan().test_secrets()?
+            defer store.close()
+            let mail = store.service("mail")?
+            let ops = store.service("ops")?
+            let app_mail = store.service("mail")?
+            let app_ops = store.service("ops")?
+            provide { Alerts(.Some(move app_mail), .Some(move app_ops)), senketsu.Gateway(plan()) } {
+                assert http.call(.Get, "/mail").status == 503
+                mail.set_secret(mail_key(), "synthetic-test-key")?
+                assert http.call(.Get, "/mail").status == 200
+                assert http.call(.Get, "/ops").status == 503
+                mail.set_secret(webhook(), b"synthetic-test-destination")?
+                ops.set_secret(ops_key(), "")?
+                assert http.call(.Get, "/ops").status == 200
+                mail.set_secret(webhook(), b"synthetic-test-invalid\xff")?
+                assert http.call(.Get, "/ops").status == 503
+                ops.set_secret(webhook(), "synthetic-test-recovered")?
+                assert http.call(.Get, "/mail").status == 200
+                let traces = senketsu.Telemetry.recent()
+                assert traces.contains("mail") && traces.contains("ops") && !traces.contains("synthetic-test")
+                assert !senketsu.Telemetry.metrics().contains("synthetic-test")
+            }
+        }
+    }
+}
