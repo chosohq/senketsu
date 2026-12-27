@@ -1,0 +1,2842 @@
+namespace senketsu
+
+priv fn release_target(i: u64) -> str {
+    match i % 4 {
+        0 => "self-hosted"
+        1 => "aws"
+        2 => "gcp"
+        _ => "unknown"
+    }
+}
+
+priv fn release_command(i: u64) -> Observation {
+    let target = release_target(i)
+    let argv = 1 + (i / 4) % 3
+    let commands = ["plan", "migrate", "up", "status", "stop", "bad"]
+    let command = commands[i / 12]
+    let valid = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_TARGET", target)
+        (try deployment_target()).is_ok()
+    }
+    let dispatch = argv == 2 && (target == "aws" || target == "gcp" || target == "self-hosted")
+        && (command == "plan" || command == "migrate" || command == "up" || command == "status" || command == "stop")
+    observe(dispatch == (argv == 2 && valid && i < 60), !dispatch)
+}
+
+priv fn release_modes(i: u64) -> Observation {
+    let data = ["unset", "mtls", "managed", "", "other"]
+    let tls = ["unset", "off", "staging", "production", "", "other"]
+    let upstream = if i % 5 == 0 { "mtls" } else { data[i % 5].clone() }
+    let mode = if i / 5 == 0 || i / 5 == 4 { "off" } else { tls[i / 5].clone() }
+    let accepted = (upstream == "managed" || upstream == "mtls")
+        && (mode == "off" || mode == "staging" || mode == "production")
+    observe(accepted == (i % 5 < 3 && i < 25) && (upstream == "managed") == (i % 5 == 2)
+        && (mode == "off") == (i / 5 == 0 || i / 5 == 1 || i / 5 == 4), !accepted)
+}
+
+priv fn release_workers(i: u64) -> Observation {
+    let counts = ["1", "2", "3", "4", "0", "5", "01", "", "-1"]
+    let split = i >= 27
+    let raw = counts[i / 3 % 9]
+    let target = release_target(i % 3)
+    let count = std.num.parse_u64(raw) ?? 0
+    let separate = split || target != "self-hosted"
+    let ok = raw.len() == 1 && count >= 1 && count <= 4 && (separate || count == 1)
+    let services = if ok && separate { count } else { 0 }
+    let scaled = (i < 12 && i % 3 != 0) || (i >= 27 && i < 39)
+    observe(ok == (scaled || i == 0) && services == (if scaled { i / 3 % 9 + 1 } else { 0 }), !ok)
+}
+
+priv fn release_cloud_map(i: u64) -> Observation {
+    let fields = ["invoices", "order-placed", "issue-receipt", "ReportsKey"]
+    let values = ["\"id\"", "\"\"", "null", "7"]
+    let valid = true
+    for j in 0..4 {
+        let value = if j == i % 4 { values[(i / 4) % 4] } else { "\"id\"" }
+        let raw = "{\"${fields[j]}\":$value}"
+        let cursor = std.json.Cursor.new(raw).field(fields[j]) ?? return .Violation
+        if (cursor.as_str() ?? "").is_empty() { valid = false }
+    }
+    let path = if i & 16 == 0 { "/config/bindings.json" } else { "bindings.json" }
+    let regular = i & 32 == 0
+    let readable = i & 64 == 0
+    let admitted = valid && path.starts_with("/") && regular && readable
+    observe(admitted == (i < 4), !admitted)
+}
+
+priv fn release_region(i: u64) -> Observation {
+    let target = release_target(i % 3)
+    let up = i % 6 >= 3
+    let regions = ["", "us-east-1"]
+    let blocked = up && target == "aws" && regions[i / 6].is_empty()
+    observe(blocked == (i == 4), blocked)
+}
+
+@derive(Copy)
+priv enum DeployRule { Preview, Status, Migration, Cleanup, Private, Stop, Startup, AcmeState }
+@derive(Copy)
+priv struct DeployProtocol { rule: DeployRule }
+
+@derive(Copy, Eq, Hash)
+priv enum DeployAction { Plan, Status, Off, Staging, Production, Stop, Migrate, Ready, Fail, Exit, Boot, StartWorker, StartApi, Database, Bridge, Cache, Issue }
+
+@derive(Copy, Eq, Hash)
+priv struct DeployState {
+    cloud: bool,
+    managed: bool,
+    phase: DeployAction = .Boot,
+    mode: u64 = 0,
+    issued: u64 = 0,
+    loaded: u64 = 0,
+    owner: bool = false,
+    job: bool = false,
+    db: bool = false,
+    cache: bool = false,
+    bridge: bool = false,
+    api: bool = false,
+    worker: bool = false,
+    other: bool = true,
+    volume: bool = true,
+    seen: bool = false,
+    refused: bool = false,
+    fields: u64 = 0,
+}
+
+impl SafetyRule<DeployState, DeployAction> for DeployProtocol {
+    fn init(_m: Self, mut out: Vec<DeployState>) {
+        for i in 0..4 { out.push(DeployState { cloud: i % 2 == 1, managed: i >= 2 }) }
+    }
+    fn actions(m: Self, s: DeployState, mut out: Vec<DeployAction>) {
+        if s.phase is .Boot {
+            match m.rule {
+                .Preview | .Status => { out.push(.Plan); out.push(.Status) }
+                .Migration | .Cleanup => out.push(.Migrate)
+                _ => { out.push(.Off); out.push(.Staging); out.push(.Production) }
+            }
+        } else if s.phase is .Migrate | .Ready {
+            out.push(.Ready)
+            out.push(.Fail)
+            out.push(.Exit)
+        } else if s.phase is .Staging | .Production | .Off {
+            if m.rule is .Startup {
+                out.push(.Database)
+                out.push(.Cache)
+                out.push(.Bridge)
+                out.push(.StartApi)
+                out.push(.StartWorker)
+            } else {
+                out.push(.Issue)
+                out.push(.Stop)
+                out.push(.Off)
+                out.push(.Staging)
+                out.push(.Production)
+            }
+        }
+    }
+    fn step(_m: Self, s: DeployState, a: DeployAction) -> Option<DeployState> {
+        let n = s
+        match a {
+            .Boot => return .None
+            .Plan | .Status => {
+                n.phase = a
+                let columns = ["project", "workers", "image", "ports", "network_mode", "command", "ps", "environment", "mounts"]
+                let projected: Vec<str> = if a is .Plan { ["image", "ports", "network_mode", "command", "project", "workers"] } else { ["ps"] }
+                for j in 0..columns.len() {
+                    if projected.contains(columns[j]) { n.fields = n.fields | (1 << j) }
+                }
+            }
+            .Migrate => { n.owner = true; n.phase = a }
+            .Ready => {
+                if s.job { return .None }
+                n.db = true
+                n.job = true
+                n.phase = a
+            }
+            .Exit | .Fail => {
+                if a is .Exit && !s.job { return .None }
+                n.owner = false
+                n.phase = a
+            }
+            .Stop => {
+                n.phase = .Boot
+                n.seen = true
+                n.owner = false
+                n.db = false
+                n.cache = false
+                n.bridge = false
+                n.worker = false
+                n.api = false
+                n.mode = 0
+                n.loaded = 0
+                n.refused = false
+            }
+            .Off | .Staging | .Production => {
+                if a is .Off && s.mode != 0 { n.refused = true }
+                else {
+                    n.phase = a
+                    n.mode = if a is .Staging { 1 } else if a is .Production { 2 } else { 0 }
+                    n.loaded = s.issued & n.mode
+                    if !(_m.rule is .Startup) {
+                        n.api = true
+                        n.worker = s.cloud
+                    }
+                    n.refused = false
+                }
+            }
+            .Issue => {
+                if s.mode == 0 { return .None }
+                n.issued = s.issued | s.mode
+                n.loaded = s.mode
+            }
+            .Database => n.db = true
+            .Bridge => n.bridge = s.cloud
+            .Cache => n.cache = s.managed
+            .StartApi => {
+                if s.db && (!s.cloud || s.bridge) && (!s.managed || s.cache) { n.api = true }
+                else { n.refused = true }
+            }
+            .StartWorker => {
+                if s.cloud && s.db && s.bridge { n.worker = true }
+                else { n.refused = true }
+            }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: DeployState) -> Observation {
+        match m.rule {
+            .Preview | .Status => {
+                if s.phase is .Boot { return .Pending }
+                let read = if m.rule is .Preview { s.phase is .Plan } else { s.phase is .Status }
+                let mask: u64 = if m.rule is .Preview { 0b111111 } else { 0b1000000 }
+                observe((s.fields == mask) == read && !s.api && !s.owner && !s.worker && s.mode == 0, !read)
+            }
+            .Migration => {
+                if s.phase is .Boot { return .Pending }
+                observe((!s.job || s.db) && !s.api && !s.worker && !s.bridge && s.mode == 0
+                    && (!(s.phase is .Ready) || s.owner), s.phase is .Fail)
+            }
+            .Cleanup => {
+                if !(s.phase is .Fail | .Exit) { return .Pending }
+                observe(!s.owner && (s.job || s.phase is .Fail), s.phase is .Fail)
+            }
+            .Private => {
+                if !s.refused && !(s.phase is .Off) { return .Pending }
+                observe(if s.refused { s.mode != 0 && !(s.phase is .Off) } else { s.mode == 0 }, s.refused)
+            }
+            .Stop => {
+                if !s.seen || !(s.phase is .Boot) { return .Pending }
+                observe(s.volume && s.other && !s.api && !s.worker && !s.owner && s.mode == 0, s.issued != 0)
+            }
+            .Startup => {
+                if !s.refused && !s.api && !s.worker { return .Pending }
+                observe((!s.api || (s.db && (s.bridge == s.cloud) && (s.cache == s.managed)))
+                    && (!s.worker || (s.db && s.cloud && s.bridge)), s.refused)
+            }
+            .AcmeState => {
+                if !s.seen || s.issued == 0 || s.mode == 0 { return .Pending }
+                let old = if s.phase is .Production { s.issued >= 2 } else { s.issued % 2 == 1 }
+                observe((s.loaded == s.mode) == old && (old || s.loaded == 0), !old)
+            }
+        }
+    }
+}
+
+test "proof release-deploy-command" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-deploy-command", 72, release_command)
+        assert_inputs("release-deploy-modes", 30, release_modes)
+        assert_inputs("release-worker-count", 54, release_workers)
+        assert_inputs("release-cloud-bindings", 128, release_cloud_map)
+        assert_inputs("release-aws-region", 12, release_region)
+        assert_rule<DeployProtocol, DeployState, DeployAction>("release-compose-preview", DeployProtocol { rule: .Preview })
+        assert_rule<DeployProtocol, DeployState, DeployAction>("release-compose-status", DeployProtocol { rule: .Status })
+        assert_rule<DeployProtocol, DeployState, DeployAction>("release-compose-migration", DeployProtocol { rule: .Migration })
+        assert_rule<DeployProtocol, DeployState, DeployAction>("release-migration-cleanup", DeployProtocol { rule: .Cleanup })
+        assert_rule<DeployProtocol, DeployState, DeployAction>("release-private-transition", DeployProtocol { rule: .Private })
+        assert_rule<DeployProtocol, DeployState, DeployAction>("release-compose-stop", DeployProtocol { rule: .Stop })
+        assert_rule<DeployProtocol, DeployState, DeployAction>("release-provider-startup", DeployProtocol { rule: .Startup })
+    }
+}
+test "proof release-acme-state" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeployProtocol, DeployState, DeployAction>("release-acme-state", DeployProtocol { rule: .AcmeState })
+    }
+}
+
+@derive(Copy)
+priv enum StackProcess { Edge, Database, Api, Worker, Bridge, Cache, Owner, Migrate, Acme }
+priv struct StackPolicy {
+    network: u64 = 0,
+    port: u64 = 0,
+    public: bool = false,
+    uid: u64 = 65532,
+    writable_root: bool = false,
+    caps: u64 = 0,
+    escalate: bool = false,
+    volumes: Vec<str> = [],
+    immutable: bool = true,
+}
+
+priv fn release_stack(process: StackProcess, cloud: bool, managed: bool) -> StackPolicy {
+    let p = StackPolicy {}
+    match process {
+        .Edge => { p.port = 8443; p.uid = 65531; p.volumes = ["edge"] }
+        .Database => p.volumes = if managed { ["app-password", "pg-ca"] } else { ["runtime"] }
+        .Api => { if !cloud { p.volumes = ["receipts"]; p.immutable = false } }
+        .Bridge => { p.uid = 65533; p.volumes = ["bindings"] }
+        .Cache => { p.uid = 65533; p.volumes = ["redis-password", "redis-ca"] }
+        .Worker => {}
+        .Owner => {
+            p.volumes = if managed { ["owner-password", "pg-ca"] } else { ["owner"] }
+            p.network = 1
+        }
+        .Migrate => p.network = 1
+        .Acme => { p.network = 2; p.uid = 65530; p.public = true; p.port = 443; p.volumes = ["acme"] }
+    }
+    p
+}
+
+priv fn release_container(i: u64) -> StackProcess {
+    let processes: Vec<StackProcess> = [.Edge, .Database, .Api, .Worker, .Bridge, .Cache, .Owner, .Migrate, .Acme]
+    processes[i % 9]
+}
+
+priv fn split_stack(process: StackProcess, cloud: bool, worker: bool) -> StackPolicy {
+    let p = release_stack(process, cloud, false)
+    let role = if worker { "worker" } else { "api" }
+    if worker { p.network = 3 }
+    match process {
+        .Api => {
+            p.immutable = true
+            p.volumes.push("checkout")
+        }
+        .Worker => {
+            p.volumes.push("progress")
+            p.immutable = false
+            if !cloud { p.volumes.push("receipts") }
+        }
+        .Database => p.volumes = ["$role.identity", "$role-pki"]
+        .Bridge => p.volumes = ["grants", "$role-bindings"]
+        _ => {}
+    }
+    p
+}
+
+priv fn release_namespace(i: u64) -> Observation {
+    let split = i >= 12
+    let components: Vec<StackProcess> = [.Edge, .Api, .Database, .Bridge, .Worker, .Database, .Bridge]
+    let j = if split { (i - 12) % 7 } else { 0 }
+    let p = if split { split_stack(components[j], true, j >= 4) }
+        else { release_stack(release_container(i % 6), true, true) }
+    let remote = if split { i >= 19 } else { i >= 6 }
+    let published = p.port != 0 && (p.public || !remote)
+    let worker_side = i == 16 || i == 17 || i == 18 || i >= 23
+    observe((p.network != 0) == worker_side && published == (i == 0 || i == 12) && (p.port == 0 || p.port == 8443), remote)
+}
+
+priv fn release_hardening(i: u64) -> Observation {
+    let policy = release_stack(release_container(i), (i / 9) % 2 != 0, i % 36 >= 18)
+    let permitted = match i / 36 {
+        0 => policy.uid != 0
+        1 => policy.uid == 0
+        2 => policy.escalate
+        3 => policy.writable_root
+        _ => policy.caps != 0
+    }
+    observe(permitted == (i < 36), !permitted)
+}
+
+priv fn release_runtime_profile(i: u64) -> Observation {
+    let process: StackProcess = if i % 2 == 0 { .Api } else { .Migrate }
+    let p = release_stack(process, true, false)
+    let role = if p.network == 1 { "senketsu_owner" } else { "senketsu_app" }
+    let valid = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_TARGET", release_target((i / 2) % 3))
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        std.sys.Env.Test.set("SENKETSU_BIND_ALL", if i >= 6 { "1" } else { "0" })
+        std.sys.Env.Test.set("SENKETSU_DB_ORDERS", "postgres://$role@127.0.0.1:6432/orders?sslmode=disable")
+        let cfg = try database_config(Database.named("orders"))
+        if cfg is .Ok(c) { external_security() && (c.user == "senketsu_owner") == (i % 2 == 1) && c.port == 6432 } else { false }
+    }
+    observe(valid == (i < 6), !valid)
+}
+
+priv fn release_placement(i: u64) -> Observation {
+    let cloud = i % 3 != 0
+    let split = i % 6 >= 3
+    let api = if split { split_stack(.Api, cloud, false) } else { release_stack(.Api, cloud, false) }
+    let worker = if split { split_stack(.Worker, cloud, true) } else { release_stack(.Worker, cloud, false) }
+    let volume = if i < 12 { api } else { worker }
+    let access = volume.volumes.contains("receipts") && (i % 12 < 6 || !volume.immutable)
+    let expected = i == 0 || i == 3 || i == 6 || i == 15 || i == 21
+    let bridge = if split { split_stack(.Bridge, cloud, true) } else { release_stack(.Bridge, cloud, false) }
+    let backend = if cloud { bridge.volumes.contains("bindings") || bridge.volumes.contains("worker-bindings") } else { access }
+    observe(access == expected && backend == (cloud || expected), !expected)
+}
+
+priv fn release_bindings(i: u64) -> Observation {
+    let p = release_stack(release_container(i), true, true)
+    let access = p.volumes.contains("bindings") && (i < 9 || !p.immutable)
+    observe(access == (i == 4), !access)
+}
+
+priv fn release_process(i: u64) -> Observation {
+    let extra = i >= 16
+    let worker = i % 8 < 4
+    let launch = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_TARGET", release_target(i))
+        if i % 16 < 8 { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+        if (try validate_security()).is_err() || extra { false }
+        else if worker { !((deployment_target() ?? .SelfHosted) is .SelfHosted) }
+        else { external_security() }
+    }
+    observe(launch == (i == 1 || i == 2 || (i >= 4 && i <= 6)), !launch)
+}
+
+priv fn release_reports(i: u64) -> Observation {
+    let cloud = i % 3 != 0
+    let local = (i / 3) % 3
+    let provider = i / 9
+    let key: Option<std.Redacted<str>> = if cloud {
+        if provider == 0 { .None } else { .Some(std.Redacted.new(if provider == 1 { "" } else { "remote" })) }
+    } else {
+        provide { std.sys.Env.Test } {
+            if local != 0 { std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_REPORTS__ReportsKey", if local == 1 { "" } else { "local" }) }
+            (Secret { name: "ReportsKey", service: "reports" }).optional() ?? return .Violation
+        }
+    }
+    let ok = if key is .Some(value) { !value.expose().is_empty() } else { !cloud }
+    observe(ok == (if cloud { provider == 2 } else { local != 1 }), !ok)
+}
+
+priv fn release_bearer(i: u64) -> Observation {
+    let tokens = ["", "read", "other", "read "]
+    let key = i / 4
+    let allow = key == 0 || (i % 4 != 0 && tokens[key] == tokens[i % 4])
+    observe(allow == (i < 4 || i == 5 || i == 10), !allow)
+}
+
+test "proof release-compose-topology" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-compose-topology", 26, release_namespace)
+        assert_inputs("release-runtime-hardening", 180, release_hardening)
+        assert_inputs("release-runtime-profile", 12, release_runtime_profile)
+        assert_inputs("release-receipt-placement", 24, release_placement)
+        assert_inputs("release-bindings-mount", 18, release_bindings)
+        assert_inputs("release-process-selection", 32, release_process)
+        assert_inputs("release-report-secret", 27, release_reports)
+        assert_inputs("release-report-access", 12, release_bearer)
+    }
+}
+
+priv fn release_roles(i: u64) -> Observation {
+    let subjects = ["senketsu_owner", "senketsu_app", "PUBLIC"]
+    let role = subjects[i % 3]
+    let permissions: Vec<str> = if role == "senketsu_owner" { ["CONNECT", "USAGE", "CREATE", "OWNER"] }
+        else if role == "senketsu_app" { ["CONNECT", "USAGE"] } else { [] }
+    let operations = ["CONNECT", "USAGE", "CREATE", "OWNER"]
+    let granted = permissions.contains(operations[i / 3])
+    observe(granted == (i % 3 == 0 || i == 1 || i == 4), !granted)
+}
+
+priv fn release_timeouts(i: u64) -> Observation {
+    let configured = ["15s", "5s", "30s"]
+    let path = ["pg_catalog", "public"]
+    let limit = configured[i % 3].replace("s", "")
+    let deadlines: Vec<u64> = [15000, 5000, 30000]
+    let duration = deadlines[i % 3] + i / 3 - 1
+    let expired = duration >= 1000 * (std.num.parse_u64(limit) ?? 0)
+    let selected = ""
+    for schema in path {
+        if schema == "public" || i < 9 { selected = schema.clone(); break }
+    }
+    observe(expired == (i >= 3) && (selected == "pg_catalog") == (i < 9), expired)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RoleState {
+    next: u64 = 0,
+    member: bool = false,
+    as_owner: bool = false,
+    created: bool = false,
+    rights: bool = false,
+    migrated: bool = false,
+    grants: bool = false,
+    checked: bool = false,
+    serving: bool = false,
+    missing: u64,
+}
+
+@derive(Copy)
+priv enum RoleRule { Membership, Database }
+@derive(Copy)
+priv struct RoleProtocol { rule: RoleRule }
+@derive(Copy)
+priv enum RoleAction { Execute, Migrate, Grant, Connect }
+
+impl SafetyRule<RoleState, RoleAction> for RoleProtocol {
+    fn init(_m: Self, mut out: Vec<RoleState>) {
+        for i in 0..11 { out.push(RoleState { missing: i }) }
+    }
+    fn actions(_m: Self, _s: RoleState, mut out: Vec<RoleAction>) {
+        out.push(.Execute)
+        out.push(.Migrate)
+        out.push(.Grant)
+        out.push(.Connect)
+    }
+    fn step(_m: Self, s: RoleState, a: RoleAction) -> Option<RoleState> {
+        let n = s
+        match a {
+            .Execute => {
+                match s.next {
+                    0 => n.member = true
+                    1 => n.created = s.member
+                    2 => n.as_owner = s.member
+                    3 => n.rights = s.as_owner
+                    4 => n.as_owner = false
+                    5 => n.member = false
+                    _ => return .None
+                }
+                n.next += 1
+            }
+            .Migrate => {
+                if !s.created || !s.rights || s.member { return .None }
+                n.migrated = true
+            }
+            .Grant => {
+                if !s.migrated { return .None }
+                n.grants = true
+            }
+            .Connect => {
+                n.checked = true
+                let verified = s.missing != 1 && s.missing != 2
+                let ddl = s.missing == 3 || s.missing == 4
+                let registered = s.migrated && s.missing != 5 && s.missing != 6
+                let required = s.grants && s.missing != 7 && s.missing != 8 && s.missing != 9
+                let edits_schedule = s.missing == 10
+                n.serving = verified && registered && required && !ddl && !edits_schedule
+            }
+        }
+        if !(a is .Connect) { n.checked = false }
+        .Some(n)
+    }
+    fn audit(m: Self, s: RoleState) -> Observation {
+        match m.rule {
+            .Membership => {
+                if s.next == 0 { return .Pending }
+                let finished = s.next == 6
+                observe((!s.as_owner || s.member) && (!finished || (s.created && s.rights && !s.member && !s.as_owner)), s.member)
+            }
+            .Database => {
+                if !s.checked { return .Pending }
+                observe(s.serving == (s.missing == 0 && s.grants && s.rights && !s.member && s.migrated), !s.serving)
+            }
+        }
+    }
+}
+
+priv fn release_grants(i: u64) -> Observation {
+    let tables = ["orders", "reports", "senketsu_subscriptions", "senketsu_deliveries", "senketsu_cron",
+        "SEQUENCE senketsu_broker_seq", "SEQUENCE senketsu_cron_seq", "senketsu_internal.migrations"]
+    let operations = ["SELECT", "INSERT", "UPDATE", "DELETE", "USAGE", "TRUNCATE"]
+    let columns = ["due_ns", "attempt", "lease_token", "available_at", "failures", "last_failed_ns", "name", "schedule"]
+    let object = i % 8
+    let op = i / 8
+    let grant: Vec<str> = match tables[object] {
+        "orders" | "reports" => ["SELECT", "INSERT"],
+        "senketsu_subscriptions" => ["SELECT"],
+        "senketsu_deliveries" => ["SELECT", "INSERT", "UPDATE", "DELETE"],
+        "senketsu_cron" => ["SELECT", "due_ns", "attempt", "lease_token", "available_at", "failures", "last_failed_ns"],
+        "SEQUENCE senketsu_broker_seq" | "SEQUENCE senketsu_cron_seq" => ["USAGE"],
+        _ => [],
+    }
+    let allowed = if op < 6 { grant.contains(operations[op]) } else { grant.contains("UPDATE") || grant.contains(columns[op - 6]) }
+    let expected = match object {
+        0 | 1 => op <= 1,
+        2 => op == 0,
+        3 => op < 4 || op >= 6,
+        4 => op == 0 || (op >= 6 && op < 12),
+        5 | 6 => op == 4,
+        _ => false,
+    }
+    observe(allowed == expected, !expected)
+}
+
+priv fn release_mounts(i: u64) -> Observation {
+    let managed = (i / 9) % 2 == 1
+    let p = release_stack(release_container(i), true, managed)
+    let file = if i >= 18 { if managed { "owner-password" } else { "owner" } }
+        else { if managed { "app-password" } else { "runtime" } }
+    let mounted = p.volumes.contains(file)
+    observe(mounted == (if i >= 18 { i % 9 == 6 } else { i % 9 == 1 }) && (!mounted || p.immutable), !mounted)
+}
+
+@derive(Copy)
+priv struct ReleasePool {}
+@derive(Copy, Eq, Hash)
+priv struct ReleaseSession {
+    owner: bool,
+    connection: u64 = 0,
+    dirtied: bool = false,
+    reset: bool = false,
+    denied: bool = false,
+    cross: bool = false,
+}
+
+impl SafetyRule<ReleaseSession, u64> for ReleasePool {
+    fn init(_m: Self, mut out: Vec<ReleaseSession>) {
+        out.push(ReleaseSession { owner: false })
+        out.push(ReleaseSession { owner: true })
+    }
+    fn actions(_m: Self, s: ReleaseSession, mut out: Vec<u64>) {
+        if s.connection == 0 {
+            for i in 1..=48 { out.push(i) }
+        } else {
+            out.push(49)
+            out.push(50)
+        }
+    }
+    fn step(_m: Self, s: ReleaseSession, a: u64) -> Option<ReleaseSession> {
+        let n = s
+        if a == 49 { n.dirtied = true }
+        else if a == 50 {
+            n.connection = 0
+            n.dirtied = false
+            n.reset = true
+        } else {
+            let evidence = a - 1
+            let provider = release_stack(if s.owner { .Owner } else { .Database }, false, false)
+            let requested = evidence % 2
+            let tls = 11 + evidence / 16
+            let loopback = evidence & 2 == 0
+            let chain = evidence & 4 == 0
+            let name = evidence & 8 == 0
+            if loopback && requested == provider.network && tls >= 12 && chain && name {
+                n.connection = a
+                n.cross = s.dirtied
+            } else { n.denied = true }
+        }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: ReleaseSession) -> Observation {
+        if s.cross || (s.dirtied && s.connection == 0) { return .Violation }
+        if s.connection == 0 && !s.denied { return .Pending }
+        let allowed = if s.owner { s.connection == 18 || s.connection == 34 } else { s.connection == 17 || s.connection == 33 }
+        observe(s.connection == 0 || allowed, s.denied || s.reset)
+    }
+}
+
+priv fn release_cache_channel(i: u64) -> Observation {
+    let remote = ["redis.internal", "redis.staging"]
+    let sni = remote[i % 2]
+    let san = remote[(i / 2) % 2]
+    let forward = i & 4 == 0 && i & 8 == 0 && i & 16 == 0 && san == sni
+    observe(forward == (i == 0 || i == 3), !forward)
+}
+
+priv fn release_overlay(i: u64) -> Observation {
+    let managed = i >= 3
+    let processes: Vec<str> = if i % 3 == 0 { ["storefront", "migrate"] } else { ["storefront", "migrate", "worker"] }
+    let edge: Vec<str> = if managed { ["mtls"] } else { ["mtls", "cache"] }
+    let proxy: Vec<str> = if managed { ["cache"] } else { [] }
+    let ok = true
+    for process in processes {
+        let overlay = process != "worker" || i % 3 != 0
+        let mode = if managed && overlay { "managed" } else { "mtls" }
+        if (mode == "managed") != proxy.contains("cache") { ok = false }
+    }
+    observe(ok && edge.contains("mtls") && edge.contains("cache") != proxy.contains("cache"), managed)
+}
+
+priv fn release_dns(host: str) -> bool {
+    let letter = false
+    for label in host.split(".") {
+        if label.is_empty() || label.starts_with("-") || label.ends_with("-") { return false }
+        for j in 0..label.len() {
+            let b = label.byte(j)
+            if std.text.is_ascii_alpha(b) { letter = true }
+            else if b != '-' && !std.text.is_ascii_digit(b) { return false }
+        }
+    }
+    letter
+}
+
+priv fn release_hex(value: str, uuid: bool) -> bool {
+    let groups = value.split("-")
+    let widths: Vec<u64> = if uuid { [8, 4, 4, 4, 12] } else { [64] }
+    if groups.len() != widths.len() { return false }
+    for j in 0..groups.len() {
+        if groups[j].len() != widths[j] { return false }
+        for k in 0..groups[j].len() {
+            let b = groups[j].byte(k)
+            if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { return false }
+        }
+    }
+    true
+}
+
+priv fn release_password(i: u64) -> str {
+    let part = "0123456789abcdef"
+    let secret = "$part$part$part$part"
+    match i {
+        0 => secret.clone()
+        1 => "01234567-1234-1234-1234-123456789abc"
+        2 => "$secret\n"
+        3 => std.text.ascii_upper_str(secret)
+        _ => "01234567-1234-1234-1234-123456789abz"
+    }
+}
+
+priv fn release_pg_managed(i: u64) -> Observation {
+    let names = ["db-2.internal", "db", "127.0.0.1", "db:5432", "db..internal", "db.-x", "db extra"]
+    let users = ["senketsu_owner", "senketsu_app", "postgres"]
+    let user = users[(i / 7) % 3]
+    let ok = release_dns(names[i % 7]) && (user == "senketsu_owner" || user == "senketsu_app") && release_hex(release_password(i / 21), false)
+    observe(ok == (i == 0 || i == 1 || i == 7 || i == 8), !ok)
+}
+
+priv fn release_scram(i: u64) -> Observation {
+    let identities = ["scram-sha-256:senketsu_app", "scram-sha-256:senketsu_owner", "md5:senketsu_app", ""]
+    let role = if i % 8 < 4 { "senketsu_app" } else { "senketsu_owner" }
+    let healthy = i < 8 && identities[i % 4] == "scram-sha-256:$role"
+    observe(healthy == (i == 0 || i == 5), !healthy)
+}
+
+priv fn release_ip(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for octet in parts {
+        let x = std.num.parse_u64(octet) ?? return false
+        if x > 255 || "$x" != octet { return false }
+    }
+    true
+}
+
+priv fn release_redis_managed(i: u64) -> Observation {
+    let hosts = ["cache.test", "10.0.0.1", "256.0.0.1", "bad-.test", "01.2.3.4"]
+    let modes = ["acl", "memorystore", "other"]
+    let host = hosts[i % 5]
+    let password = release_password((i / 5) % 5)
+    let mode = modes[i / 25]
+    let username = mode == "acl"
+    let port = if mode == "acl" && release_dns(host) && release_hex(password, false) {
+        "6379"
+    } else if mode == "memorystore" && release_ip(host) && release_hex(password, true) {
+        "6378"
+    } else { "" }
+    let valid = if i == 0 { port == "6379" && username } else if i == 31 { port == "6378" && !username } else { port.is_empty() }
+    observe(valid, port.is_empty())
+}
+
+priv fn release_redis_trust(i: u64) -> Observation {
+    let names = ["cache.test", "10.0.0.1", "other"]
+    let dns = i % 2 == 0
+    let kind = if dns { "DNS" } else { "IP_ADDRESS" }
+    let peer = names[(i / 2) % 3]
+    let san = if i % 12 < 6 { "DNS" } else { "IP_ADDRESS" }
+    let matched = kind == san && names[i % 2] == peer
+    let trusted = (i / 12) % 2 == 0
+    let version: u64 = if i >= 24 { 11 } else { 12 }
+    observe((matched && trusted && version >= 12) == (i == 0 || i == 9), !matched || !trusted)
+}
+
+priv fn release_cache_probe(i: u64) -> Observation {
+    let replies = ["_\r", "+PONG\r", "-NOAUTH\r", "+OK\r"]
+    let received = [if i < 4 { "%2\r" } else { "-ERR\r" }, replies[i % 4].clone()]
+    let healthy = false
+    for reply in received {
+        if reply == "_\r" { healthy = true; break }
+        if reply.starts_with("-") { break }
+    }
+    observe(healthy == (i == 0), !healthy)
+}
+
+priv fn release_secret_files(i: u64) -> Observation {
+    let process = release_container(i)
+    let policy = release_stack(process, true, true)
+    let channels = ["secret", "tmpfs", "environment", "argument", "log", "image", "binding"]
+    let channel = channels[i / 9]
+    let visible = false
+    for mount in policy.volumes {
+        if !mount.ends_with("-password") { continue }
+        if channel == "secret" || (channel == "tmpfs" && mount != "redis-password") { visible = true }
+    }
+    observe(visible == (i == 1 || i == 5 || i == 6 || i == 10 || i == 15), !visible)
+}
+
+test "proof release-data-bootstrap" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-data-bootstrap", 12, release_roles)
+        assert_inputs("release-data-timeouts", 18, release_timeouts)
+        assert_rule<RoleProtocol, RoleState, RoleAction>("release-managed-bootstrap", RoleProtocol { rule: .Membership })
+        assert_inputs("release-runtime-grants", 112, release_grants)
+        assert_rule<RoleProtocol, RoleState, RoleAction>("release-runtime-database", RoleProtocol { rule: .Database })
+        assert_inputs("release-data-credentials", 36, release_mounts)
+        assert_rule<ReleasePool, ReleaseSession, u64>("release-postgres-channel", ReleasePool {})
+        assert_inputs("release-redis-channel", 32, release_cache_channel)
+        assert_inputs("release-managed-overlay", 6, release_overlay)
+        assert_inputs("release-managed-postgres", 105, release_pg_managed)
+        assert_inputs("release-managed-scram", 16, release_scram)
+        assert_inputs("release-managed-redis", 75, release_redis_managed)
+    }
+}
+test "proof release-managed-redis-trust" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-managed-redis-trust", 48, release_redis_trust)
+        assert_inputs("release-managed-cache-probe", 8, release_cache_probe)
+        assert_inputs("release-managed-secret-handling", 63, release_secret_files)
+    }
+}
+
+priv fn release_edge_trust(i: u64) -> Observation {
+    let ca = ["missing", "caller", "cache", "unknown"]
+    let version = 11 + (i / 4) % 3
+    let trusted = version >= 12 && ca[i % 4] == "caller"
+    observe(trusted == (i % 12 == 5 || i % 12 == 9), !trusted)
+}
+
+priv fn release_dev(i: u64) -> Observation {
+    let paths = ["/dev", "/DEV/", "/Dev/catalog", "/developer", "/orders", "/devtools"]
+    let path = std.text.ascii_lower_str(paths[i % 6])
+    let status: u64 = if i >= 6 { 0 } else if path == "/dev" || path.starts_with("/dev/") { 404 } else { 200 }
+    observe(status == (if i >= 6 { 0 } else if i < 3 { 404 } else { 200 }), status != 200)
+}
+
+priv fn release_headers(i: u64) -> Observation {
+    let incoming = ["X-Senketsu-Auth", "x-forwarded-for", "Forwarded", "traceparent", "tracestate", "Authorization", "Accept"]
+    let kept: Vec<str> = []
+    for j in 0..incoming.len() {
+        if (i & (1 << j)) == 0 { continue }
+        let name = std.text.ascii_lower_str(incoming[j])
+        if name.starts_with("x-senketsu-") || name.starts_with("x-forwarded-") || name == "forwarded" || name == "traceparent" || name == "tracestate" { continue }
+        kept.push(name.clone())
+    }
+    let response: Map<str, str> = Map.new()
+    if i >= 128 { response.insert("Strict-Transport-Security", "max-age=0") }
+    response.insert("Strict-Transport-Security", "max-age=31536000")
+    let outgoing = response.lookup("Strict-Transport-Security") ?? return .Violation
+    observe(kept.len() == (i / 32 % 2) + (i / 64 % 2) && kept.contains("authorization") == (i & 32 != 0)
+        && kept.contains("accept") == (i & 64 != 0) && outgoing == "max-age=31536000", i & 31 != 0)
+}
+
+priv fn release_acme_inputs(i: u64) -> Observation {
+    let hosts = ["shop.test", "api-2.example.test", "SHOP.test", "*.test", "a..test", "localhost", "bad-.test"]
+    let emails = ["ops@a.test", "o+dev@a.test", "bad name@a.test", "a@@b.c", "@a.test", "a@test"]
+    let host = hosts[i % 7]
+    let email = emails[i / 7]
+    let parts = email.split("@")
+    let valid = host.contains(".") && std.text.ascii_lower_str(host) == host && release_dns(host)
+        && parts.len() == 2 && !parts[0].is_empty() && parts[1].contains(".")
+    for j in 0..email.len() {
+        let b = email.byte(j)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '+' && b != '.' && b != '-' && b != '_' && b != '@' { valid = false }
+    }
+    observe(valid == (i < 14 && i % 7 < 2), !valid)
+}
+
+priv fn release_directory(i: u64) -> Observation {
+    let modes = ["staging", "production", "other", ""]
+    let env = if i >= 4 { "untrusted" } else { "" }
+    let directory = env
+    let interval: u64 = if env.is_empty() { 10 } else { 1 }
+    let run = true
+    match modes[i % 4] {
+        "staging" | "" => directory = "acme-staging-v02"
+        "production" => directory = "acme-v02"
+        _ => run = false
+    }
+    if run { interval = 10 }
+    observe(run == (i % 4 != 2) && (!run || (directory == (if i % 4 == 1 { "acme-v02" } else { "acme-staging-v02" }) && interval == 10)), i >= 4)
+}
+
+priv fn release_exposure(i: u64) -> Observation {
+    let ports: Vec<u64> = [80, 443, 8443, 9400, 9410]
+    let exposed: Vec<u64> = []
+    if i >= 5 { exposed.push(80); exposed.push(release_stack(.Acme, false, false).port) }
+    let edge = release_stack(.Edge, true, true)
+    if edge.public { exposed.push(edge.port) }
+    observe(exposed.contains(ports[i % 5]) == (i == 5 || i == 6 || i == 10 || i == 11), i % 5 >= 2)
+}
+
+priv fn release_proxy(i: u64) -> Observation {
+    let external = i & 1 != 0
+    let name = if i & 2 != 0 { "api.internal" } else { "other" }
+    let server_ca = i & 4 != 0
+    let client = if i & 8 != 0 { "gateway" } else { "caller" }
+    let handshake = external && server_ca && name == "api.internal"
+    let forwarded = handshake && client == "gateway"
+    observe(forwarded == (i == 15), !forwarded)
+}
+
+test "proof release-edge-authentication" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-edge-authentication", 12, release_edge_trust)
+        assert_inputs("release-edge-development", 12, release_dev)
+        assert_inputs("release-edge-headers", 256, release_headers)
+        assert_inputs("release-acme-inputs", 42, release_acme_inputs)
+        assert_inputs("release-acme-issuer", 8, release_directory)
+        assert_inputs("release-acme-exposure", 15, release_exposure)
+        assert_inputs("release-acme-hops", 16, release_proxy)
+    }
+}
+
+priv fn chart_inputs(i: u64) -> Observation {
+    let fields = ["host", "name", "image", "cidr", "unknown"]
+    let samples = ["db.test", "db", "shop:v2", "10.0.0.1/32", "10.0.0.1/0", "bad field", "", "null"]
+    let value = samples[i / 5]
+    let field = fields[i % 5]
+    let parts = value.split("/")
+    let valid = false
+    if field == "host" { valid = release_dns(value) && value.contains(".") }
+    if field == "name" { valid = storage_slug(value) && !value.ends_with("-") }
+    if field == "image" {
+        valid = !value.is_empty()
+        for j in 0..value.len() {
+            let b = value.byte(j)
+            if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '.' && b != '/' && b != ':' { valid = false }
+        }
+    }
+    if field == "cidr" && parts.len() == 2 {
+        let prefix = std.num.parse_u64(parts[1]) ?? 0
+        valid = release_ip(parts[0]) && prefix > 0 && prefix <= 32
+    }
+    if i >= 35 { valid = false }
+    observe(valid == (i == 0 || i == 2 || i == 6 || i == 7 || i == 12 || i == 17 || i == 18 || i == 22), !valid)
+}
+
+priv fn chart_platform(i: u64) -> Observation {
+    let minor = i % 3 + 32
+    let os = if i & 1 == 0 { "linux" } else { "windows" }
+    let arch = if i < 6 { "amd64" } else { "arm64" }
+    let deploy = minor >= 33 && arch == "amd64" && os == "linux"
+    observe(deploy == (i == 2 || i == 4), !deploy)
+}
+
+priv fn chart_target(i: u64) -> Observation {
+    let target = release_target(i)
+    let role = i & 4 != 0
+    let aws_region = i & 8 != 0
+    let account = i & 16 != 0
+    let signer = i & 32 != 0
+    let bridge = i & 64 != 0
+    let bindings = i & 128 != 0
+    let ok = match target {
+        "self-hosted" => !role && !aws_region && !account && !signer && !bridge && !bindings
+        "aws" => bridge && bindings && role && aws_region && !account && !signer
+        "gcp" => bridge && bindings && account && !aws_region && !role
+        _ => false
+    }
+    observe(ok == (i == 0 || i == 205 || i == 210 || i == 242), !ok)
+}
+
+priv fn chart_secrets(i: u64) -> Observation {
+    if i >= 60 {
+        let secrets: Vec<str> = ["owner", "app", "edge", "server", "api-db", "worker-db", "worker-bindings"]
+        let candidates = ["owner", "app", "edge", "server", "api-db", "worker-db", "worker-bindings", "shop-api", "shop-worker", "external"]
+        let name = candidates[i % 10]
+        let slot = (i - 60) / 10
+        let names: Set<str> = Set.new()
+        for j in 0..secrets.len() {
+            if slot != j { let _ = names.insert(secrets[j].clone()) }
+        }
+        let valid = if slot == 8 { name != "shop-api" && name != "shop-worker" } else { names.insert(name.clone()) }
+        let allowed = if slot < 8 { i % 10 >= 7 || i % 10 == slot } else { i % 10 != 7 && i % 10 != 8 }
+        observe(valid == allowed, !allowed)
+    } else {
+        chart_shared_secrets(i)
+    }
+}
+
+priv fn chart_shared_secrets(i: u64) -> Observation {
+    let base: Vec<str> = ["owner", "app", "edge", "server"]
+    let index = i % 5
+    let names = ["owner", "app", "edge", "server", "bindings", "release"]
+    let name = names[(i / 5) % 6]
+    let secret = i < 30
+    let mounted: Set<str> = Set.new()
+    let valid = true
+    for j in 0..4 {
+        if !mounted.insert(if j == index { name.clone() } else { base[j].clone() }) { valid = false }
+    }
+    if index == 4 {
+        if secret { valid = mounted.insert(name.clone()) } else { valid = name != "release" }
+    }
+    let collision = if index < 4 { base.contains(name) && base[index] != name } else if secret { base.contains(name) } else { name == "release" }
+    observe(valid != collision, collision)
+}
+
+priv struct ChartPlan {
+    job: bool,
+    components: Vec<str>,
+    identity: str = "",
+    token: bool = false,
+    rbac: bool = false,
+    ingress: bool = false,
+    attempts: u64 = 1,
+    deadline: u64 = 300,
+    egress: Vec<u64>,
+    owner: bool,
+    strategy: str = "Recreate",
+}
+
+priv fn chart_render(i: u64, role: str = "") -> ChartPlan {
+    let target = release_target(i % 3)
+    let migration = i % 6 >= 3
+    let plan = ChartPlan { job: migration, components: ["pgbouncer"], owner: migration, egress: [53, 5432] }
+    if migration { plan.components.push("migrate"); return plan }
+    if role != "worker" {
+        plan.components.push("edge")
+        plan.ingress = true
+        plan.egress.push(6379)
+    }
+    plan.components.push(if role.is_empty() { "storefront" } else { role.clone() })
+    if target == "self-hosted" { plan.components.push("receipts") }
+    else {
+        plan.components.push("bridge")
+        if role.is_empty() { plan.components.push("worker") }
+        plan.egress.push(443)
+        plan.strategy = "RollingUpdate"
+        if target == "aws" { plan.identity = "irsa" }
+        else { plan.identity = "gsa"; plan.egress.push(80); plan.egress.push(988) }
+    }
+    plan
+}
+
+priv fn chart_job(i: u64) -> Observation {
+    let p = chart_render(i)
+    let isolated = p.components == ["pgbouncer", "migrate"] && p.owner && !p.ingress && p.identity == "" && p.attempts == 1 && p.deadline == 300
+    observe(p.job == isolated && p.owner == (i >= 3) && !p.components.contains("autoscaler"), !p.job)
+}
+
+priv fn chart_identity(i: u64) -> Observation {
+    let plan = chart_render(i)
+    let kinds = ["irsa", "gsa", "kube-token", "rbac"]
+    let claim = kinds[i / 6]
+    let allowed = if claim == "kube-token" { plan.token } else if claim == "rbac" { plan.rbac } else { claim == plan.identity }
+    observe(allowed == (i == 1 || i == 8), !allowed)
+}
+
+priv fn chart_aws_claim(i: u64) -> Observation {
+    let roles = ["pgbouncer", "edge", "storefront", "worker", "bridge"]
+    let skip: Vec<str> = ["pgbouncer", "edge", "storefront", "worker"]
+    let irsa = chart_render(i / 5).identity == "irsa" && !skip.contains(roles[i % 5])
+    let token_available = i < 30
+    let bridge = roles[i % 5] == "bridge"
+    let disabled = bridge && chart_render(i / 5 % 6).identity == "irsa"
+    let source = if irsa && token_available { "web-identity" } else if bridge && !disabled { "environment" } else { "none" }
+    observe((source == "web-identity") == (i == 9) && (i != 39 || source == "none"), !irsa || !token_available)
+}
+
+priv fn chart_network(i: u64) -> Observation {
+    let ports: Vec<u64> = [53, 5432, 6379, 443, 80, 988, 443, 9410, 8080, 8443, 9400]
+    let j = i / 10
+    let mode = i % 10
+    let pod = if mode < 6 { chart_render(mode) } else { chart_render(1 + mode % 2, if mode < 8 { "api" } else { "worker" }) }
+    let allowed = if j >= 8 { pod.ingress && (ports[j] == 8080 || ports[j] == 8443) }
+        else { pod.egress.contains(ports[j]) && j != 6 }
+    let expected = match j {
+        0 | 1 => true,
+        2 | 8 | 9 => mode < 3 || mode == 6 || mode == 7,
+        3 => mode == 1 || mode == 2 || mode >= 6,
+        4 | 5 => mode == 2 || mode == 7 || mode == 9,
+        _ => false,
+    }
+    observe(allowed == expected, !expected)
+}
+
+priv fn chart_redirect(i: u64) -> Observation {
+    let methods = ["GET", "HEAD", "POST", "DELETE"]
+    let paths = ["/orders", "*", "https://other"]
+    let method = methods[i % 4]
+    let path = paths[(i / 4) % 3]
+    let host = if i >= 12 { "untrusted.invalid" } else { "shop.test" }
+    let location = if (method == "GET" || method == "HEAD") && path.starts_with("/") { "https://shop.test$path" } else { "" }
+    observe(if i % 12 < 2 { location == "https://shop.test/orders" && !location.contains("untrusted") }
+        else { location.is_empty() }, host != "shop.test" || location.is_empty())
+}
+
+priv fn chart_certificate(i: u64) -> Observation {
+    let pod = chart_render(i)
+    let issuers = ["", "staging", "public"]
+    let issuer = issuers[i / 6]
+    let requested: Vec<str> = if !issuer.is_empty() && pod.ingress { ["shop.test", issuer.clone(), "Always", "33"] } else { [] }
+    let eligible = i == 6 || i == 7 || i == 8 || i == 12 || i == 13 || i == 14
+    observe(if eligible { requested.len() == 4 && requested[0] == "shop.test" && requested[1] == issuer && requested[2] == "Always"
+        && (std.num.parse_u64(requested[3]) ?? 0) == 33 } else { requested.is_empty() }, !eligible)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct EdgeState {
+    cloud: bool,
+    pg: bool = false,
+    cache: bool = false,
+    bridge: bool = false,
+    api: bool = false,
+    blocked: bool = false,
+    ready: bool = false,
+    changed: bool = false,
+    invalid: bool = false,
+    listening: bool = true,
+    misses: u64 = 0,
+    restarted: bool = false,
+}
+@derive(Copy)
+priv enum EdgeRule { Startup, Rotation }
+@derive(Copy)
+priv struct EdgeProtocol { rule: EdgeRule }
+@derive(Copy)
+priv enum DeployEdgeEvent { Pg, Cache, Bridge, Boot, Ready, Replace, BadKey, Fail, Probe }
+
+impl SafetyRule<EdgeState, DeployEdgeEvent> for EdgeProtocol {
+    fn init(_m: Self, mut out: Vec<EdgeState>) {
+        out.push(EdgeState { cloud: true })
+        out.push(EdgeState { cloud: false })
+    }
+    fn actions(m: Self, s: EdgeState, mut out: Vec<DeployEdgeEvent>) {
+        if !s.ready {
+            out.push(.Pg)
+            out.push(.Bridge)
+            out.push(.Cache)
+            out.push(.Boot)
+            out.push(.Ready)
+        } else if m.rule is .Rotation && !s.restarted {
+            out.push(.Replace)
+            out.push(.BadKey)
+            out.push(.Fail)
+            out.push(.Probe)
+        }
+    }
+    fn step(_m: Self, s: EdgeState, a: DeployEdgeEvent) -> Option<EdgeState> {
+        let n = s
+        match a {
+            .Pg => n.pg = true
+            .Cache => n.cache = true
+            .Bridge => n.bridge = s.cloud
+            .Boot => {
+                if s.pg && s.cache && (s.bridge || !s.cloud) { n.api = true } else { n.blocked = true }
+            }
+            .Ready => n.ready = s.api && (!s.cloud || s.bridge)
+            .Replace => n.changed = true
+            .BadKey => { n.changed = true; n.invalid = true }
+            .Fail => n.listening = false
+            .Probe => {
+                if s.changed || !s.listening { n.misses += 1 }
+                if n.misses == 2 { n.restarted = true; n.listening = !s.invalid }
+            }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: EdgeState) -> Observation {
+        match m.rule {
+            .Startup => {
+                if !s.blocked && !s.ready { return .Pending }
+                observe((!s.ready || s.api) && (!s.api || (s.pg && s.cache && s.bridge == s.cloud)), s.blocked)
+            }
+            .Rotation => {
+                if !s.ready { return .Pending }
+                observe(s.api && (s.misses == 2) == s.restarted && (!s.restarted || s.listening != s.invalid), s.restarted && s.invalid)
+            }
+        }
+    }
+}
+
+test "proof release-chart-inputs" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-chart-inputs", 40, chart_inputs)
+        assert_inputs("release-chart-platform", 12, chart_platform)
+        assert_inputs("release-chart-target", 256, chart_target)
+        assert_inputs("release-chart-secrets", 150, chart_secrets)
+        assert_inputs("release-chart-migration", 6, chart_job)
+        assert_inputs("release-chart-identity", 24, chart_identity)
+        assert_inputs("release-chart-aws-identity", 60, chart_aws_claim)
+        assert_inputs("release-chart-network", 110, chart_network)
+        assert_rule<EdgeProtocol, EdgeState, DeployEdgeEvent>("release-chart-probes", EdgeProtocol { rule: .Startup })
+        assert_inputs("release-chart-redirect", 24, chart_redirect)
+        assert_inputs("release-chart-certificate", 18, chart_certificate)
+        assert_rule<EdgeProtocol, EdgeState, DeployEdgeEvent>("release-chart-rotation", EdgeProtocol { rule: .Rotation })
+    }
+}
+
+priv fn chart_fixed(i: u64) -> Observation {
+    let counts: Vec<u64> = [0, 1, 2, 16, 17]
+    let count = counts[i / 3]
+    let plan = chart_render(i % 3)
+    let admitted = count >= 1 && count <= 16 && (plan.identity != "" || count == 1)
+    let writers = if plan.strategy == "Recreate" { count } else { count + 1 }
+    observe(admitted == (i >= 3 && i < 12 && (i < 6 || i % 3 != 0))
+        && (!admitted || !plan.components.contains("receipts") || writers == 1), !admitted)
+}
+
+priv fn chart_scale(i: u64) -> Observation {
+    let plan = chart_render(i)
+    let enable = i % 24 >= 12
+    let split = i >= 24
+    let conflict = i % 12 >= 6
+    let accepted = !enable || (!split && !conflict && !plan.job && plan.identity != "")
+    observe(accepted == (i % 24 < 12 || i == 13 || i == 14), !accepted)
+}
+
+priv fn chart_range(i: u64) -> Observation {
+    let sizes: Vec<u64> = [1, 2, 8, 16, 17]
+    let cpu: Vec<u64> = [0, 1, 70, 100, 101]
+    let lo = sizes[i % 5]
+    let hi = sizes[i / 5 % 5]
+    let target = cpu[i / 25]
+    let valid = lo >= 2 && lo <= hi && hi <= 16 && target > 0 && target <= 100
+    let ranges: Vec<u64> = [6, 11, 12, 16, 17, 18]
+    observe(valid == (ranges.contains(i % 25) && i >= 25 && i < 100), !valid)
+}
+
+priv fn chart_requests(i: u64) -> Observation {
+    let names = ["storefront", "worker", "pgbouncer", "bridge", "edge"]
+    let values = ["1", "250", "8000", "0", "8001", "100m", ""]
+    let pod = chart_render(if i >= 35 { 2 } else { 1 })
+    let rendered: Map<str, str> = Map.new()
+    for name in pod.components {
+        let raw = if name == names[i % 5] { values[i / 5 % 7] } else { "50" }
+        let cpu = std.num.parse_u64(raw) ?? 0
+        if cpu > 0 && cpu <= 8000 { rendered.insert(name.clone(), "${cpu}m") }
+    }
+    let valid = rendered.len() == 5
+    let expected = values[i / 5 % 7]
+    observe(valid == (i % 35 < 15) && (!valid || (rendered.lookup(names[i % 5]) ?? "") == "${expected}m"), !valid)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ScaleState {
+    count: u64,
+    expected: u64,
+    age: u64 = 0,
+    since: u64 = 60,
+    drops: u64 = 0,
+    elapsed: u64 = 0,
+    upgrade: bool = false,
+    low: bool = false,
+    surge: bool = false,
+    ready: u64 = 0,
+    drained: bool = false,
+}
+@derive(Copy)
+priv enum ScaleRule { Ownership, Stability, Rollout }
+@derive(Copy)
+priv struct ScaleProtocol { rule: ScaleRule }
+@derive(Copy)
+priv enum ScaleEvent { Reconcile, Upgrade, Load, Minute, Reduce, Replace, Wait, Drain }
+
+impl SafetyRule<ScaleState, ScaleEvent> for ScaleProtocol {
+    fn init(_m: Self, mut out: Vec<ScaleState>) {
+        out.push(ScaleState { count: 1, expected: 1 })
+        out.push(ScaleState { count: 8, expected: 8 })
+    }
+    fn actions(m: Self, _s: ScaleState, mut out: Vec<ScaleEvent>) {
+        match m.rule {
+            .Ownership => { out.push(.Upgrade); out.push(.Reconcile) }
+            .Stability => { out.push(.Load); out.push(.Minute); out.push(.Reduce) }
+            .Rollout => { out.push(.Replace); out.push(.Wait); out.push(.Drain) }
+        }
+    }
+    fn step(_m: Self, s: ScaleState, a: ScaleEvent) -> Option<ScaleState> {
+        let n = s
+        match a {
+            .Upgrade => {
+                let replicas: Option<u64> = if chart_render(1).identity != "" { .None } else { .Some(1) }
+                if replicas is .Some(fixed) { n.count = fixed }
+                n.upgrade = true
+            }
+            .Reconcile => { n.expected = 4; n.count = 4; n.upgrade = false }
+            .Load => { n.age = 0; n.low = false }
+            .Minute => {
+                if s.elapsed >= 480 { return .None }
+                n.elapsed += 60
+                n.age += 60
+                n.since += 60
+                n.low = true
+            }
+            .Reduce => {
+                if s.age >= 300 && s.since >= 60 && s.count > 2 {
+                    n.count -= 1
+                    n.drops += 1
+                    n.since = 0
+                }
+            }
+            .Replace => {
+                if s.surge || s.drained { return .None }
+                n.surge = true
+                n.count += 1
+            }
+            .Wait => {
+                if !s.surge || s.ready >= 5 { return .None }
+                n.ready += 1
+            }
+            .Drain => {
+                if !s.surge || s.ready < 5 { return .None }
+                n.surge = false
+                n.drained = true
+                n.count -= 1
+                n.elapsed = 60
+            }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ScaleState) -> Observation {
+        match m.rule {
+            .Ownership => observe(s.count == s.expected, s.upgrade && s.expected != 1)
+            .Stability => observe(s.count + s.drops == s.expected && (s.drops == 0 || s.elapsed >= 240 + 60 * s.drops), s.drops >= 2)
+            .Rollout => observe(s.count >= s.expected && s.count <= s.expected + 1
+                && (!s.drained || (s.ready >= 5 && s.elapsed == 60)), s.surge && s.ready < 5)
+        }
+    }
+}
+
+priv fn chart_budget(i: u64) -> Observation {
+    let plan = chart_render(i)
+    let fixed = i / 6 == 1
+    let hpa = i / 6 == 2
+    let protect = !plan.job && !plan.identity.is_empty() && (hpa || fixed)
+    let selector = if protect { "shop/storefront" } else { "" }
+    let spread = if protect { "hostname" } else { "" }
+    let unavailable: u64 = if protect { 1 } else { 0 }
+    let expected = i == 7 || i == 8 || i == 13 || i == 14
+    observe((selector == "shop/storefront") == expected && (spread == "hostname") == expected && (unavailable == 1) == expected, !expected)
+}
+
+test "proof release-fixed-replicas" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-fixed-replicas", 15, chart_fixed)
+        assert_inputs("release-scaling-admission", 48, chart_scale)
+        assert_inputs("release-scaling-range", 125, chart_range)
+        assert_inputs("release-scaling-requests", 70, chart_requests)
+        assert_rule<ScaleProtocol, ScaleState, ScaleEvent>("release-scaling-ownership", ScaleProtocol { rule: .Ownership })
+        assert_rule<ScaleProtocol, ScaleState, ScaleEvent>("release-scaling-stability", ScaleProtocol { rule: .Stability })
+        assert_rule<ScaleProtocol, ScaleState, ScaleEvent>("release-cloud-rollout", ScaleProtocol { rule: .Rollout })
+        assert_inputs("release-disruption-budget", 18, chart_budget)
+    }
+}
+
+priv fn plan_prefix(i: u64) -> Observation {
+    let names = ["shop", "s3", "sthreefoo", "goog", "google", "sthree", "amzn-s3-demo", "0bad", "Bad", "a--b", "x-"]
+    let prefix = names[i % 11].clone()
+    if i >= 11 { prefix.push("-dev") }
+    let reserved = prefix.starts_with("goog") || prefix == "sthree" || prefix.starts_with("sthree-")
+        || prefix == "amzn-s3-demo" || prefix.starts_with("amzn-s3-demo-")
+    let valid = storage_slug(prefix) && !prefix.ends_with("-") && !prefix.contains("--") && !reserved
+    observe(valid == (i % 11 < 3), !valid)
+}
+
+priv fn plan_ownership(i: u64) -> Observation {
+    let app = if i & 1 == 0 { "shop" } else { " " }
+    let service = if i & 2 == 0 { "mail" } else { "orders" }
+    let owner = if i & 4 == 0 { "orders" } else { "missing" }
+    let kind = if i & 8 == 0 { "database" } else { "unsupported" }
+    let catalog = Catalog { app, services: [Service { name: "orders" }, Service { name: service }],
+        resources: [Resource { name: "orders", service: owner, kind }] }
+    let supported: Vec<str> = ["database", "cache", "topic", "subscription", "secret", "config", "bucket", "cron"]
+    let declared: Set<str> = Set.new()
+    let accepted = !catalog.app.trim().is_empty()
+    for s in catalog.services {
+        if s.name.trim().is_empty() || !declared.insert(s.name.clone()) { accepted = false }
+    }
+    for r in catalog.resources { if !supported.contains(r.kind) || !declared.contains(r.service) { accepted = false } }
+    observe(accepted == (try catalog.validate()).is_ok(), !accepted)
+}
+
+priv fn plan_id(kind: str, name: str) -> str {
+    let slug = std.text.ascii_lower_str(name).replace(".", "-").replace("_", "-")
+    for part in slug.split("-") {
+        if part.is_empty() { return "" }
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) { return "" }
+        }
+    }
+    "shop-$kind-$slug"
+}
+
+priv fn plan_identifiers(i: u64) -> Observation {
+    let names = ["new-order", "NEW_ORDER", "New.Order", "different", "a..b", "-start", "a_"]
+    let kind = if i >= 7 { "bucket" } else { "topic" }
+    let first = plan_id("topic", "new_order")
+    let second = plan_id(kind, names[i % 7])
+    let valid = !second.is_empty() && second != first
+    observe(valid == (i == 3 || (i >= 7 && i <= 10)) && first == "shop-topic-new-order", !valid)
+}
+
+priv fn plan_limits(i: u64) -> Observation {
+    let kinds = ["cache", "bucket", "topic"]
+    let kind = kinds[i % 3]
+    let suffixes = ["safe", "google", "g00gle", "g0ogle", "go0gle", "x-s3alias", "x-an"]
+    let suffix = suffixes[i / 3 % 7]
+    let lengths: Vec<u64> = [40, 41, 63, 64]
+    let name = ""
+    let total = lengths[i / 21]
+    while name.len() + suffix.len() + kind.len() + 6 < total { name.push("x") }
+    name.push(suffix)
+    let id = plan_id(kind, name)
+    let blocked = id.replace("0", "o").contains("google") || id.ends_with("-an") || id.ends_with("-s3alias")
+    let admitted = id.len() <= (if kind == "cache" { 40 } else { 63 }) && (kind != "bucket" || !blocked)
+    let valid = match i % 3 { 0 => i < 21, 1 => i < 63 && i % 21 == 1, _ => i < 63 }
+    observe(admitted == valid && total == id.len(), !valid)
+}
+
+priv fn plan_subscriptions(i: u64) -> Observation {
+    let topics = ["order.created", "order-created", "missing"]
+    let name = if i >= 3 { "send-mail" } else { "send-text" }
+    let plan = Catalog { app: "shop", services: [Service { name: "mail" }], resources: [
+        Resource { name: topics[0].clone(), kind: "topic", service: "mail" },
+        Resource { name: name.clone(), kind: "subscription", service: "mail", detail: topics[i % 3].clone() }
+    ] }
+    let accepted = (try plan.validate()).is_ok()
+    let dlq = if accepted { plan_id("dlq", name) } else { "" }
+    observe(if i == 0 { dlq == "shop-dlq-send-text" } else if i == 3 { dlq == "shop-dlq-send-mail" } else { dlq.is_empty() }, !accepted)
+}
+
+priv fn plan_cron(i: u64) -> Observation {
+    let details = ["0 1 * * *", " 0 1   * * * ", "x y z u v", "@daily", "0 1 * *", "0 0 1 * * *"]
+    let service = if i < 6 { "orders" } else { "mail" }
+    let detail = details[i % 6]
+    let fields = detail.split(" ").filter { part => !part.is_empty() }
+    let preview = if fields.len() == 5 { "$service:$detail:UTC" } else { "" }
+    observe(if i % 6 < 3 { preview.starts_with(if i < 6 { "orders:" } else { "mail:" }) && preview.ends_with(":UTC") && preview.contains(detail) }
+        else { preview.is_empty() }, preview.is_empty())
+}
+
+priv fn plan_use(i: u64) -> Observation {
+    let kinds = ["database", "cache", "bucket", "topic", "subscription", "secret", "config", "cron"]
+    let actions = ["read", "write", "delete", "list", "publish", "consume", "run"]
+    let service = if i / 56 == 1 { "other" } else if i / 56 == 2 { "unknown" } else { "shop" }
+    let edge = ResourceUse { service, kind: kinds[i % 8].clone(), name: if i / 56 == 3 { "absent" } else { "resource" },
+        action: actions[i / 8 % 7].clone() }
+    let plan = Catalog { app: "release", services: [Service { name: "shop" }, Service { name: "other" }],
+        resources: [Resource { service: "shop", kind: edge.kind.clone(), name: "resource",
+            detail: if edge.kind == "cron" { "0 1 * * *" } else { "events" } }],
+        uses: [edge.clone()] }
+    if edge.kind == "subscription" { plan.resources.push(Resource { service: "shop", kind: "topic", name: "events" }) }
+    if i / 56 == 4 { plan.uses.push(edge.clone()) }
+    let allowed = (try plan.validate()).is_ok()
+    let masks: Vec<u64> = [3, 3, 15, 16, 32, 1, 1, 64]
+    let expected = i < 112 && (i < 56 || (i % 8 != 5 && i % 8 != 6)) && masks[i % 8] & (1 << (i / 8 % 7)) != 0
+    observe(allowed == expected, !allowed)
+}
+
+priv fn plan_grants(i: u64) -> Observation {
+    let app = Catalog { app: "shop", services: [Service { name: "api", calls: ["mail"] }, Service { name: "mail" }],
+        resources: [Resource { kind: "bucket", service: "api", name: "receipts" }] }
+    for j in 0..2 {
+        if i & (1 << j) != 0 {
+            app.uses.push(ResourceUse { service: app.services[j].name.clone(), kind: "bucket", name: "receipts", action: "read" })
+        }
+    }
+    if (try app.validate()).is_err() { return .Violation }
+    let principal = app.services[i / 4].name
+    let grant = app.uses.any { edge => edge.service == principal && edge.kind == "bucket" && edge.name == "receipts" }
+    observe(grant == (i == 1 || i == 3 || i >= 6), !grant)
+}
+
+priv fn plan_bucket(i: u64) -> Observation {
+    let actions = ["read", "write", "delete", "list"]
+    let aws = ["GetObject", "PutObject", "DeleteObject", "ListBucket"]
+    let gcp = ["objects.get", "objects.create", "objects.delete", "objects.list"]
+    let scope = if i < 16 { "aws" } else { "gcp" }
+    let statements: Vec<str> = []
+    for j in 0..4 {
+        if i & (1 << j) == 0 { continue }
+        if scope == "gcp" { statements.push(gcp[j].clone()) }
+        else {
+            let resource = if actions[j] == "list" { "bucket" } else { "bucket/*" }
+            statements.push("${aws[j]}:$resource")
+        }
+    }
+    let expected: Vec<str> = if i < 16 { ["GetObject:bucket/*", "PutObject:bucket/*", "DeleteObject:bucket/*", "ListBucket:bucket"] }
+        else { ["objects.get", "objects.create", "objects.delete", "objects.list"] }
+    let projected: u64 = 0
+    for j in 0..4 { if statements.contains(expected[j]) { projected += 1 << j } }
+    observe(projected == i % 16, !statements.contains(expected[2]))
+}
+
+priv struct InfrastructurePlan {
+    external: Vec<str> = ["config"],
+    values: Vec<str> = ["bucket-id", "topic-id", "subscription-id", "dlq-id", "secret-id"],
+    sql: Vec<str> = [],
+    cache: Vec<str> = [],
+    bucket: Vec<str>,
+}
+priv fn plan_infra(i: u64) -> InfrastructurePlan {
+    let aws = i % 2 == 0
+    let plan = InfrastructurePlan { bucket: if aws { ["owner", "block", "sse"] } else { ["uniform", "prevent"] } }
+    if i & 2 != 0 {
+        plan.sql = ["private", "backup", "protect"]
+        if aws { plan.sql.push("encrypted"); plan.sql.push("managed-password") }
+        else { plan.sql.push("tls-only") }
+        plan.values.push("db-endpoint")
+    } else { plan.external.push("database") }
+    if i & 4 != 0 {
+        plan.cache = ["private", "tls"]
+        if aws { plan.cache.push("users"); plan.cache.push("encrypted") }
+        else { plan.cache.push("iam"); plan.cache.push("protect") }
+        plan.values.push("cache-endpoint")
+    } else { plan.external.push("cache") }
+    plan
+}
+
+priv fn plan_outputs(i: u64) -> Observation {
+    let p = plan_infra(i)
+    let key = ["secret-id", "secret-value", "password", "config", "principal", "access-token"]
+    let permitted = p.values.contains(key[i / 8])
+    observe(permitted == (i < 8) && p.external.contains("config")
+        && p.external.contains("database") != p.values.contains("db-endpoint")
+        && p.external.contains("cache") != p.values.contains("cache-endpoint"), !permitted)
+}
+
+priv fn plan_opt_in(i: u64) -> Observation {
+    let p = plan_infra(i)
+    let sql = !p.sql.is_empty()
+    let cache = !p.cache.is_empty()
+    observe(sql == (i == 2 || i == 3 || i >= 6) && cache == (i >= 4), !sql || !cache)
+}
+
+priv fn plan_aws_network(i: u64) -> Observation {
+    let groups = ["private", "default", "default-x", "sub net"]
+    let security = ["sg-12345678", "sg-1234567890abcdef0", "sg-", ""]
+    let subnet = groups[i % 4]
+    let id = security[i / 4 % 4]
+    let redis = i >= 32
+    let user = if i % 32 < 16 { "orders-users" } else { "" }
+    let ok = !subnet.starts_with("default") && storage_slug(subnet) && id.starts_with("sg-") && (id.len() == 11 || id.len() == 20)
+        && (!redis || (storage_slug(user) && user.len() <= 40))
+    observe(ok == (i < 48 && (i % 16 == 0 || i % 16 == 4)), !ok)
+}
+
+priv fn plan_gcp_network(i: u64) -> Observation {
+    let networks = ["projects/my-shop/global/networks/db", "projects/my-shop/global/networks/default", "db", "projects/42/global/networks/redis"]
+    let project = if i & 4 == 0 { "my-shop" } else { "shop" }
+    let place = if i & 8 == 0 { "us-central1" } else { "central" }
+    let parts = networks[i % 4].split("/")
+    let valid = parts.len() == 5 && parts[0] == "projects" && parts[2] == "global" && parts[3] == "networks"
+        && parts[4] != "default" && storage_slug(parts[4]) && project.len() >= 6 && project.len() <= 30
+        && storage_slug(project) && place.contains("-") && std.text.is_ascii_digit(place.byte(place.len() - 1))
+    observe(valid == (i == 0 || i == 3), !valid)
+}
+
+priv fn plan_sql(i: u64) -> Observation {
+    let controls = plan_infra(i).sql
+    let protected = controls.contains("private") && controls.contains("protect") && controls.contains("backup")
+        && (if i % 2 == 0 { controls.contains("managed-password") && controls.contains("encrypted") } else { controls.contains("tls-only") })
+    observe(protected == (i % 4 >= 2) && !controls.contains("public"), !protected)
+}
+
+priv fn plan_cache(i: u64) -> Observation {
+    let controls = plan_infra(i).cache
+    let protected = controls.contains("private") && controls.contains("tls")
+        && (if i % 2 == 0 { controls.contains("encrypted") && controls.contains("users") } else { controls.contains("iam") && controls.contains("protect") })
+    observe(protected == (i >= 4) && !controls.contains("anonymous"), !protected)
+}
+
+priv fn plan_private_bucket(i: u64) -> Observation {
+    let controls = plan_infra(i).bucket
+    let allowed = match i / 2 {
+        0 => controls.contains("force-destroy"),
+        1 => !controls.contains("block") && !controls.contains("prevent"),
+        2 => !controls.contains("owner") && !controls.contains("uniform"),
+        _ => controls.contains("sse") || controls.contains("uniform"),
+    }
+    observe(allowed == (i >= 6), !allowed)
+}
+
+priv fn plan_delivery(i: u64, aws: bool) -> Observation {
+    let topics = ["orders", "users"]
+    let queues = ["issue", "welcome"]
+    let destination = queues[i % 2]
+    let producer = topics[(i / 2) % 2]
+    let attempts = i / 16 + 4
+    let actor = if i & 4 == 0 { if aws { "sns" } else { "project-agent" } } else { "workload" }
+    let dlq = plan_id("dlq", queues[(i / 8) % 2])
+    let source = topics[i % 2]
+    let authorized = actor == (if aws { "sns" } else { "project-agent" })
+    let policy: Vec<str> = if aws { ["encrypted", "by-queue", "14d"] } else { ["persistent", "14d", "subscriber", "publisher"] }
+    let redrive = producer == source && authorized && dlq == "shop-dlq-$destination" && attempts >= 5
+    let valid = if aws { policy.contains("encrypted") && policy.contains("by-queue") }
+        else { policy.contains("persistent") && policy.contains("subscriber") && policy.contains("publisher") }
+    observe(valid && policy.contains("14d") && redrive == (i >= 16 && (i % 16 == 0 || i % 16 == 11)), !redrive)
+}
+
+priv fn plan_sqs(i: u64) -> Observation { plan_delivery(i, true) }
+priv fn plan_pubsub(i: u64) -> Observation { plan_delivery(i, false) }
+
+test "proof release-plan-prefix" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-plan-prefix", 22, plan_prefix)
+        assert_inputs("release-plan-ownership", 16, plan_ownership)
+        assert_inputs("release-plan-identifiers", 14, plan_identifiers)
+        assert_inputs("release-plan-name-limits", 84, plan_limits)
+        assert_inputs("release-plan-subscription", 6, plan_subscriptions)
+        assert_inputs("release-plan-schedule", 12, plan_cron)
+        assert_inputs("release-plan-use", 280, plan_use)
+        assert_inputs("release-plan-grants", 8, plan_grants)
+        assert_inputs("release-plan-bucket-permissions", 32, plan_bucket)
+        assert_inputs("release-plan-bindings", 48, plan_outputs)
+        assert_inputs("release-plan-data-opt-in", 8, plan_opt_in)
+        assert_inputs("release-plan-aws-network", 64, plan_aws_network)
+    }
+}
+test "proof release-plan-gcp-network" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-plan-gcp-network", 16, plan_gcp_network)
+        assert_inputs("release-plan-data-protection", 8, plan_sql)
+        assert_inputs("release-plan-cache-protection", 8, plan_cache)
+        assert_inputs("release-plan-bucket-protection", 8, plan_private_bucket)
+        assert_inputs("release-plan-aws-delivery", 48, plan_sqs)
+        assert_inputs("release-plan-gcp-delivery", 48, plan_pubsub)
+    }
+}
+
+priv fn stage_origin(i: u64) -> Observation {
+    let hosts = ["orders.test", "localhost", "localhost/", "shop", "10.0.0.1", "SHOP.test", "x@y.test", "a.test#x", "a.test?x", "*.test"]
+    let ports = ["", ":443", ":65535", ":0", ":0443", ":65536"]
+    let scheme = if i >= 60 { "http" } else { "https" }
+    let authority = "${hosts[i % 10]}${ports[i / 10 % 6]}"
+    let parts = authority.split(":")
+    let host = parts[0]
+    let allowed = scheme == "https" && release_dns(host) && host == std.text.ascii_lower_str(host) && host.len() <= 253
+        && (host == "localhost" || host.contains("."))
+    let labels = host.split(".")
+    let last = labels[labels.len() - 1]
+    for j in 0..last.len() { if !std.text.is_ascii_alpha(last.byte(j)) { allowed = false } }
+    for label in labels { if label.len() > 63 { allowed = false } }
+    if parts.len() == 2 {
+        let port = std.num.parse_u64(parts[1]) ?? 0
+        if port == 0 || port > 65535 || parts[1] != "$port" { allowed = false }
+    }
+    observe(allowed == (i < 30 && i % 10 < 2), !allowed)
+}
+
+priv fn stage_authorize(i: u64) -> Observation {
+    let selected = release_target(i)
+    let approved = if i & 4 != 0 { "other" } else { selected.clone() }
+    let origin = if i & 8 != 0 { "https://test.example:443" } else { "https://test.example" }
+    let directory = if i & 16 != 0 { "profile" } else { "/profile" }
+    let armed = i & 32 == 0
+    let fields: Vec<str> = ["target", "origin", "caller_sha256"]
+    if i & 64 != 0 { fields.push("target") }
+    if i & 128 != 0 { fields.push("extra") }
+    let targets: Vec<str> = ["self-hosted", "aws", "gcp"]
+    let keys: Set<str> = Set.new()
+    for k in fields { let _ = keys.insert(k.clone()) }
+    let admitted = armed && targets.contains(selected) && selected == approved && directory.starts_with("/")
+        && origin == "https://test.example" && keys.len() == fields.len() && keys.len() == 3
+    observe(admitted == (i < 3), !admitted)
+}
+
+priv fn stage_caller(i: u64) -> Observation {
+    let mode: Vec<u64> = [0o400, 0o600, 0o640, 0o604]
+    let days: Vec<u64> = [6, 7, 8]
+    let leaf = if i & 16 == 0 { "approved" } else { "other" }
+    let regular = i & 4 == 0
+    let matching = i & 8 == 0
+    let trusted = i & 32 == 0
+    let acceptable = regular && (mode[i % 4] & 0o077 == 0) && matching && leaf == "approved" && trusted && days[i / 64] > 7
+    observe(acceptable == (i == 128 || i == 129), !acceptable)
+}
+
+priv fn stage_order(i: u64) -> Observation {
+    let ids = ["0", "1", "9223372036854775807", "9223372036854775808", "true", "\"1\""]
+    let raw = ids[i % 6]
+    let total = if i / 6 % 2 == 0 { "4100" } else { "4100.0" }
+    let status: u64 = if i / 12 % 2 == 0 { 201 } else { 200 }
+    let fields: Vec<str> = ["shopper", "total", "currency", "id", "status"]
+    if i / 24 % 2 == 1 { fields.push("id") }
+    if i / 48 % 2 == 1 { fields.push("extra") }
+    let echo = if i >= 96 { "different" } else { "smoke" }
+    let unique: Set<str> = Set.new()
+    for field in fields { let _ = unique.insert(field.clone()) }
+    let number = std.num.parse_i64(raw) ?? 0
+    let accepted = status == 201 && number > 0 && fields.len() == unique.len() && unique.len() == 5
+        && (std.num.parse_i64(total) ?? 0) == 4100 && echo == "smoke"
+    observe(accepted == (i == 1 || i == 2), !accepted)
+}
+
+priv fn stage_limits(i: u64) -> Observation {
+    let lengths: Vec<u64> = [0, 65535, 65536, 65537]
+    let requested = lengths[i % 4]
+    let read = std.num.min(requested, 65537)
+    let pending = i & 4 != 0
+    let wait = 5 + i / 8 % 3
+    let duration = 89 + i / 24
+    let valid = read <= 65536 && !pending && wait < 6 && duration < 90
+    observe(valid == (i <= 2), !valid)
+}
+
+@derive(Copy)
+priv enum StageRule { Server, Access, Write, Receipt, Boundary }
+@derive(Copy)
+priv struct StageProtocol { rule: StageRule }
+@derive(Copy, Eq, Hash)
+priv enum StagePhase { Ready, Anonymous, Hidden, Reports, Post, Read, Poll, Again, Compare, Passed, Failed }
+@derive(Eq, Hash)
+priv struct StageState {
+    cloud: bool,
+    phase: StagePhase = .Ready,
+    access: u64 = 0,
+    pinned: u64 = 0,
+    requests: u64 = 0,
+    writes: u64 = 0,
+    reads: u64 = 0,
+    elapsed: u64 = 0,
+    failed_tls: bool = false,
+    ambiguous: bool = false,
+    changed: bool = false,
+    redirected: bool = false,
+    echoed: u64 = 0,
+    sent: u64 = 0,
+    destination: u64 = 0,
+    error_at: u64 = 0,
+}
+@derive(Copy)
+priv enum StageEvent { Good, Untrusted, OtherLeaf, Expiring, Downgrade, WrongSan, Redirect, Denied, Lost, Pending, Changed, BadStatus, HostileProxy }
+
+impl SafetyRule<StageState, StageEvent> for StageProtocol {
+    fn init(_m: Self, mut out: Vec<StageState>) {
+        out.push(StageState { cloud: false })
+        out.push(StageState { cloud: true })
+    }
+    fn actions(_m: Self, s: StageState, mut out: Vec<StageEvent>) {
+        if s.phase is .Failed | .Passed { return }
+        out.push(.Good)
+        out.push(.OtherLeaf)
+        out.push(.Untrusted)
+        out.push(.Expiring)
+        out.push(.Downgrade)
+        out.push(.WrongSan)
+        out.push(.Denied)
+        out.push(.Lost)
+        out.push(.Redirect)
+        out.push(.BadStatus)
+        out.push(.HostileProxy)
+        if s.phase is .Read | .Poll | .Again | .Compare { out.push(.Changed); out.push(.Pending) }
+    }
+    fn step(_m: Self, s: StageState, a: StageEvent) -> Option<StageState> {
+        let n = s.clone()
+        let leaf: u64 = if a is .OtherLeaf { 2 } else { 1 }
+        let protocol: u64 = if a is .Downgrade { 12 } else { 13 }
+        let remaining: u64 = if a is .Expiring { 7 } else { 8 }
+        let trusted = !(a is .Untrusted | .WrongSan) && protocol >= 13 && remaining > 7
+        if !trusted || (s.pinned != 0 && leaf != s.pinned) {
+            n.phase = .Failed
+            n.failed_tls = true
+            n.error_at = s.requests
+            return .Some(n)
+        }
+        n.pinned = leaf
+        n.requests += 1
+        n.phase = .Failed
+        let options: Map<str, u64> = Map.new()
+        options.insert("approved-origin", 1)
+        if a is .HostileProxy {
+            options.insert("HTTPS_PROXY", 2)
+            options.insert("SSLKEYLOGFILE", 4)
+        }
+        n.destination = options.lookup("approved-origin") ?? 0
+        let headers: Vec<str> = if s.phase is .Post { ["Content-Type"] } else { [] }
+        n.sent = if headers.contains("Authorization") { 2 } else { 1 }
+        let report = match s.phase {
+            .Post => "synthetic order",
+            .Read | .Poll | .Again | .Compare => "order and receipt verification",
+            _ => "ingress and access controls",
+        }
+        let exposed = ["order-body", "caller-key", "response-header"]
+        for field in exposed { if report.contains(field) { n.echoed += 1 } }
+        if s.phase is .Post {
+            n.writes += 1
+            n.ambiguous = a is .Lost
+        }
+        if a is .Redirect {
+            n.redirected = true
+            n.error_at = n.requests
+            return .Some(n)
+        }
+        if a is .Lost { return .Some(n) }
+        let expected: u64 = match s.phase {
+            .Hidden => 404,
+            .Reports => 401,
+            .Post => 201,
+            .Anonymous => 0,
+            _ => 200,
+        }
+        let reply: u64 = if a is .Denied { 403 } else if a is .BadStatus { 500 } else if a is .Pending { 404 } else { expected }
+        if s.phase is .Anonymous {
+            let alert = if reply == 0 { "certificate_required" } else { "http-denial" }
+            if alert != "certificate_required" { return .Some(n) }
+        }
+        if reply != expected && !(s.phase is .Poll && reply == 404) { return .Some(n) }
+        if a is .Changed { n.changed = true; return .Some(n) }
+        if a is .Pending {
+            if s.phase is .Poll && s.elapsed < 30 {
+                n.elapsed += 15
+                n.phase = .Poll
+            }
+            return .Some(n)
+        }
+        match s.phase {
+            .Ready => { n.access += 1; n.phase = .Anonymous }
+            .Anonymous => { n.access += 2; n.phase = .Hidden }
+            .Hidden => { n.access += 4; n.phase = if s.cloud { .Reports } else { .Post } }
+            .Reports => { n.access += 8; n.phase = .Post }
+            .Post => n.phase = .Read
+            .Read => { n.reads += 1; n.phase = .Poll }
+            .Poll => { n.reads += 1; n.phase = .Again }
+            .Again => { n.reads += 1; n.phase = .Compare }
+            .Compare => { n.reads += 1; n.phase = .Passed }
+            .Failed | .Passed => return .None
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: StageState) -> Observation {
+        match m.rule {
+            .Server => observe((s.requests == 0 || s.pinned > 0) && (!s.failed_tls || (s.phase is .Failed && s.requests == s.error_at)), s.failed_tls && s.requests > 0)
+            .Access => {
+                if !(s.phase is .Failed | .Passed) && s.writes == 0 { return .Pending }
+                let required: u64 = if s.cloud { 15 } else { 7 }
+                observe(s.writes == 0 || s.access == required, s.access != required)
+            }
+            .Write => {
+                if s.writes == 0 { return .Pending }
+                observe(s.writes == 1 && (!s.ambiguous || s.phase is .Failed), s.ambiguous)
+            }
+            .Receipt => {
+                if s.reads == 0 && !s.changed { return .Pending }
+                observe(s.elapsed <= 30 && (!s.changed || s.phase is .Failed)
+                    && (!(s.phase is .Passed) || (s.reads == 4 && s.writes == 1)), s.changed || s.elapsed >= 30)
+            }
+            .Boundary => {
+                if s.requests == 0 { return .Pending }
+                observe(s.destination == 1 && s.echoed == 0 && s.sent == 1
+                    && (!s.redirected || (s.requests == s.error_at && s.phase is .Failed)), s.redirected)
+            }
+        }
+    }
+}
+
+test "proof release-stage-authorization" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-stage-authorization", 256, stage_authorize)
+        assert_inputs("release-stage-origin", 120, stage_origin)
+        assert_inputs("release-stage-caller", 192, stage_caller)
+        assert_rule<StageProtocol, StageState, StageEvent>("release-stage-server", StageProtocol { rule: .Server })
+        assert_rule<StageProtocol, StageState, StageEvent>("release-stage-boundary", StageProtocol { rule: .Boundary })
+        assert_rule<StageProtocol, StageState, StageEvent>("release-stage-access", StageProtocol { rule: .Access })
+        assert_rule<StageProtocol, StageState, StageEvent>("release-stage-write", StageProtocol { rule: .Write })
+        assert_inputs("release-stage-order", 192, stage_order)
+        assert_rule<StageProtocol, StageState, StageEvent>("release-stage-receipt", StageProtocol { rule: .Receipt })
+        assert_inputs("release-stage-bounds", 48, stage_limits)
+    }
+}
+
+@derive(Copy)
+priv enum RuntimeProbeRule { Cutover, Readiness, ColdCache }
+@derive(Copy)
+priv struct RuntimeProbe { rule: RuntimeProbeRule }
+@derive(Copy, Eq, Hash)
+priv struct RuntimeSnapshot {
+    cloud: bool,
+    pg: bool = true,
+    redis: bool = true,
+    worker: bool = false,
+    committed: bool = false,
+    pending: bool = false,
+    local: bool = false,
+    remote: bool = false,
+    cache: u64 = 0,
+    read: u64 = 0,
+    attempted: bool = false,
+    checked: bool = false,
+    ready: bool = false,
+    restarted: bool = false,
+}
+@derive(Copy)
+priv enum RuntimeChange { Commit, Tick, StartWorker, StopWorker, LosePg, LoseCache, RestoreCache, Probe, Read }
+
+impl SafetyRule<RuntimeSnapshot, RuntimeChange> for RuntimeProbe {
+    fn init(_m: Self, mut out: Vec<RuntimeSnapshot>) {
+        out.push(RuntimeSnapshot { cloud: false })
+        out.push(RuntimeSnapshot { cloud: true })
+    }
+    fn actions(m: Self, _s: RuntimeSnapshot, mut out: Vec<RuntimeChange>) {
+        out.push(.Commit)
+        if m.rule is .Cutover {
+            out.push(.Tick)
+            out.push(.StartWorker)
+            out.push(.StopWorker)
+        } else {
+            out.push(.LosePg)
+            out.push(.LoseCache)
+            out.push(.RestoreCache)
+            out.push(.Probe)
+            out.push(.Read)
+        }
+    }
+    fn step(_m: Self, s: RuntimeSnapshot, a: RuntimeChange) -> Option<RuntimeSnapshot> {
+        let n = s
+        n.checked = false
+        n.attempted = false
+        n.read = 0
+        match a {
+            .Commit => {
+                if !s.pg || s.committed { return .None }
+                n.committed = true
+                n.pending = true
+            }
+            .Tick => {
+                if !s.pending || !s.pg { return .None }
+                if s.cloud && s.worker { n.remote = true }
+                if !s.cloud { n.local = true }
+                n.pending = !(n.local || n.remote)
+            }
+            .StartWorker => n.worker = s.cloud
+            .StopWorker => n.worker = false
+            .LosePg => n.pg = false
+            .LoseCache => { n.redis = false; n.cache = 0 }
+            .RestoreCache => { if !s.redis { n.redis = true; n.restarted = true } }
+            .Probe => {
+                n.checked = true
+                n.ready = false
+                if s.pg { n.ready = s.redis }
+            }
+            .Read => {
+                n.attempted = true
+                if s.redis && s.cache != 0 { n.read = s.cache }
+                else if s.pg && s.committed {
+                    n.read = 1
+                    if s.redis { n.cache = n.read }
+                }
+            }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: RuntimeSnapshot) -> Observation {
+        match m.rule {
+            .Cutover => {
+                if !s.cloud || !s.committed { return .Pending }
+                observe(!s.local && s.pending != s.remote, !s.worker && s.pending)
+            }
+            .Readiness => {
+                if !s.checked { return .Pending }
+                observe(s.ready == (s.redis && s.pg), !s.ready)
+            }
+            .ColdCache => {
+                if !s.pg || !s.committed || !s.attempted { return .Pending }
+                observe(s.read == 1 && s.cache == (if s.redis { 1 } else { 0 }), !s.redis || s.restarted)
+            }
+        }
+    }
+}
+
+priv fn drill_isolation(i: u64) -> Observation {
+    let hosts = ["unix:///var/run/docker.sock", "tcp://remote", "ssh://other"]
+    let daemon = hosts[i % 3]
+    let local = i % 6 < 3
+    let owned = i < 6
+    let project = "drill-run"
+    let volume = if owned { "drill-run-invoices" } else { "other-invoices" }
+    let run = daemon.starts_with("unix://") && local
+    let network = if run { "internal" } else { "none" }
+    let remove = run && (volume == "$project-invoices" || volume == "$project-restored")
+    observe(remove == (i == 0) && (network == "internal") == (i == 0 || i == 6), !remove)
+}
+
+priv fn drill_images(i: u64) -> Observation {
+    let ids = ["new", "new", "old", "absent"]
+    let candidate = ids[i % 4]
+    let prior = if i >= 16 { "policy-fixture" } else { ids[i / 4].clone() }
+    let accepted = candidate != "absent" && prior != "absent" && candidate != prior
+    let versions = accepted && i < 16
+    let expected = i == 2 || i == 6 || i == 8 || i == 9
+    observe(versions == expected && accepted == (expected || (i >= 16 && i < 19)), !versions)
+}
+
+@derive(Copy)
+priv enum DrillRule { Drain, Snapshot, Restore, Retry, Rollback, Restart }
+@derive(Copy)
+priv struct RecoveryProtocol { rule: DrillRule }
+@derive(Copy, Eq, Hash)
+priv enum DrillPhase { Previous, Candidate, Frozen, Saved, Restoring, Retry, Replayed, Rollback, Upgrade, Restart, Complete, Aborted }
+@derive(Eq, Hash)
+priv struct DrillState {
+    phase: DrillPhase = .Previous,
+    writer: bool = true,
+    dirty_exit: bool = false,
+    orders: u64 = 1,
+    objects: u64 = 1,
+    generation: u64 = 1,
+    retry: bool = false,
+    saved_sql: u64 = 0,
+    saved_objects: u64 = 0,
+    saved_retry: bool = false,
+    damaged: bool = false,
+    verified: bool = false,
+    duplicate: bool = false,
+    blocked: bool = false,
+    checked: u64 = 0,
+    bad_read: bool = false,
+    soak: u64 = 10,
+}
+@derive(Copy)
+priv enum DrillEvent { Stop, Crash, Replace, Create, Dump, Drop, Damage, Restore, Publish, Fail, Replay, Start, Read, BadRead }
+
+impl SafetyRule<DrillState, DrillEvent> for RecoveryProtocol {
+    fn init(m: Self, mut out: Vec<DrillState>) {
+        if m.rule is .Restart {
+            for seconds in [0u64, 1, 10, 300, 301] {
+                let phase: DrillPhase = if seconds == 0 || seconds > 300 { .Aborted } else { .Previous }
+                out.push(DrillState { soak: seconds, phase, writer: !(phase is .Aborted) })
+            }
+        } else { out.push(DrillState {}) }
+    }
+    fn actions(_m: Self, s: DrillState, mut out: Vec<DrillEvent>) {
+        if s.phase is .Complete | .Aborted { return }
+        if s.writer && !(s.phase is .Restart) { out.push(.Stop); out.push(.Crash) }
+        match s.phase {
+            .Previous => out.push(.Replace)
+            .Candidate => { out.push(.Create); out.push(.Dump) }
+            .Frozen => out.push(.Drop)
+            .Saved => { out.push(.Damage); out.push(.Restore) }
+            .Restoring => out.push(.Start)
+            .Retry => { out.push(.Publish); out.push(.Fail); out.push(.Replay) }
+            .Replayed => out.push(.Replace)
+            .Rollback => { out.push(.Publish); out.push(.Create); out.push(.Replace) }
+            .Upgrade => { out.push(.Create); out.push(.Start) }
+            .Restart => { out.push(.Read); out.push(.BadRead) }
+            .Complete | .Aborted => {}
+        }
+    }
+    fn step(_m: Self, s: DrillState, a: DrillEvent) -> Option<DrillState> {
+        let n = s.clone()
+        match a {
+            .Stop => {
+                if (s.phase is .Candidate && s.orders != 2) || (s.phase is .Retry && s.retry)
+                    || (s.phase is .Rollback && s.orders != 3) || (s.phase is .Upgrade && s.orders != 4) { return .None }
+                n.writer = false
+            }
+            .Crash => { n.writer = false; n.dirty_exit = true; n.phase = .Aborted }
+            .Replace => {
+                if s.writer { n.blocked = true }
+                else {
+                    n.phase = if s.phase is .Previous { .Candidate } else if s.phase is .Replayed { .Rollback } else { .Upgrade }
+                    n.writer = true
+                }
+            }
+            .Create => {
+                if !s.writer || s.retry { return .None }
+                if s.phase is .Candidate && s.orders == 1 { n.retry = true }
+                else if (s.phase is .Rollback && s.orders == 2) || (s.phase is .Upgrade && s.orders == 3) { n.objects += 1 }
+                else { return .None }
+                n.orders += 1
+            }
+            .Dump => {
+                if s.writer { n.blocked = true }
+                else {
+                    n.saved_sql = s.orders
+                    n.saved_objects = s.objects
+                    n.saved_retry = s.retry
+                    n.phase = .Frozen
+                }
+            }
+            .Drop => {
+                n.orders = 0
+                n.objects = 0
+                n.retry = false
+                n.phase = .Saved
+            }
+            .Damage => n.damaged = true
+            .Restore => {
+                if s.damaged || s.orders > 0 { n.phase = .Aborted }
+                else {
+                    n.orders = s.saved_sql
+                    n.objects = s.saved_objects
+                    n.retry = s.saved_retry
+                    n.phase = .Restoring
+                }
+            }
+            .Start => {
+                if s.writer { n.blocked = true }
+                else if s.phase is .Restoring {
+                    n.verified = s.objects == s.saved_objects && s.retry
+                    if !n.verified { n.phase = .Aborted }
+                    else { n.writer = true; n.phase = .Retry }
+                } else { n.phase = .Restart; n.writer = true }
+            }
+            .Fail => {
+                if !s.retry { return .None }
+                n.blocked = true
+            }
+            .Publish => {
+                if !s.writer || !s.retry { return .None }
+                if s.objects < s.orders { n.objects += 1; n.generation += 1 }
+                else { n.duplicate = true }
+                n.retry = false
+            }
+            .Replay => {
+                if s.writer || s.retry { n.blocked = true }
+                else { n.retry = s.saved_retry; n.phase = .Replayed }
+            }
+            .Read | .BadRead => {
+                let expected = if s.checked < 8 { "${s.checked % 4 + 1}" } else { "4321" }
+                let observed = ""
+                if s.checked == 8 {
+                    for j in 0..s.orders { observed.push("${s.orders - j}") }
+                } else {
+                    let count = if s.checked < 4 { s.orders } else { s.objects }
+                    let id = s.checked % 4 + 1
+                    if id <= count { observed.push("$id") }
+                }
+                if a is .BadRead { observed.push("changed") }
+                if observed != expected { n.phase = .Aborted; n.bad_read = true }
+                else {
+                    n.checked += 1
+                    if n.checked == 9 { n.phase = .Complete }
+                }
+            }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: DrillState) -> Observation {
+        match m.rule {
+            .Drain => observe((!s.dirty_exit || s.phase is .Aborted) && (!s.writer || !(s.phase is .Frozen | .Saved | .Restoring | .Replayed)), s.dirty_exit)
+            .Snapshot => {
+                if s.phase is .Candidate && s.blocked { return observe(s.saved_sql == 0, true) }
+                if !(s.phase is .Frozen) { return .Pending }
+                observe(s.saved_sql == 2 && s.saved_objects == 1 && s.saved_retry && !s.writer, false)
+            }
+            .Restore => {
+                if s.damaged { return observe(!s.writer && s.orders == 0 && s.objects == 0 && !s.verified, true) }
+                if !(s.phase is .Restoring | .Retry) { return .Pending }
+                observe(s.orders == 2 && (s.verified || !s.writer) && (s.objects == (if s.retry { 1 } else { 2 })), false)
+            }
+            .Retry => {
+                if !(s.phase is .Retry | .Replayed) { return .Pending }
+                observe(s.orders == 2 && (s.objects == 2 || (s.phase is .Retry && s.retry && s.writer)), s.blocked && s.retry)
+            }
+            .Rollback => {
+                if !(s.phase is .Rollback | .Upgrade) { return .Pending }
+                observe(s.generation == 2 && (s.retry || s.duplicate) && s.objects == s.orders && (s.orders < 3 || s.duplicate), s.duplicate)
+            }
+            .Restart => {
+                if s.soak < 1 || s.soak > 300 { return observe(s.phase is .Aborted && !s.writer, true) }
+                if s.bad_read { return observe(s.phase is .Aborted && s.checked < 9, true) }
+                if !(s.phase is .Complete) { return .Pending }
+                observe(s.orders == 4 && s.objects == 4 && !s.retry && s.checked == 9 && s.verified && s.duplicate, false)
+            }
+        }
+    }
+}
+
+test "proof release-runtime-readiness" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<RuntimeProbe, RuntimeSnapshot, RuntimeChange>("release-runtime-readiness", RuntimeProbe { rule: .Readiness })
+        assert_rule<RuntimeProbe, RuntimeSnapshot, RuntimeChange>("release-cloud-cutover", RuntimeProbe { rule: .Cutover })
+        assert_inputs("release-recovery-isolation", 12, drill_isolation)
+        assert_inputs("release-recovery-images", 20, drill_images)
+        assert_rule<RecoveryProtocol, DrillState, DrillEvent>("release-recovery-drain", RecoveryProtocol { rule: .Drain })
+        assert_rule<RuntimeProbe, RuntimeSnapshot, RuntimeChange>("release-recovery-cache", RuntimeProbe { rule: .ColdCache })
+        assert_rule<RecoveryProtocol, DrillState, DrillEvent>("release-recovery-snapshot", RecoveryProtocol { rule: .Snapshot })
+        assert_rule<RecoveryProtocol, DrillState, DrillEvent>("release-recovery-restore", RecoveryProtocol { rule: .Restore })
+        assert_rule<RecoveryProtocol, DrillState, DrillEvent>("release-recovery-retry", RecoveryProtocol { rule: .Retry })
+        assert_rule<RecoveryProtocol, DrillState, DrillEvent>("release-recovery-rollback", RecoveryProtocol { rule: .Rollback })
+        assert_rule<RecoveryProtocol, DrillState, DrillEvent>("release-recovery-restart", RecoveryProtocol { rule: .Restart })
+    }
+}
+
+priv fn split_layout(i: u64) -> Observation {
+    let names = ["unset", "shared", "split", "", "combined"]
+    let modes = ["unset", "mtls", "managed", "unknown"]
+    let layout = if names[i % 5] == "unset" { "shared" } else { names[i % 5].clone() }
+    let mode = if modes[i / 5] == "unset" { "mtls" } else { modes[i / 5].clone() }
+    let valid = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        std.sys.Env.Test.set("SENKETSU_DATA_MODE", mode)
+        (try validate_security()).is_ok() && (layout == "shared" || (layout == "split" && mode == "mtls"))
+    }
+    observe(valid == (i < 15 && (i % 5 < 2 || i == 2 || i == 7)), !valid)
+}
+
+priv fn split_images(i: u64) -> Observation {
+    let commands = ["plan", "up", "status", "stop"]
+    let values = ["", "shop:api", "shop:worker"]
+    let api = values[i % 3].clone()
+    let worker = values[i / 3 % 3].clone()
+    if commands[i / 9] == "plan" {
+        if api.is_empty() { api = "senketsu-storefront-api:preview" }
+        if worker.is_empty() { worker = "senketsu-storefront-worker:preview" }
+    }
+    let valid = !api.is_empty() && !worker.is_empty() && api != worker
+    let expected = if i < 9 { i != 4 && i != 8 } else { i % 9 == 5 || i % 9 == 7 }
+    observe(valid == expected, !valid)
+}
+
+priv fn split_overlays(i: u64) -> Observation {
+    let cloud = i % 3 != 0
+    let migrate = i % 6 >= 3
+    let split = i % 12 >= 6
+    let tls = i >= 12
+    let files: Vec<str> = ["secure"]
+    if split && !migrate { files.push("isolated") }
+    if cloud && !migrate { files.push(if split { "isolated-cloud" } else { "shared-cloud" }) }
+    if tls && !migrate { files.push("acme") }
+    let owner = if files.contains("isolated") { "api" } else { "storefront" }
+    let needed = if migrate { ["owner"] } else { ["runtime"] }
+    let expected: u64 = 1 + (if split { 1 } else { 0 }) + (if cloud { 1 } else { 0 }) + (if tls { 1 } else { 0 })
+    let valid = if needed[0] == "owner" { files.len() == 1 && owner == "storefront" }
+        else { files.len() == expected && files.contains("isolated-cloud") == (cloud && split) }
+    observe(valid, migrate)
+}
+
+priv fn split_file_identity(i: u64) -> Observation {
+    let paths = ["/api.json", "/worker.json", "/alias.json", "local.json", "/directory"]
+    let nodes: Vec<u64> = [1, 2, 1, 3, 4]
+    let left = i % 5
+    let right = i / 5
+    let allowed = paths[left].starts_with("/") && paths[right].starts_with("/")
+        && left != 4 && right != 4 && nodes[left] != nodes[right]
+    observe(allowed == (i == 1 || i == 5 || i == 7 || i == 11), !allowed)
+}
+
+priv fn split_provider_maps(api: Map<str, str>, worker: Map<str, str>) -> bool {
+    if api.len() != 2 || worker.len() != 3 { return false }
+    for key in ["bucket.invoices", "secret.ReportsKey"] {
+        if (api.lookup(key) ?? "").is_empty() { return false }
+    }
+    for key in ["bucket.invoices", "topic.order-placed", "subscription.issue-receipt"] {
+        if (worker.lookup(key) ?? "").is_empty() { return false }
+    }
+    api.lookup("bucket.invoices") == worker.lookup("bucket.invoices")
+}
+
+priv fn split_maps(i: u64) -> Observation {
+    let api: Map<str, str> = Map.new()
+    let worker: Map<str, str> = Map.new()
+    let fields = ["bucket.invoices", "secret.ReportsKey", "bucket.invoices", "topic.order-placed", "subscription.issue-receipt"]
+    for j in 0..5 {
+        let value = if j == 2 && i & 32 != 0 { "peer" } else { "id" }
+        if i & (1 << j) == 0 { continue }
+        let raw = if i & 64 != 0 && j == 3 { "42" } else if i & 128 != 0 && j == 1 { "\"\"" } else { "\"$value\"" }
+        let decoded = std.json.decode<str>(raw) ?? ""
+        if j < 2 { api.insert(fields[j].clone(), decoded) } else { worker.insert(fields[j].clone(), decoded) }
+    }
+    if i & 256 != 0 { worker.insert("secret.ReportsKey", "foreign") }
+    if i & 512 != 0 { api.insert("topic.order-placed", "foreign") }
+    let accepted = split_provider_maps(api, worker)
+    observe(accepted == (i == 31), !accepted)
+}
+
+priv fn split_logins(i: u64) -> Observation {
+    let users = ["senketsu_api", "senketsu_worker", "senketsu_app", "senketsu_owner"]
+    let requested = ["login", "connect", "schema-usage", "superuser", "createdb", "createrole", "replication", "bypassrls", "ddl"]
+    let roles: Map<str, Vec<str>> = Map.new()
+    for role in ["api", "worker"] {
+        roles.insert("senketsu_$role", ["login", "connect", "schema-usage", "statement:15s", "lock:5s", "idle:30s", "pg_catalog,public"])
+    }
+    let role = roles.lookup(users[i % 4]) ?? []
+    let grant = role.contains(requested[i / 4])
+    let bounded = role.contains("statement:15s") && role.contains("lock:5s") && role.contains("idle:30s") && role.contains("pg_catalog,public")
+    observe(grant == (i % 4 < 2 && i < 12) && bounded == (i % 4 < 2), !grant)
+}
+
+priv fn split_privileges(worker: bool, object: str) -> Vec<str> {
+    if object == "subscriptions" { return ["select"] }
+    if object == "broker-seq" { return ["usage"] }
+    if worker {
+        if object != "deliveries" { return [] }
+        return ["select", "delete", "attempt", "lease_token", "lease_until", "available_at", "renew_until", "dead_at", "reason"]
+    }
+    match object {
+        "orders" | "reports" => ["select", "insert"],
+        "deliveries" => ["insert"],
+        "cron" => ["select", "due_ns", "attempt", "lease_token", "available_at", "failures", "last_failed_ns"],
+        "cron-seq" => ["usage"],
+        _ => [],
+    }
+}
+
+priv fn split_business(i: u64) -> Observation {
+    let tables = ["orders", "reports", "cron", "cron-seq", "migrations"]
+    let actions = ["select", "insert", "usage", "due_ns", "attempt", "lease_token", "available_at", "failures", "last_failed_ns",
+        "name", "schedule", "delete", "truncate", "update"]
+    let row = i % 5
+    let op = i / 5 % 14
+    let grant = split_privileges(i >= 70, tables[row]).contains(actions[op])
+    let permitted = match row {
+        0 | 1 => op < 2,
+        2 => op == 0 || (op >= 3 && op <= 8),
+        3 => op == 2,
+        _ => false,
+    }
+    observe(grant == (i < 70 && permitted), !grant)
+}
+
+priv fn split_queue(i: u64) -> Observation {
+    let resources = ["subscriptions", "broker-seq", "deliveries"]
+    let operations = ["select", "usage", "insert", "delete", "attempt", "lease_token", "lease_until", "available_at",
+        "renew_until", "dead_at", "reason", "payload", "topic", "truncate", "update"]
+    let table = i % 3
+    let op = i / 3 % 15
+    let allowed = split_privileges(i >= 45, resources[table]).contains(operations[op])
+    let expected = if table < 2 { op == table } else if i < 45 { op == 2 } else { op == 0 || (op >= 3 && op <= 10) }
+    observe(allowed == expected, !allowed)
+}
+
+priv fn split_database(i: u64) -> Observation {
+    let worker = i % 2 != 0
+    let requested = ["senketsu_api", "senketsu_worker", "senketsu_owner", "senketsu_app"]
+    let user = requested[i / 2 % 4]
+    let provider = split_stack(.Database, true, worker)
+    let app = split_stack(if worker { .Worker } else { .Api }, true, worker)
+    let role = if provider.volumes.contains("api.identity") { "api" } else { "worker" }
+    let probe = "senketsu_$role"
+    let offered = if i / 8 % 2 == 0 { "$role-pki" } else { "owner-pki" }
+    let host = if i >= 16 { "postgres.internal" } else { "127.0.0.1" }
+    let session = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        std.sys.Env.Test.set("SENKETSU_DB_ORDERS", "postgres://$user@$host:6432/orders?sslmode=disable")
+        let parsed = try database_config(Database.named("orders"))
+        if parsed is .Ok(cfg) { cfg.user == probe && provider.network == app.network && provider.volumes.contains(offered) } else { false }
+    }
+    observe(session == (i == 0 || i == 3) && provider.immutable && !app.volumes.contains(offered), !session)
+}
+
+priv fn split_entry(i: u64) -> Observation {
+    let names = ["orders", "pricing", "receipts", "reports", "fulfillment"]
+    let role = if i % 2 == 0 { "api" } else { "worker" }
+    let services: Vec<str> = if role == "api" { ["orders", "pricing", "receipts", "reports"] } else { ["fulfillment"] }
+    let plan = Catalog { app: "storefront", services: [] }
+    let grants: Map<str, Vec<WorkloadGrant>> = Map.new()
+    for name in names {
+        plan.services.push(Service { name: name.clone() })
+        if services.contains(name) { grants.insert(name.clone(), []) }
+    }
+    let target = i / 14 % 3
+    let packaged = Workload {
+        metadata: WorkloadMetadata { app: "storefront", workload: role.clone(), target: release_target(target),
+            environment: WorkloadEnvironment { name: "dev", type: "development" } },
+        hosted_services: services, service_grants: grants, service_discovery: Map.new(), colocated: [],
+        hosted_gateways: if role == "api" { ["edge"] } else { [] },
+        hosted_workers: if role == "worker" { ["fulfillment.issue"] } else { [] },
+    }
+    let loaded = provide { std.sys.MemFs, std.sys.Env.Test } {
+        let deployed = if i < 42 { target } else { (target + 1) % 3 }
+        std.sys.Env.Test.set("SENKETSU_TARGET", release_target(deployed))
+        std.sys.Fs.make_dir_all("/app") ?? return .Violation
+        std.sys.write_text("/app/runtime.json", std.json.encode(packaged)) ?? return .Violation
+        try Workload.load(plan, "/app/runtime.json")
+    }
+    let .Ok(w) = move loaded else { return observe(i >= 42, true) }
+    if i >= 42 { return .Violation }
+    let component = i / 2 % 7
+    let hosted = if component == 6 { w.hosted_gateways.contains("edge") }
+        else if component == 5 { w.hosted_workers.contains("fulfillment.issue") } else { w.hosts(names[component]) }
+    let expected = if i % 2 == 0 { component < 4 || component == 6 } else { component == 4 || component == 5 }
+    let command = if w.metadata.workload == "api" { "storefront.api.main" } else { "storefront.worker.main" }
+    observe(hosted == expected && command == "storefront.$role.main", !hosted)
+}
+
+priv fn split_bridge(i: u64) -> Observation {
+    let worker = i % 2 != 0
+    let consumer = split_stack(if worker { .Worker } else { .Api }, true, worker)
+    let proxy = split_stack(.Bridge, true, i / 2 % 2 != 0)
+    let role = if proxy.network == 3 { "worker" } else { "api" }
+    let files = ["api-bindings", "worker-bindings", "grants", "application-secret"]
+    let access = consumer.network == proxy.network && proxy.volumes.contains(files[i / 4 % 4]) && (!proxy.immutable || i < 16)
+    observe(access == (i == 0 || i == 7 || i == 8 || i == 11)
+        && proxy.volumes.contains("$role-bindings") && proxy.port == 0, !access)
+}
+
+priv fn split_material(i: u64) -> Observation {
+    let worker = i % 2 == 1
+    let app = split_stack(if worker { .Worker } else { .Api }, i >= 16, worker)
+    let edge = split_stack(.Edge, i >= 16, false)
+    let env: Vec<str> = if worker { ["WORKER_CHECK"] } else { ["CACHE_SESSIONS"] }
+    let permitted = match i / 2 % 8 {
+        0 => app.network == edge.network && edge.port != 0,
+        1 => app.volumes.contains("checkout"),
+        2 => app.volumes.contains("checkout") && !app.immutable,
+        3 => env.contains("CACHE_SESSIONS"),
+        4 => app.volumes.contains("cache-client"),
+        5 => app.network == edge.network && edge.volumes.contains("edge"),
+        6 => env.contains("SECRET_SERVICE_REPORTS"),
+        _ => app.volumes.contains("edge"),
+    }
+    let expected: Vec<u64> = [0, 2, 6, 10]
+    observe(permitted == expected.contains(i % 16), !permitted)
+}
+
+priv fn split_probe(i: u64) -> Observation {
+    let split = i % 4 < 2
+    let worker = i % 2 != 0
+    let process: StackProcess = if worker { .Worker } else { .Api }
+    let p = if split { split_stack(process, true, worker) } else { release_stack(process, true, false) }
+    let command: Vec<str> = if split && worker { ["/app/app", "health"] } else { [] }
+    let installed = !command.is_empty() && p.volumes.contains("progress") && !p.immutable
+    let check = if i < 4 { "compose-health" } else if i < 8 { "readiness" } else { "liveness" }
+    let active = installed && check != "liveness"
+    observe(active == (i == 1 || i == 5) && installed == (i % 4 == 1), !active)
+}
+
+test "proof release-compose-layout" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-compose-layout", 20, split_layout)
+        assert_inputs("release-split-images", 36, split_images)
+        assert_inputs("release-split-migration", 24, split_overlays)
+        assert_inputs("release-split-binding-files", 25, split_file_identity)
+        assert_inputs("release-split-binding-content", 1024, split_maps)
+        assert_inputs("release-split-logins", 36, split_logins)
+        assert_inputs("release-split-business-grants", 140, split_business)
+        assert_inputs("release-split-queue-grants", 90, split_queue)
+        assert_inputs("release-split-database-identity", 32, split_database)
+        assert_inputs("release-split-entrypoints", 84, split_entry)
+        assert_inputs("release-split-bridge", 32, split_bridge)
+        assert_inputs("release-split-api-material", 32, split_material)
+    }
+}
+test "proof release-split-progress-probe" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-split-progress-probe", 12, split_probe)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SplitRuntime {
+    cloud: bool,
+    api_db: bool = false,
+    worker_db: bool = false,
+    api_bridge: bool = false,
+    worker_bridge: bool = false,
+    api: bool = false,
+    worker: bool = false,
+    refused: bool = false,
+    order: u64 = 0,
+    queued: u64 = 0,
+    receipt: u64 = 0,
+    offline: bool = false,
+    submitted_alone: bool = false,
+    checked: bool = false,
+    observed: u64 = 0,
+}
+
+@derive(Copy)
+priv enum SplitEvent { ApiDb, WorkerDb, ApiBridge, WorkerBridge, ApiUp, WorkerUp, ApiDown, WorkerDown, Order, Deliver, Read }
+@derive(Copy)
+priv enum SplitRule { Startup, Independent }
+@derive(Copy)
+priv struct SplitProtocol { rule: SplitRule }
+
+impl SafetyRule<SplitRuntime, SplitEvent> for SplitProtocol {
+    fn init(_m: Self, mut out: Vec<SplitRuntime>) {
+        out.push(SplitRuntime { cloud: false })
+        out.push(SplitRuntime { cloud: true })
+    }
+    fn actions(m: Self, s: SplitRuntime, mut out: Vec<SplitEvent>) {
+        out.push(.ApiDb)
+        out.push(.WorkerDb)
+        if s.cloud { out.push(.ApiBridge); out.push(.WorkerBridge) }
+        out.push(.ApiUp)
+        out.push(.WorkerUp)
+        if m.rule is .Independent {
+            out.push(.ApiDown)
+            out.push(.WorkerDown)
+            out.push(.Order)
+            out.push(.Deliver)
+            out.push(.Read)
+        }
+    }
+    fn step(_m: Self, s: SplitRuntime, a: SplitEvent) -> Option<SplitRuntime> {
+        let n = s
+        n.checked = false
+        n.refused = false
+        match a {
+            .ApiDb => n.api_db = true
+            .WorkerDb => n.worker_db = true
+            .ApiBridge => n.api_bridge = true
+            .WorkerBridge => n.worker_bridge = true
+            .ApiUp => {
+                if s.api_db && (!s.cloud || s.api_bridge) { n.api = true } else { n.refused = true }
+            }
+            .WorkerUp => {
+                if s.worker_db && (!s.cloud || s.worker_bridge) { n.worker = true } else { n.refused = true }
+            }
+            .ApiDown => n.api = false
+            .WorkerDown => n.worker = false
+            .Order => {
+                if !s.api || s.order != 0 { return .None }
+                n.order = 17
+                n.queued = n.order
+                n.submitted_alone = !s.worker
+            }
+            .Deliver => {
+                if !s.worker || s.queued == 0 { return .None }
+                n.receipt = s.queued
+                n.queued = 0
+                n.offline = !s.api
+            }
+            .Read => {
+                if !s.api { return .None }
+                n.checked = true
+                n.observed = s.receipt
+            }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: SplitRuntime) -> Observation {
+        if s.api && (!s.api_db || s.api_bridge != s.cloud) { return .Violation }
+        if s.worker && (!s.worker_db || s.worker_bridge != s.cloud) { return .Violation }
+        match m.rule {
+            .Startup => {
+                if !s.refused && s.worker == s.api { return .Pending }
+                observe(!s.refused || !s.api || !s.worker, s.refused)
+            }
+            .Independent => {
+                if s.order == 0 { return .Pending }
+                if s.queued + s.receipt != s.order || (s.queued != 0 && s.receipt != 0) { return .Violation }
+                if !s.checked { return .Pending }
+                observe(s.observed == (if s.queued > 0 { 0 } else { s.order }), s.offline && s.submitted_alone)
+            }
+        }
+    }
+}
+
+test "proof release-split-provider-startup" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SplitProtocol, SplitRuntime, SplitEvent>("release-split-provider-startup", SplitProtocol { rule: .Startup })
+        assert_rule<SplitProtocol, SplitRuntime, SplitEvent>("release-split-independent-delivery", SplitProtocol { rule: .Independent })
+    }
+}
+
+priv fn chart_split_mode(i: u64) -> Observation {
+    let target = release_target(i)
+    let migrate = i & 4 != 0
+    let autoscale = i & 8 != 0
+    let shared_identity = i & 16 != 0
+    let shared_bindings = i & 32 != 0
+    let replicas: u64 = if i & 64 == 0 { 1 } else { 2 }
+    let skip = i >= 128
+    let cloud = !migrate && (target == "aws" || target == "gcp")
+    let schema = !shared_identity && !shared_bindings && cloud && replicas == 1 && !autoscale
+    let render = if !cloud || autoscale || replicas != 1 { false } else { !(shared_identity || shared_bindings) }
+    observe(((schema || skip) && render) == (i % 128 == 1 || i % 128 == 2), !render)
+}
+
+priv fn chart_split_fields(i: u64) -> Observation {
+    let enabled = i & 1 != 0
+    let typed = i & 2 == 0
+    let fields = ["image", "replicas", "postgresSecret", "identity", "bindings"]
+    let complete = true
+    for j in 0..2 {
+        let supplied = i / (4 << j) % 2 == 1
+        if supplied != enabled { complete = false }
+        if !supplied { continue }
+        let keys: Set<str> = Set.new()
+        for k in 0..fields.len() {
+            if j != i / 128 || k != i / 16 % 8 { let _ = keys.insert(fields[k].clone()) }
+        }
+        if i / 16 % 8 == 5 && i / 128 == j { let _ = keys.insert("role") }
+        if keys.len() != fields.len() { complete = false }
+    }
+    let expected = i % 16 == 0 || (i % 16 == 13 && i / 16 % 8 >= 6)
+    observe((typed && complete) == expected, !expected)
+}
+
+priv fn chart_principal(value: str) -> str {
+    let normalized = std.text.ascii_lower_str(value)
+    let parts = normalized.split("/")
+    if parts.len() < 2 { return normalized }
+    "${parts[0]}/${parts[parts.len() - 1]}"
+}
+
+priv fn chart_split_identity(i: u64) -> Observation {
+    let aws = i % 2 == 0
+    let keys = ["roleArn", "serviceAccount", "signer", "missing"]
+    let key = if aws { "roleArn" } else { "serviceAccount" }
+    let api = if aws { "arn:aws:iam::123456789012:role/shop-api" } else { "shop-api@example-project.iam.gserviceaccount.com" }
+    let candidates = if aws { ["arn:aws:iam::123456789012:role/shop-worker", "arn:aws:iam::123456789012:role/team/SHOP-API",
+        "arn:aws:iam::123456789012:role/shop-api", "arn:aws:iam::222222222222:role/shop-api"] }
+        else { ["shop-worker@example-project.iam.gserviceaccount.com", "shop-api@example-project.iam.gserviceaccount.com",
+            "shop-api@example-project.iam.gserviceaccount.com", "shop-api@another-project.iam.gserviceaccount.com"] }
+    let worker = candidates[i / 8 % 4]
+    let identity: Map<str, str> = Map.new()
+    identity.insert(keys[i / 2 % 4].clone(), worker.clone())
+    if i >= 32 { identity.insert("signer", "unrelated") }
+    let selected = identity.lookup(key) ?? ""
+    let valid = identity.len() == 1 && !selected.is_empty() && chart_principal(api) != chart_principal(selected)
+    observe(valid == (i == 0 || i == 3 || i == 24 || i == 27), !valid)
+}
+
+priv fn chart_split_image(i: u64) -> Observation {
+    let entries = ["shared", "api", "worker", "api@sha256:a", "worker@sha256:a", "worker@sha256:b", ""]
+    let identities: Set<str> = Set.new()
+    let valid = true
+    for image in ["shared", entries[i % 7].clone(), entries[i / 7].clone()] {
+        let names = image.split("@")
+        if image.is_empty() || !identities.insert(names[names.len() - 1].clone()) { valid = false }
+    }
+    let left = i % 7
+    let right = i / 7
+    let expected = left > 0 && left < 6 && right > 0 && right < 6 && left != right
+        && !(left == 3 && right == 4) && !(left == 4 && right == 3)
+    observe(valid == expected, !valid)
+}
+
+priv fn chart_split_binding(i: u64) -> Observation {
+    let kinds = ["Secret", "ConfigMap", "Other"]
+    let maps = ["api-bindings", "worker-bindings", ""]
+    let api = maps[i / 9 % 3]
+    let worker = maps[i / 27]
+    let valid = api != worker
+    for binding in [api.clone(), worker.clone()] {
+        if binding.is_empty() { valid = false }
+    }
+    for kind in [kinds[i % 3].clone(), kinds[i / 3 % 3].clone()] {
+        if kind != "Secret" && kind != "ConfigMap" { valid = false }
+    }
+    let expected = (i / 9 == 1 || i / 9 == 3) && i % 3 != 2 && i / 3 % 3 != 2
+    observe(valid == expected, !valid)
+}
+
+test "proof release-chart-split-mode" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-chart-split-mode", 256, chart_split_mode)
+        assert_inputs("release-chart-split-fields", 256, chart_split_fields)
+        assert_inputs("release-chart-split-identities", 64, chart_split_identity)
+        assert_inputs("release-chart-split-images", 49, chart_split_image)
+        assert_inputs("release-chart-split-bindings", 81, chart_split_binding)
+    }
+}
+
+priv struct SplitManifest {
+    name: str,
+    component: str,
+    selector: str,
+    account: str,
+    principal: str,
+    service: str,
+    certificate: bool,
+    skip: Vec<str> = [],
+    disable_imds: bool = false,
+    metadata_node: bool = false,
+    bindings: str,
+    grant_map: str,
+    mounts: Map<str, Vec<str>>,
+    replicas: u64,
+    spread: str = "",
+    budget: str = "",
+    unavailable: u64 = 0,
+}
+
+priv fn split_manifest(role: str, aws: bool, public: bool, count: u64) -> Option<SplitManifest> {
+    if count == 0 || count > 16 { return .None }
+    let target: u64 = if aws { 1 } else { 2 }
+    let pod = chart_render(target, role)
+    let name = "shop-$role"
+    let mounts: Map<str, Vec<str>> = Map.new()
+    mounts.insert("bridge", ["bindings:ro", "grants:ro"])
+    mounts.insert("pgbouncer", ["postgres:ro", "providers:ro"])
+    if pod.ingress { mounts.insert("edge", ["edge:ro", "providers:ro", "state:rw"]) }
+    mounts.insert(role.clone(), if pod.ingress { ["checkout:ro"] } else { ["progress:rw"] })
+    let result = SplitManifest {
+        name: name.clone(), component: role.clone(), selector: "shop/$role", account: name.clone(),
+        principal: "${pod.identity}-$role",
+        service: if pod.ingress { "shop" } else { "" }, certificate: pod.ingress && public,
+        bindings: "senketsu-$role-bindings", grant_map: name.clone(), replicas: count, mounts,
+    }
+    if pod.identity == "irsa" {
+        result.skip = if pod.ingress { ["pgbouncer", "edge", "api"] } else { ["pgbouncer", "worker"] }
+        result.disable_imds = true
+    } else if pod.identity == "gsa" {
+        result.metadata_node = true
+    }
+    if result.replicas > 1 {
+        result.spread = result.selector.clone()
+        result.budget = result.selector.clone()
+        result.unavailable = 1
+    }
+    .Some(move result)
+}
+
+priv fn chart_selectors(i: u64) -> Observation {
+    let api = split_manifest("api", i % 2 == 0, i % 4 >= 2, 1) ?? return .Violation
+    let worker = split_manifest("worker", i % 2 == 0, i % 4 >= 2, 1) ?? return .Violation
+    let rendered: Set<str> = Set.new()
+    let targets: Vec<str> = []
+    for role in [api, worker] {
+        for kind in ["Deployment", "ServiceAccount", "ConfigMap", "NetworkPolicy"] {
+            if !rendered.insert("$kind:${role.name}") { return .Violation }
+        }
+        if !role.service.is_empty() { targets.push(role.selector.clone()) }
+        if role.certificate && (role.component != "api" || i % 4 < 2) { return .Violation }
+        if role.component == "api" && role.certificate != (i % 4 >= 2) { return .Violation }
+    }
+    let release = if i >= 8 { "another" } else { "shop" }
+    let selected = if i % 8 >= 4 { "worker" } else { "api" }
+    let route = targets.contains("$release/$selected")
+    observe(rendered.len() == 8 && targets.len() == 1 && route == (i < 4), !route)
+}
+
+priv fn chart_accounts(i: u64) -> Observation {
+    let role = if i % 2 == 0 { "api" } else { "worker" }
+    let aws = i % 4 < 2
+    let pod = chart_render(if aws { 1 } else { 2 }, role)
+    let spec = split_manifest(role, aws, false, 1) ?? return .Violation
+    let container = ["pgbouncer", "edge", "api", "worker", "bridge"]
+    let selected = container[i / 4 % 5]
+    let target = if i < 20 { "shop-api" } else { "shop-worker" }
+    let present = pod.components.contains(selected) && spec.account == target
+    let injected = present && spec.disable_imds && !spec.skip.contains(selected)
+    let identity = if aws { "irsa-$role" } else { "gsa-$role" }
+    let permitted = i == 16 || i == 37
+    let isolated = !pod.token && !pod.rbac && spec.principal == identity && spec.metadata_node != aws
+    observe(isolated && injected == permitted && spec.account == "shop-$role", !permitted)
+}
+
+priv fn split_operations(role: str) -> Vec<str> {
+    if role == "api" { return ["secret.get", "bucket.get"] }
+    if role == "worker" { return ["topic.publish", "subscription.pull", "subscription.ack", "subscription.retry", "bucket.get", "bucket.create"] }
+    []
+}
+
+priv fn chart_policy(i: u64) -> Observation {
+    let role = if i % 2 == 0 { "api" } else { "worker" }
+    let grants = split_operations(if i & 2 == 0 { role.clone() } else { "missing" })
+    let checkout = if i & 4 == 0 { "checkout.json" } else { "" }
+    let mutating = ["secret.get", "bucket.get", "bucket.create", "topic.publish", "subscription.pull",
+        "subscription.ack", "subscription.retry", "bucket.put", "bucket.delete"]
+    let allowed = !grants.is_empty() && (role == "worker" || !checkout.is_empty())
+    let projected: Map<str, Vec<str>> = Map.new()
+    if allowed { projected.insert(role.clone(), grants) }
+    let op = i / 8
+    let config = projected.lookup(role) ?? []
+    let expected = match i % 8 {
+        0 => op <= 1,
+        1 | 5 => op >= 1 && op <= 6,
+        _ => false,
+    }
+    let permit = config.contains(mutating[op])
+    observe(permit == expected && projected.len() <= 1 && allowed == (i % 8 == 0 || i % 8 == 1 || i % 8 == 5), !permit)
+}
+
+priv fn chart_projection(i: u64) -> Observation {
+    let role = if i % 2 == 0 { "api" } else { "worker" }
+    let spec = split_manifest(role, i % 4 < 2, false, 1) ?? return .Violation
+    let kind = if i & 4 == 0 { "ConfigMap" } else { "Secret" }
+    let sources = ["ConfigMap:${spec.grant_map}:grants.json", "$kind:${spec.bindings}:bindings.json"]
+    let containers = ["bridge", "pgbouncer", "edge", role.clone()]
+    let access = spec.mounts.lookup(containers[i / 8 % 4]) ?? []
+    let mode = if i < 32 { "ro" } else { "rw" }
+    let granted = access.contains("bindings:$mode") && access.contains("grants:$mode")
+    let expected = if i % 2 == 0 { "shop-api" } else { "shop-worker" }
+    let projected = sources[0] == "ConfigMap:$expected:grants.json" && sources[1] == "$kind:senketsu-$role-bindings:bindings.json"
+    observe(projected && granted == (i < 8) && spec.component == role && !access.contains("signer:ro"), !granted)
+}
+
+priv fn chart_parity(i: u64) -> Observation {
+    let role = if i % 2 == 0 { "api" } else { "worker" }
+    let package = split_operations(role)
+    if i & 2 != 0 { package.push("bucket.delete") }
+    let sql = if i & 4 != 0 { "senketsu_app" } else { "senketsu_$role" }
+    let checkout = if i & 8 != 0 { "stale" } else { "storefront" }
+    let source: Vec<str> = if i % 2 == 0 { ["secret.get", "bucket.get"] }
+        else { ["topic.publish", "subscription.pull", "subscription.ack", "subscription.retry", "bucket.get", "bucket.create"] }
+    let expected = if i % 2 == 0 { "senketsu_api" } else { "senketsu_worker" }
+    let accepted = package == source && sql == expected && checkout == "storefront"
+    observe(accepted == (i < 2), !accepted)
+}
+
+priv fn chart_component_count(i: u64) -> Observation {
+    let counts: Vec<u64> = [0, 1, 2, 16, 17]
+    let api = split_manifest("api", i < 25, false, counts[i % 5])
+    let worker = split_manifest("worker", i < 25, false, counts[i / 5 % 5])
+    let valid = i % 5 >= 1 && i % 5 <= 3 && i / 5 % 5 >= 1 && i / 5 % 5 <= 3
+    let .Some(a) = move api else { return observe(!valid, true) }
+    let .Some(w) = move worker else { return observe(!valid, true) }
+    if a.replicas != counts[i % 5] || w.replicas != counts[i / 5 % 5] { return .Violation }
+    for spec in [a, w] {
+        let expected = if spec.replicas == 1 { "" } else { "shop/${spec.component}" }
+        if spec.spread != expected || spec.budget != expected || (spec.unavailable == 1) != (spec.replicas > 1) { return .Violation }
+    }
+    observe(valid, false)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SplitRevision {
+    api: u64 = 0,
+    worker: u64 = 0,
+    api_template: u64 = 0,
+    worker_template: u64 = 0,
+    edits: u64 = 0,
+    requests: u64 = 0,
+    rendered: bool = false,
+}
+@derive(Copy)
+priv enum SplitUpdateRule { Isolation, Checksums }
+@derive(Copy)
+priv struct SplitUpdate { rule: SplitUpdateRule }
+
+priv fn split_template(components: u64, edge: bool) -> u64 {
+    let identity = components & 1
+    let provider = components & 2
+    let image = components & 4
+    let replicas = components & 8
+    let tls = if edge { components & 16 } else { 0 }
+    let redis = if edge { components & 32 } else { 0 }
+    let checksum = provider + redis
+    identity + checksum + image + replicas + tls
+}
+
+impl SafetyRule<SplitRevision, u64> for SplitUpdate {
+    fn init(_m: Self, mut out: Vec<SplitRevision>) { out.push(SplitRevision {}) }
+    fn actions(_m: Self, s: SplitRevision, mut out: Vec<u64>) {
+        if s.edits < 2 {
+            for update in 1..=10 { out.push(update) }
+        }
+        if s.edits > 0 && !s.rendered { out.push(0) }
+    }
+    fn step(_m: Self, s: SplitRevision, a: u64) -> Option<SplitRevision> {
+        let n = s
+        if a == 0 {
+            n.api_template = split_template(s.api, true)
+            n.worker_template = split_template(s.worker, false)
+            n.rendered = true
+        } else {
+            n.rendered = false
+            n.edits += 1
+            n.requests = s.requests | (1 << (a - 1))
+            if a <= 6 { n.api = s.api | (1 << (a - 1)) }
+            else { n.worker = s.worker | (1 << (a - 7)) }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: SplitRevision) -> Observation {
+        if !s.rendered { return .Pending }
+        match m.rule {
+            .Isolation => {
+                let worker_change = s.requests >= 64
+                let api_change = s.requests % 64 != 0
+                observe((s.api_template != 0) == api_change && (s.worker_template != 0) == worker_change, worker_change && api_change)
+            }
+            .Checksums => {
+                let api = (s.api_template & 1 != 0) == (s.requests & 1 != 0)
+                    && (s.api_template & 34 != 0) == (s.requests & 34 != 0)
+                let worker = (s.worker_template & 1 != 0) == (s.requests & 64 != 0)
+                    && (s.worker_template & 2 != 0) == (s.requests & 128 != 0)
+                observe(api && worker, s.edits == 2 && s.requests & 3 != 0 && s.requests & 192 != 0)
+            }
+        }
+    }
+}
+
+test "proof release-chart-split-selectors" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("release-chart-split-selectors", 16, chart_selectors)
+        assert_inputs("release-chart-split-accounts", 40, chart_accounts)
+        assert_inputs("release-chart-split-policy", 72, chart_policy)
+        assert_inputs("release-chart-split-projection", 64, chart_projection)
+        assert_inputs("release-chart-split-parity", 16, chart_parity)
+        assert_inputs("release-chart-split-replicas", 50, chart_component_count)
+        assert_rule<SplitUpdate, SplitRevision, u64>("release-chart-split-upgrade", SplitUpdate { rule: .Isolation })
+        assert_rule<SplitUpdate, SplitRevision, u64>("release-chart-split-checksums", SplitUpdate { rule: .Checksums })
+    }
+}

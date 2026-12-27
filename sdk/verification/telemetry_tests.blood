@@ -1,0 +1,1688 @@
+namespace senketsu
+
+priv const OBS_TRACE: str = "1234567890abcdef1234567890abcdef"
+priv const OBS_PARENT: str = "0000000000000042"
+
+priv fn obs_start(method: str, parent: str) -> Context
+    needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    Context.start(RequestInfo { service: "orders", method: method.clone(), pattern: "/buy/{id}", parent: parent.clone() })?
+}
+
+priv layer ObsEntropy(move variant: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if variant == 4 { fail std.os.Errno { code: std.os.EIO } }
+        let len = match variant { 2 => n - 1, 3 => n + 1, _ => n }
+        Vec.filled(len, if variant == 1 { 0 } else { 7 })
+    }
+}
+
+priv fn obs_seed(i: u64) -> Observation {
+    let remote = i >= 5
+    let variant = i % 5
+    let parent = if remote { "00-$OBS_TRACE-$OBS_PARENT-01" } else { "" }
+    provide { std.sys.Clock.Fixed, ObsEntropy(variant) } {
+        let result = try obs_start("POST", parent)
+        let reject = variant >= 2 || (variant == 1 && !remote)
+        observe(result.is_err() == reject, reject)
+    }
+}
+
+priv fn obs_trace_parent(i: u64) -> Observation {
+    let flags = if i % 2 == 0 { "01" } else { "00" }
+    let input = match i / 2 {
+        0 => "00-$OBS_TRACE-$OBS_PARENT-$flags",
+        1 => "00-$OBS_TRACE-0000000000000000-$flags",
+        2 => "00-00000000000000000000000000000000-$OBS_PARENT-$flags",
+        3 => "00-$OBS_TRACE-$OBS_PARENT-x0",
+        4 => "ff-$OBS_TRACE-$OBS_PARENT-$flags",
+        _ => "",
+    }
+    provide { std.sys.Clock.Fixed, ObsEntropy(0) } {
+        let c = obs_start("GET", input) ?? return .Violation
+        let trace = c.finish(200)
+        let valid = i < 2
+        let expected = if valid { OBS_TRACE } else { std.text.repeat("07", 16) }
+        observe(trace.id == expected && trace.sampled == (!valid || i == 0)
+            && trace.spans[0].parent == (if valid { OBS_PARENT } else { "" }), !valid)
+    }
+}
+
+priv fn obs_root(i: u64) -> Observation {
+    let method = ["SUB", "RELAY", "GET", "POST", "sub", "RELAYED"][i % 6]
+    let parent = if i >= 6 { "00-$OBS_TRACE-$OBS_PARENT-00" } else { "" }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let c = obs_start(method, parent) ?? return .Violation
+        let consumer = i % 6 < 2
+        observe(c.trace.spans.len() == 1 && c.trace.spans[0].kind == (if consumer { "consumer" } else { "server" }), consumer)
+    }
+}
+
+priv fn obs_text(n: u64, variant: u64) -> str {
+    let edge = std.text.repeat("x", n - 1)
+    match variant { 0 => edge, 1 => "${edge}x", 2 => "${edge}xyz", _ => "${edge}β" }
+}
+
+priv fn obs_text_limits(i: u64) -> Observation {
+    let a = i % 4
+    let b = i / 4
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ctx = Context.start(RequestInfo {
+            method: obs_text(16, a), service: obs_text(63, a), pattern: obs_text(512, a),
+        }) ?? return .Violation
+        ctx.begin(Operation {
+            name: obs_text(160, b), service: obs_text(63, b), resource: obs_text(128, b),
+            detail: obs_text(1024, b), kind: obs_text(32, b),
+        })
+        let t = ctx.finish(200)
+        let p = t.spans[1]
+        let x: u64 = if a == 0 || a == 3 { 1 } else { 0 }
+        let y: u64 = if b == 0 || b == 3 { 1 } else { 0 }
+        observe(t.method.len() == 16 - x && t.path.len() == 512 - x && t.service.len() == 63 - x
+            && p.service.len() == 63 - y && p.name.len() == 160 - y && p.kind.len() == 32 - y
+            && p.resource.len() == 128 - y && p.detail.len() == 1024 - y, a > 1 || b > 1)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ObsSpanEvent { Open, Nest, Log, EndOk, EndError, Rewind }
+
+@derive(Copy, Eq)
+priv enum ObsSpanRule { Ancestry, Parent, Limit, Clock, Finish, Log }
+
+@derive(Copy)
+priv struct ObsSpans { rule: ObsSpanRule }
+
+@derive(Eq, Hash)
+priv struct ObsStack {
+    sampled: bool,
+    events: Vec<ObsSpanEvent> = [],
+}
+
+@derive(Copy)
+priv struct ObsFrame { parent: u64, start: u64, end: Option<u64> = .None, ok: bool = false, log: bool = false }
+
+impl SafetyRule<ObsStack, ObsSpanEvent> for ObsSpans {
+    fn init(_m: Self, mut out: Vec<ObsStack>) {
+        for sampled in [true, false] { out.push(ObsStack { sampled }) }
+    }
+    fn actions(m: Self, s: ObsStack, mut out: Vec<ObsSpanEvent>) {
+        let choices: Vec<ObsSpanEvent> = [.Open, .Nest, .EndOk, .EndError]
+        if m.rule is .Clock { choices.push(.Rewind) } else { choices.push(.Log) }
+        for event in choices {
+            if !s.events.contains(event) { out.push(event) }
+        }
+    }
+    fn step(_m: Self, s: ObsStack, a: ObsSpanEvent) -> Option<ObsStack> {
+        let depth: u64 = 0
+        for e in s.events {
+            if e is .Open | .Nest { depth += 1 }
+            if e is .EndOk | .EndError { depth -= 1 }
+        }
+        if (a is .EndOk | .EndError) && depth == 0 { return .None }
+        let next = s.clone()
+        next.events.push(a)
+        .Some(move next)
+    }
+    fn audit(m: Self, s: ObsStack) -> Observation {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+            let flags = if s.sampled { "01" } else { "00" }
+            let ctx = obs_start("GET", "00-$OBS_TRACE-$OBS_PARENT-$flags") ?? return .Violation
+            let op = Operation { service: "orders", name: "create", kind: "client" }
+            let base: u64 = if m.rule is .Limit { 126 } else { 1 }
+            for _ in 1..base { ctx.begin(op); ctx.end(true) }
+            let frames: Vec<ObsFrame> = [ObsFrame { parent: 0, start: 0 }]
+            let stack: Vec<u64> = [0]
+            let now: u64 = 0
+            for event in s.events {
+                std.sys.Clock.Test.advance(std.time.millis(1))
+                now += 1000
+                match event {
+                    .Open | .Nest | .Log => {
+                        let parent = stack[stack.len() - 1]
+                        let log = event is .Log
+                        frames.push(ObsFrame { parent, start: now, log, ok: log, end: if log { .Some(now) } else { .None } })
+                        if !log { stack.push(frames.len() - 1) }
+                        if log { ctx.log("orders", "ok") } else { ctx.begin(op) }
+                    },
+                    .EndOk | .EndError => {
+                        let top = stack.pop() ?? return .Violation
+                        frames[top].ok = event is .EndOk
+                        frames[top].end = .Some(now)
+                        ctx.end(event is .EndOk)
+                    },
+                    .Rewind => { std.sys.Clock.Test.reset(); now = 0 },
+                }
+            }
+            let header = ctx.traceparent()
+            let top = stack[stack.len() - 1]
+            let status: u16 = if s.sampled { 399 } else { 400 }
+            let t = ctx.finish(status)
+            if t.spans.len() != std.num.min(128, base + frames.len() - 1) { return .Violation }
+            let ids = Set.new<str>()
+            let valid = match m.rule {
+                .Finish | .Limit => t.status == status && t.spans[0].ok == s.sampled,
+                .Clock => t.duration_us == now,
+                _ => true,
+            }
+            for i in 0..t.spans.len() {
+                let p = t.spans[i]
+                if !ids.insert(p.id.clone()) || std.log.SpanId.from_hex(p.id).is_none() { return .Violation }
+                if i < base { continue }
+                let f = frames[i - base + 1]
+                let stop = f.end ?? now
+                valid = valid && match m.rule {
+                    .Clock => p.start_us == f.start && p.duration_us == stop.saturating_sub(f.start),
+                    .Finish | .Limit => p.ok == f.ok,
+                    .Log => p.parent == t.spans[f.parent].id && (!f.log || (p.ok && p.kind == "log" && p.name == "info" && p.detail == "ok")),
+                    _ => p.parent == t.spans[f.parent].id,
+                }
+            }
+            if m.rule is .Parent | .Log {
+                valid = valid && header == "00-$OBS_TRACE-${t.spans[top].id}-$flags"
+                let orphan = obs_start("GET", "") ?? return .Violation
+                orphan.end(true)
+                valid = valid && orphan.traceparent().is_empty()
+            }
+            let adverse = match m.rule {
+                .Ancestry => stack.len() > 2,
+                .Parent => !s.sampled && top > 0,
+                .Limit => frames.len() > 3,
+                .Clock => s.events.contains(.Rewind) && frames.len() > 1,
+                .Finish => stack.len() > 1 && s.sampled,
+                .Log => s.events.contains(.Log) && top > 0,
+            }
+            observe(valid, adverse)
+        }
+    }
+}
+
+test "proof telemetry-trace-seed" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("telemetry-trace-seed", 10, obs_seed)
+        assert_inputs("telemetry-trace-parent", 12, obs_trace_parent)
+        assert_inputs("telemetry-trace-root", 12, obs_root)
+        assert_inputs("telemetry-text-limits", 16, obs_text_limits)
+        assert_rule<ObsSpans, ObsStack, ObsSpanEvent>("telemetry-span-ancestry", ObsSpans { rule: .Ancestry })
+        assert_rule<ObsSpans, ObsStack, ObsSpanEvent>("telemetry-active-parent", ObsSpans { rule: .Parent })
+        assert_rule<ObsSpans, ObsStack, ObsSpanEvent>("telemetry-span-limit", ObsSpans { rule: .Limit })
+        assert_rule<ObsSpans, ObsStack, ObsSpanEvent>("telemetry-span-time", ObsSpans { rule: .Clock })
+        assert_rule<ObsSpans, ObsStack, ObsSpanEvent>("telemetry-span-finish", ObsSpans { rule: .Finish })
+        assert_rule<ObsSpans, ObsStack, ObsSpanEvent>("telemetry-context-log", ObsSpans { rule: .Log })
+    }
+}
+
+priv fn obs_field_name(i: u64) -> Observation {
+    let names = ["a", "a0", "a--0", std.text.repeat("a", 63), "senketsu", "x-senketsu-a",
+        "", "9abc", "x-", "-aa", "A", "a_b", "a.b", "senketsu-a", std.text.repeat("a", 64), "aβ"]
+    let f = RequestField<str> { name: names[i % 16].clone(), pubsub: i >= 16 }
+    let reject = i % 16 >= 6
+    observe((try f.decode("ImEi")).is_err() == reject, reject)
+}
+
+priv fn obs_field_codec(i: u64) -> Observation {
+    let field = RequestField<str> { name: "tenant", pubsub: i >= 8 }
+    let encodings = ["IiI", "ImEi", "Is6yIg", "bnVsbA", "NA", "_w", "%%", "YXg"]
+    let index = i % 8
+    let value = try field.decode(encodings[index])
+    if index >= 3 { return observe(value is .Err(.InvalidValue), true) }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ctx = obs_start("POST", "") ?? return .Violation
+        let plain = ["", "a", "β"][index]
+        field.set(mut ctx, plain) ?? return .Violation
+        observe(value is .Ok(v) && v == plain && ctx.fields[0].value == encodings[index], false)
+    }
+}
+
+priv fn obs_field_size(i: u64) -> Observation {
+    let f = RequestField<str> { name: "a", pubsub: i >= 6 }
+    let n = [765u64, 766, 767, 3069, 3070, 3071][i % 6]
+    let reject = if f.pubsub { i % 6 > 1 } else { i % 6 == 5 }
+    let text = std.text.repeat("x", n)
+    let encoded = std.enc.base64_str(std.json.encode(text), .UrlNoPad)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ctx = obs_start("GET", "") ?? return .Violation
+        let write = try f.set(mut ctx, text)
+        let read = try f.decode(encoded)
+        observe(if reject { (write is .Err(.TooLarge)) && (read is .Err(.TooLarge)) }
+            else { write.is_ok() && (read is .Ok(v) && v == text) }, reject)
+    }
+}
+
+priv fn obs_field_peer(i: u64) -> Observation {
+    let key = if i % 2 == 0 { "tenant" } else { "other" }
+    let encoded = ["ImEi", "YmFk", "NDI", "_w"][i / 2 % 4]
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("GET / HTTP/1.1\r\nHost: peer\r\nX-Senketsu-Meta-Ctx-$key: $encoded\r\n\r\n")
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(wire.view_of(), mut scan, wire.len()) else { return .Violation }
+    let request = http.Request.from_wire(req, move wire)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ctx = obs_start("GET", "") ?? return .Violation
+        let field = RequestField<str> { name: "tenant" }
+        if i >= 8 { field.set(mut ctx, "old") ?? return .Violation }
+        let result = try field.from_peer(mut ctx, request)
+        let next: Option<str> = if i % 8 == 0 { .Some("a") } else if i >= 8 { .Some("old") } else { .None }
+        let reject = key == "tenant" && i % 8 != 0
+        let actual = field.get(ctx) ?? return .Violation
+        observe(actual == next && result.is_err() == reject, reject)
+    }
+}
+
+priv fn obs_catalog() -> Catalog {
+    Catalog { app: "shop", services: [Service { name: "orders", calls: ["back-end"] }, Service { name: "back-end" }] }
+}
+
+priv fn obs_forward(i: u64) -> Observation {
+    let resolved = i % 2 == 0
+    let attached = i % 4 < 2
+    let status: u16 = if i >= 4 { 503 } else { 200 }
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Env.Test, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_BACK_END", "http://internal")
+        let plan = obs_catalog()
+        let client = if resolved { plan.resolve("orders", "back-end") ?? return .Violation }
+            else { plan.client("orders", "back-end", "http://internal") ?? return .Violation }
+        let ctx = obs_start("GET", "") ?? return .Violation
+        let f = RequestField<str> { name: "tenant" }
+        if attached { f.set(mut ctx, "a") ?? return .Violation }
+        http.ClientStubCtrl.on_get("/orders", status, "5")
+        let result = try client.call<str, u64>(mut ctx, "GET", "/orders", "")
+        let sent = http.ClientStubCtrl.requests()
+        let expected: Option<str> = if resolved && attached { .Some("ImEi") } else { .None }
+        observe(sent.len() == 1 && sent[0].headers.get("x-senketsu-meta-ctx-tenant") == expected
+            && result.is_ok() == (status == 200), !resolved && attached)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ObsFieldEvent { First, Second, Replace, Invalid, Publish, Relay, Retry }
+
+@derive(Copy, Eq)
+priv enum ObsFieldRule { Budget, Replacement, Isolation, Link }
+
+@derive(Copy)
+priv struct ObsFields { rule: ObsFieldRule }
+
+@derive(Eq, Hash)
+priv struct ObsFieldState { filler: u64, events: Vec<ObsFieldEvent> = [] }
+
+priv fn obs_link(s: ObsFieldState) -> Observation {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ctx = obs_start("POST", "") ?? return .Violation
+        let id = ctx.id()
+        let event = MessageContext {}
+        let publisher = ""
+        for e in s.events {
+            if e is .Publish {
+                ctx.begin(Operation { service: "orders", kind: "pubsub", name: "publish" })
+                publisher = ctx.trace.spans[1].id.clone()
+                event = ctx.message()
+                ctx.end(true)
+            } else if e is .Relay {
+                provide { ObsEntropy(0) } {
+                    let relay = obs_start("RELAY", event.traceparent) ?? return .Violation
+                    if relay.id() != id || relay.trace.spans[0].parent != publisher { return .Violation }
+                    relay.begin(Operation { service: "orders", kind: "pubsub", name: "forward" })
+                    publisher = relay.trace.spans[1].id.clone()
+                    event = relay.message()
+                }
+            } else if e is .First {
+                ctx.begin(Operation { service: "orders", kind: "database", name: "query" })
+            } else {
+                let consumer = obs_start("SUB", event.traceparent) ?? return .Violation
+                if consumer.id() != id || consumer.trace.spans[0].parent != publisher { return .Violation }
+            }
+        }
+        if !s.events.contains(.Second) { return .Pending }
+        observe(ctx.traceparent() != event.traceparent, s.events.contains(.Retry))
+    }
+}
+
+impl SafetyRule<ObsFieldState, ObsFieldEvent> for ObsFields {
+    fn init(m: Self, mut out: Vec<ObsFieldState>) {
+        out.push(ObsFieldState { filler: 0 })
+        if !(m.rule is .Link) { out.push(ObsFieldState { filler: 63 }) }
+        if m.rule is .Budget { out.push(ObsFieldState { filler: 1 }) }
+    }
+    fn actions(m: Self, s: ObsFieldState, mut out: Vec<ObsFieldEvent>) {
+        let choices: Vec<ObsFieldEvent> = if m.rule is .Link { [.Publish, .Relay, .First, .Second, .Retry] }
+            else { [.First, .Second, .Replace, .Invalid] }
+        for event in choices {
+            if !s.events.contains(event) { out.push(event) }
+        }
+    }
+    fn step(m: Self, s: ObsFieldState, a: ObsFieldEvent) -> Option<ObsFieldState> {
+        if m.rule is .Link {
+            if !(a is .Publish) && !s.events.contains(.Publish) { return .None }
+            if a is .Retry && !s.events.contains(.Second) { return .None }
+            if a is .Relay && s.events.contains(.Second) { return .None }
+        }
+        let next = s.clone()
+        next.events.push(a)
+        .Some(move next)
+    }
+    fn audit(m: Self, s: ObsFieldState) -> Observation {
+        if m.rule is .Link { return obs_link(s) }
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let ctx = obs_start("GET", "") ?? return .Violation
+            let other = obs_start("GET", "") ?? return .Violation
+            let count = s.filler
+            for i in 0..count {
+                let field = RequestField<str> { name: "pad$i" }
+                field.set(mut ctx, "p") ?? return .Violation
+            }
+            let a: u64 = 0
+            let b: u64 = 0
+            let denied = false
+            let opted = false
+            let small = "tenant-value"
+            let big = std.text.repeat("y", 3070)
+            for event in s.events {
+                let key = if event is .Second { "b" } else { "a" }
+                let field = RequestField<str> { name: key, pubsub: event is .Replace }
+                let n: u64 = match event { .Replace => 19, .Invalid => 4098, _ => 4096 }
+                let size = if event is .Second { a + n } else { b + n }
+                let over = size + count * 4 > 8192 || n > 4096
+                let too_many = count == 63 && (if event is .Second { a > 0 } else { b > 0 })
+                let result = match event {
+                    .Replace => try field.set(mut ctx, small),
+                    .Invalid => try field.set(mut ctx, "${big}x"),
+                    _ => try field.set(mut ctx, big),
+                }
+                if result.is_err() != (over || too_many) { return .Violation }
+                if result.is_err() { denied = true }
+                else if event is .Second { b = n }
+                else { a = n; opted = event is .Replace }
+            }
+            let fa = RequestField<str> { name: "a" }
+            let fb = RequestField<str> { name: "b" }
+            let actual_a = fa.get(ctx) ?? return .Violation
+            let actual_b = fb.get(ctx) ?? return .Violation
+            let expected_a: Option<str> = if a == 0 { .None } else if opted { .Some(small.clone()) } else { .Some(big.clone()) }
+            let expected_b: Option<str> = if b == 0 { .None } else { .Some(big.clone()) }
+            if m.rule is .Budget {
+                let bytes: u64 = 0
+                for entry in ctx.fields { bytes += entry.value.len() }
+                return observe(bytes == a + b + count * 4 && ctx.fields.len() <= 64, denied)
+            }
+            if m.rule is .Replacement {
+                let intact = actual_a == expected_a && actual_b == expected_b && ctx.message_fields().contains("a") == opted
+                return observe(intact, denied && a != 0)
+            }
+            let text = std.json.encode(ctx.finish(200))
+            let clean = (fa.get(other) ?? return .Violation).is_none() && !text.contains(small)
+                && !text.contains(big) && !text.contains(std.enc.base64_str(std.json.encode(small), .UrlNoPad))
+                && !text.contains(std.enc.base64_str(std.json.encode(big), .UrlNoPad))
+            observe(clean, opted)
+        }
+    }
+}
+
+test "proof telemetry-field-name" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("telemetry-field-name", 32, obs_field_name)
+        assert_inputs("telemetry-field-codec", 16, obs_field_codec)
+        assert_inputs("telemetry-field-size", 12, obs_field_size)
+        assert_inputs("telemetry-field-peer", 16, obs_field_peer)
+        assert_inputs("telemetry-field-forwarding", 8, obs_forward)
+        assert_rule<ObsFields, ObsFieldState, ObsFieldEvent>("telemetry-field-budget", ObsFields { rule: .Budget })
+        assert_rule<ObsFields, ObsFieldState, ObsFieldEvent>("telemetry-field-replacement", ObsFields { rule: .Replacement })
+        assert_rule<ObsFields, ObsFieldState, ObsFieldEvent>("telemetry-field-isolation", ObsFields { rule: .Isolation })
+        assert_rule<ObsFields, ObsFieldState, ObsFieldEvent>("telemetry-publish-link", ObsFields { rule: .Link })
+    }
+}
+
+priv layer ObsOrders: http.App needs { Telemetry } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { obs_request_plan().mount(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let ctx = Context.start(RequestInfo { method: http.method_name(req.method()), service: "orders",
+                pattern: req.pattern.clone() }) ?? return http.Response.status(503)
+            ctx.begin(Operation { service: "orders", kind: "database", name: "load", detail: r"SELECT $1" })
+            let result = req.param(0) ?? ""
+            ctx.end(!result.is_empty())
+            Telemetry.record(ctx.finish(200))
+            http.Response.ok(result.clone())
+        }
+    }
+}
+
+priv fn obs_request_plan() -> Catalog {
+    Catalog { app: "shop", services: [Service {
+        name: "orders", routes: [Route { method: "POST", path: "/buy/{id}", public: true }],
+    }] }
+}
+
+priv fn obs_safe_input(i: u64) -> Observation {
+    let param = if i % 2 == 0 { "item" } else { "sensitive-item" }
+    let query = if i % 4 < 2 { "" } else { "?arg=sensitive-query" }
+    let header = if i % 8 < 4 { "" } else { "Authorization: Bearer sensitive-auth" }
+    let body = if i < 8 { "" } else { "sensitive-body" }
+    provide { Telemetry.Local, ObsOrders } {
+        let answer = http.call(.Post, "/buy/$param$query", header, body)
+        let rows = std.json.decode<Vec<Trace>>(Telemetry.recent()) ?? return .Violation
+        observe(answer.status == 200 && rows.len() == 1 && rows[0].path == "/buy/{id}"
+            && rows[0].spans.len() == 2 && rows[0].spans[1].detail == r"SELECT $1"
+            && !Telemetry.recent().contains("sensitive"), i != 0)
+    }
+}
+
+priv fn obs_trace() -> Trace {
+    Trace {
+        id: OBS_TRACE, method: "POST", path: "/sensitive-route", service: "orders",
+        started_ms: 37, status: 503, duration_us: 45,
+        spans: [
+            Span { id: "0000000000000001", parent: OBS_PARENT, kind: "server", name: "sensitive-root",
+                service: "orders", resource: "", detail: "private-detail", start_us: 2, duration_us: 42, ok: false },
+            Span { id: "0000000000000002", parent: "0000000000000001", kind: "database", name: "sensitive-child",
+                service: "sensitive-service", resource: "sensitive-resource", detail: "private-detail", start_us: 5, duration_us: 19 },
+        ],
+    }
+}
+
+priv fn obs_dirty(i: u64) -> Trace {
+    let t = obs_trace()
+    if i % 2 == 1 { t.service = "sensitive!" }
+    if i % 4 >= 2 { t.method = "sensitive-method" }
+    if i % 8 >= 4 { t.spans[1].kind = "sensitive-kind" }
+    if i % 16 >= 8 { t.spans[0].parent = ""; t.sampled = false }
+    if i >= 16 { t.method = "RELAY"; t.spans[0].kind = "consumer"; t.spans[1].kind = "log" }
+    t
+}
+
+priv fn obs_structure(i: u64) -> Observation {
+    let t = obs_dirty(i)
+    let text = t.structural()
+    let links = std.json.decode<TraceLinks>(text) ?? return .Violation
+    let method = if i >= 16 { "RELAY" } else if i % 4 >= 2 { "OTHER" } else { "POST" }
+    let kind = if i >= 16 { "log" } else if i % 8 >= 4 { "other" } else { "database" }
+    let service = if i % 2 == 1 { "unknown" } else { "orders" }
+    let safe = !text.contains("sensitive") && !text.contains("private") && links.trace_id == t.id && links.service == service
+        && links.method == method && links.duration_us == t.duration_us && links.status == t.status && links.started_ms == t.started_ms
+        && links.spans.len() == 2 && links.spans[1].kind == kind
+    for j in 0..links.spans.len() {
+        let a = links.spans[j]
+        let b = t.spans[j]
+        safe = safe && a.id == b.id && a.parent == b.parent && a.ok == b.ok && a.duration_us == b.duration_us && a.start_us == b.start_us
+    }
+    observe(safe, i % 8 != 0)
+}
+
+priv fn obs_redact(i: u64) -> Observation {
+    let original = obs_dirty(i)
+    let expected = original.clone()
+    expected.path = "[redacted]"
+    if i % 2 == 1 { expected.service = "unknown" }
+    if i < 16 && i % 4 >= 2 { expected.method = "OTHER" }
+    if i < 16 && i % 8 >= 4 { expected.spans[1].kind = "other" }
+    for j in 0..2 {
+        expected.spans[j].name = expected.spans[j].kind.clone()
+        expected.spans[j].resource = ""
+        expected.spans[j].detail = ""
+        expected.spans[j].service = expected.service.clone()
+    }
+    provide { Telemetry.Local, Telemetry.Redacted } {
+        Telemetry.record(original.clone())
+        observe(Telemetry.recent() == "[${std.json.encode(expected)}]" && original.spans[1].detail == "private-detail", i % 8 != 0)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ObsJournalEvent { Small, Large, Excess, Read }
+
+@derive(Copy, Eq)
+priv enum ObsJournalRule { Size, Retention, Totals, Bytes, Stdio, Scope, Endpoints }
+
+@derive(Copy)
+priv struct ObsJournal { rule: ObsJournalRule }
+
+@derive(Eq, Hash)
+priv struct ObsJournalState { alternate: bool, events: Vec<ObsJournalEvent> = [] }
+
+priv fn obs_line(tag: str, size: u64) -> Trace {
+    let t = Trace { id: tag.clone(), service: "orders", method: "GET", path: "", started_ms: 1 }
+    t.path = std.text.repeat("x", size - std.json.encode(t).len())
+    t
+}
+
+priv fn obs_retention(rule: ObsJournalRule, s: ObsJournalState) -> Observation needs { Telemetry } {
+    let accepted: Vec<str> = []
+    let initial: u64 = if s.alternate { 8 } else { 199 }
+    let n: u64 = if s.alternate { 262144 } else { 256 }
+    for i in 0..initial {
+        let entry = obs_line("$i!", n)
+        accepted.push(std.json.encode(entry))
+        Telemetry.record(move entry)
+    }
+    for e in s.events {
+        let size: u64 = match e { .Small => 256, .Large => 262144, _ => 262145 }
+        let tag = if e is .Small { "S!" } else if e is .Large { "L!" } else { "X!" }
+        let entry = obs_line(tag, size)
+        if !(e is .Excess) { accepted.push(std.json.encode(entry)) }
+        Telemetry.record(move entry)
+    }
+    let bytes: u64 = 0
+    let rows = Vec.new<str>()
+    for i in 0..accepted.len() {
+        let line = accepted[accepted.len() - 1 - i]
+        if i == 200 || bytes + line.len() > 2097152 { break }
+        bytes += line.len()
+        rows.push(line.clone())
+    }
+    let valid = Telemetry.recent() == "[${std.text.join(rows, ",")}]" && Telemetry.metrics().contains("senketsu_trace_bytes $bytes\n")
+    if rule is .Size { return observe(valid && Telemetry.metrics().contains("senketsu_requests_total ${initial + s.events.len()}\n"), s.events.contains(.Excess)) }
+    observe(valid, rows.len() < accepted.len())
+}
+
+priv layer ObsWorker: ObsDelivery needs { Telemetry } {
+    fn deliver(move segment: Trace) { Telemetry.record(move segment) }
+}
+
+priv service ObsDelivery {
+    fn deliver(move segment: Trace)
+}
+
+priv fn obs_scoped_records(s: ObsJournalState) -> Observation needs { Telemetry, ObsDelivery } {
+    let expected = ""
+    for e in s.events {
+        let item = obs_trace()
+        if e is .Small { item.method = "SUB"; ObsDelivery.deliver(item.clone()) }
+        else { Telemetry.record(item.clone()) }
+        expected = item.method.clone()
+        if item.path != "/sensitive-route" { return .Violation }
+    }
+    let data = Telemetry.recent()
+    let rows = std.json.decode<Vec<Trace>>(data) ?? return .Violation
+    if rows.len() != s.events.len() || !Telemetry.metrics().contains("senketsu_requests_total ${rows.len()}\n") { return .Violation }
+    if rows.is_empty() { return .Pending }
+    observe(rows[0].method == expected && data.contains("sensitive") != s.alternate
+        && data.contains("[redacted]") == s.alternate, s.alternate && s.events.contains(.Small))
+}
+
+priv fn obs_local_records(rule: ObsJournalRule, s: ObsJournalState) -> Observation {
+    provide {
+        Telemetry.Local, ObsOrders,
+        Inspector.None, Dashboard(Assets { html: "" }, "{}", 9400, ""),
+    } {
+        let bytes: u64 = 0
+        let micros: u64 = 0
+        let count: u64 = 0
+        let errors: u64 = 0
+        for event in s.events {
+            if event is .Read {
+                let traces = http.call(.Get, "/dev/traces", "Host: localhost:9400")
+                let metrics = http.call(.Get, "/dev/metrics", "Host: localhost:9400")
+                if traces.header("Cache-Control") != .Some("no-store") || metrics.header("Cache-Control") != .Some("no-store")
+                    || traces.content_type != "application/json" || metrics.content_type != "text/plain; version=0.0.4; charset=utf-8"
+                    || (std.bytes.to_str(traces.body.as_bytes()) ?? "") != Telemetry.recent()
+                    || (std.bytes.to_str(metrics.body.as_bytes()) ?? "") != Telemetry.metrics() { return .Violation }
+                continue
+            }
+            let t = obs_trace()
+            t.sampled = s.alternate
+            if event is .Small { t.status = 499; t.duration_us = 4; t.method = "SUB" }
+            else { t.status = 500; errors += 1 }
+            if event is .Excess { t.path = std.text.repeat("z", 262145) }
+            else { bytes += std.json.encode(t).len() }
+            micros += t.duration_us
+            count += 1
+            Telemetry.record(move t)
+        }
+        let actual = Telemetry.metrics()
+        let valid = actual.contains("senketsu_requests_total $count\n") && actual.contains("senketsu_errors_total $errors\n")
+            && actual.contains("senketsu_request_duration_microseconds_sum $micros\n") && actual.contains("senketsu_trace_bytes $bytes\n")
+        match rule {
+            .Bytes => observe(valid, s.events.contains(.Excess) && bytes > 0),
+            .Endpoints => observe(valid, s.events.contains(.Read) && count > 0),
+            _ => observe(valid, errors > 0 && !s.alternate),
+        }
+    }
+}
+
+priv fn obs_emit(t: Trace) needs { std.sys.Stdio } {
+    if t.sampled { std.sys.Stdio.write_out("${t.structural()}\n") ?? () }
+}
+
+impl SafetyRule<ObsJournalState, ObsJournalEvent> for ObsJournal {
+    fn init(_m: Self, mut out: Vec<ObsJournalState>) {
+        for alternate in [true, false] { out.push(ObsJournalState { alternate }) }
+    }
+    fn actions(m: Self, s: ObsJournalState, mut out: Vec<ObsJournalEvent>) {
+        let choices: Vec<ObsJournalEvent> = match m.rule {
+            .Stdio | .Scope => [.Small, .Large],
+            .Endpoints => [.Small, .Large, .Read],
+            _ => [.Small, .Large, .Excess],
+        }
+        for e in choices { if !s.events.contains(e) { out.push(e) } }
+    }
+    fn step(_m: Self, s: ObsJournalState, a: ObsJournalEvent) -> Option<ObsJournalState> {
+        let next = s.clone()
+        next.events.push(a)
+        .Some(move next)
+    }
+    fn audit(m: Self, s: ObsJournalState) -> Observation {
+        if m.rule is .Size | .Retention { provide { Telemetry.Local } { return obs_retention(m.rule, s) } }
+        if m.rule is .Scope {
+            if s.alternate {
+                provide { Telemetry.Local, Telemetry.Redacted, ObsWorker } { return obs_scoped_records(s) }
+            }
+            provide { Telemetry.Local, ObsWorker } { return obs_scoped_records(s) }
+        }
+        if m.rule is .Stdio {
+            provide { std.sys.Stdio.Capture, Telemetry.Local } {
+                for event in s.events {
+                    let t = obs_trace()
+                    t.sampled = event is .Large
+                    if s.alternate { provide { std.sys.Stdio.BrokenPipe } { obs_emit(t) } }
+                    else { obs_emit(t) }
+                }
+                let text = std.sys.Stdio.Capture.stdout_text() ?? return .Violation
+                let lines: u64 = if !s.alternate && s.events.contains(.Large) { 1 } else { 0 }
+                let valid = text.lines().len() == lines && (lines == 0 || (text.contains(OBS_TRACE) && text.ends_with("\n")))
+                return observe(valid && Telemetry.recent() == "[]", s.alternate && s.events.contains(.Large))
+            }
+        }
+        obs_local_records(m.rule, s)
+    }
+}
+
+test "proof telemetry-safe-inputs" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("telemetry-safe-inputs", 16, obs_safe_input)
+        assert_inputs("telemetry-structural-projection", 32, obs_structure)
+        assert_inputs("telemetry-redacted-trace", 32, obs_redact)
+        assert_rule<ObsJournal, ObsJournalState, ObsJournalEvent>("telemetry-journal-oversize", ObsJournal { rule: .Size })
+        assert_rule<ObsJournal, ObsJournalState, ObsJournalEvent>("telemetry-journal-retention", ObsJournal { rule: .Retention })
+        assert_rule<ObsJournal, ObsJournalState, ObsJournalEvent>("telemetry-journal-totals", ObsJournal { rule: .Totals })
+        assert_rule<ObsJournal, ObsJournalState, ObsJournalEvent>("telemetry-journal-bytes", ObsJournal { rule: .Bytes })
+        assert_rule<ObsJournal, ObsJournalState, ObsJournalEvent>("telemetry-structural-sink", ObsJournal { rule: .Stdio })
+        assert_rule<ObsJournal, ObsJournalState, ObsJournalEvent>("telemetry-redacted-scope", ObsJournal { rule: .Scope })
+        assert_rule<ObsJournal, ObsJournalState, ObsJournalEvent>("telemetry-dashboard-endpoints", ObsJournal { rule: .Endpoints })
+    }
+}
+
+priv fn obs_eligible(i: u64) -> Observation {
+    let trace = obs_trace()
+    trace.sampled = i < 16
+    if i % 16 >= 8 { trace.id = std.text.repeat("0", 32) }
+    if i % 8 >= 4 { trace.spans[0].parent = "" }
+    if i % 4 >= 2 { trace.spans[0].id = std.text.repeat("0", 16) }
+    if i % 2 == 1 { trace.spans[1].parent = "bad" }
+    let queue = otel.SharedBatchProcessor.new(otel.Resource.empty())
+    defer queue.release()
+    enqueue_spans(queue, trace)
+    let expected: Vec<str> = []
+    if i < 8 && i % 4 < 2 { expected.push("sensitive-root") }
+    if i < 8 && i % 2 == 0 { expected.push("sensitive-child") }
+    let stats = queue.stats()
+    let names = queue.drain_all().map { span => span.name.clone() }
+    observe(names == expected && stats.enqueued == expected.len() && stats.dropped == 0, expected.len() < 2)
+}
+
+priv fn obs_otlp_time(i: u64) -> Observation {
+    let t = obs_trace()
+    t.started_ms = [37i64, -1, std.i64.MAX, 0][i / 4]
+    match i % 4 {
+        1 => t.spans[0].start_us = std.u64.MAX,
+        2 => t.spans[0].duration_us = std.u64.MAX,
+        3 => t.spans[0].duration_us = std.u64.MAX / 1000,
+        _ => {},
+    }
+    let queue = otel.SharedBatchProcessor.new(otel.Resource.empty())
+    defer queue.release()
+    enqueue_spans(queue, t)
+    let count: u64 = if i >= 4 && i < 12 { 0 } else if i % 4 == 0 { 2 } else { 1 }
+    if queue.stats().enqueued != count || queue.stats().dropped != 0 { return .Violation }
+    let base: u64 = if i < 4 { 37000000 } else { 0 }
+    for span in queue.drain_all() {
+        let root = span.name == "sensitive-root"
+        if span.start_time_unix_nano != base + (if root { 2000 } else { 5000 })
+            || span.duration_ns() != (if root { 42000 } else { 19000 }) { return .Violation }
+    }
+    observe(queue.is_empty(), count < 2)
+}
+
+priv fn obs_wire(i: u64, identity: bool) -> Observation {
+    let t = obs_trace()
+    let kinds = ["database", "cache", "bucket", "client", "producer", "pubsub", "consumer", "log", "server", "unknown"]
+    let k = i % 10
+    t.spans[1].kind = kinds[k].clone()
+    if i >= 10 { t.spans[0].kind = "consumer"; t.spans[0].parent = ""; t.spans[1].resource = "" }
+    let resource = otel.Resource.with_service_name("emitter")
+    let queue = otel.SharedBatchProcessor.new(resource.clone())
+    defer queue.release()
+    enqueue_spans(queue, t)
+    let payload = otel.encode_spans_proto(queue.resource(), queue.drain_all())
+    let batch = otel.decode_export_trace_request(payload) ?? return .Violation
+    let group = batch.resource_spans[0]
+    let spans = group.scope_spans[0].spans
+    let mapped: [otel.SpanKind; 10] = [.Client, .Client, .Client, .Client, .Producer, .Producer, .Consumer, .Internal, .Server, .Internal]
+    if identity {
+        for j in 0..2 {
+            let span = spans[j]
+            if span.context.span.trace_id.to_hex() != t.id || span.context.span.span_id.to_hex() != t.spans[j].id
+                || span.parent_span_id != std.log.SpanId.from_hex(t.spans[j].parent)
+                || span.parent_is_remote != (j == 0 && i < 10) || span.name != t.spans[j].name { return .Violation }
+        }
+        return observe(spans[1].kind == mapped[k] && spans[0].status.code == .Error && spans[1].status.code == .Ok, k >= 7)
+    }
+    let root = spans[0].attributes
+    let child = spans[1].attributes
+    let valid = group.resource == resource && group.scope_spans[0].scope.name == "senketsu"
+        && !std.text.show(spans).contains("private-detail") && child.contains(otel.Attribute.str("senketsu.kind", kinds[k]))
+        && child.contains(otel.Attribute.str("senketsu.service", "sensitive-service"))
+        && child.contains(otel.Attribute.str("senketsu.resource", "sensitive-resource")) == (i < 10)
+        && child.len() == (if i < 10 { 3 } else { 2 }) && root.len() == (if i < 10 { 5 } else { 2 })
+    if i < 10 {
+        valid = valid && root.contains(otel.Attribute.str("http.request.method", "POST"))
+            && root.contains(otel.Attribute.str("http.route", t.path)) && root.contains(otel.Attribute.int("http.response.status_code", 503))
+    }
+    observe(valid, i >= 10)
+}
+
+priv fn obs_otlp_identity(i: u64) -> Observation { obs_wire(i, true) }
+priv fn obs_otlp_attributes(i: u64) -> Observation { obs_wire(i, false) }
+
+@derive(Copy, Eq, Hash)
+priv enum ObsExportEvent { Record, More, Unsampled, Flush, Fail, Partial }
+
+@derive(Copy, Eq)
+priv enum ObsExportRule { Forward, Capacity, Flush, Failure, Stats }
+
+@derive(Copy)
+priv struct ObsExporter { rule: ObsExportRule }
+@derive(Eq, Hash)
+priv struct ObsQueue { events: Vec<ObsExportEvent> = [] }
+
+priv layer ObsArrival(queue: otel.SharedBatchProcessor): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let late = obs_trace()
+        late.spans[0].name = "late"
+        enqueue_spans(queue, late)
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn obs_flush_entry() -> bool {
+    let queue = otel.SharedBatchProcessor.new(otel.Resource.empty(), otel.BatchConfig { max_queue_size: 5, max_export_batch_size: 1 })
+    defer queue.release()
+    enqueue_spans(queue, obs_trace())
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), ObsArrival(queue) } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "")
+        let exporter = otel.OtlpHttpExporter.new()
+        let stats = exporter.flush_shared_all(queue) ?? return false
+        stats.exported == 2 && stats.queued == 4 && http.ClientStubCtrl.request_count() == 2 && queue.drain_all()[0].name == "late"
+    }
+}
+
+priv fn obs_export(rule: ObsExportRule, s: ObsQueue, queue: otel.SharedBatchProcessor) -> Observation
+    needs { Telemetry, http.Client, http.ClientStubCtrl, std.sys.Clock } {
+    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { max_retries: 0 })
+    let stats = otel.BatchStats {}
+    let requests: u64 = 0
+    let pending = Vec.new<str>()
+    let history = ""
+    let count: u64 = 0
+    let failed_with_tail = false
+    for e in s.events {
+        if e is .Record | .More | .Unsampled {
+            let t = obs_trace()
+            t.sampled = !(e is .Unsampled)
+            for i in 0..2 {
+                let name = "entry-$count-$i"
+                t.spans[i].name = name.clone()
+                if t.sampled {
+                    if pending.len() < 3 { pending.push(name.clone()); stats.enqueued += 1 }
+                    else { stats.dropped += 1 }
+                }
+            }
+            if !history.is_empty() { history = ",$history" }
+            history = "${std.json.encode(t)}$history"
+            count += 1
+            enqueue_spans(queue, t)
+            Telemetry.record(move t)
+        } else {
+            http.ClientStubCtrl.clear_routes()
+            if e is .Partial { http.ClientStubCtrl.on_bytes(.Post, .Exact { path: "/v1/traces" }, 200, [10, 2, 8, 1]) }
+            else { http.ClientStubCtrl.on_post("/v1/traces", if e is .Fail { 503 } else { 200 }, "") }
+            let result = try exporter.flush_shared_all(queue)
+            if result.is_err() != ((e is .Fail) && !pending.is_empty()) { return .Violation }
+            while !pending.is_empty() {
+                let sent = std.num.min(2, pending.len())
+                let recorded = http.ClientStubCtrl.requests()
+                if recorded.len() <= requests { return .Violation }
+                let .Bytes { data } = recorded[requests].body else { return .Violation }
+                let decoded = otel.decode_export_trace_request(data) ?? return .Violation
+                let batch = decoded.resource_spans[0].scope_spans[0].spans
+                if batch.len() != sent { return .Violation }
+                for j in 0..sent { if batch[j].name != pending[j] { return .Violation } }
+                requests += 1
+                pending = pending.slice(sent, pending.len())
+                if e is .Fail {
+                    stats.export_errors += 1
+                    stats.dropped += sent
+                    failed_with_tail = !pending.is_empty()
+                    break
+                }
+                let rejected: u64 = if e is .Partial { 1 } else { 0 }
+                stats.exported += sent - rejected
+                stats.rejected += rejected
+            }
+        }
+        stats.queued = pending.len()
+        if queue.stats() != stats || http.ClientStubCtrl.request_count() != requests { return .Violation }
+    }
+    let valid = Telemetry.recent() == "[$history]" && Telemetry.metrics().contains("senketsu_requests_total $count\n")
+    match rule {
+        .Forward => observe(valid, s.events.contains(.Unsampled)),
+        .Capacity => observe(valid && stats.queued <= 3, stats.dropped > 0),
+        .Flush => observe(valid && (requests < 2 || obs_flush_entry()), requests > 1),
+        .Failure => observe(valid, failed_with_tail && stats.exported > 0),
+        .Stats => observe(valid, stats.rejected > 0),
+    }
+}
+
+impl SafetyRule<ObsQueue, ObsExportEvent> for ObsExporter {
+    fn init(_m: Self, mut out: Vec<ObsQueue>) { out.push(ObsQueue {}) }
+    fn actions(m: Self, s: ObsQueue, mut out: Vec<ObsExportEvent>) {
+        let choices: Vec<ObsExportEvent> = [.Record, .More, .Flush]
+        match m.rule {
+            .Forward => choices.push(.Unsampled),
+            .Failure => choices.push(.Fail),
+            .Stats => choices.push(.Partial),
+            _ => {},
+        }
+        for e in choices { if !s.events.contains(e) { out.push(e) } }
+    }
+    fn step(_m: Self, s: ObsQueue, a: ObsExportEvent) -> Option<ObsQueue> {
+        let next = s.clone()
+        next.events.push(a)
+        .Some(move next)
+    }
+    fn audit(m: Self, s: ObsQueue) -> Observation {
+        let batch = otel.BatchConfig { max_queue_size: 3, max_export_batch_size: 2 }
+        let queue = otel.SharedBatchProcessor.new(otel.Resource.empty(), batch)
+        defer queue.release()
+        provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), Telemetry.Local } { obs_export(m.rule, s, queue) }
+    }
+}
+
+test "proof telemetry-otlp-eligibility" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("telemetry-otlp-eligibility", 32, obs_eligible)
+        assert_inputs("telemetry-otlp-time", 16, obs_otlp_time)
+        assert_inputs("telemetry-otlp-identity", 20, obs_otlp_identity)
+        assert_inputs("telemetry-otlp-attributes", 20, obs_otlp_attributes)
+        assert_rule<ObsExporter, ObsQueue, ObsExportEvent>("telemetry-otlp-delegation", ObsExporter { rule: .Forward })
+        assert_rule<ObsExporter, ObsQueue, ObsExportEvent>("telemetry-otlp-capacity", ObsExporter { rule: .Capacity })
+        assert_rule<ObsExporter, ObsQueue, ObsExportEvent>("telemetry-otlp-flush", ObsExporter { rule: .Flush })
+        assert_rule<ObsExporter, ObsQueue, ObsExportEvent>("telemetry-otlp-failure", ObsExporter { rule: .Failure })
+        assert_rule<ObsExporter, ObsQueue, ObsExportEvent>("telemetry-otlp-accounting", ObsExporter { rule: .Stats })
+    }
+}
+
+priv fn obs_metric() -> Metric {
+    Metric { name: "total", kind: .Gauge, scope: .Global }
+}
+
+priv fn obs_definitions(plan: Catalog, definitions: [Metric], enabled: bool, expected: Option<MetricError>) -> Observation {
+    let result = try MetricRegistry.new(plan, definitions, enabled)
+    match move result {
+        .Err(err) => observe(expected == .Some(err), true),
+        .Ok(r) => {
+            defer r.close()
+            observe(expected.is_none() && r.prometheus().is_empty(), false)
+        },
+    }
+}
+
+priv fn obs_metric_catalog(i: u64) -> Observation {
+    let plan = obs_catalog()
+    if i % 2 == 1 { plan.services.push(Service { name: "orders" }) }
+    let owner = if i % 4 < 2 { "orders" } else { "missing" }
+    let metric = Metric { scope: .Service(owner), ..obs_metric() }
+    let err: Option<MetricError> = if i % 2 == 1 { .Some(.InvalidCatalog) } else if i % 4 >= 2 { .Some(.WrongScope) } else { .None }
+    obs_definitions(plan, [metric], i >= 4, err)
+}
+
+priv fn obs_metric_names(i: u64) -> Observation {
+    let choices = ["a", "_", "_a7", "A", std.text.repeat("z", 96), "0", "__sen", "a.b", "a-b", "a\n", "β", "", std.text.repeat("z", 97)]
+    let metric = Metric { name: choices[i % 13].clone(), ..obs_metric() }
+    obs_definitions(obs_catalog(), [metric], i >= 13, if i % 13 < 5 { .None } else { .Some(.InvalidName) })
+}
+
+priv fn obs_metric_labels(i: u64) -> Observation {
+    let first = ["ok", "_x2", std.text.repeat("z", 32), "le", "__key", "0x", "a.b", "x1", std.text.repeat("z", 33)]
+    let metric = obs_metric()
+    let n: u64 = if i >= 9 { 9 } else { 8 }
+    metric.labels.push((first[i % 9].clone(), .Bool))
+    for j in 1..n { metric.labels.push(("x$j", .Int)) }
+    obs_definitions(obs_catalog(), [metric], true, if i < 3 { .None } else { .Some(.InvalidLabels) })
+}
+
+priv fn obs_metric_units(i: u64) -> Observation {
+    let token = ["a", "!", "~", "\\", " ", "\n", "\u{7f}", "β"][i % 8]
+    let unit = "${std.text.repeat("s", i / 8 + 30)}$token"
+    let ok = i % 8 < 3 && i < 16
+    obs_definitions(obs_catalog(), [Metric { unit, ..obs_metric() }], true, if ok { .None } else { .Some(.InvalidUnit) })
+}
+
+priv fn obs_metric_bounds(i: u64) -> Observation {
+    let m = obs_metric()
+    if i < 8 { m.kind = .Histogram }
+    let k = i % 8
+    m.bounds = match k {
+        0 => [], 1 => [-1.0, 0.0], 2 => [0.0, 0.0], 3 => [1.0, -1.0],
+        4 => [std.f64.INFINITY], 5 => [std.f64.NAN], _ => [],
+    }
+    if k >= 6 { for j in 0..(994 + k) { m.bounds.push(j.to_f64()) } }
+    let valid = k == 0 || i == 1 || i == 6
+    if !valid { return obs_definitions(obs_catalog(), [m], true, .Some(.InvalidBounds)) }
+    let registry = MetricRegistry.new(obs_catalog(), [m.clone()], true) ?? return .Violation
+    defer registry.close()
+    let expected: Vec<f64> = if i == 0 {
+        [0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0]
+    } else { m.bounds.clone() }
+    observe(registry.snapshot()[0].definition.bounds == expected, false)
+}
+
+priv fn obs_metric_namespace(i: u64) -> Observation {
+    let shape = i % 10
+    let base = Metric { name: "work", ..obs_metric() }
+    if shape < 4 { base.kind = .Histogram }
+    if shape == 4 || shape == 5 { base.kind = .Counter }
+    if shape == 5 { base.name = "work_total" }
+    if shape == 6 { base.scope = .Service("back-end") }
+    let names = ["work_sum", "work_count", "work_bucket", "work_counted", "work_total", "work", "back_end_work", "work", "senketsu_work", "working"]
+    let other = Metric { name: names[shape].clone(), ..obs_metric() }
+    let defs = if i >= 10 { [base.clone(), other.clone()] } else { [other.clone(), base.clone()] }
+    let conflict = shape != 3 && shape != 9
+    obs_definitions(obs_catalog(), defs, true, if conflict { .Some(.Conflict) } else { .None })
+}
+
+priv fn obs_metric_budget(i: u64) -> Observation {
+    if i >= 40 {
+        let histogram = Metric { scope: .Global, name: "duration", kind: .Histogram,
+            labels: [("key", .Text)], max_series: 1024 }
+        for j in 0..(13 + (i % 2)) { histogram.bounds.push(j.to_f64()) }
+        if i >= 42 { histogram.labels.clear() }
+        return obs_definitions(obs_catalog(), [histogram], true, if i == 41 { .Some(.Cardinality) } else { .None })
+    }
+    let n = [1u64, 16, 17, 256, 257][i % 5]
+    let limit = [0u64, 1, 1024, 1025][i / 5 % 4]
+    let labeled = i < 20
+    let defs = Vec.new<Metric>()
+    for j in 0..n {
+        let def = Metric { name: "m$j", max_series: limit, ..obs_metric() }
+        if labeled { def.labels.push(("ok", .Bool)) }
+        defs.push(move def)
+    }
+    let valid = n <= 256 && limit > 0 && limit <= 1024 && (!labeled || limit < 1024 || n <= 16)
+    obs_definitions(obs_catalog(), defs, true, if valid { .None } else { .Some(.Cardinality) })
+}
+
+priv fn obs_metric_scope(i: u64) -> Observation {
+    let defs = [
+        Metric { name: "count", kind: .Counter, scope: .Service("orders") },
+        Metric { name: "shared", kind: .Counter, scope: .Shared },
+        Metric { name: "all", kind: .Counter, scope: .Global },
+        Metric { name: "wrong", ..obs_metric() },
+    ]
+    let r = MetricRegistry.new(obs_catalog(), defs, i < 20) ?? return .Violation
+    defer r.close()
+    let key = i % 5
+    let owner = i / 5 % 4
+    let caller = ["orders", "back-end", "", "unknown"][owner]
+    let name = ["orders.count", "shared", "all", "count", "wrong"][key]
+    let ok = key < 3 && owner <= key
+    observe((try r.counter(caller, name, [])).is_ok() == ok, !ok)
+}
+
+priv fn obs_metric_key(i: u64) -> Observation {
+    let def = Metric { labels: [("a", .Bool), ("b", .Int)], ..obs_metric() }
+    let r = MetricRegistry.new(obs_catalog(), [def], true) ?? return .Violation
+    defer r.close()
+    let enabled = i >= 6
+    let fields: Vec<(str, MetricValue)> = [("a", .Bool(enabled)), ("b", .Int(42))]
+    match i % 6 {
+        1 => fields.reverse(),
+        2 => fields[1] = ("a", .Bool(enabled)),
+        3 => fields[1] = ("b", .Text("42")),
+        4 => fields[1] = ("x", .Int(42)),
+        5 => { let _ = fields.pop() ?? return .Violation },
+        _ => {},
+    }
+    let result = try r.gauge("", "total", fields)
+    if i % 6 > 1 { return observe(result is .Err(.InvalidLabels), true) }
+    let .Ok(gauge) = result else { return .Violation }
+    gauge.set(0.0) ?? return .Violation
+    let point = r.snapshot()[0].series[0]
+    observe(point.labels == [MetricValue.Bool(enabled), MetricValue.Int(42)], false)
+}
+
+priv fn obs_metric_text(i: u64) -> Observation {
+    let suffix = ["β", "\n", "\\", "\"", "\t", "\r", "\0", "\u{7f}"][i % 8]
+    let n = 126 + i / 8
+    let label = "${std.text.repeat("x", n)}$suffix"
+    let def = Metric { labels: [("path", .Text)], ..obs_metric() }
+    let r = MetricRegistry.new(obs_catalog(), [def], true) ?? return .Violation
+    defer r.close()
+    let ok = i % 8 < 4 && i < 16 && i != 8
+    observe((try r.gauge("", "total", [("path", .Text(label))])).is_ok() == ok, !ok)
+}
+
+priv fn obs_escape(i: u64) -> Observation {
+    let raw = ["zone", "β", "\\", "\"", "\n", "\"\n\\"][i % 6]
+    let rendered = ["zone", "β", "\\\\", "\\\"", "\\n", "\\\"\\n\\\\"][i % 6]
+    let yes = i >= 6
+    let def = Metric { labels: [("path", .Text), ("ok", .Bool), ("code", .Int)], ..obs_metric() }
+    let r = MetricRegistry.new(obs_catalog(), [def], true) ?? return .Violation
+    defer r.close()
+    let g = r.gauge("", "total", [("ok", .Bool(yes)), ("path", .Text(raw.clone())), ("code", .Int(-5))]) ?? return .Violation
+    g.set(1.0) ?? return .Violation
+    let expected = "total{path=\"$rendered\",ok=\"$yes\",code=\"-5\"} 1\n"
+    observe(r.prometheus() == "# HELP total total\n# TYPE total gauge\n$expected", i % 6 > 1)
+}
+
+test "proof telemetry-metric-catalog" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("telemetry-metric-catalog", 8, obs_metric_catalog)
+        assert_inputs("telemetry-metric-names", 26, obs_metric_names)
+        assert_inputs("telemetry-metric-labels", 18, obs_metric_labels)
+        assert_inputs("telemetry-metric-units", 24, obs_metric_units)
+        assert_inputs("telemetry-metric-bounds", 16, obs_metric_bounds)
+        assert_inputs("telemetry-metric-namespace", 20, obs_metric_namespace)
+        assert_inputs("telemetry-metric-budget", 44, obs_metric_budget)
+        assert_inputs("telemetry-metric-scope", 40, obs_metric_scope)
+        assert_inputs("telemetry-metric-key", 12, obs_metric_key)
+        assert_inputs("telemetry-metric-text", 24, obs_metric_text)
+        assert_inputs("telemetry-metric-escaping", 12, obs_escape)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ObsWrite { Order, Peer, Reserve, Extra, Retry, Negative, Zero, One, Above, Bad, Limit, Created, Refused, Read }
+
+@derive(Copy, Eq)
+priv enum ObsMeterRule { Capacity, Off, Isolation, Writers, Counter, Gauge, Histogram, Failure, Snapshot, Text, Compose, Checkout }
+
+@derive(Copy)
+priv struct ObsMeter { rule: ObsMeterRule }
+@derive(Eq, Hash)
+priv struct ObsMeterState { alternate: bool, writes: Vec<ObsWrite> = [] }
+
+priv fn obs_shared(rule: ObsMeterRule, s: ObsMeterState) -> Observation {
+    let limit: u64 = if s.alternate { 2 } else { 1 }
+    let definitions = [
+        Metric { scope: .Shared, name: "events", kind: .Counter, max_series: limit, labels: [("key", .Int)] },
+        Metric { scope: .Service("orders"), name: "events", kind: .Counter },
+    ]
+    let r = MetricRegistry.new(obs_catalog(), definitions, true) ?? return .Violation
+    defer r.close()
+    let other = MetricRegistry.new(obs_catalog(), definitions, true) ?? return .Violation
+    defer other.close()
+    let handle = r.counter("orders", "events", [("key", .Int(5))]) ?? return .Violation
+    let peer = r.counter("back-end", "events", [("key", .Int(5))]) ?? return .Violation
+    let local = r.counter("orders", "orders.events", []) ?? return .Violation
+    let before = r.snapshot()
+    let count: u64 = 0
+    let second = false
+    let reserved = false
+    let full = false
+    let written = false
+    let failed = false
+    for w in s.writes {
+        if w is .Reserve | .Extra {
+            let id: i64 = if w is .Extra { 1 } else { 3 }
+            let attempt = try r.counter("orders", "events", [("key", .Int(id))])
+            if limit == 1 || reserved {
+                if !(attempt is .Err(.Cardinality)) { return .Violation }
+                full = true
+            } else {
+                let .Ok(c) = attempt else { return .Violation }
+                reserved = true
+                if w is .Extra { c.inc() ?? return .Violation; second = true }
+            }
+        } else if w is .Peer {
+            peer.add(2) ?? return .Violation
+            count += 2
+        } else if w is .Retry {
+            let result = try peer.add(std.u64.MAX)
+            if !(result is .Err(.Overflow)) { return .Violation }
+            failed = true
+        } else {
+            handle.inc() ?? return .Violation
+            local.add(7) ?? return .Violation
+            written = true
+            count += 1
+        }
+    }
+    let rows = r.snapshot()
+    if rows.len() != 2 || rows[0].name != "events" || rows[1].name != "orders.events" { return .Violation }
+    let points = rows[0].series
+    let expected: u64 = (if count == 0 { 0 } else { 1 }) + (if second { 1 } else { 0 })
+    if points.len() != expected { return .Violation }
+    if second && (!(points[0].labels[0] is .Int(1)) || !(points[0].reading is .Counter(1))) { return .Violation }
+    if count > 0 {
+        let last = points[points.len() - 1]
+        if !(last.labels[0] is .Int(5)) || !(last.reading is .Counter(n) && n == count) { return .Violation }
+    }
+    let writers = Vec.new<str>()
+    if s.writes.contains(.Peer) { writers.push("back-end") }
+    if written || second { writers.push("orders") }
+    match rule {
+        .Writers => observe(rows[0].recorded_by == writers && rows[1].recorded_by.is_empty(), failed),
+        .Snapshot => observe(before[0].series.is_empty() && before[0].recorded_by.is_empty() && rows[0].recorded_by == writers, second),
+        .Capacity => observe(r.snapshot()[0].series.len() <= limit, full && written),
+        _ => observe(other.prometheus().is_empty() && (if written { rows[1].series[0].reading is .Counter(7) }
+            else { rows[1].series.is_empty() }), count == 3),
+    }
+}
+
+priv fn obs_arithmetic(rule: ObsMeterRule, s: ObsMeterState) -> Observation {
+    let enabled = !(rule is .Off) || s.alternate
+    let defs = [
+        Metric { scope: .Global, name: "stock_total", kind: .Counter },
+        Metric { scope: .Global, name: "net", kind: .UpDownCounter },
+        Metric { scope: .Service("back-end"), name: "temp", kind: .Gauge },
+        Metric { scope: .Global, name: "latency", kind: .Histogram, bounds: [0.0, 1.0] },
+    ]
+    let r = MetricRegistry.new(obs_catalog(), defs, enabled) ?? return .Violation
+    defer r.close()
+    if !((try r.gauge("orders", "back-end.temp", [])) is .Err(.WrongScope)) { return .Violation }
+    let counter = r.counter("", "stock_total", []) ?? return .Violation
+    let net = r.up_down_counter("", "net", []) ?? return .Violation
+    let gauge = r.gauge("back-end", "back-end.temp", []) ?? return .Violation
+    let hist = r.histogram("", "latency", []) ?? return .Violation
+    let sum: i64 = 0
+    let latest: i64 = 0
+    let n: u64 = 0
+    let below: u64 = 0
+    let above: u64 = 0
+    for event in s.writes {
+        if event is .Bad {
+            let old = r.prometheus()
+            let invalid = if s.alternate { std.f64.INFINITY } else { std.f64.NAN }
+            let set = try gauge.set(invalid)
+            let recorded = try hist.record(invalid)
+            if set.is_err() != enabled || recorded.is_err() != enabled || r.prometheus() != old { return .Violation }
+        } else if event is .Limit {
+            counter.add(std.u64.MAX - n) ?? return .Violation
+            if s.alternate { net.add(std.i64.MAX - sum) ?? return .Violation }
+            else { net.add(std.i64.MIN - sum) ?? return .Violation }
+            hist.record(std.f64.MAX) ?? return .Violation
+            let old = r.prometheus()
+            let signed = if s.alternate { try net.inc() } else { try net.dec() }
+            let row = MetricRow { count: std.u64.MAX, written: true, buckets: [std.u64.MAX] }
+            let overflow = try apply_metric(mut row, .Record(0, 1.0))
+            if !(overflow is .Err(.Overflow)) || row.value != 0.0 || row.buckets[0] != std.u64.MAX
+                || !(signed is .Err(.Overflow)) || !((try counter.inc()) is .Err(.Overflow))
+                || !((try hist.record(std.f64.MAX)) is .Err(.Overflow)) || old != r.prometheus() { return .Violation }
+        } else {
+            latest = match event { .Negative => -1, .Zero => 0, .One => 1, _ => 2 }
+            n += 1
+            sum += latest
+            if latest <= 0 { below += 1 }
+            if latest > 1 { above += 1 }
+            counter.inc() ?? return .Violation
+            net.add(latest) ?? return .Violation
+            gauge.set(latest.to_f64()) ?? return .Violation
+            hist.record(latest.to_f64()) ?? return .Violation
+        }
+    }
+    let text = r.prometheus()
+    let rows = r.snapshot()
+    if rule is .Off { return observe(if enabled { rows.len() == 4 && text.is_empty() == (n == 0) }
+        else { rows.is_empty() && text.is_empty() }, !enabled && n > 0) }
+    if rule is .Failure {
+        let limit = s.writes.contains(.Limit)
+        return observe(if limit { text.contains("stock_total 18446744073709551615\n") } else { text.is_empty() == (n == 0) },
+            limit || s.writes.contains(.Bad))
+    }
+    if n == 0 { return observe(text.is_empty(), false) }
+    let cumulative: Vec<u64> = [below, n - above, n]
+    match rule {
+        .Counter => observe(rows[2].series[0].reading is .UpDownCounter(v) && v == sum
+            && rows[3].series[0].reading is .Counter(c) && c == n, sum < 0),
+        .Gauge => observe(rows[0].series[0].reading is .Gauge(v) && v == latest.to_f64(), latest < 0 && n > 1),
+        .Histogram => observe(rows[1].series[0].reading is .Histogram { count, sum: total, cumulative: buckets }
+            && count == n && total == sum.to_f64() && buckets == cumulative, above > 0),
+        _ => observe(text.contains("# TYPE stock_total counter\nstock_total $n\n") && text.contains("# TYPE net gauge\nnet $sum\n")
+            && text.contains("# TYPE back_end_temp gauge\nback_end_temp $latest\n") && text.contains("# TYPE latency histogram\n")
+            && text.contains("latency_bucket{le=\"0\"} $below\nlatency_bucket{le=\"1\"} ${n - above}\nlatency_bucket{le=\"+Inf\"} $n\nlatency_sum $sum\nlatency_count $n\n"), above > 0),
+    }
+}
+
+priv fn obs_checkout_result(created: Counter, move answer: http.Response) -> (http.Response, bool) {
+    let failed = answer.status == 201 && (try created.inc()).is_err()
+    (move answer, failed)
+}
+
+priv fn obs_checkout(rule: ObsMeterRule, s: ObsMeterState) -> Observation {
+    let def = Metric { scope: .Service("orders"), name: "created", kind: .Counter, labels: [("source", .Text)] }
+    let r = MetricRegistry.new(obs_catalog(), [def], s.alternate) ?? return .Violation
+    defer r.close()
+    let created = r.counter("orders", "orders.created", [("source", .Text("http"))]) ?? return .Violation
+    let expected: u64 = 0
+    let count: u64 = 0
+    let overflow = false
+    provide { Telemetry.Local, Telemetry.WithMetrics(r) } {
+        for w in s.writes {
+            if w is .Limit {
+                created.add(std.u64.MAX - expected) ?? return .Violation
+                if s.alternate { expected = std.u64.MAX }
+            } else if w is .Read {
+                if !Telemetry.metrics().ends_with(r.prometheus()) { return .Violation }
+            } else {
+                let status: u16 = if w is .Created { 201 } else { 422 }
+                let (response, failed) = obs_checkout_result(created, http.Response.text(status, "business result"))
+                if failed != (expected == std.u64.MAX && w is .Created) { return .Violation }
+                overflow = overflow || failed
+                if w is .Created && s.alternate && expected != std.u64.MAX { expected += 1 }
+                if response.status != status || (std.bytes.to_str(response.body.as_bytes()) ?? "") != "business result" { return .Violation }
+                let t = obs_trace()
+                t.status = response.status
+                Telemetry.record(move t)
+                count += 1
+            }
+        }
+        let traces = std.json.decode<Vec<Trace>>(Telemetry.recent()) ?? return .Violation
+        let valid = traces.len() == count && Telemetry.metrics().contains("senketsu_requests_total $count\n")
+            && Telemetry.metrics().ends_with(r.prometheus()) && (if expected == 0 { r.prometheus().is_empty() }
+                else { r.prometheus().contains("orders_created_total{source=\"http\"} $expected\n") })
+        if rule is .Checkout { return observe(valid, overflow) }
+        observe(valid, !s.alternate && count > 0)
+    }
+}
+
+impl SafetyRule<ObsMeterState, ObsWrite> for ObsMeter {
+    fn init(m: Self, mut out: Vec<ObsMeterState>) {
+        out.push(ObsMeterState { alternate: false })
+        if !(m.rule is .Counter | .Gauge | .Histogram | .Text) { out.push(ObsMeterState { alternate: true }) }
+    }
+    fn actions(m: Self, s: ObsMeterState, mut out: Vec<ObsWrite>) {
+        let choices: Vec<ObsWrite> = match m.rule {
+            .Capacity | .Isolation | .Snapshot => [.Order, .Peer, .Reserve, .Extra],
+            .Writers => [.Order, .Peer, .Retry],
+            .Off => [.Bad, .Zero, .Negative],
+            .Failure => [.Zero, .Bad, .Limit],
+            .Compose | .Checkout => [.Created, .Refused, .Read, .Limit],
+            _ => [.Negative, .Zero, .One, .Above],
+        }
+        for w in choices { if !s.writes.contains(w) { out.push(w) } }
+    }
+    fn step(_m: Self, s: ObsMeterState, a: ObsWrite) -> Option<ObsMeterState> {
+        if a is .Retry && !s.writes.contains(.Order) { return .None }
+        if s.writes.contains(.Limit) && a is .Zero { return .None }
+        let next = s.clone()
+        next.writes.push(a)
+        .Some(move next)
+    }
+    fn audit(m: Self, s: ObsMeterState) -> Observation {
+        match m.rule {
+            .Capacity | .Isolation | .Writers | .Snapshot => obs_shared(m.rule, s),
+            .Compose | .Checkout => obs_checkout(m.rule, s),
+            _ => obs_arithmetic(m.rule, s),
+        }
+    }
+}
+
+test "proof telemetry-metric-cardinality" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-cardinality", ObsMeter { rule: .Capacity })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-disabled", ObsMeter { rule: .Off })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-isolation", ObsMeter { rule: .Isolation })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-writers", ObsMeter { rule: .Writers })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-counter", ObsMeter { rule: .Counter })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-gauge", ObsMeter { rule: .Gauge })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-histogram", ObsMeter { rule: .Histogram })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-write-failure", ObsMeter { rule: .Failure })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-snapshot", ObsMeter { rule: .Snapshot })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-prometheus", ObsMeter { rule: .Text })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-metric-composition", ObsMeter { rule: .Compose })
+        assert_rule<ObsMeter, ObsMeterState, ObsWrite>("telemetry-checkout-meter", ObsMeter { rule: .Checkout })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ObsSegment { Request, Consumer, Retry, Unrelated, Evict }
+
+@derive(Copy, Eq)
+priv enum ObsJoinRule { Group, Clock, Response, Detail }
+
+@derive(Copy)
+priv struct ObsJoin { rule: ObsJoinRule }
+
+@derive(Eq, Hash)
+priv struct ObsHistory { remote: bool, events: Vec<ObsSegment> = [] }
+
+priv fn obs_segment(action: ObsSegment, remote: bool) -> Trace {
+    let t = obs_trace()
+    t.spans = t.spans.slice(0, 1)
+    t.spans[0].start_us = 5
+    t.spans[0].duration_us = 20
+    t.spans[0].id = match action { .Request => "post", .Unrelated => "other", .Retry => "retry", _ => "failed" }
+    if action is .Request | .Unrelated {
+        t.spans[0].parent = if remote { "external" } else { "" }
+        t.status = 201
+        t.started_ms = if remote { 103 } else { 100 }
+        if action is .Unrelated { t.id = "${OBS_TRACE}1" }
+    } else {
+        t.method = "SUB"
+        t.spans[0].parent = "post"
+        t.status = if action is .Retry { 200 } else { 503 }
+        t.started_ms = if action is .Retry { 102 } else { 101 }
+    }
+    t
+}
+
+priv struct ObsJoined { root: Trace, spans: Vec<Span>, duration: u64, errors: u64 }
+
+priv fn obs_select(entries: Vec<Trace>, id: str) -> Option<ObsJoined> {
+    let parts = entries.filter { item => item.id == id }
+    if parts.is_empty() { return .None }
+    parts.sort_by { a, b => a.started_ms.cmp(b.started_ms) }
+    let root: u64 = 0
+    for i in 0..parts.len() {
+        if parts[i].spans[0].parent.is_empty() { root = i; break }
+    }
+    let output = ObsJoined { root: parts[root].clone(), spans: [], duration: parts[root].duration_us, errors: 0 }
+    for i in 0..parts.len() {
+        if i != root && parts[i].status >= 400 { output.errors += 1 }
+        for span in parts[i].spans {
+            let aligned = span.clone()
+            aligned.start_us += (parts[i].started_ms - parts[0].started_ms).to_u64() * 1000
+            output.duration = std.num.max(output.duration, aligned.start_us + aligned.duration_us)
+            output.spans.push(move aligned)
+        }
+    }
+    .Some(move output)
+}
+
+impl SafetyRule<ObsHistory, ObsSegment> for ObsJoin {
+    fn init(_m: Self, mut out: Vec<ObsHistory>) {
+        for remote in [true, false] { out.push(ObsHistory { remote }) }
+    }
+    fn actions(_m: Self, s: ObsHistory, mut out: Vec<ObsSegment>) {
+        let choices: Vec<ObsSegment> = [.Request, .Consumer, .Retry, .Unrelated, .Evict]
+        for event in choices { if !s.events.contains(event) { out.push(event) } }
+    }
+    fn step(_m: Self, s: ObsHistory, a: ObsSegment) -> Option<ObsHistory> {
+        if a is .Evict && s.events.is_empty() { return .None }
+        let next = s.clone()
+        next.events.push(a)
+        .Some(move next)
+    }
+    fn audit(m: Self, s: ObsHistory) -> Observation {
+        let entries = Vec.new<Trace>()
+        for event in s.events {
+            if event is .Evict { entries = entries.slice(1, entries.len()) }
+            else { entries.push(obs_segment(event, s.remote)) }
+        }
+        let saved = std.json.encode(entries)
+        let seen = Set.new<str>()
+        let first: i64 = 1000
+        let last: i64 = 0
+        let root = ""
+        for entry in entries {
+            if entry.id != OBS_TRACE { continue }
+            seen.insert(entry.spans[0].id.clone())
+            if entry.started_ms < first {
+                first = entry.started_ms
+                root = entry.spans[0].id.clone()
+            }
+            if entry.started_ms > last { last = entry.started_ms }
+        }
+        let result = obs_select(entries, OBS_TRACE)
+        if seen.is_empty() {
+            if m.rule is .Detail { return observe(result.is_none(), !entries.is_empty()) }
+            return if result.is_none() { .Pending } else { .Violation }
+        }
+        let .Some(group) = result else { return .Violation }
+        let spans = group.spans
+        if saved != std.json.encode(entries) || spans.len() != seen.len() { return .Violation }
+        if m.rule is .Detail {
+            let text = std.json.encode(spans)
+            return observe(!text.contains("other") && group.root.id == OBS_TRACE && obs_select(entries, "1234").is_none(), false)
+        }
+        if m.rule is .Response {
+            let status: u16 = if root == "post" { 201 } else if root == "retry" { 200 } else { 503 }
+            let expected: u64 = if root != "failed" && seen.contains("failed") { 1 } else { 0 }
+            return observe(group.root.status == status && group.root.duration_us == 45 && group.errors == expected, expected > 0)
+        }
+        if m.rule is .Clock {
+            for entry in entries {
+                if entry.id != OBS_TRACE { continue }
+                for aligned in spans {
+                    if aligned.id == entry.spans[0].id && first.to_u64() * 1000 + aligned.start_us
+                        != entry.started_ms.to_u64() * 1000 + 5 { return .Violation }
+                }
+            }
+            let expected: u64 = if first == last { 45 } else { (last - first).to_u64() * 1000 + 25 }
+            return observe(group.duration == expected, last > first)
+        }
+        for p in spans {
+            if !seen.remove(p.id) { return .Violation }
+            if p.id != "post" && p.parent != "post" { return .Violation }
+        }
+        observe(seen.len() == 0, s.events.contains(.Evict) && spans.len() > 1)
+    }
+}
+
+priv fn obs_visit(parents: Vec<u64>, node: u64, mut order: Vec<u64>) {
+    if order.contains(node) { return }
+    order.push(node)
+    for j in 0..parents.len() {
+        if parents[j] == node { obs_visit(parents, j, mut order) }
+    }
+}
+
+priv fn obs_tree(i: u64) -> Observation {
+    let parents: Vec<u64> = [i % 5, i / 5 % 5, i / 25]
+    let order = Vec.new<u64>()
+    for node in 0..3 { if parents[node] == 3 { obs_visit(parents, node, mut order) } }
+    for node in 0..3 { obs_visit(parents, node, mut order) }
+    let cycle = false
+    if order.len() != 3 { return .Violation }
+    for j in 0..3 {
+        let node = order[j]
+        let cursor = node
+        for _ in 0..3 {
+            if cursor >= 3 { break }
+            cursor = parents[cursor]
+        }
+        if cursor != 3 { cycle = true }
+        else if parents[node] != 3 && !order.slice(0, j).contains(parents[node]) { return .Violation }
+    }
+    observe(order.contains(0) && order.contains(1) && order.contains(2), cycle)
+}
+
+priv fn obs_filter(i: u64) -> Observation {
+    let service = ["", "orders", "billing", "unrelated"][i % 4]
+    let status = ["", "ok", "error"][i / 4 % 3]
+    let text = ["", "load", "private-detail", "503"][i / 12 % 4]
+    let t = obs_trace()
+    if i < 48 { t.status = 200 }
+    t.spans[1].service = "billing"
+    t.spans[1].name = "load"
+    let downstream = i >= 96
+    if downstream { t.status = 200 }
+    let search = "${t.method} ${t.path} ${t.id} ${t.service} ${t.status} ${t.spans[0].name} ${t.spans[1].name}"
+    let visible = (service.is_empty() || service == t.service || service == t.spans[1].service)
+        && (status.is_empty() || (status == "error") == (t.status >= 400 || downstream))
+        && (text.is_empty() || search.contains(text))
+    let group = i / 48
+    let expected = i % 4 != 3 && i / 4 % 3 != (if group == 0 { 2 } else { 1 })
+        && (i / 12 % 4 < 2 || (i / 12 % 4 == 3 && group == 1))
+    observe(visible == expected, !expected)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ObsRead { Begin, Replace, Cancel, Finish, Error, NewResult }
+
+@derive(Eq, Hash)
+priv struct ObsSelection {
+    history: Vec<ObsRead> = [],
+    first_aborted: bool = false,
+    second_aborted: bool = false,
+    pending: bool = false,
+    data: u64 = 0,
+    error: bool = false,
+}
+
+@derive(Copy)
+priv struct ObsRefresh {}
+
+impl SafetyRule<ObsSelection, ObsRead> for ObsRefresh {
+    fn init(_m: Self, mut out: Vec<ObsSelection>) { out.push(ObsSelection {}) }
+    fn actions(_m: Self, s: ObsSelection, mut out: Vec<ObsRead>) {
+        if s.history.is_empty() { out.push(.Begin); return }
+        if !s.history.contains(.Replace) { out.push(.Replace) }
+        else if !s.history.contains(.NewResult) { out.push(.NewResult) }
+        if !s.history.contains(.Cancel) { out.push(.Cancel) }
+        if !s.history.contains(.Finish) && !s.history.contains(.Error) { out.push(.Finish); out.push(.Error) }
+    }
+    fn step(_m: Self, s: ObsSelection, a: ObsRead) -> Option<ObsSelection> {
+        let next = s.clone()
+        next.history.push(a)
+        match a {
+            .Begin => next.pending = true,
+            .Cancel => {
+                next.pending = false
+                if s.history.contains(.Replace) { next.second_aborted = true } else { next.first_aborted = true }
+            },
+            .Replace => { next.first_aborted = true; next.pending = true; next.error = false },
+            .Finish | .Error => if !s.first_aborted {
+                if a is .Finish { next.data = 1 } else { next.error = true }
+                next.pending = false
+            },
+            .NewResult => if !s.second_aborted { next.data = 2; next.pending = false },
+        }
+        .Some(move next)
+    }
+    fn audit(_m: Self, s: ObsSelection) -> Observation {
+        let active: u64 = 0
+        let visible: u64 = 0
+        let error = false
+        let stale = false
+        for e in s.history {
+            if e is .Begin { active = 1 }
+            else if e is .Replace { active = 2; error = false }
+            else if e is .Cancel { active = 0 }
+            else {
+                let source: u64 = if e is .NewResult { 2 } else { 1 }
+                if source != active { stale = true; continue }
+                if e is .Error { error = true } else { visible = active }
+                active = 0
+            }
+        }
+        observe(visible == s.data && error == s.error && s.pending == (active != 0), stale && visible == 2)
+    }
+}
+
+test "proof telemetry-dashboard-group" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ObsJoin, ObsHistory, ObsSegment>("telemetry-dashboard-group", ObsJoin { rule: .Group })
+        assert_rule<ObsJoin, ObsHistory, ObsSegment>("telemetry-dashboard-response", ObsJoin { rule: .Response })
+        assert_rule<ObsJoin, ObsHistory, ObsSegment>("telemetry-dashboard-clock", ObsJoin { rule: .Clock })
+        assert_rule<ObsJoin, ObsHistory, ObsSegment>("telemetry-dashboard-detail", ObsJoin { rule: .Detail })
+        assert_inputs("telemetry-dashboard-tree", 125, obs_tree)
+        assert_inputs("telemetry-dashboard-filter", 144, obs_filter)
+        assert_rule<ObsRefresh, ObsSelection, ObsRead>("telemetry-dashboard-refresh", ObsRefresh {})
+    }
+}
+
+priv fn obs_routes(i: u64) -> Observation {
+    let plan = obs_catalog()
+    let expected = Vec.new<str>()
+    let owners = Set.new<str>()
+    for j in 0..4 {
+        let visible = (i & (1u64 << j)) != 0
+        let name = plan.services[j / 2].name
+        plan.services[j / 2].routes.push(Route { method: "GET", path: "/path$j", public: visible })
+        if visible { expected.push("$name:/path$j") }
+    }
+    let routes = Vec.new<str>()
+    for service in plan.services {
+        for route in service.routes {
+            if !route.public { continue }
+            owners.insert(service.name.clone())
+            routes.push("${service.name}:${route.path}")
+        }
+    }
+    observe(routes == expected && owners.contains("orders") == (i % 4 != 0)
+        && owners.contains("back-end") == (i >= 4), routes.len() < 4)
+}
+
+priv fn obs_same_origin(host: str, target: str) -> bool {
+    let url = http.parse_url("http://$host$target") ?? return false
+    let path = ""
+    std.url.decode_segment(url.target, mut path) ?? return false
+    url.host == "localhost" && path != "/dev" && !path.starts_with("/dev/")
+}
+
+@derive(Copy)
+priv enum ObsFetch { Blocked, RedirectError, Cached, Origin, RedirectTarget }
+
+priv fn obs_fetch(admitted: bool, cached: bool, redirect: bool, cache_mode: str, redirect_mode: str) -> ObsFetch {
+    if !admitted { return .Blocked }
+    if cached && cache_mode != "no-store" { return .Cached }
+    if !redirect { return .Origin }
+    if redirect_mode == "error" { .RedirectError } else { .RedirectTarget }
+}
+
+priv fn obs_dashboard_request(i: u64) -> Observation {
+    let target = ["/", "/devil", "/dev", "/dev/db", "/%64ev/traces", "/dev%2Fdb", "/%gg", "/buy/7"][i % 8]
+    let host = if i / 8 % 2 == 0 { "localhost" } else { "other" }
+    let redirect = i / 16 % 2 != 0
+    let cached = i >= 32
+    let admitted = obs_same_origin(host, target)
+    let response = obs_fetch(admitted, cached, redirect, "no-store", "error")
+    let permitted = i % 16 < 8 && (i % 8 < 2 || i % 8 == 7)
+    let valid = if !permitted { response is .Blocked }
+        else if redirect { response is .RedirectError }
+        else { response is .Origin }
+    observe(valid, !admitted || redirect)
+}
+
+priv fn obs_resource(i: u64) -> Observation {
+    let detail = ["", "metadata", "sensitive", "star\nline"][i % 4]
+    let resource = Resource { service: "orders", name: "Token", kind: ["secret", "config", "database"][i / 4].clone(),
+        detail: detail.clone() }
+    let visible = if resource.kind == "secret" { "Value hidden" } else { resource.detail.clone() }
+    observe(if i < 4 { visible == "Value hidden" && visible != detail } else { visible == detail }, i < 4)
+}
+
+priv fn obs_columns(i: u64) -> Observation {
+    let cells = ["apple", "private", "orange"]
+    let visible = Vec.new<str>()
+    for j in 0..3 {
+        if (i & (1u64 << j)) == 0 { visible.push(cells[j].clone()) }
+    }
+    let query = ["", "private", "apple", "orange"][i / 8]
+    let found = query.is_empty() || std.text.join(visible, " ").contains(query)
+    let expected = match i / 8 { 0 => true, 1 => i % 4 < 2, 2 => i % 2 == 0, _ => i % 8 < 4 }
+    let csv = if found { std.text.join(visible, ",") } else { "" }
+    observe(found == expected && csv.contains("private") == (expected && i % 4 < 2), i % 4 >= 2)
+}
+
+priv fn obs_csv(i: u64) -> Observation {
+    let prefix = ["=", "+", "@", "-", "\t", "\r", "a", "'", "", "β"][i % 10]
+    let original = if i < 10 { "${prefix}value" } else { "${prefix}x,\"y\"\nz" }
+    let guarded = !original.is_empty() && original.byte(0) < 128 && "=+@-\t\r".contains(original[..1])
+    let escape = if guarded { "'" } else { "" }
+    let csv = "\"$escape${original.replace("\"", "\"\"")}\""
+    let marked = if i % 10 < 6 { "'" } else { "" }
+    let tail = if i < 10 { "value" } else { "x,\"\"y\"\"\nz" }
+    observe(csv == "\"$marked$prefix$tail\"", i % 10 < 6)
+}
+
+test "proof telemetry-dashboard-routes" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("telemetry-dashboard-routes", 16, obs_routes)
+        assert_inputs("telemetry-dashboard-request", 64, obs_dashboard_request)
+        assert_inputs("telemetry-dashboard-secret", 12, obs_resource)
+        assert_inputs("telemetry-dashboard-columns", 32, obs_columns)
+        assert_inputs("telemetry-dashboard-csv", 20, obs_csv)
+    }
+}

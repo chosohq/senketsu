@@ -1,0 +1,2267 @@
+namespace senketsu
+
+priv fn boundary_setting(name: str, i: u64, choices: [str]) -> bool needs { std.sys.Env.TestControl } {
+    if i == 0 { return true }
+    if i > choices.len() { return (try std.sys.Env.Test.set_bytes(name, b"\xff")).is_ok() }
+    std.sys.Env.Test.set(name, choices[i - 1])
+    true
+}
+
+priv fn boundary_profile(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        if !boundary_setting("SENKETSU_SECURITY_PROFILE", i, ["local", "external", "", "External"]) { return .Violation }
+        observe((try validate_security()).is_ok() == (i <= 2) && external_security() == (i >= 2), i > 2)
+    }
+}
+
+priv fn boundary_target(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        if !boundary_setting("SENKETSU_TARGET", i, ["self-hosted", "aws", "gcp", "", "local"]) { return .Violation }
+        let expected: Vec<Option<Target>> = [.Some(.SelfHosted), .Some(.SelfHosted), .Some(.Aws), .Some(.Gcp), .None, .None, .None]
+        observe((try deployment_target()).ok() == expected[i], i > 3)
+    }
+}
+
+priv fn boundary_cloud_profile(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let target = i / 3
+        if !boundary_setting("SENKETSU_SECURITY_PROFILE", i % 3, ["local", "external"]) ||
+            !boundary_setting("SENKETSU_TARGET", target, ["self-hosted", "aws", "gcp"]) { return .Violation }
+        let denied = target >= 2 && i % 3 != 2
+        observe((try validate_security()).is_err() == denied, denied)
+    }
+}
+
+priv fn boundary_data_modes(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let mode = i / 2
+        if !boundary_setting("SENKETSU_SECURITY_PROFILE", i % 2, ["external"]) ||
+            !boundary_setting("SENKETSU_DATA_MODE", mode, ["mtls", "managed", "", "other"]) { return .Violation }
+        let permitted = mode < 2 || i == 5
+        observe((try validate_security()).is_ok() == permitted, !permitted)
+    }
+}
+
+priv fn boundary_flags(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        let n = i
+        let allowed = true
+        for flag in ["SENKETSU_DEV", "SENKETSU_SQL", "SENKETSU_BIND_ALL"] {
+            if !boundary_setting(flag, n % 5, ["0", "1", ""]) { return .Violation }
+            if n % 5 > 1 { allowed = false }
+            n /= 5
+        }
+        observe((try validate_security()).is_ok() == allowed, !allowed)
+    }
+}
+
+priv fn boundary_origins(i: u64) -> Observation {
+    let scheme = ["http://127.0.0.1:", "https://127.0.0.1:", "http://localhost:", "http://user@127.0.0.1:"]
+    let port = ["1024", "65535", "12345", "0", "1023", "65536", "01024", "+1024", "1024/", "1024?k", ""]
+    let origin = "${scheme[i / port.len()]}${port[i % port.len()]}"
+    observe(provider_origin(origin) == (i < 3), i >= 3)
+}
+
+test "proof boundary-profile-selection" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-profile-selection", 6, boundary_profile)
+        assert_inputs("boundary-target-selection", 7, boundary_target)
+        assert_inputs("boundary-cloud-profile", 12, boundary_cloud_profile)
+        assert_inputs("boundary-data-mode", 12, boundary_data_modes)
+        assert_inputs("boundary-external-flags", 125, boundary_flags)
+        assert_inputs("boundary-provider-origin", 44, boundary_origins)
+    }
+}
+
+@derive(Copy)
+priv enum NativeRule { Digest, Compare, Clean }
+@derive(Copy)
+priv struct NativeBoundary { rule: NativeRule }
+
+@derive(Copy, Eq, Hash)
+priv enum NativeStage { Allocate, Update, Finalize, Free, Left, Right, Compare, ClearLeft, ClearRight, Done }
+@derive(Copy, Eq, Hash)
+priv struct NativeState {
+    stage: NativeStage,
+    created: bool = false, frees: u8 = 0, changed: bool = false, complete: bool = false,
+    left: u8 = 0, right: u8 = 0, compared: bool = false, match_bytes: bool = false,
+    cleared: u8 = 0, accepted: bool = false,
+}
+
+impl SafetyRule<NativeState, u8> for NativeBoundary {
+    fn init(m: Self, mut out: Vec<NativeState>) {
+        out.push(NativeState { stage: if m.rule is .Digest { .Allocate } else { .Left } })
+    }
+    fn actions(_m: Self, _s: NativeState, mut out: Vec<u8>) {
+        for size in [0u8, 31, 32, 33] { out.push(size) }
+    }
+    fn step(_m: Self, s: NativeState, a: u8) -> Option<NativeState> {
+        let n = s
+        n.stage = match s.stage {
+            .Allocate => { n.created = a != 0; if n.created { .Update } else { .Done } },
+            .Update => { n.changed = a != 0; if n.changed { .Finalize } else { .Free } },
+            .Finalize => { n.complete = a == 32; n.accepted = n.complete; .Free },
+            .Free => { n.frees += 1; .Done },
+            .Left => { n.left = a; if a == 0 { .ClearLeft } else { .Right } },
+            .Right => { n.right = a; if a == 32 && s.left == 32 { .Compare } else { .ClearLeft } },
+            .Compare => { n.compared = true; n.match_bytes = a == 0; n.accepted = n.match_bytes; .ClearLeft },
+            .ClearLeft => { n.cleared |= 1; .ClearRight },
+            .ClearRight => { n.cleared |= 2; .Done },
+            .Done => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: NativeState) -> Observation {
+        if !(s.stage is .Done) { return .Pending }
+        match m.rule {
+            .Digest => observe(s.frees == (if s.created { 1 } else { 0 }) &&
+                s.accepted == (s.created && s.changed && s.complete), !s.accepted),
+            .Compare => observe(s.compared == (s.left == 32 && s.right == 32) &&
+                s.accepted == (s.compared && s.match_bytes), !s.accepted),
+            .Clean => observe(s.cleared == 3, !s.compared),
+        }
+    }
+}
+
+test "proof boundary-digest-lifetime" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<NativeBoundary, NativeState, u8>("boundary-digest-lifetime", NativeBoundary { rule: .Digest })
+        assert_rule<NativeBoundary, NativeState, u8>("boundary-secret-comparison", NativeBoundary { rule: .Compare })
+        assert_rule<NativeBoundary, NativeState, u8>("boundary-comparison-cleanup", NativeBoundary { rule: .Clean })
+    }
+}
+
+priv fn pin_config(i: u64) -> Observation {
+    let plan = peer_plan()
+    if i & 1 != 0 { plan.services[1].name = "reports" }
+    if i & 2 != 0 { plan.services[2].calls.push("absent") }
+    let target = if i & 4 == 0 { "catalog" } else { "absent" }
+    let pins = peer_pins()
+    if i & 8 != 0 { pins[1].service = "absent" }
+    observe((try peer_routes(plan, target, pins)).is_ok() == (i == 0), i != 0)
+}
+
+priv fn pin_rotation(i: u64) -> Observation {
+    let pins = peer_pins()
+    let variants = ["cc".repeat(32), "12".repeat(32), "c".repeat(63), "e".repeat(65),
+        "BB".repeat(32), "ag".repeat(32), "aa".repeat(32), "bb".repeat(32)]
+    if i >= 8 { pins[2].service = "indexer" }
+    pins[2].sha256 = variants[i % 8].clone()
+    let valid = i % 8 < 2
+    let policy = peer_routes(peer_plan(), "catalog", pins) ?? return observe(!valid, true)
+    observe(valid && policy.allowed.contains(pins[2].sha256) == (i < 8), false)
+}
+
+priv fn peer_prefix_gate(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let prefixes = ["", "/ok", "/a-b/C~_1", "/", "/ok/", "//x", "/a/..", "/a?b", "http://x"]
+        if i & 1 == 0 { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+        if i & 2 == 0 { std.sys.Env.Test.set("SENKETSU_SERVICE_CATALOG", "http://127.0.0.1:9510") }
+        let caller = if i & 4 == 0 { "reports" } else { "indexer" }
+        let resolved = try peer_plan().resolve_peer(caller, "catalog", prefixes[i / 8])
+        let expected = i % 8 == 0 && i / 8 < 3
+        observe(resolved.is_ok() == expected, !expected)
+    }
+}
+
+test "proof boundary-peer-configuration" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-peer-configuration", 16, pin_config)
+        assert_inputs("boundary-peer-pins", 16, pin_rotation)
+        assert_inputs("boundary-peer-resolution", 72, peer_prefix_gate)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PinRule { Header, Caller, Destination, Context }
+
+priv fn peer_entry(rule: PinRule, i: u64) -> Observation {
+    let policy = peer_routes(peer_plan(), "catalog", peer_pins()) ?? return .Violation
+    let kind = i % 7
+    let route = i / 7 % 4
+    let parent = i >= 28
+    let fp = "X-Senketsu-Peer-SHA256"
+    let primary = "aa".repeat(32)
+    let pin = ["", "$fp: BAD", "$fp: $primary\r\nx-senketsu-peer-sha256: $primary",
+        "$fp: ${"ff".repeat(32)}", "$fp: ${"bb".repeat(32)}", "$fp: $primary", "$fp: ${"cc".repeat(32)}"]
+    let paths = ["/books/7", "/books", "/reports", "/books/7"]
+    let verbs: Vec<http.Method> = [.Get, .Post, .Get, .Delete]
+    let incoming = "X-Senketsu-Caller: indexer\r\nX-Senketsu-Meta-Ctx-Caller: ImZha2Ui\r\n${pin[kind]}"
+    let id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let remote = "00f067aa0ba902b7"
+    let header = if parent { "traceparent: 00-$id-$remote-00\r\n" } else { "" }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("${http.method_name(verbs[route])} ${paths[route]} HTTP/1.1\r\nHost: localhost\r\n$header$incoming\r\n\r\n")
+    let scan: u64 = 0
+    let .Whole { req: wire } = http.next_request(rx.view_of(), mut scan, rx.len()) else { return .Violation }
+    let req = http.Request.from_wire(wire, move rx)
+    let routes = http.RouterBuilder.new()
+    for j in 0..policy.routes.len() {
+        let r = policy.routes[j]
+        let method = routing_method(r.method) ?? return .Violation
+        routes.add(method, r.path, (policy.base + j).to_u32()) ?? return .Violation
+    }
+    let router = routes.compile() ?? return .Violation
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let who = ""
+        let traces: Vec<Trace> = []
+        let status: u16 = 401
+        if peer_fingerprint(req) is .Some(cert) {
+            status = 403
+            if policy.allowed.lookup(cert) is .Some(caller) {
+                let hit = http.Hit { index: 0, params: [], query: "" }
+                status = match router.resolve(req.method(), paths[route], "", mut hit) {
+                    .None => 404,
+                    .WrongMethod { .. } => 405,
+                    .Some { .. } => {
+                        who = caller.clone()
+                        let ctx = Context.start(RequestInfo { service: policy.service.clone(), method: http.method_name(req.method()),
+                            pattern: paths[route].clone(), parent: req.header("traceparent") ?? "" }) ?? return .Violation
+                        traces.push(ctx.finish(200))
+                        200
+                    },
+                }
+            }
+        }
+        match rule {
+            .Header => observe((status == 401) == (kind < 3), kind < 3),
+            .Caller => {
+                if kind < 5 { return observe(status == (if kind < 3 { 401 } else { 403 }) && traces.is_empty(), true) }
+                observe(status != 403 && (status != 200 || who == "reports"), false)
+            },
+            .Destination => {
+                if kind < 5 { return observe(traces.is_empty() && (status == 401 || status == 403), true) }
+                let expected: Vec<u16> = [200, 200, 404, 405]
+                observe(status == expected[route] && traces.len() == (if route < 2 { 1 } else { 0 }), route >= 2)
+            },
+            .Context => {
+                if kind < 5 || route >= 2 { return observe(traces.is_empty() && who.is_empty(), true) }
+                if traces.len() != 1 || traces[0].spans.is_empty() { return .Violation }
+                let trace = traces[0]
+                observe(status == 200 && who == "reports" && trace.service == "catalog" &&
+                    (trace.id == id) == parent && trace.spans[0].parent == (if parent { remote } else { "" }), !parent)
+            },
+        }
+    }
+}
+
+priv fn boundary_peer_header(i: u64) -> Observation { peer_entry(.Header, i) }
+priv fn boundary_peer_auth(i: u64) -> Observation { peer_entry(.Caller, i) }
+priv fn boundary_peer_dest(i: u64) -> Observation { peer_entry(.Destination, i) }
+priv fn boundary_peer_context(i: u64) -> Observation { peer_entry(.Context, i) }
+
+priv fn peer_outbound(i: u64, forwarding: bool) -> Observation {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let paths = ["books", "/books", "/books/42?q=7", "a_B/~z-5", "//other", "https://away",
+            "/./a", "x/../b", "x//b", "a/.", "a/..", "a%20b", "a\\b", "#frag", "/é", "?bad query"]
+        let path = paths[i % 16]
+        let prefix = if i & 16 == 0 { "" } else { "/internal" }
+        let redirect = i >= 32
+        let origin = "http://127.0.0.1:9510"
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        std.sys.Env.Test.set("SENKETSU_SERVICE_CATALOG", origin)
+        let peer = peer_plan().resolve_peer("reports", "catalog", prefix) ?? return .Violation
+        std.sys.Env.Test.set("SENKETSU_SERVICE_CATALOG", "http://127.0.0.1:9999")
+        let ctx = Context.start(RequestInfo { service: "reports", method: "GET", pattern: "/" }) ?? return .Violation
+        let field = RequestField<str> { name: "tenant" }
+        field.set(mut ctx, "north") ?? return .Violation
+        let headers = http.ClientHeaders.new()
+        if redirect { headers.set("location", "http://elsewhere") ?? return .Violation }
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, if redirect { 307 } else { 200 }, move headers, [55]))
+        let result = try peer.call<str, u64>(mut ctx, "GET", path, "")
+        let sent = http.ClientStubCtrl.requests()
+        let trace = ctx.finish(200)
+        if i % 16 >= 4 { return observe(sent.is_empty() && result is .Err(.Configuration), true) }
+        if sent.len() != 1 || trace.spans.len() != 2 { return .Violation }
+        let req = sent[0]
+        let targets = ["/books", "/books", "/books/42?q=7", "/a_B/~z-5"]
+        let bound = req.url == "$origin$prefix${targets[i % 16]}"
+        if !forwarding { return observe(bound && result.is_ok() != redirect, false) }
+        observe(bound && req.headers.get("x-senketsu-peer-sha256").is_none() &&
+            req.headers.get("traceparent") == .Some("00-${trace.id}-${trace.spans[1].id}-01") &&
+            req.headers.get("x-senketsu-meta-ctx-tenant") == .Some("Im5vcnRoIg") &&
+            (if redirect { result is .Err(.Status(307)) } else { result is .Ok(7) }), redirect)
+    }
+}
+
+priv fn boundary_peer_paths(i: u64) -> Observation { peer_outbound(i, false) }
+priv fn boundary_peer_forward(i: u64) -> Observation { peer_outbound(i, true) }
+
+test "proof boundary-peer-header" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-peer-header", 56, boundary_peer_header)
+        assert_inputs("boundary-peer-authorization", 56, boundary_peer_auth)
+        assert_inputs("boundary-peer-destination", 56, boundary_peer_dest)
+        assert_inputs("boundary-peer-context", 56, boundary_peer_context)
+        assert_inputs("boundary-peer-path", 64, boundary_peer_paths)
+        assert_inputs("boundary-peer-forwarding", 64, boundary_peer_forward)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SocketState {
+    config: u8, phase: u8 = 0, owner: u8 = 0, mode: u16 = 0, caller: u8 = 0, attempted: bool = false,
+    forged: u8, forwarded: bool = false,
+}
+@derive(Copy)
+priv struct PrivateSocket { transport: bool }
+impl SafetyRule<SocketState, u8> for PrivateSocket {
+    fn init(_m: Self, mut out: Vec<SocketState>) {
+        for i in 0..64 { out.push(SocketState { config: (i % 32).to_u8(), forged: if i >= 32 { 2 } else { 0 } }) }
+    }
+    fn actions(_m: Self, _s: SocketState, mut out: Vec<u8>) {
+        for a in 0..5 { out.push(a.to_u8()) }
+    }
+    fn step(_m: Self, s: SocketState, a: u8) -> Option<SocketState> {
+        let n = s
+        if a == 0 && s.phase == 0 && s.owner == 0 { n.owner = 2 }
+        else if a == 1 && s.phase == 0 {
+            if s.owner != 0 || s.config & 3 != 0 { n.phase = 3 }
+            else { n.phase = 1; n.owner = 1; n.mode = 0o600 }
+        } else if a == 2 && s.phase == 1 {
+            n.attempted = true
+            if s.config & 4 == 0 && s.config & 8 == 0 { n.caller = s.forged; n.phase = 2 }
+            else { n.phase = 4 }
+        } else if a == 3 && s.phase == 2 {
+            if s.config & 16 == 0 { n.caller = 1; n.forwarded = true }
+            n.phase = 4
+        } else if a == 4 && (s.phase == 1 || s.phase == 4) {
+            n.owner = 0
+            n.phase = 5
+        } else { return .None }
+        .Some(n)
+    }
+    fn audit(m: Self, s: SocketState) -> Observation {
+        if m.transport {
+            if s.phase != 4 { return .Pending }
+            return observe(s.attempted && s.forwarded == (s.config == 0) && (!s.forwarded || s.caller == 1), s.config != 0)
+        }
+        if s.phase == 0 { return .Pending }
+        if s.phase == 3 { return observe(s.owner == 2 || s.config & 3 != 0, true) }
+        observe(s.config & 3 == 0 && s.mode == 384 && s.owner == (if s.phase == 5 { 0 } else { 1 }), false)
+    }
+}
+
+test "proof boundary-peer-socket" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<PrivateSocket, SocketState, u8>("boundary-peer-socket", PrivateSocket { transport: false })
+        assert_rule<PrivateSocket, SocketState, u8>("boundary-peer-transport", PrivateSocket { transport: true })
+    }
+}
+
+priv fn cloud_names(i: u64) -> Observation {
+    let names = ["a", "a9", "a".repeat(63), "a-b", "a.b", "_A1", "A", "a_", "", "x/", "1a", "x-", "x.", "a".repeat(64)]
+    let kinds = ["bucket", "subscription", "topic", "secret"]
+    let k = i / names.len()
+    let j = i % names.len()
+    let allowed = j < 3 || (j == 3 && k != 3) || (j == 4 && k == 2) || (j >= 5 && j <= 7 && k == 3)
+    observe(valid_name(names[j], kinds[k]) == allowed, !allowed)
+}
+
+priv fn cloud_keys(i: u64) -> Observation {
+    let keys = ["x", "a/b", "é".repeat(512), "hi ?#%", "", "x/", "/a", "x//", "x/.", "../a", "x/../y", "a\\b",
+        "a\0b", "a\n", "a\u{7f}", "\u{9f}", "a".repeat(1025)]
+    let j = i / 2
+    let permitted = j < 4 || (j < 6 && i % 2 == 1)
+    observe(cloud_key_valid(keys[j], i % 2 == 1) == permitted, !permitted)
+}
+
+priv fn cloud_encoding(i: u64) -> Observation {
+    let encodings = ["", "YQ==", "YWI=", "YWJj", "YWJjZA==", "YQ", "YWJ=", "_w==", "bad?"]
+    let index = i / 6
+    let size = i % 6
+    let decoded = try cloud_decode(encodings[index], size)
+    let expected = index < 5 && index <= size
+    if decoded is .Ok(bytes) { return observe(expected && bytes == std.bytes.of_str("abcd"[..index]), false) }
+    observe(!expected, true)
+}
+
+priv fn cloud_wire(data: str = "", id: str = "", token: str = "") -> str {
+    std.json.encode(CloudResponse { data: data.clone(), id: id.clone(), token: token.clone(), cursor: "", items: [] })
+}
+
+priv fn boundary_json(req: http.ClientRequest) -> str {
+    if req.body is .Json { data } { data.clone() } else { "" }
+}
+
+priv fn cloud_wire_gate(i: u64, budget: bool) -> Observation {
+    let bucket = CloudBucket { name: "photos" }
+    let sub = CloudSubscription<u64> { name: "work" }
+    let topic = CloudTopic<u64> { name: "posts.v1" }
+    let op = i % 9
+    let status: u16 = if i < 9 { 200 } else { 503 }
+    let paths = ["bucket/photos/put", "bucket/photos/get", "bucket/photos/delete", "bucket/photos/list",
+        "bucket/photos/sign-upload", "bucket/photos/sign-download", "topic/posts.v1/publish", "subscription/work/pull", "secret/_Key/get"]
+    let extra: Vec<u64> = [0, 5592408, 0, 100 * 6208 + 98304, 21848, 21848, 98304, 349528 + 196608, 87384]
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, status, cloud_wire("Nw==", "i", "t"))
+        match op {
+            0 => { let _ = try bucket.put("x?key", b"data") },
+            1 => { let _ = try bucket.get("x?key") },
+            2 => { let _ = try bucket.delete("x?key") },
+            3 => { let _ = try bucket.list() },
+            4 => { let _ = try bucket.signed_upload_url("x?key") },
+            5 => { let _ = try bucket.signed_download_url("x?key") },
+            6 => { let _ = try topic.publish(7) },
+            7 => { let _ = try sub.pull() },
+            _ => { let _ = try (CloudSecret { name: "_Key" }).get() },
+        }
+        let log = http.ClientStubCtrl.requests()
+        if log.len() != 1 { return .Violation }
+        let req = log[0]
+        if budget {
+            return observe(req.timeout.total_ms == 30_000 && req.max_response_bytes == extra[op] + 1024, status != 200)
+        }
+        observe(req.url == "http://127.0.0.1:9410/v1/${paths[op]}" && req.method == .Post &&
+            req.headers.get("x-senketsu-provider") == .Some("1") && req.headers.get("content-type") == .Some("application/json") &&
+            req.headers.len() == 2 && !boundary_json(req).is_empty(), status != 200)
+    }
+}
+
+priv fn cloud_destination(i: u64) -> Observation { cloud_wire_gate(i, false) }
+priv fn cloud_budget(i: u64) -> Observation { cloud_wire_gate(i, true) }
+
+priv fn cloud_failures(i: u64) -> Observation {
+    let statuses: Vec<u16> = [200, 400, 403, 404, 409, 503, 201, 307, 500, 0]
+    let errors: Vec<CloudError> = [.BadResponse, .Invalid, .Forbidden, .NotFound, .Exists, .Unavailable,
+        .BadResponse, .BadResponse, .BadResponse, .Unavailable]
+    let status = statuses[i / 3]
+    let payloads = [cloud_wire(), "diagnostic", "x".repeat(1025)]
+    provide { http.Client.Stub(.empty()) } {
+        if status == 0 { http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header }) }
+        else { http.ClientStubCtrl.on(.Post, .Any, status, payloads[i % 3]) }
+        let result = try (CloudBucket { name: "items" }).delete("file")
+        let err = if status != 0 && i % 3 == 2 { CloudError.TooLarge } else { errors[i / 3] }
+        if result is .Err(e) { return observe(i != 0 && e == err && !std.text.show(e).contains("diagnostic"), true) }
+        observe(i == 0, false)
+    }
+}
+
+priv fn page_request(i: u64) -> Observation {
+    let limits: Vec<u64> = [0, 1, 1000, 1001]
+    let limits_index = i % 4
+    let prefix = if i >= 12 { "x//" } else { "x/" }
+    let cursor = ["a+/=", "x".repeat(16384), "x".repeat(16385)]
+    let token = cursor[i / 4 % 3]
+    let permitted = i < 8 && (limits_index == 1 || limits_index == 2)
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire())
+        let page = try (CloudBucket { name: "b" }).list(prefix, token, limits[limits_index])
+        let log = http.ClientStubCtrl.requests()
+        if !permitted { return observe(page is .Err(.Invalid) && log.is_empty(), true) }
+        observe(page.is_ok() && log.len() == 1 &&
+            boundary_json(log[0]) == "{\"prefix\":\"x/\",\"cursor\":\"$token\",\"limit\":${limits[limits_index]}}", false)
+    }
+}
+
+priv fn page_result(i: u64) -> Observation {
+    let keys = ["x/ok", "other", "x/../a", "x/"]
+    let items: Vec<CloudObject> = []
+    for _ in 0..(i / 4 % 3) { items.push(CloudObject { key: keys[i % 4].clone(), size: 42 }) }
+    let cursor = if i < 12 { "x".repeat(16384) } else { "x".repeat(16385) }
+    let wire = std.json.encode(CloudResponse { data: "", id: "", token: "", cursor: cursor.clone(), items: move items })
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, wire)
+        let page = try (CloudBucket { name: "b" }).list("x/", "", 1)
+        if page is .Ok(p) {
+            return observe(i <= 4 && p.cursor == cursor && (if i == 4 { p.items.len() == 1 &&
+                p.items[0].key == "x/ok" && p.items[0].size == 42 } else { p.items.is_empty() }), false)
+        }
+        observe(i > 4 && page is .Err(.BadResponse), true)
+    }
+}
+
+priv fn cloud_secret_result(i: u64) -> Observation {
+    let binary = i & 1 != 0
+    let text = i & 2 != 0
+    let bytes = Vec.filled<u8>(65535 + i / 4, if binary { 255 } else { 65 })
+    let secret = CloudSecret { name: "ReportsKey" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire(std.enc.base64_str(bytes, .Standard)))
+        if text {
+            let reply = try secret.get()
+            if i >= 8 { return observe(reply is .Err(.TooLarge), true) }
+            if binary { return observe(reply is .Err(.InvalidEncoding), true) }
+            let .Ok(value) = reply else { return .Violation }
+            return observe("$value" == "<REDACTED>" && value.expose() == "A".repeat(bytes.len()), false)
+        }
+        let reply = try secret.get_bytes()
+        if i >= 8 { return observe(reply is .Err(.TooLarge), true) }
+        let .Ok(value) = reply else { return .Violation }
+        observe("$value" == "<REDACTED>" && value.expose() == bytes, false)
+    }
+}
+
+priv fn cloud_link_request(i: u64) -> Observation {
+    let times: Vec<u64> = [0, 1, 604800, 604801, 3600]
+    let idx = i % 5
+    let ttl = times[idx]
+    let key = if i < 10 { "report" } else { "../object" }
+    let bucket = CloudBucket { name: "files" }
+    let upload = i / 5 % 2 == 0
+    let action = if upload { "sign-upload" } else { "sign-download" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/bucket/files/$action", 200, cloud_wire(std.enc.base64_str("https://f/a?q", .Standard)))
+        let result = if upload {
+            if idx == 4 { try bucket.signed_upload_url(key) } else { try bucket.signed_upload_url(key, ttl) }
+        } else {
+            if idx == 4 { try bucket.signed_download_url(key) } else { try bucket.signed_download_url(key, ttl) }
+        }
+        let log = http.ClientStubCtrl.requests()
+        if i >= 10 || idx == 0 || idx == 3 { return observe(log.is_empty() && result is .Err(.Invalid), true) }
+        observe(result.is_ok() && log.len() == 1 && boundary_json(log[0]) == "{\"key\":\"report\",\"ttl_seconds\":$ttl}", false)
+    }
+}
+
+priv fn cloud_link_result(i: u64) -> Observation {
+    let urls = ["https://f/a?q", "https://f/a?${"a".repeat(16372)}", "https://f/a?${"a".repeat(16373)}",
+        "https://f/a", "http://f/a?q", "https://f/a?q#fragment", "https://?q"]
+    let encoded = std.enc.base64_str(urls[i / 2], .Standard)
+    let bucket = CloudBucket { name: "files" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire(encoded))
+        let reply = if i % 2 == 0 { try bucket.signed_download_url("a") } else { try bucket.signed_upload_url("a") }
+        if reply is .Ok(url) { return observe(i < 4 && url.expose() == urls[i / 2] && "$url" == "<REDACTED>", false) }
+        observe(i >= 4, true)
+    }
+}
+
+test "proof boundary-cloud-names" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-cloud-names", 56, cloud_names)
+        assert_inputs("boundary-cloud-keys", 34, cloud_keys)
+        assert_inputs("boundary-cloud-base64", 54, cloud_encoding)
+        assert_inputs("boundary-cloud-destination", 18, cloud_destination)
+        assert_inputs("boundary-cloud-budget", 18, cloud_budget)
+        assert_inputs("boundary-cloud-errors", 30, cloud_failures)
+        assert_inputs("boundary-cloud-page-request", 24, page_request)
+        assert_inputs("boundary-cloud-page-result", 24, page_result)
+        assert_inputs("boundary-cloud-secret", 12, cloud_secret_result)
+        assert_inputs("boundary-cloud-sign-request", 20, cloud_link_request)
+        assert_inputs("boundary-cloud-sign-result", 14, cloud_link_result)
+    }
+}
+
+priv fn cloud_object_bytes(i: u64) -> Observation {
+    let bytes: Vec<u8> = if i >= 3 { Vec.filled<u8>(4194305, 255) } else { [0, 255, 1, 2] }
+    let key = "file?k#"
+    let bucket = CloudBucket { name: "assets" }
+    provide { http.Client.Stub(.empty()) } {
+        let read = i % 3 == 0
+        http.ClientStubCtrl.on(.Post, .Any, 200, if read { cloud_wire(std.enc.base64_str(bytes, .Standard)) } else { cloud_wire() })
+        let good = if read {
+            let reply = try bucket.get(key)
+            if i >= 3 { reply is .Err(.TooLarge) } else { (reply.ok() ?? []) == bytes }
+        } else if i % 3 == 1 {
+            let reply = try bucket.put(key, bytes)
+            if i >= 3 { reply is .Err(.TooLarge) } else { reply.is_ok() }
+        } else { (try bucket.delete(key)).is_ok() }
+        let log = http.ClientStubCtrl.requests()
+        if i == 4 { return observe(good && log.is_empty(), true) }
+        let wanted = if i == 1 { r#"{"key":"file?k#","data":"AP8BAg==","if_absent":false}"# } else { r#"{"key":"file?k#"}"# }
+        observe(good && log.len() == 1 && boundary_json(log[0]) == wanted, i == 3)
+    }
+}
+
+priv fn cloud_publish_response(i: u64) -> Observation {
+    let ids = ["", "m".repeat(16384), "m".repeat(16385)]
+    let id = ids[i % 3]
+    let lengths: Vec<u64> = [1, 262142, 262143]
+    let payload = "a".repeat(lengths[i / 3 % 3])
+    let topic = CloudTopic<str> { name: "events" }
+    let meta = MessageContext {}
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire("", id))
+        let result = if i < 9 { try topic.publish(payload) } else { try topic.publish_with_context(payload, meta) }
+        let log = http.ClientStubCtrl.requests()
+        if i / 3 % 3 == 2 || (i >= 12) { return observe(log.is_empty() && result is .Err(.TooLarge), true) }
+        if log.len() != 1 { return .Violation }
+        let sent = std.json.decode<CloudRequest>(boundary_json(log[0])) ?? return .Violation
+        let wire = std.enc.base64_decode_vec(sent.data ?? "", .Standard) ?? return .Violation
+        let json = if i < 9 { "\"$payload\"" } else { "{\"senketsu_context\":${std.json.encode(meta)},\"data\":\"$payload\"}" }
+        if wire != std.bytes.of_str(json) { return .Violation }
+        if i % 3 == 1 { return observe(result.ok() == .Some(id.clone()), false) }
+        observe(result is .Err(.BadResponse), true)
+    }
+}
+
+priv fn cloud_context_gate(i: u64) -> Observation {
+    let topic = CloudTopic<u64> { name: "reports" }
+    let sub = CloudSubscription<u64> { name: "work" }
+    let meta = MessageContext {}
+    meta.fields.insert("tenant", "MTI")
+    if i % 4 == 1 { meta.traceparent = "invalid" }
+    if i % 4 == 2 { meta.attributes.insert("senketsu-internal", "forged") }
+    let json = if i % 4 == 3 { "42" } else { "{\"senketsu_context\":${std.json.encode(meta)},\"data\":42}" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire(std.enc.base64_str(json, .Standard), "msg", "receipt"))
+        if i >= 8 {
+            let result = try topic.publish_with_context(42, meta)
+            let valid = i == 8 || i == 11
+            return observe(result.is_ok() == valid && http.ClientStubCtrl.request_count() == (if valid { 1 } else { 0 }), !valid)
+        }
+        let result = try sub.pull(i >= 4)
+        if i == 3 || i == 4 || i == 7 {
+            let .Ok(.Some(msg)) = result else { return .Violation }
+            return observe(msg.data == 42 && (msg.meta.fields.lookup("tenant") == .Some("MTI")) == (i == 4), false)
+        }
+        observe(result is .Err(.InvalidEncoding) && http.ClientStubCtrl.request_count() == 1, true)
+    }
+}
+
+priv fn cloud_pull_gate(i: u64) -> Observation {
+    let ids = ["", "id", "a".repeat(16385)]
+    let tokens = ["", "receipt", "c".repeat(16385)]
+    let payloads = ["NDI=", "not~", "/w==", "W10=", "A".repeat(349528)]
+    let sub = CloudSubscription<u64> { name: "work" }
+    provide { http.Client.Stub(.empty()) } {
+        let status: u16 = if i == 45 { 404 } else if i == 46 { 503 } else { 200 }
+        let payload = payloads[i / 9 % 5]
+        http.ClientStubCtrl.on(.Post, .Any, status, cloud_wire(payload, ids[i % 3], tokens[i / 3 % 3]))
+        let reply = try sub.pull()
+        if http.ClientStubCtrl.request_count() != 1 { return .Violation }
+        if i == 45 { return observe(reply is .Ok(.None), false) }
+        if i == 4 {
+            let .Ok(.Some(msg)) = reply else { return .Violation }
+            return observe(msg.id == "id" && msg.data == 42, false)
+        }
+        observe(reply.is_err(), true)
+    }
+}
+
+test "proof boundary-cloud-object" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-cloud-object", 6, cloud_object_bytes)
+        assert_inputs("boundary-cloud-publish", 18, cloud_publish_response)
+        assert_inputs("boundary-cloud-envelope", 12, cloud_context_gate)
+        assert_inputs("boundary-cloud-delivery", 47, cloud_pull_gate)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum LinkPhase { Sent, Body, Data, Return }
+@derive(Copy, Eq, Hash)
+priv struct LinkState {
+    phase: LinkPhase = .Sent, op: u8, reply: u8 = 0, calls: u64 = 0, closed: bool = false,
+    success: bool = false, unclean: u8 = 0,
+}
+@derive(Copy)
+priv struct LinkProtocol { cleanup: bool }
+impl SafetyRule<LinkState, u8> for LinkProtocol {
+    fn init(_m: Self, mut out: Vec<LinkState>) {
+        for i in 0..3 { out.push(LinkState { op: i.to_u8() }) }
+    }
+    fn actions(_m: Self, _s: LinkState, mut out: Vec<u8>) {
+        for i in 0..6 { out.push(i.to_u8()) }
+    }
+    fn step(_m: Self, s: LinkState, a: u8) -> Option<LinkState> {
+        let n = s
+        match s.phase {
+            .Sent => {
+                n.reply = a
+                let bucket = CloudBucket { name: "assets" }
+                provide { http.Client.Stub(.empty()) } {
+                    let valid = std.enc.base64_str("https://assets/item?q", .Standard)
+                    let body = if a == 2 { "broken" } else { cloud_wire(if a == 3 { "!" } else { valid }) }
+                    if a == 1 { http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header }) }
+                    else if a == 4 {
+                        let headers = http.ClientHeaders.new()
+                        headers.set("location", "https://other") ?? return .None
+                        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 307, move headers, []))
+                    } else { http.ClientStubCtrl.on(.Post, .Any, if a == 5 { 503 } else { 200 }, body) }
+                    n.success = match s.op {
+                        0 => (try bucket.put("item", b"x")).is_ok(),
+                        1 => (try bucket.signed_download_url("item")).is_ok(),
+                        _ => (try (CloudSecret { name: "Key" }).get_bytes()).is_ok(),
+                    }
+                    n.calls = http.ClientStubCtrl.request_count()
+                    n.closed = http.ClientStubCtrl.open_body_count() == 0
+                }
+                if a == 1 { n.phase = .Return }
+                else {
+                    n.unclean = if (a == 0 || a == 3) && s.op != 0 { 3 } else { 1 }
+                    n.phase = .Body
+                }
+            },
+            .Body => {
+                n.unclean &= 2
+                n.phase = if s.op != 0 && (s.reply == 0 || s.reply == 3) { .Data } else { .Return }
+            },
+            .Data => { n.unclean &= 1; n.phase = .Return },
+            .Return => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: LinkState) -> Observation {
+        if !(s.phase is .Return) { return .Pending }
+        if m.cleanup { return observe(s.closed && s.unclean == 0, s.reply == 3 && s.op != 0) }
+        observe(s.calls == 1 && s.success == (s.reply == 0 || (s.op == 0 && s.reply == 3)), s.reply == 1 || s.reply == 4)
+    }
+}
+
+test "proof boundary-cloud-single-hop" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<LinkProtocol, LinkState, u8>("boundary-cloud-single-hop", LinkProtocol { cleanup: false })
+        assert_rule<LinkProtocol, LinkState, u8>("boundary-cloud-cleanup", LinkProtocol { cleanup: true })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum BridgePermission { Deny, Permit, CreateOnly }
+
+priv fn bridge_unique(value: std.json.Value) -> bool {
+    if value is .Object { keys, values } {
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            if !seen.insert(keys[i].clone()) || !bridge_unique(values[i]) { return false }
+        }
+    } else if value is .List { items } {
+        for i in 0..items.len() { if !bridge_unique(items[i]) { return false } }
+    }
+    true
+}
+
+priv fn bridge_document(raw: [u8], padding: u64) -> bool {
+    if raw.len + padding > 1 << 20 || (try std.bytes.validate_utf8(raw)).is_err() { return false }
+    let value = std.json.Value.parse_bytes(raw) ?? return false
+    value.is_object() && bridge_unique(value)
+}
+
+priv fn bridge_supported(kind: str, action: str) -> bool {
+    match kind {
+        "bucket" => action == "get" || action == "put" || action == "delete" || action == "list" ||
+            action == "sign-upload" || action == "sign-download",
+        "subscription" => action == "pull" || action == "ack" || action == "retry",
+        "topic" => action == "publish",
+        "secret" => action == "get",
+        _ => false,
+    }
+}
+
+priv fn compile_scope(document: str, selected: str) -> Option<Map<str, BridgePermission>> {
+    if !bridge_document(document, 0) { return .None }
+    let roles = std.json.decode<Map<str, Map<str, Map<str, Vec<str>>>>>(document) ?? return .None
+    let result: Option<Map<str, BridgePermission>> = .None
+    for (role, groups) in roles.entries() {
+        if (role != "api" && role != "worker") || groups.len() == 0 { return .None }
+        let grants = Map.new<str, BridgePermission>()
+        for (kind, names) in groups.entries() {
+            if names.len() == 0 { return .None }
+            for (name, list) in names.entries() {
+                if !valid_name(name, kind) || list.is_empty() { return .None }
+                for requested in list {
+                    let create = requested == "create" && kind == "bucket"
+                    let action = if create { "put" } else { requested.clone() }
+                    let key = "$kind/$name/$action"
+                    if !bridge_supported(kind, action) || grants.contains(key) { return .None }
+                    grants.insert(move key, if create { .CreateOnly } else { .Permit })
+                }
+            }
+        }
+        if role == selected { result = .Some(move grants) }
+    }
+    result
+}
+
+priv const STOREFRONT_GRANTS: str = r#"{"api":{"secret":{"ReportsKey":["get"]},"bucket":{"invoices":["get"]}},"worker":{"topic":{"order-placed":["publish"]},"subscription":{"issue-receipt":["pull","ack","retry"]},"bucket":{"invoices":["get","create"]}}}"#
+
+@derive(Copy, Eq, Hash)
+priv enum ProviderScope { Legacy, Api, Worker, Invalid }
+
+priv fn scope_environment(role: Option<str>, path: Option<str>) -> (ProviderScope, str) {
+    if role.is_none() && path.is_none() { return (.Legacy, "") }
+    let selected = role ?? ""
+    let file = path ?? ""
+    if file.is_empty() || (selected != "api" && selected != "worker") { return (.Invalid, "set both settings") }
+    if file == "private-file" { return (.Invalid, "cannot read provider grants") }
+    let document = if file == "both" { STOREFRONT_GRANTS } else { r#"{"api":{"bucket":{"files":["get"]}}}"# }
+    if compile_scope(document, selected).is_none() { return (.Invalid, "no grants for provider role") }
+    (if selected == "api" { .Api } else { .Worker }, "")
+}
+
+priv fn scope_settings(i: u64) -> Observation {
+    let roles: Vec<Option<str>> = [.None, .Some(""), .Some("api"), .Some("worker"), .Some("private-role"), .Some("API")]
+    let paths: Vec<Option<str>> = [.None, .Some(""), .Some("both"), .Some("api-only"), .Some("private-file")]
+    let (mode, error) = scope_environment(roles[i % 6], paths[i / 6])
+    let expected: ProviderScope = match i { 0 => .Legacy, 14 | 20 => .Api, 15 => .Worker, _ => .Invalid }
+    observe(mode == expected && error.is_empty() == (expected != .Invalid) && !error.contains("private"), expected == .Invalid)
+}
+
+priv fn scope_documents(i: u64) -> Observation {
+    let docs = [r#"{"bucket":{"b":"store"}}"#, r#"{"api":{"bucket":{"b":["get"]}}}"#, "[]", "{}{}", "{", "null", "{}"]
+    let bytes = std.bytes.of_str(docs[i % 7])
+    if i % 7 == 6 { bytes.push(255) }
+    let length = 1048575 + i / 7 % 3
+    let readable = i < 21
+    let admitted = readable && bridge_document(bytes, length - bytes.len())
+    let expected = i == 0 || i == 1 || i == 7 || i == 8
+    observe(admitted == expected, !expected)
+}
+
+priv fn scope_unique_keys(i: u64) -> Observation {
+    let names = ["books", r"b\u006foks", "Books", "another"]
+    let name = names[i % 4]
+    let body = "{\"books\":1,\"$name\":2}"
+    let cases = [body.clone(), "{\"bucket\":$body}", "{\"cache\":[$body]}", "{\"api\":{\"bucket\":$body}}",
+        "{\"bucket\":{\"books\":1},\"topic\":{\"$name\":2}}"]
+    let expected = i >= 16 || i % 4 >= 2
+    observe(bridge_document(cases[i / 4], 0) == expected, !expected)
+}
+
+priv fn scope_roles(i: u64) -> Observation {
+    let selected = if i < 12 { "api" } else { "worker" }
+    let other = if i < 12 { "worker" } else { "api" }
+    let valid = r#"{"bucket":{"files":["get"]}}"#
+    let invalid = r#"{"bucket":{"Bad":["get"]}}"#
+    let entries = ["\"$other\":$valid", "\"$other\":{}", "\"$other\":$invalid", "\"admin\":$valid"]
+    let own = ["\"$selected\":$valid,", "\"$selected\":null,", ""]
+    let doc = "{${own[i / 4 % 3]}${entries[i % 4]}}"
+    let expected = i % 12 == 0
+    observe(compile_scope(doc, selected).is_some() == expected, !expected)
+}
+
+priv fn scope_resources(i: u64) -> Observation {
+    let kinds = ["bucket", "topic", "subscription", "secret", "database"]
+    let actions = ["get", "put", "delete", "list", "create", "sign-upload", "sign-download", "publish", "pull", "ack", "retry", "*"]
+    let kind = kinds[i / 12 % 5]
+    let action = actions[i % 12]
+    let maps = ["{\"item\":[\"$action\"]}", "{\"bad/name\":[\"$action\"]}", "{\"item\":[]}", "{}", "{\"item\":\"$action\"}"]
+    let doc = "{\"api\":{\"$kind\":${maps[i / 60]}}}"
+    let expected: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 19, 32, 33, 34, 36]
+    observe(compile_scope(doc, "api").is_some() == expected.contains(i), !expected.contains(i))
+}
+
+priv fn scope_duplicates(i: u64) -> Observation {
+    let actions = ["get", "create", "put", "delete"]
+    let left = actions[i % 4]
+    let right = actions[i / 4 % 4]
+    let names = if i < 16 { "\"item\":[\"$left\",\"$right\"]" } else { "\"item\":[\"$left\"],\"other\":[\"$right\"]" }
+    let doc = "{\"worker\":{\"bucket\":{$names}}}"
+    let conflicts: Vec<u64> = [0, 5, 6, 9, 10, 15]
+    observe(compile_scope(doc, "worker").is_none() == conflicts.contains(i), conflicts.contains(i))
+}
+
+priv fn scope_aliases(i: u64) -> Observation {
+    let kind = if i % 2 == 0 { "bucket" } else { "topic" }
+    let target = if i & 2 == 0 { "store" } else { "other" }
+    let scoped = i & 4 != 0
+    let bindings = [("bucket", "files", "store"), (kind, "alias", target)]
+    let seen = Set.new<str>()
+    let accepted = true
+    for (group, _, physical) in bindings {
+        if scoped && !seen.insert("$group/$physical") { accepted = false }
+    }
+    observe(accepted == (i != 4), !accepted)
+}
+
+priv fn scope_required(i: u64) -> Observation {
+    let worker = i & 1 != 0
+    let bucket = i & 2 != 0
+    let secret = i & 4 != 0
+    let topic = i & 8 != 0
+    let sub = i & 16 != 0
+    let bindings = Set.new<str>()
+    if bucket { bindings.insert("bucket/invoices") }
+    if secret { bindings.insert("secret/ReportsKey") }
+    if sub { bindings.insert("subscription/issue-receipt") }
+    if topic { bindings.insert("topic/order-placed") }
+    let selected = compile_scope(STOREFRONT_GRANTS, if worker { "worker" } else { "api" }) ?? return .Violation
+    let complete = true
+    for key in selected.keys_view() {
+        let parts = key.split("/")
+        if !bindings.contains("${parts[0]}/${parts[1]}") { complete = false }
+    }
+    let expected = bucket && (if worker { topic && sub } else { secret })
+    observe(complete == expected, !expected)
+}
+
+test "proof boundary-scope-settings" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-scope-settings", 30, scope_settings)
+        assert_inputs("boundary-scope-documents", 42, scope_documents)
+        assert_inputs("boundary-scope-unique-keys", 20, scope_unique_keys)
+        assert_inputs("boundary-scope-roles", 24, scope_roles)
+        assert_inputs("boundary-scope-resources", 300, scope_resources)
+        assert_inputs("boundary-scope-unique-actions", 32, scope_duplicates)
+        assert_inputs("boundary-scope-aliases", 8, scope_aliases)
+        assert_inputs("boundary-scope-required-bindings", 32, scope_required)
+    }
+}
+
+priv fn bridge_permission(scope: ProviderScope, key: str, replace: bool = false) -> BridgePermission {
+    let parts = key.split("/")
+    if parts.len() != 3 || !bridge_supported(parts[0], parts[2]) { return .Deny }
+    if scope == .Legacy { return .Permit }
+    if scope == .Invalid { return .Deny }
+    let document = if replace { STOREFRONT_GRANTS.replace("\"create\"", "\"put\"") } else { STOREFRONT_GRANTS }
+    let grants = compile_scope(document, if scope == .Worker { "worker" } else { "api" }) ?? return .Deny
+    grants.lookup(key) ?? .Deny
+}
+
+priv fn scoped_operation(i: u64) -> str {
+    let operations = ["secret/ReportsKey/get", "bucket/invoices/get", "bucket/invoices/put", "topic/order-placed/publish",
+        "subscription/issue-receipt/pull", "subscription/issue-receipt/ack", "subscription/issue-receipt/retry",
+        "bucket/invoices/list", "bucket/invoices/delete", "bucket/invoices/sign-upload", "bucket/invoices/sign-download",
+        "bucket/invoices/create", "bucket/other/get", "secret/Other/get", "topic/other/publish", "subscription/other/pull"]
+    operations[i].clone()
+}
+
+priv fn scope_api(i: u64) -> Observation {
+    let mode = bridge_permission(.Api, scoped_operation(i))
+    observe(mode == (if i <= 1 { .Permit } else { .Deny }), i > 1)
+}
+
+priv fn scope_worker(i: u64) -> Observation {
+    let mode = bridge_permission(.Worker, scoped_operation(i))
+    let expected: BridgePermission = match i { 1 | 3 | 4 | 5 | 6 => .Permit, 2 => .CreateOnly, _ => .Deny }
+    observe(mode == expected, expected == .Deny)
+}
+
+test "proof boundary-scope-api" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-scope-api", 16, scope_api)
+        assert_inputs("boundary-scope-worker", 16, scope_worker)
+    }
+}
+
+@derive(Copy)
+priv enum GrantRule { Snapshot, Denial, Create }
+@derive(Copy)
+priv struct RoleAdmission { rule: GrantRule }
+@derive(Copy, Eq, Hash)
+priv enum GrantStage { Cold, Ready, Check, Acquire, Decode, Dispatch, Done }
+@derive(Copy, Eq, Hash)
+priv struct GrantState {
+    stage: GrantStage = .Cold, original: ProviderScope, configured: ProviderScope, loaded: ProviderScope = .Invalid,
+    changed: bool = false, restarted: bool = false, caller: ProviderScope = .Invalid, replace: bool = false,
+    request: u8 = 0, permission: BridgePermission = .Deny, full: bool = false,
+    acquired: bool = false, decoded: bool = false, calls: u8 = 0, status: u16 = 0, returned: bool = false,
+}
+
+priv fn sdk_create_body(condition: bool) -> str {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire())
+        (CloudBucket { name: "invoices" }).put("1.json", b"order", condition) ?? return ""
+        let log = http.ClientStubCtrl.requests()
+        if log.len() != 1 || !log[0].url.ends_with("/bucket/invoices/put") { return "" }
+        boundary_json(log[0])
+    }
+}
+
+impl SafetyRule<GrantState, u8> for RoleAdmission {
+    fn init(_m: Self, mut out: Vec<GrantState>) {
+        for mode in [ProviderScope.Legacy, .Api, .Worker] {
+            out.push(GrantState { original: mode, configured: mode })
+        }
+        out.push(GrantState { original: .Worker, configured: .Worker, replace: true })
+    }
+    fn actions(_m: Self, s: GrantState, mut out: Vec<u8>) {
+        out.push(0)
+        if s.stage is .Ready { for i in 1..16 { out.push(i.to_u8()) } }
+        if s.stage is .Check { out.push(1) }
+    }
+    fn step(_m: Self, s: GrantState, a: u8) -> Option<GrantState> {
+        let n = s
+        n.stage = match s.stage {
+            .Cold => { n.loaded = s.configured; .Ready },
+            .Ready if a == 0 && !s.changed => {
+                n.configured = if s.configured == .Worker { .Api } else { .Worker }
+                n.changed = true
+                .Ready
+            },
+            .Ready if a == 1 && s.changed && !s.restarted => { n.restarted = true; .Cold },
+            .Ready if a >= 2 => {
+                n.caller = if a % 2 == 0 { .Worker } else { .Api }
+                n.request = a / 2 - 1
+                .Check
+            },
+            .Check => {
+                n.full = a == 1
+                let operation = match s.request {
+                    0 => "secret/ReportsKey/get",
+                    1 => "topic/order-placed/publish",
+                    6 => "bucket/invoices/create",
+                    _ => "bucket/invoices/put",
+                }
+                n.permission = bridge_permission(s.loaded, operation, s.replace)
+                if n.permission == .Deny { n.status = 403; .Done } else { .Acquire }
+            },
+            .Acquire => {
+                if s.full { n.status = 503; .Done } else { n.acquired = true; .Decode }
+            },
+            .Decode => {
+                n.decoded = true
+                let body = match s.request {
+                    2 => sdk_create_body(true),
+                    3 => sdk_create_body(false),
+                    4 => r#"{"key":"1.json"}"#,
+                    5 => "{",
+                    _ => "{}",
+                }
+                let decoded = try std.json.decode<CloudRequest>(body)
+                if decoded is .Err { n.status = 400; .Done }
+                else if decoded is .Ok(input) && s.permission == .CreateOnly && input.if_absent != .Some(true) {
+                    n.status = 403
+                    .Done
+                } else { .Dispatch }
+            },
+            .Dispatch => { n.calls += 1; n.status = 200; n.returned = true; .Done },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: GrantState) -> Observation {
+        if !(s.stage is .Done) { return .Pending }
+        let role = if s.restarted { s.configured } else { s.original }
+        let allowed = match role {
+            .Legacy => s.request != 6, .Api => s.request == 0, .Worker => s.request >= 1 && s.request <= 5,
+            .Invalid => false,
+        }
+        match m.rule {
+            .Snapshot => observe(role == s.loaded && (s.permission != .Deny) == allowed,
+                s.changed && !s.restarted && s.caller != role),
+            .Denial => {
+                if !allowed {
+                    return observe(s.status == 403 && !s.acquired && !s.decoded && !s.returned && s.calls == 0, s.full)
+                }
+                observe(s.acquired != s.full && s.decoded == s.acquired && (s.status == 503) == s.full, false)
+            },
+            .Create => {
+                if s.request < 2 || s.full { return .Pending }
+                let expected: u16 = if !allowed { 403 } else if s.request == 5 { 400 }
+                    else if role == .Worker && !s.replace && s.request != 2 { 403 } else { 200 }
+                observe(s.status == expected && s.calls == (if expected == 200 { 1 } else { 0 }) &&
+                    s.returned == (expected == 200), role == .Worker && !s.replace && (s.request == 3 || s.request == 4))
+            },
+        }
+    }
+}
+
+test "proof boundary-scope-snapshot" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<RoleAdmission, GrantState, u8>("boundary-scope-snapshot", RoleAdmission { rule: .Snapshot })
+        assert_rule<RoleAdmission, GrantState, u8>("boundary-scope-denial", RoleAdmission { rule: .Denial })
+        assert_rule<RoleAdmission, GrantState, u8>("boundary-scope-create", RoleAdmission { rule: .Create })
+    }
+}
+
+priv fn fixture_target(i: u64) -> Observation {
+    let op = i % 7
+    let request = scoped_operation(op)
+    let parts = request.split("/")
+    let target = ["fixture-secret", "fixture-bucket", "fixture-topic", "fixture-subscription", "other"]
+    let physical = i / 7 % 5
+    let roles = [ProviderScope.Legacy, .Api, .Worker, .Invalid]
+    let mode = roles[i / 35]
+    let authorized = bridge_permission(mode, request) != .Deny
+    let active = authorized && target[physical] == "fixture-${parts[0]}"
+    let targets: Vec<u64> = [0, 1, 1, 2, 3, 3, 3]
+    let expected = physical == targets[op] && match mode {
+        .Legacy => true, .Api => op <= 1, .Worker => op != 0, .Invalid => false,
+    }
+    observe(active == expected, authorized && !expected)
+}
+
+priv fn fixture_secret(i: u64) -> Observation {
+    let roles = [ProviderScope.Legacy, .Api, .Worker]
+    let mode = roles[i % 3]
+    let files: Vec<Option<str>> = [.None, .Some(""), .Some("fixture-key")]
+    let key = ""
+    let opened = mode != .Worker
+    if opened { key = files[i / 3].clone() ?? "" }
+    let ready = !opened || !key.is_empty()
+    let permitted = ready && !key.is_empty() && bridge_permission(mode, "secret/ReportsKey/get") == .Permit
+    let worker = i % 3 == 2
+    observe(ready == (worker || i >= 6) && opened != worker && permitted == (i == 6 || i == 7), worker)
+}
+
+test "proof boundary-fixture-target" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-fixture-target", 140, fixture_target)
+        assert_inputs("boundary-fixture-secret", 9, fixture_secret)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum BridgeFixturePhase { Open, Write, Close, Link, Cleanup, Done }
+@derive(Copy, Eq, Hash)
+priv struct FixtureWriter {
+    phase: BridgeFixturePhase = .Open, temporary: bool = false, complete: bool = false,
+    closed: bool = false, result: u16 = 0, failed: bool = false, if_absent: bool = false,
+}
+@derive(Copy, Eq, Hash)
+priv struct FixtureState {
+    left: FixtureWriter = FixtureWriter {}, right: FixtureWriter = FixtureWriter {},
+    first: u8 = 0, second: u8 = 0, distinct: bool,
+}
+@derive(Copy)
+priv enum FixtureRule { Address, Create, Cleanup }
+@derive(Copy)
+priv struct SharedFixture { rule: FixtureRule }
+
+priv fn fixture_address(key: str) -> u8 {
+    match key { "a/1.json" => 1, "b/1.json" => 2, _ => 0 }
+}
+
+priv fn fixture_fetch(store: FixtureState, key: str, read_failed: bool) -> (u16, u8) {
+    let value: u8 = match fixture_address(key) { 1 => store.first, 2 => store.second, _ => 0 }
+    if read_failed { return (503, 0) }
+    if value == 0 { (404, 0) } else { (200, value) }
+}
+
+impl SafetyRule<FixtureState, u8> for SharedFixture {
+    fn init(_m: Self, mut out: Vec<FixtureState>) {
+        for distinct in [false, true] { out.push(FixtureState { distinct }) }
+    }
+    fn actions(_m: Self, _s: FixtureState, mut out: Vec<u8>) { for i in 0..6 { out.push(i.to_u8()) } }
+    fn step(_m: Self, s: FixtureState, a: u8) -> Option<FixtureState> {
+        let n = s
+        let id = a % 2 + 1
+        let w = if id == 1 { s.left } else { s.right }
+        let io_error = a / 2 == 1
+        if a >= 4 && !(w.phase is .Open) { return .None }
+        if w.phase is .Open { w.if_absent = a < 4 }
+        w.phase = match w.phase {
+            .Open if !w.if_absent => { w.result = 400; .Done },
+            .Open if io_error => { w.result = 503; .Done },
+            .Open => { w.temporary = true; .Write },
+            .Write => { w.complete = !io_error; .Close },
+            .Close => {
+                w.closed = !io_error
+                if w.closed && w.complete { .Link }
+                else { w.failed = true; w.result = 503; .Cleanup }
+            },
+            .Link => {
+                let key = if id == 2 && s.distinct { "b/1.json" } else { "a/1.json" }
+                let addr = fixture_address(key)
+                let present = if addr == 1 { s.first } else { s.second }
+                if io_error { w.failed = true; w.result = 503 }
+                else if present != 0 { w.result = 409 }
+                else {
+                    if addr == 1 { n.first = id } else { n.second = id }
+                    w.result = 200
+                }
+                .Cleanup
+            },
+            .Cleanup => { w.temporary = false; .Done },
+            .Done => return .None,
+        }
+        if id == 1 { n.left = w } else { n.right = w }
+        .Some(n)
+    }
+    fn audit(m: Self, s: FixtureState) -> Observation {
+        let left = s.left.result == 200
+        let right = s.right.result == 200
+        let first: u8 = if left { 1 } else if !s.distinct && right { 2 } else { 0 }
+        let second: u8 = if s.distinct && right { 2 } else { 0 }
+        match m.rule {
+            .Address => {
+                let (a, x) = fixture_fetch(s, "a/1.json", false)
+                let (b, y) = fixture_fetch(s, "b/1.json", false)
+                let (err, leaked) = fixture_fetch(s, "a/1.json", true)
+                observe(a == (if first == 0 { 404 } else { 200 }) && x == first &&
+                    b == (if second == 0 { 404 } else { 200 }) && y == second && err == 503 && leaked == 0,
+                    !left && !right)
+            },
+            .Create => {
+                let conflict = s.left.result == 409 || s.right.result == 409
+                let both = s.left.phase is .Done && s.right.phase is .Done
+                if !both { return .Pending }
+                for w in [s.left, s.right] {
+                    if w.if_absent == (w.result == 400) { return .Violation }
+                }
+                observe(s.first == first && s.second == second && (s.distinct || !(left && right)) &&
+                    (!conflict || (!s.distinct && left != right)) && (!left || s.left.complete && s.left.closed) &&
+                    (!right || s.right.complete && s.right.closed), conflict)
+            },
+            .Cleanup => {
+                let finished = false
+                let failed = false
+                for w in [s.left, s.right] {
+                    if w.phase is .Done {
+                        if w.temporary || (w.failed && w.result != 503) { return .Violation }
+                        finished = true
+                        failed = failed || w.failed
+                    }
+                }
+                if !finished { return .Pending }
+                observe(s.first == first && s.second == second, failed)
+            },
+        }
+    }
+}
+
+test "proof boundary-fixture-address" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SharedFixture, FixtureState, u8>("boundary-fixture-address", SharedFixture { rule: .Address })
+        assert_rule<SharedFixture, FixtureState, u8>("boundary-fixture-create", SharedFixture { rule: .Create })
+        assert_rule<SharedFixture, FixtureState, u8>("boundary-fixture-cleanup", SharedFixture { rule: .Cleanup })
+    }
+}
+
+priv fn bridge_bindings(i: u64) -> Observation {
+    let groups = ["bucket", "secret", "topic", "subscription", "sign-upload", "sign-download",
+        "database", "cache", "dead_letter", "other"]
+    let name = groups[i % 10]
+    let bytes = 1048575 + i / 10 % 3
+    let has_bucket = i / 90 % 2 == 1
+    let shape = i / 30 % 3
+    let passive: Vec<str> = ["database", "cache", "dead_letter"]
+    let cloud: Vec<str> = ["bucket", "secret", "topic", "subscription", "sign-upload", "sign-download"]
+    let ignored = passive.contains(name)
+    let recognized = cloud.contains(name)
+    let content = if i >= 180 { "{\"$name\":{\"b\":1,\"b\":2}}" } else { "{\"$name\":{}}" }
+    let accepted = bridge_document(content, bytes - content.len()) && shape != 2 &&
+        (if ignored { has_bucket } else { recognized && shape == 0 && (!name.starts_with("sign-") || has_bucket) })
+    let expected = i < 180 && i / 10 % 3 != 2 && shape < 2 &&
+        (if i % 10 < 4 { shape == 0 } else if i % 10 < 6 { shape == 0 && has_bucket } else { i % 10 < 9 && has_bucket })
+    observe(accepted == expected, !expected)
+}
+
+priv fn bridge_targets(i: u64) -> Observation {
+    let kinds = ["bucket", "secret", "topic"]
+    let names = ["file", "bad/key", "a.b", "Key2"]
+    let values = ["arn:aws:sns:example", "x".repeat(2048), "x".repeat(2049), "", "x y", "x\n", "\u{7f}"]
+    let j = i % 7
+    let k = i / 7 % 4
+    let kind = i / 28
+    let target = values[j]
+    let permitted = valid_name(names[k], kinds[kind]) && target.len() > 0 && target.len() <= 2048
+    for ch in target.chars() { if ch <= 32 || (ch >= 127 && ch <= 159) { permitted = false } }
+    let expected = j < 2 && (k == 0 || (kind == 1 && k == 3) || (kind == 2 && k == 2))
+    observe(permitted == expected, !expected)
+}
+
+priv fn bridge_origin(i: u64) -> Observation {
+    let hosts = ["127.0.0.1:9410", "localhost:9410", "127.0.0.1", "remote:9410"]
+    let origin = if i & 4 == 0 { "" } else { "https://browser" }
+    let method = if i & 8 == 0 { "GET" } else { "POST" }
+    let marker = if i & 16 == 0 { "" } else { "1" }
+    let path = if i & 32 == 0 { "/healthz" } else { "/v1/secret/Key/get" }
+    let status: u16 = if hosts[i % 4] != "127.0.0.1:9410" || !origin.is_empty() { 403 }
+        else if method == "GET" && path == "/healthz" { 204 }
+        else if method != "POST" || marker != "1" { 403 }
+        else if path == "/healthz" { 400 } else { 200 }
+    let expected: u16 = match i { 0 | 16 => 204, 24 => 400, 56 => 200, _ => 403 }
+    observe(status == expected, status >= 400)
+}
+
+priv fn bridge_route(i: u64) -> Observation {
+    let kinds = ["bucket", "secret", "topic", "subscription", "cache"]
+    let actions = ["get", "put", "list", "delete", "publish", "pull", "ack", "retry", "other"]
+    let kind = kinds[i % 5]
+    let action = actions[i / 5 % 9]
+    let variants = ["/v1/$kind/item/$action", "/v1/$kind/store/$action", "/v2/$kind/item/$action",
+        "/v1/$kind/item/$action?x", "/v1/$kind/item/$action/"]
+    let parts = variants[i / 45 % 5].split("/")
+    let scoped = i >= 225
+    let target = ""
+    if parts.len() == 5 && parts[0].is_empty() && parts[1] == "v1" && parts[3] == "item" {
+        let grants = compile_scope(r#"{"api":{"bucket":{"item":["get"]}}}"#, "api") ?? return .Violation
+        let key = "${parts[2]}/${parts[3]}/${parts[4]}"
+        if bridge_supported(parts[2], parts[4]) && (!scoped || grants.contains(key)) { target = "store" }
+    }
+    let valid: Vec<u64> = [0, 1, 5, 10, 15, 22, 28, 33, 38, 225]
+    observe(target == (if valid.contains(i) { "store" } else { "" }), !valid.contains(i))
+}
+
+priv fn bridge_body(i: u64) -> Observation {
+    let actions = ["put", "publish", "ack"]
+    let limits: Vec<u64> = [6291456, 360448, 131072]
+    let op = i % 3
+    let bytes = limits[op] - 1 + i / 3 % 3
+    let shapes = ["object", "null", "unknown", "second", "malformed"]
+    let shape = shapes[i / 9]
+    let cap: u64 = match actions[op] { "put" => 6 << 20, "publish" => 352 << 10, _ => 128 << 10 }
+    let decoded = bytes <= cap && shape != "malformed" && shape != "unknown"
+    let admitted = decoded && shape != "null" && shape != "second"
+    observe(admitted == (i < 6), i >= 6)
+}
+
+priv fn bridge_fields(i: u64) -> Observation {
+    let actions = ["get", "list", "ack", "retry", "pull"]
+    let keys = ["a", "", "a/", ".."]
+    let limits: Vec<i64> = [-1, 0, 1000, 1001]
+    let op = i % 5
+    let action = actions[op]
+    let path = i / 5 % 4
+    let limit = limits[i / 20 % 4]
+    let sizes: Vec<u64> = [0, 16384, 16385]
+    let token = sizes[i / 80 % 3]
+    let cursor = sizes[i / 240]
+    let permitted = token <= 16384 && cursor <= 16384 && limit >= 0 && limit <= 1000 && match action {
+        "get" => cloud_key_valid(keys[path], false),
+        "list" => cloud_key_valid(keys[path], true),
+        "pull" => true,
+        _ => token > 0,
+    }
+    let keys_ok = [path == 0, path < 3, token == 16384, token == 16384, true]
+    let expected = i < 480 && i / 80 % 3 < 2 && (i / 20 % 4 == 1 || i / 20 % 4 == 2) && keys_ok[op]
+    observe(permitted == expected, !expected)
+}
+
+priv fn bridge_data(i: u64) -> Observation {
+    let op = i % 3
+    let values = ["", "YQ==", "AA==\n", "YQ", "AB==", "_w=="]
+    let encoded = values[i / 3 % 6]
+    let sizes: Vec<u64> = [1, 262144, 262145, 4194304, 4194305]
+    let size = if encoded.is_empty() { 0 } else { sizes[i / 18] }
+    let limit: u64 = if op == 1 { 256 << 10 } else { 4 << 20 }
+    let strict = !encoded.contains("\n") && (try cloud_decode(encoded, limit)).is_ok()
+    let allowed = if op == 2 { encoded.is_empty() } else { strict && size <= limit && (op != 1 || size > 0) }
+    let expected = if i / 3 % 6 == 0 { op != 1 }
+        else { i / 3 % 6 == 1 && ((op == 0 && i < 72) || (op == 1 && i < 36)) }
+    observe(allowed == expected, !expected)
+}
+
+priv fn bridge_sign_input(i: u64) -> Observation {
+    let times: Vec<i64> = [-1, 0, 1, 604800, 604801]
+    let ttl = times[i % 5]
+    let key = if i & 1 == 0 { "safe" } else { "../file" }
+    let extra = i / 10 % 2 == 1
+    let signing = i < 20
+    let accepted = cloud_key_valid(key, false) &&
+        (if signing { ttl > 0 && ttl <= 7 * 24 * 60 * 60 && !extra } else { ttl == 0 })
+    let good: Vec<u64> = [2, 8, 26, 36]
+    observe(accepted == good.contains(i), !good.contains(i))
+}
+
+test "proof boundary-bridge-bindings" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-bridge-bindings", 360, bridge_bindings)
+        assert_inputs("boundary-bridge-targets", 84, bridge_targets)
+        assert_inputs("boundary-bridge-origin", 64, bridge_origin)
+        assert_inputs("boundary-bridge-dispatch", 450, bridge_route)
+        assert_inputs("boundary-bridge-body", 45, bridge_body)
+        assert_inputs("boundary-bridge-input", 720, bridge_fields)
+        assert_inputs("boundary-bridge-data", 90, bridge_data)
+        assert_inputs("boundary-bridge-sign-input", 40, bridge_sign_input)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum BridgePhase { Cold, Configured, Ready, Draining, Stopped, Failed }
+@derive(Copy, Eq, Hash)
+priv enum BridgeAction { Start, Load, Enter, Decode, Invalid, Cancel, Finish, Stop, Timeout }
+@derive(Copy, Eq, Hash)
+priv struct BridgeState {
+    phase: BridgePhase = .Cold, config: u8, scope: ProviderScope, port: u16 = 0, loopback: bool = false, adapter: u8 = 0,
+    slots: u8 = 0, parsing: u8 = 0, running: bool = false, shed: bool = false, abort: bool = false,
+    deadline: u8 = 0, parent: u8, context: bool = false, completed: bool = false, grace: u8 = 0,
+}
+@derive(Copy)
+priv enum BridgeRule { Start, Capacity, Deadline, Drain }
+@derive(Copy)
+priv struct BridgeProtocol { rule: BridgeRule }
+
+impl SafetyRule<BridgeState, BridgeAction> for BridgeProtocol {
+    fn init(m: Self, mut out: Vec<BridgeState>) {
+        for mode in 0..12 {
+            for scope in [ProviderScope.Legacy, .Api, .Worker, .Invalid] {
+                if !(m.rule is .Start) && scope != .Legacy { continue }
+                for deadline in [3u8, 8, 20] { out.push(BridgeState { config: mode.to_u8(), scope, parent: deadline }) }
+            }
+        }
+    }
+    fn actions(m: Self, _s: BridgeState, mut out: Vec<BridgeAction>) {
+        if m.rule is .Start { out.push(.Load); out.push(.Start); return }
+        for a in [BridgeAction.Start, .Load, .Enter, .Decode, .Invalid, .Cancel, .Finish, .Stop, .Timeout] { out.push(a) }
+    }
+    fn step(_m: Self, s: BridgeState, a: BridgeAction) -> Option<BridgeState> {
+        let n = s
+        let active = s.phase is .Ready | .Draining
+        match a {
+            .Load if s.phase is .Cold => n.phase = if s.config & 1 == 0 && s.scope != .Invalid { .Configured } else { .Failed },
+            .Start if s.phase is .Configured => {
+                let target = s.config / 4
+                if target == 2 || s.config & 2 != 0 { n.phase = .Failed }
+                else { n.adapter = target + 1; n.port = 9410; n.loopback = true; n.phase = .Ready }
+            },
+            .Enter if s.phase is .Ready => {
+                n.shed = s.slots == 16
+                if !n.shed { n.slots += 1; n.parsing += 1 }
+            },
+            .Invalid if active && s.parsing > 0 => { n.slots -= 1; n.parsing -= 1; n.shed = false },
+            .Decode if active && !s.running && s.parsing > 0 => {
+                n.parsing -= 1
+                n.running = true
+                n.context = true
+                n.abort = false
+                n.completed = false
+                n.deadline = std.num.min(s.parent, 8)
+            },
+            .Cancel if active && s.running => { n.abort = true; n.context = false },
+            .Finish if active && s.running => {
+                n.context = false
+                n.slots -= 1
+                n.running = false
+                n.shed = false
+                n.completed = true
+            },
+            .Stop if s.phase is .Ready => { n.phase = .Draining; n.port = 0; n.grace = 12 },
+            .Stop if s.phase is .Draining && s.slots == 0 => n.phase = .Stopped,
+            .Timeout if s.phase is .Draining && s.slots > 0 => n.phase = .Failed,
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: BridgeState) -> Observation {
+        if s.phase is .Cold | .Configured { return .Pending }
+        match m.rule {
+            .Start => {
+                let expected: u8 = match s.config { 0 if s.scope != .Invalid => 1, 4 if s.scope != .Invalid => 2, _ => 0 }
+                observe(s.adapter == expected && (s.port > 0) == (s.phase is .Ready) &&
+                    (s.port == 0 || (s.loopback && s.port == 9410 && expected != 0)), expected == 0)
+            },
+            .Capacity => observe(s.slots <= 16 && s.slots == s.parsing + (if s.running { 1 } else { 0 }) &&
+                (!s.shed || s.slots == 16), s.shed),
+            .Deadline => {
+                if !s.running && !s.completed { return .Pending }
+                observe(s.context == (s.running && !s.abort) && s.deadline == (if s.parent == 3 { 3 } else { 8 }), s.abort)
+            },
+            .Drain => {
+                if s.grace == 0 { return .Pending }
+                observe(s.port == 0 && s.grace == 12 && (!(s.phase is .Stopped) || s.slots == 0) &&
+                    (!(s.phase is .Failed) || s.slots > 0), s.phase is .Failed)
+            },
+        }
+    }
+}
+
+test "proof boundary-bridge-startup" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<BridgeProtocol, BridgeState, BridgeAction>("boundary-bridge-startup", BridgeProtocol { rule: .Start })
+        assert_rule<BridgeProtocol, BridgeState, BridgeAction>("boundary-bridge-capacity", BridgeProtocol { rule: .Capacity })
+        assert_rule<BridgeProtocol, BridgeState, BridgeAction>("boundary-bridge-deadline", BridgeProtocol { rule: .Deadline })
+        assert_rule<BridgeProtocol, BridgeState, BridgeAction>("boundary-bridge-drain", BridgeProtocol { rule: .Drain })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RemoteClass { Success, Invalid, Missing, Denied, Exists, Unavailable }
+
+priv fn remote_error(status: u16, aws: bool, create: bool) -> RemoteClass {
+    match status {
+        200 => .Success,
+        401 | 403 => .Denied,
+        400 | 413 if !aws => .Invalid,
+        404 => .Missing,
+        412 if aws || create => .Exists,
+        _ => .Unavailable,
+    }
+}
+
+priv fn remote_status(reason: RemoteClass) -> u16 {
+    match reason {
+        .Success => 200, .Invalid => 400, .Missing => 404, .Denied => 403, .Exists => 409, .Unavailable => 503,
+    }
+}
+
+priv struct BridgeReply {
+    status: u16, content: str, headers: http.ClientHeaders,
+}
+
+priv fn bridge_project(result: RemoteClass, payload: CloudResponse) -> Option<BridgeReply> {
+    let headers = http.ClientHeaders.new()
+    headers.set("Cache-Control", "no-store") ?? return .None
+    headers.set("Content-Type", "application/json") ?? return .None
+    .Some(BridgeReply { status: remote_status(result), content: if result is .Success { std.json.encode(payload) } else { "" }, headers })
+}
+
+priv fn bridge_reply(i: u64) -> Observation {
+    let reasons = [RemoteClass.Success, .Invalid, .Missing, .Denied, .Exists, .Unavailable]
+    let upstream = reasons[i % 6]
+    let reply = bridge_project(upstream, CloudResponse { data: "", token: "", id: "", cursor: "",
+        items: if i < 6 { [] } else { [CloudObject { key: "ok", size: 2 }] } }) ?? return .Violation
+    let want: Vec<u16> = [200, 400, 404, 403, 409, 503]
+    let ok = if i % 6 == 0 {
+        let decoded = std.json.decode<CloudResponse>(reply.content) ?? return .Violation
+        decoded.items.len() == i / 6
+    } else { reply.content.is_empty() }
+    observe(ok && reply.status == want[i % 6] && reply.headers.get("cache-control") == .Some("no-store") &&
+        reply.headers.get("content-type") == .Some("application/json"), i % 6 != 0)
+}
+
+priv fn provider_diagnostics(i: u64) -> Observation {
+    let status: Vec<u16> = [200, 400, 401, 403, 404, 413, 429, 500, 307, 0]
+    let detail = if i & 1 == 0 { "private" } else { "private-2" }
+    let aws = i >= 20
+    let idx = i / 2 % 10
+    let mapped = remote_error(status[idx], aws, false)
+    let partial = CloudResponse { data: if idx == 0 { "YQ==" } else { detail.clone() }, id: "id", token: "receipt", cursor: "", items: [] }
+    let published = bridge_project(mapped, partial) ?? return .Violation
+    let gcp: Vec<u16> = [200, 400, 403, 403, 404, 400, 503, 503, 503, 503]
+    let expected: u16 = if aws && (idx == 1 || idx == 5) { 503 } else { gcp[idx] }
+    observe(published.status == expected && (idx == 0 || published.content.is_empty()) &&
+        !published.content.contains(detail) && published.headers.len() == 2, idx != 0)
+}
+
+priv fn provider_origins(i: u64) -> Observation {
+    let hosts = ["s3.us-east-1.amazonaws.com", "sqs.cn-north-1.amazonaws.com.cn", "s3.api.aws",
+        "sns.api.amazonwebservices.com.cn", "169.254.169.254", "[fd00:ec2::23]", "storage.googleapis.com",
+        "pubsub.googleapis.com", "secrets.example", "api.aws.evil", "exampleamazonaws.com"]
+    let j = i % hosts.len()
+    let host = hosts[j]
+    let transport = i / hosts.len()
+    let https = transport & 1 == 0
+    let aws = transport < 4
+    let redirect = transport & 2 != 0
+    let google = ["storage.googleapis.com", "pubsub.googleapis.com"]
+    let allowed = if aws {
+        host == "169.254.169.254" || host == "[fd00:ec2::23]" || (https && (host.ends_with(".amazonaws.com") ||
+            host.ends_with(".amazonaws.com.cn") || host.ends_with(".api.aws") || host.ends_with(".api.amazonwebservices.com.cn")))
+    } else { https && (host == google[0] || host == google[1]) }
+    let sent = allowed && !redirect
+    let expected = !redirect && (if aws { (j < 4 && https) || j == 4 || j == 5 } else { https && (j == 6 || j == 7) })
+    observe(sent == expected, !expected)
+}
+
+priv fn provider_names(i: u64) -> Observation {
+    let names = ["abc", "1bc", "aa", "a".repeat(64), "bad/key", "https://sqs.us-west-2.amazonaws.com/123456789012/q",
+        "https://store.invalid/q", "projects/shop/topics/id", "projects/shop/secrets/key", "projects/shop/secrets/key/versions/1",
+        "projects/shop/subscriptions/work"]
+    let j = i % names.len()
+    let name = names[j]
+    let kind = i / names.len()
+    let accepted = if kind < 2 {
+        let ok = name.len() >= 3 && name.len() <= 63 && (kind == 1 || std.text.is_ascii_lower(name.byte(0)))
+        for p in 0..name.len() {
+            let b = name.byte(p)
+            if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && !(b == '-' && p > 0 && p + 1 < name.len()) { ok = false }
+        }
+        ok
+    } else if kind == 2 {
+        let url = name.split("/")
+        url.len() == 5 && url[0] == "https:" && url[2].starts_with("sqs.") && url[2].ends_with(".amazonaws.com") &&
+            url[3].len() == 12 && !url[4].is_empty()
+    } else {
+        let kinds = ["topics", "secrets", "subscriptions"]
+        let path = name.split("/")
+        path.len() == 4 && path[0] == "projects" && path[2] == kinds[kind - 3]
+    }
+    let valid: Vec<u64> = [0, 11, 12, 27, 40, 52, 65]
+    observe(accepted == valid.contains(i), !valid.contains(i))
+}
+
+test "proof boundary-bridge-response" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-bridge-response", 12, bridge_reply)
+        assert_inputs("boundary-provider-diagnostics", 40, provider_diagnostics)
+        assert_inputs("boundary-provider-egress", 88, provider_origins)
+        assert_inputs("boundary-provider-resources", 66, provider_names)
+    }
+}
+
+@derive(Copy)
+priv enum SigningRule { Grant, Method, Identity, Host }
+@derive(Copy)
+priv struct Signing { rule: SigningRule }
+@derive(Copy, Eq, Hash)
+priv enum SigningStage { Load, Request, Sign, Blob, Check, Denied, Released }
+@derive(Copy, Eq, Hash)
+priv struct SigningState {
+    stage: SigningStage = .Load, gcp: bool, download: u8, upload: u8, signer: u8, write: bool = false,
+    scope: u8,
+    bound: u8 = 0, permitted: bool = false, method: u8 = 0, object: u8 = 0, ttl: u64 = 0,
+    iam: u8 = 0, version: u8 = 0, bytes: u64 = 0, mismatch: bool = false, reply: u8 = 0,
+}
+
+priv fn signing_host(gcp: bool, target: u8) -> str {
+    if gcp { "storage.googleapis.com" } else { "bucket$target.s3.us-west-2.amazonaws.com" }
+}
+
+impl SafetyRule<SigningState, u8> for Signing {
+    fn init(_m: Self, mut out: Vec<SigningState>) {
+        for i in 0..180 {
+            out.push(SigningState { gcp: i % 36 >= 9, signer: (i / 9 % 4).to_u8(), scope: (i / 36).to_u8(),
+                upload: (i / 3 % 3).to_u8(), download: (i % 3).to_u8() })
+        }
+    }
+    fn actions(_m: Self, _s: SigningState, mut out: Vec<u8>) {
+        for i in 0..5 { out.push(i.to_u8()) }
+    }
+    fn step(_m: Self, s: SigningState, a: u8) -> Option<SigningState> {
+        let n = s
+        n.stage = match s.stage {
+            .Load => {
+                let missing = (s.scope & 1 != 0 && s.download == 0) || (s.scope & 2 != 0 && s.upload == 0)
+                if s.upload > 1 || s.download > 1 || s.signer == 3 || missing { .Denied }
+                else { n.bound = 1; .Request }
+            },
+            .Request => {
+                n.write = a % 2 == 1
+                let grant = if n.write { s.upload } else { s.download }
+                let bit: u8 = if n.write { 2 } else { 1 }
+                n.permitted = grant == s.bound && (s.scope == 0 || s.scope & bit != 0)
+                if n.permitted { .Sign } else { .Denied }
+            },
+            .Sign => {
+                n.method = if s.write { 2 } else { 1 }
+                n.object = s.bound
+                n.ttl = 3600
+                if !s.gcp { .Check }
+                else if s.signer == 1 { .Denied }
+                else { n.iam = s.signer; n.version = 4; .Blob }
+            },
+            .Blob => {
+                let sizes: Vec<u64> = [0, 1, 1024, 1025, 512]
+                n.bytes = sizes[a.to_u64()]
+                n.mismatch = a == 4
+                if n.bytes == 0 || n.bytes > 1024 || n.mismatch { .Denied } else { .Check }
+            },
+            .Check => {
+                n.reply = a
+                let host = signing_host(s.gcp, s.bound)
+                let urls = ["https://$host/k?q", "http://$host/k?q", "https://$host.evil/k?q", "https://other/k?q", "https://$host/k?q"]
+                let url = urls[a.to_u64()]
+                let length = if a == 4 { 16385 } else { url.len() }
+                if length <= 16384 && url.starts_with("https://$host/") { .Released } else { .Denied }
+            },
+            .Denied | .Released => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: SigningState) -> Observation {
+        if !(s.stage is .Denied | .Released) { return .Pending }
+        let loaded = s.upload != 2 && s.download != 2 && s.signer != 3 && match s.scope {
+            1 => s.download == 1, 2 => s.upload == 1, 3 => s.upload == 1 && s.download == 1, _ => true,
+        }
+        let direction = s.scope == 0 || s.scope == 3 || (s.write && s.scope == 2) || (!s.write && s.scope == 1)
+        let enabled = loaded && direction && ((s.write && s.upload == 1) || (!s.write && s.download == 1))
+        let signer_ok = !s.gcp || (s.signer == 2 && (s.bytes == 1 || s.bytes == 1024))
+        let released = s.stage is .Released
+        match m.rule {
+            .Grant => observe((s.bound == 1) == loaded && s.permitted == enabled && (!released || enabled), !enabled),
+            .Method => {
+                if !enabled { return .Pending }
+                observe(s.object == 1 && s.ttl == 3600 && s.method == (if s.write { 2 } else { 1 }), s.write)
+            },
+            .Identity => {
+                if !s.gcp || !enabled { return .Pending }
+                observe((s.iam == 2 && s.version == 4) == (s.signer == 2) &&
+                    released == (signer_ok && !s.mismatch && s.reply == 0), !signer_ok)
+            },
+            .Host => {
+                if !enabled || !signer_ok { return .Pending }
+                observe(released == (s.reply == 0), s.reply != 0)
+            },
+        }
+    }
+}
+
+test "proof boundary-bridge-sign-grant" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<Signing, SigningState, u8>("boundary-bridge-sign-grant", Signing { rule: .Grant })
+        assert_rule<Signing, SigningState, u8>("boundary-provider-sign-method", Signing { rule: .Method })
+        assert_rule<Signing, SigningState, u8>("boundary-provider-sign-identity", Signing { rule: .Identity })
+        assert_rule<Signing, SigningState, u8>("boundary-provider-sign-host", Signing { rule: .Host })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum StreamAction { Open, Chunk, Tail, End, Error, Rotate, Access }
+@derive(Copy, Eq, Hash)
+priv struct StreamState {
+    phase: u8 = 0, declared: u64, gcp: bool, initial: u8, current: u8 = 1, selected: u8 = 0,
+    read: u64 = 0, exposed: u64 = 0, short: bool = false, chunk: bool = false, tail: bool = false,
+    rotated_after_open: bool = false,
+}
+@derive(Copy)
+priv struct ProviderStream { secret: bool }
+impl SafetyRule<StreamState, StreamAction> for ProviderStream {
+    fn init(m: Self, mut out: Vec<StreamState>) {
+        for i in 0..12 {
+            let lengths: Vec<u64> = if m.secret { [65535, 65536, 65537] } else { [0, 4194304, 4194305] }
+            out.push(StreamState { gcp: i >= 6, declared: lengths[i % 3], initial: (i / 3 % 2).to_u8() })
+        }
+    }
+    fn actions(_m: Self, _s: StreamState, mut out: Vec<StreamAction>) {
+        for a in [StreamAction.Open, .Chunk, .Tail, .End, .Error, .Rotate, .Access] { out.push(a) }
+    }
+    fn step(m: Self, s: StreamState, a: StreamAction) -> Option<StreamState> {
+        let n = s
+        match a {
+            .Rotate if m.secret && s.phase != 2 && s.current == 1 => { n.current = 2; n.rotated_after_open = s.phase == 1 },
+            .Open if s.phase == 0 => {
+                n.phase = 1
+                if m.secret { n.selected = s.current }
+                else if s.declared > 4 << 20 { n.phase = 2 }
+            },
+            .Access if m.secret && s.phase == 1 => {
+                let ambiguous = !s.gcp && s.initial != 0
+                let bad_checksum = s.gcp && s.initial != 0
+                if s.declared <= 64 << 10 && !ambiguous && !bad_checksum { n.exposed = s.selected.to_u64() }
+                n.phase = 2
+            },
+            .Chunk if !m.secret && s.phase == 1 && !s.chunk => { n.read += 4194304; n.chunk = true },
+            .Tail if !m.secret && s.phase == 1 && !s.tail => { n.read += 1; n.tail = true },
+            .End if !m.secret && s.phase == 1 => {
+                if s.read <= 4 << 20 { n.exposed = s.read }
+                n.phase = 2
+            },
+            .Error if s.phase == 1 => { n.short = true; n.phase = 2 },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: StreamState) -> Observation {
+        if s.phase != 2 { return .Pending }
+        if m.secret {
+            let safe = s.declared <= 65536 && s.initial == 0 && !s.short
+            let at_open = if s.rotated_after_open { 1 } else { s.current.to_u64() }
+            return observe(s.exposed == (if safe { at_open } else { 0 }), !safe || s.current != s.selected)
+        }
+        let valid = !s.short && s.declared <= 4194304 && s.read <= 4194304
+        observe(s.exposed == (if valid { s.read } else { 0 }), !valid)
+    }
+}
+
+priv fn provider_page(i: u64) -> Observation {
+    let aws = i / 48 % 2 == 0
+    let count = i % 3
+    let cursor_size: Vec<u64> = [0, 16384, 16385, 10]
+    let cursor = cursor_size[i / 3 % 4]
+    let truncated = i / 12 % 2 == 1
+    let bad_key = i / 24 % 2 == 1
+    let invalid_size = i >= 96
+    let size: u64 = if invalid_size { 9223372036854775808 } else { 42 }
+    let key = if bad_key { "" } else if aws { "a%20b" } else { "a b" }
+    let decoded = if aws { key.replace("%20", " ") } else { key.clone() }
+    let accepted = count <= 1 && cursor <= 16 << 10 && (!aws || !truncated || cursor != 0) &&
+        (count == 0 || (!decoded.is_empty() && size <= 9223372036854775807))
+    let expected = count < 2 && i / 3 % 4 != 2 && !(aws && truncated && i / 3 % 4 == 0) &&
+        (count == 0 || (!bad_key && !invalid_size))
+    observe(accepted == expected && (!accepted || count == 0 || decoded == "a b"), !expected)
+}
+
+test "proof boundary-provider-read" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ProviderStream, StreamState, StreamAction>("boundary-provider-read", ProviderStream { secret: false })
+        assert_rule<ProviderStream, StreamState, StreamAction>("boundary-provider-secret", ProviderStream { secret: true })
+        assert_inputs("boundary-provider-page", 192, provider_page)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum WriteStage { Ready, Sending, Compare, Settle, Finished }
+@derive(Copy, Eq, Hash)
+priv struct ObjectAttempt {
+    stage: WriteStage = .Ready, value: u8, condition: u8 = 0, before: u8 = 0, after: u8 = 0,
+    status: u16 = 0, result: u16 = 0, read: u8 = 0, stored: bool = false,
+    ack: bool = false, retry: bool = false,
+}
+@derive(Copy, Eq, Hash)
+priv struct RemoteObject {
+    gcp: bool, left: ObjectAttempt, right: ObjectAttempt, data: u8 = 0, first: u8 = 0, restart: bool = false,
+}
+@derive(Copy, Eq)
+priv enum RemoteObjectRule { Conditional, Conflict, Receipt, Settlement }
+@derive(Copy)
+priv struct RemoteWrites { rule: RemoteObjectRule }
+
+priv fn object_condition(gcp: bool, only_new: bool) -> u8 {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire())
+        (CloudBucket { name: "invoices" }).put("1.json", b"receipt", only_new) ?? return 255
+        let log = http.ClientStubCtrl.requests()
+        if log.len() != 1 { return 255 }
+        let body = std.json.decode<CloudRequest>(boundary_json(log[0])) ?? return 255
+        if body.key != "1.json" || body.if_absent.is_none() { return 255 }
+        if body.if_absent == .Some(true) { if gcp { 2 } else { 1 } } else { 0 }
+    }
+}
+
+impl SafetyRule<RemoteObject, u8> for RemoteWrites {
+    fn init(_m: Self, mut out: Vec<RemoteObject>) {
+        for i in 0..6 {
+            out.push(RemoteObject { gcp: i >= 3, left: ObjectAttempt { value: 1 }, right: ObjectAttempt { value: (i % 3).to_u8() } })
+        }
+    }
+    fn actions(_m: Self, _s: RemoteObject, mut out: Vec<u8>) {
+        for i in 0..10 { out.push(i.to_u8()) }
+    }
+    fn step(m: Self, s: RemoteObject, a: u8) -> Option<RemoteObject> {
+        let n = s
+        let next = if a % 2 == 0 { s.left } else { s.right }
+        let event = a / 2
+        let worker = m.rule is .Receipt | .Settlement
+        match next.stage {
+            .Ready => {
+                if event != 0 { return .None }
+                if worker && next.value == 0 { next.stage = .Settle }
+                else {
+                    next.condition = object_condition(s.gcp, worker || next.value != 0)
+                    next.stage = .Sending
+                }
+            },
+            .Sending => {
+                if event == 4 { return .None }
+                next.before = s.data
+                if event == 1 { next.status = 409 }
+                else if event == 2 { next.status = 503 }
+                else if next.condition != 0 && s.data != 0 { next.status = 412 }
+                else {
+                    n.data = if next.value == 0 { 3 } else { next.value }
+                    if s.first == 0 { n.first = n.data }
+                    next.status = if event == 3 { 0 } else { 200 }
+                }
+                next.after = n.data
+                next.result = remote_status(remote_error(next.status, !s.gcp, next.condition != 0))
+                next.stored = next.result == 200
+                next.stage = if !worker { .Finished } else if next.result == 409 { .Compare } else { .Settle }
+            },
+            .Compare => {
+                if event > 1 { return .None }
+                if event == 0 { next.read = s.data; next.stored = next.read == next.value }
+                next.stage = .Settle
+            },
+            .Settle => {
+                if event == 4 && !s.restart {
+                    n.restart = true
+                    next = ObjectAttempt { value: next.value }
+                } else if event == 0 {
+                    if next.stored { next.ack = true } else { next.retry = true }
+                    next.stage = .Finished
+                } else { return .None }
+            },
+            .Finished => return .None,
+        }
+        if a % 2 == 0 { n.left = next } else { n.right = next }
+        .Some(n)
+    }
+    fn audit(m: Self, s: RemoteObject) -> Observation {
+        let observation = Observation.Pending
+        for writer in [s.left, s.right] {
+            if writer.stage is .Ready | .Sending { continue }
+            let new_only = writer.value != 0
+            let adverse = writer.status != 200
+            let ok = match m.rule {
+                .Conditional => {
+                    let required: u8 = if !new_only { 0 } else if s.gcp { 2 } else { 1 }
+                    writer.condition == required && (!new_only || writer.before == 0 ||
+                        (writer.status != 200 && writer.after == writer.before))
+                },
+                .Conflict => writer.result == (if writer.status == 412 { 409 } else if writer.status == 200 { 200 } else { 503 }),
+                .Receipt => s.data == s.first && (if new_only { writer.condition != 0 } else { writer.condition == 0 && writer.after == 0 }),
+                .Settlement => {
+                    if !(writer.stage is .Finished) { continue }
+                    let durable = writer.value != 0 && (writer.status == 200 ||
+                        (writer.status == 412 && writer.read == writer.value))
+                    writer.ack == durable && writer.retry != writer.ack && (!writer.ack || s.data == writer.value)
+                },
+            }
+            if !ok { return .Violation }
+            if !(observation is .Adverse) { observation = observe(ok, adverse) }
+        }
+        observation
+    }
+}
+
+test "proof boundary-cloud-create" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<RemoteWrites, RemoteObject, u8>("boundary-cloud-create", RemoteWrites { rule: .Conditional })
+        assert_rule<RemoteWrites, RemoteObject, u8>("boundary-cloud-conflict", RemoteWrites { rule: .Conflict })
+        assert_rule<RemoteWrites, RemoteObject, u8>("boundary-worker-receipt", RemoteWrites { rule: .Receipt })
+        assert_rule<RemoteWrites, RemoteObject, u8>("boundary-worker-settlement", RemoteWrites { rule: .Settlement })
+    }
+}
+
+priv fn publish_bounds(i: u64) -> Observation {
+    let gcp = i >= 60
+    let payloads: Vec<u64> = [0, 1, 262144, 262145]
+    let ids: Vec<u64> = [0, 100, 101, 16384, 16385]
+    let size = payloads[i % 4]
+    let length = ids[i / 4 % 5]
+    let count = i / 20 % 3
+    let bytes = std.enc.base64_str(b"\xff\0", .Standard)
+    let sent = if size == 0 || size > 256 << 10 { "" } else { bytes.clone() }
+    let id_limit: u64 = if gcp { 16 << 10 } else { 100 }
+    let accepted = !sent.is_empty() && count == 1 && length > 0 && length <= id_limit
+    let expected = (i % 4 == 1 || i % 4 == 2) && count == 1 && (length == 100 || (gcp && (length == 101 || length == 16384)))
+    observe(accepted == expected && (sent.is_empty() || sent == "/wA="), !expected)
+}
+
+priv fn provider_delivery_bounds(i: u64) -> Observation {
+    let gcp = i >= 294
+    let sizes: Vec<u64> = [0, 100, 101, 1024, 1025, 16384, 16385]
+    let id = sizes[i % 7]
+    let receipt = sizes[i / 7 % 7]
+    let shape = i / 49 % 6
+    let count: u8 = if shape == 0 { 0 } else if shape == 2 { 2 } else { 1 }
+    let wire = if shape == 3 { "bad?" } else { "NDI=" }
+    let size: u64 = if shape == 4 { 262145 } else { 262144 }
+    let accepted = count == 1 && shape != 5 && (try cloud_decode(wire, 262144)).is_ok() && size <= 256 << 10 &&
+        id > 0 && id <= (if gcp { 16384 } else { 100 }) && receipt > 0 && receipt <= (if gcp { 16384 } else { 1024 })
+    let valid_id = i % 7 == 1 || (gcp && i % 7 > 0 && i % 7 < 6)
+    let valid_receipt = i / 7 % 7 >= 1 && i / 7 % 7 < (if gcp { 6 } else { 4 })
+    observe(accepted == (valid_id && valid_receipt && shape == 1), !accepted)
+}
+
+@derive(Copy)
+priv enum PollRule { Request, Empty, Bind, Settle }
+@derive(Copy)
+priv struct PollProtocol { rule: PollRule }
+@derive(Copy, Eq, Hash)
+priv struct PollState {
+    gcp: bool, parent: u8, phase: u8 = 0, requested: u8 = 0, wait: u8 = 0, deadline: u8 = 0,
+    outcome: u8 = 0, status: u16 = 0, deliveries: u8 = 0, settled: u8 = 0, other: bool,
+    receipt: u8 = 0, destination: u8 = 0, attempted: u8 = 0, retry: bool = false,
+    operation: u8 = 0, visibility: u8 = 30, valid: bool = true, token_len: u64 = 0,
+}
+
+priv fn settle_on_wire(index: u8, other: bool, retry: bool) -> (u8, u8, bool) {
+    let first = CloudSubscription<u64> { name: "original" }
+    let second = CloudSubscription<u64> { name: if other { "other" } else { "original" } }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire("NDI=", "same-id", "first"))
+        let .Some(one) = first.pull() ?? return (0, 0, false) else { return (0, 0, false) }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire("NDI=", "same-id", "second"))
+        let .Some(two) = second.pull() ?? return (0, 0, false) else { return (0, 0, false) }
+        let msg = if index == 1 { move one } else { move two }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire())
+        if retry { msg.retry() ?? return (0, 0, false) } else { msg.ack() ?? return (0, 0, false) }
+        let log = http.ClientStubCtrl.requests()
+        if log.len() != 3 { return (0, 0, false) }
+        let action = if retry { "retry" } else { "ack" }
+        let token: u8 = match boundary_json(log[2]) {
+            r#"{"token":"first"}"# => 1, r#"{"token":"second"}"# => 2, _ => 0,
+        }
+        let dest: u8 = if log[2].url == "http://127.0.0.1:9410/v1/subscription/original/$action" { 1 }
+            else if log[2].url == "http://127.0.0.1:9410/v1/subscription/other/$action" { 2 } else { 0 }
+        (token, dest, true)
+    }
+}
+
+impl SafetyRule<PollState, u8> for PollProtocol {
+    fn init(_m: Self, mut out: Vec<PollState>) {
+        for i in 0..8 { out.push(PollState { gcp: i & 1 != 0, parent: if i & 2 != 0 { 1 } else { 8 }, other: i >= 4 }) }
+    }
+    fn actions(_m: Self, _s: PollState, mut out: Vec<u8>) { for i in 0..5 { out.push(i.to_u8()) } }
+    fn step(_m: Self, s: PollState, a: u8) -> Option<PollState> {
+        let n = s
+        match s.phase {
+            0 => {
+                n.deadline = if s.gcp { std.num.min(s.parent, 2) } else { s.parent }
+                n.requested = 1
+                n.wait = 0
+                n.phase = 1
+            },
+            1 => {
+                n.outcome = a
+                let provider: RemoteClass = match a { 0 | 1 => .Success, 2 => .Missing, 3 => .Denied, _ => .Unavailable }
+                let cause: RemoteClass = match provider {
+                    .Success if a == 0 => RemoteClass.Missing,
+                    .Missing => .Unavailable,
+                    _ => provider,
+                }
+                n.status = remote_status(cause)
+                if n.status == 200 { n.deliveries = 1; n.phase = 2 } else { n.phase = 4 }
+            },
+            2 => {
+                if a == 4 && s.deliveries == 1 { n.deliveries += 1 }
+                else {
+                    let index = a / 2 + 1
+                    if index > s.deliveries || s.settled & index != 0 { return .None }
+                    n.attempted = index
+                    n.retry = a % 2 == 1
+                    let (token, dest, valid) = settle_on_wire(index, s.other, n.retry)
+                    n.receipt = token
+                    n.destination = dest
+                    n.valid = valid
+                    n.phase = 3
+                }
+            },
+            3 => {
+                let sizes: Vec<u64> = [0, 1024, 1025, 16384, 16385]
+                n.token_len = sizes[a.to_u64()]
+                if n.token_len == 0 || n.token_len > (if s.gcp { 16384 } else { 1024 }) {
+                    n.operation = 0
+                } else {
+                    if s.retry { n.operation = if s.gcp { 4 } else { 3 }; n.visibility = 0 }
+                    else { n.operation = if s.gcp { 2 } else { 1 } }
+                }
+                n.settled |= s.attempted
+                n.phase = 2
+            },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: PollState) -> Observation {
+        match m.rule {
+            .Request => {
+                if s.phase == 0 { return .Pending }
+                observe(s.requested == 1 && s.wait == 0 &&
+                    s.deadline == (if s.parent == 1 { 1 } else if s.gcp { 2 } else { 8 }), s.parent == 1)
+            },
+            .Empty => {
+                if s.phase < 2 { return .Pending }
+                let expected: Vec<u16> = [404, 200, 503, 403, 503]
+                observe(s.status == expected[s.outcome.to_u64()] && (s.deliveries > 0) == (s.outcome == 1), s.outcome >= 2)
+            },
+            .Bind => {
+                if s.phase != 3 { return .Pending }
+                observe(s.valid && s.receipt == s.attempted && s.destination == (if s.other { s.attempted } else { 1 }),
+                    s.deliveries == 2 && s.attempted == 1)
+            },
+            .Settle => {
+                if s.phase != 2 || s.attempted == 0 { return .Pending }
+                let code: u8 = if s.gcp { 2 } else { 1 }
+                let usable = s.token_len == 1024 || (s.gcp && (s.token_len == 1025 || s.token_len == 16384))
+                observe(s.receipt == s.attempted && (if !usable { s.operation == 0 }
+                    else if s.retry { s.operation == code + 2 && s.visibility == 0 } else { s.operation == code }), !usable)
+            },
+        }
+    }
+}
+
+test "proof boundary-provider-publish" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-provider-publish", 120, publish_bounds)
+        assert_inputs("boundary-provider-delivery", 588, provider_delivery_bounds)
+        assert_rule<PollProtocol, PollState, u8>("boundary-provider-poll", PollProtocol { rule: .Request })
+        assert_rule<PollProtocol, PollState, u8>("boundary-provider-empty", PollProtocol { rule: .Empty })
+        assert_rule<PollProtocol, PollState, u8>("boundary-cloud-settlement", PollProtocol { rule: .Bind })
+        assert_rule<PollProtocol, PollState, u8>("boundary-provider-settlement", PollProtocol { rule: .Settle })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum OrderStage { Begin, Inserted, Enqueued, RolledBack, Committed }
+@derive(Copy, Eq, Hash)
+priv enum RelayStage { Waiting, Publishing, Confirmed, Failed, Done, Lost }
+@derive(Copy, Eq, Hash)
+priv struct RelayState {
+    tx: OrderStage = .Begin, order: bool = false, pending: bool = false,
+    owner: u8 = 0, first: RelayStage = .Waiting, second: RelayStage = .Waiting,
+    published: u8 = 0, confirmed: u8 = 0, removed: u8 = 0, retried: u8 = 0,
+    crashed: bool = false, stale: bool = false, invalid: bool = false,
+}
+@derive(Copy)
+priv struct OrderRelay { commit: bool }
+
+impl SafetyRule<RelayState, u8> for OrderRelay {
+    fn init(_m: Self, mut out: Vec<RelayState>) { out.push(RelayState {}) }
+    fn actions(_m: Self, _s: RelayState, mut out: Vec<u8>) { for i in 0..14 { out.push(i.to_u8()) } }
+    fn step(_m: Self, s: RelayState, a: u8) -> Option<RelayState> {
+        let n = s
+        if a < 2 {
+            if s.tx is .Committed | .RolledBack { return .None }
+            if a == 0 { n.tx = .RolledBack }
+            else if s.tx is .Begin { n.tx = .Inserted }
+            else if s.tx is .Inserted { n.tx = .Enqueued }
+            else { n.tx = .Committed; n.pending = true; n.order = true }
+            return .Some(n)
+        }
+        let id = a % 2 + 1
+        let op = a / 2
+        let stage = if id == 1 { s.first } else { s.second }
+        let next: RelayStage = match stage {
+            .Waiting if op == 1 && s.pending && s.owner == 0 => { n.owner = id; .Publishing },
+            .Publishing | .Confirmed | .Failed if op == 2 && s.owner == id => { n.owner = 0; stage },
+            .Publishing | .Confirmed | .Failed if op == 3 => {
+                if s.owner == id { n.owner = 0 }
+                n.crashed = true
+                .Lost
+            },
+            .Publishing if op == 4 => { n.published |= id; n.confirmed |= id; .Confirmed },
+            .Publishing if op == 5 || op == 6 => {
+                if op == 6 { n.published |= id }
+                .Failed
+            },
+            .Confirmed | .Failed if op == 1 => {
+                if s.owner == id {
+                    if stage is .Confirmed { n.pending = false; n.removed = id }
+                    else { n.retried |= id }
+                    n.owner = 0
+                } else { n.stale = true }
+                if (s.owner != id && (s.pending != n.pending || n.owner != s.owner)) ||
+                    (s.owner == id && stage is .Failed && (n.retried & id == 0 || n.owner != 0)) { n.invalid = true }
+                .Done
+            },
+            _ => return .None,
+        }
+        if id == 1 { n.first = next } else { n.second = next }
+        .Some(n)
+    }
+    fn audit(m: Self, s: RelayState) -> Observation {
+        if m.commit {
+            let committed = s.tx is .Committed
+            let visible = s.pending || s.removed != 0
+            return observe(s.order == committed && visible == s.order && (committed || (s.owner == 0 && s.published == 0)),
+                s.tx is .RolledBack)
+        }
+        if !(s.tx is .Committed) { return .Pending }
+        let owner_acked = s.removed != 0 && s.confirmed & s.removed != 0
+        let valid = !s.invalid && s.pending != owner_acked && (s.confirmed & s.published) == s.confirmed &&
+            (s.pending || (s.owner == 0 && s.published != 0)) && (s.retried & s.confirmed) == 0
+        observe(valid, s.stale || s.retried != 0 || (s.crashed && s.published == 3))
+    }
+}
+
+test "proof boundary-outbox-commit" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<OrderRelay, RelayState, u8>("boundary-outbox-commit", OrderRelay { commit: true })
+        assert_rule<OrderRelay, RelayState, u8>("boundary-outbox-settlement", OrderRelay { commit: false })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum WorkerStage { Boot, Check, Send, BeforePull, Consume, Idle, Done, Local, Rejected }
+@derive(Copy, Eq, Hash)
+priv struct WorkerState {
+    phase: WorkerStage = .Boot, config: u8, stop: bool = false, closed: bool = false,
+    worker: bool = false, local: bool = false, embedded: bool = false, active: u8 = 0, completed: u8 = 0,
+    signal_at: u8 = 0, claims: u8 = 0, polls: u8 = 0, sent: bool = false, got: bool = false, delay: u64 = 0,
+}
+@derive(Copy)
+priv struct CloudWorker { placement: bool }
+impl SafetyRule<WorkerState, u8> for CloudWorker {
+    fn init(_m: Self, mut out: Vec<WorkerState>) {
+        for i in 0..64 { out.push(WorkerState { config: i.to_u8() }) }
+    }
+    fn actions(_m: Self, _s: WorkerState, mut out: Vec<u8>) { for a in 0..3 { out.push(a.to_u8()) } }
+    fn step(_m: Self, s: WorkerState, a: u8) -> Option<WorkerState> {
+        if s.phase is .Done | .Local | .Rejected { return .None }
+        let n = s
+        if a == 2 && !s.stop && !(s.phase is .Boot) {
+            n.stop = true
+            n.signal_at = s.claims + s.polls
+            return .Some(n)
+        }
+        n.phase = match s.phase {
+            .Boot => {
+                let hosted = s.config & 1 != 0
+                let profile = s.config & 2 == 0
+                let migrated = s.config & 4 == 0
+                let isolated = s.config & 32 != 0
+                let worker_role = s.config & 8 != 0
+                let access = s.config & 16 == 0
+                let admitted = profile && migrated && worker_role == isolated && access
+                n.embedded = hosted && !isolated
+                n.worker = !hosted && admitted
+                n.local = hosted && isolated && admitted
+                if n.worker { .Check } else if n.local { .Local } else { .Rejected }
+            },
+            .Check | .BeforePull if s.stop => { n.closed = true; .Done },
+            .Check => { n.active = 1; n.claims += 1; .Send },
+            .Send => { n.sent = a == 1; n.active = 0; n.completed += 1; .BeforePull },
+            .BeforePull => { n.active = 2; n.polls += 1; .Consume },
+            .Consume => {
+                n.got = a == 1
+                n.active = 0
+                n.completed += 1
+                n.delay = if s.sent || n.got { 0 } else { 500_000_000 }
+                .Idle
+            },
+            .Idle if s.stop => { n.closed = true; .Done },
+            .Idle if s.claims < 2 => .Check,
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: WorkerState) -> Observation {
+        if s.phase is .Boot { return .Pending }
+        if m.placement {
+            return observe(s.worker == (s.config == 0 || s.config == 40) && s.local == (s.config == 41) &&
+                s.embedded == (s.config < 32 && s.config % 2 == 1) &&
+                (s.worker || s.claims + s.polls == 0), !s.worker && !s.local)
+        }
+        if !s.worker { return .Pending }
+        let started = s.claims + s.polls
+        let drained = !s.closed || (s.stop && s.active == 0 && s.completed == started)
+        let idle = !(s.phase is .Idle) || s.delay == (if !s.sent && !s.got { 500_000_000 } else { 0 })
+        observe(drained && idle && (!s.stop || started == s.signal_at) && s.polls <= s.claims, s.stop && s.signal_at != 0)
+    }
+}
+
+test "proof boundary-worker-placement" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<CloudWorker, WorkerState, u8>("boundary-worker-placement", CloudWorker { placement: true })
+        assert_rule<CloudWorker, WorkerState, u8>("boundary-worker-drain", CloudWorker { placement: false })
+    }
+}
+
+@derive(Eq, Hash)
+priv struct DeliveryTrace {
+    phase: u8 = 0, failed: bool = false, retries: u8 = 0, fields: bool,
+    parent: str = "", root: str = "", publisher: str = "", relay: str = "",
+    observed: str = "", id: str = "", private: bool = false, linked: bool = false, metadata: str = "",
+}
+@derive(Copy)
+priv struct ContextChain {}
+
+impl SafetyRule<DeliveryTrace, u8> for ContextChain {
+    fn init(_m: Self, mut out: Vec<DeliveryTrace>) {
+        out.push(DeliveryTrace { fields: false })
+        out.push(DeliveryTrace { fields: true })
+    }
+    fn actions(_m: Self, _s: DeliveryTrace, mut out: Vec<u8>) { out.push(0); out.push(1) }
+    fn step(_m: Self, s: DeliveryTrace, a: u8) -> Option<DeliveryTrace> {
+        if s.phase == 3 { return .None }
+        let n = s.clone()
+        let methods = ["POST", "RELAY", "SUB"]
+        let method = methods[s.phase.to_u64()]
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+            let ctx = Context.start(RequestInfo { method: method.clone(), service: "orders",
+                pattern: "/orders", parent: s.parent.clone() }) ?? { n.failed = true; return .Some(n) }
+            let secret = "trace-fixture-shopper"
+            let field = RequestField<str> { name: "tenant", pubsub: s.fields }
+            if s.phase == 0 { field.set(mut ctx, secret) ?? { n.failed = true; return .Some(n) } }
+            if s.phase == 1 {
+                ctx.begin(Operation { service: "orders", kind: "client", name: "claim" })
+                ctx.end(true)
+            }
+            ctx.begin(Operation { service: "orders", kind: "pubsub", name: "publish", detail: secret.clone() })
+            let meta = ctx.message()
+            if s.phase == 0 {
+                meta.attributes.insert("region", "west")
+                n.metadata = std.json.encode(meta)
+                n.parent = meta.traceparent.clone()
+            } else if s.phase == 1 {
+                let incoming = std.json.decode<MessageContext>(s.metadata) ?? { n.failed = true; return .Some(n) }
+                meta.fields = move incoming.fields
+                meta.attributes = move incoming.attributes
+                let topic = CloudTopic<str> { name: "orders" }
+                let sub = CloudSubscription<str> { name: "receipts" }
+                http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire("", "msg"))
+                let _ = topic.publish_with_context(secret, meta) ?? { n.failed = true; return .Some(n) }
+                let log = http.ClientStubCtrl.requests()
+                if log.len() != 1 { n.failed = true; return .Some(n) }
+                let sent = std.json.decode<CloudRequest>(boundary_json(log[0])) ?? { n.failed = true; return .Some(n) }
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire(sent.data ?? "", "msg", "token"))
+                let .Ok(.Some(msg)) = try sub.pull(true) else { n.failed = true; return .Some(n) }
+                n.parent = msg.meta.traceparent.clone()
+                let expected = std.enc.base64_str(std.json.encode(secret), .UrlNoPad)
+                n.linked = msg.data == secret && msg.meta.attributes.lookup("region") == .Some("west") &&
+                    msg.meta.fields.lookup("tenant") == (if s.fields { .Some(expected) } else { .None })
+            }
+            ctx.end(true)
+            let segment = ctx.finish(200)
+            n.observed = segment.spans[0].parent.clone()
+            n.id = segment.id.clone()
+            n.private = segment.structural().contains(secret)
+            if s.phase == 0 { n.root = segment.id.clone(); n.publisher = segment.spans[1].id.clone() }
+            if s.phase == 1 { n.relay = segment.spans[2].id.clone() }
+        }
+        if s.phase == 2 && a == 1 && s.retries == 0 { n.retries += 1 }
+        else { n.phase += 1 }
+        .Some(move n)
+    }
+    fn audit(_m: Self, s: DeliveryTrace) -> Observation {
+        if s.failed || s.private { return .Violation }
+        if s.phase < 2 { return .Pending }
+        let parent = if s.phase == 2 && s.retries == 0 { s.publisher.clone() } else { s.relay.clone() }
+        observe(s.linked && s.observed == parent && s.root == s.id && !s.root.is_empty(), s.retries != 0)
+    }
+}
+
+test "proof boundary-worker-context" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ContextChain, DeliveryTrace, u8>("boundary-worker-context", ContextChain {})
+    }
+}

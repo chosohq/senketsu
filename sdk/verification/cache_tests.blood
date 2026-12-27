@@ -1,0 +1,1738 @@
+namespace senketsu
+
+priv fn redis_name(i: u64) -> Observation {
+    let chars = ["a", "z", "9", "-", "_", "Z", ":", "é", ""]
+    let name = "${chars[i / 9]}${chars[i % 9]}"
+    let valid = if i / 9 == 8 { i % 9 < 2 } else { i / 9 < 2 && (i % 9 < 4 || i % 9 == 8) }
+    observe(valid_job_resource_name(name) == valid, !valid)
+}
+
+priv fn redis_binding(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let names = ["a", "user-sessions-2", "a--b"]
+        let keys = ["SENKETSU_CACHE_A", "SENKETSU_CACHE_USER_SESSIONS_2", "SENKETSU_CACHE_A__B"]
+        let cache = Cache { name: names[i / 3].clone() }
+        std.sys.Env.Test.set(keys[(i / 3 + 1) % 3], "redis://elsewhere:7380/2")
+        if i % 3 == 1 { std.sys.Env.Test.set(keys[i / 3], "redis://:sensitive@localhost:bad") }
+        if i % 3 == 2 { std.sys.Env.Test.set(keys[i / 3], "redis://localhost:6380/3") }
+        let ok = match move (try cache_config(cache)) {
+            .Ok(c) => i % 3 == 2 && c.db == 3 && c.port == 6380,
+            .Err(e) => !std.text.show(e).contains("sensitive") &&
+                ((i % 3 == 0 && e == .MissingConfig) || (i % 3 == 1 && e == .InvalidConfig)),
+        }
+        observe(ok, i % 3 != 2)
+    }
+}
+
+priv fn redis_provider(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let urls = ["redis://127.0.0.1:1024/0", "redis://127.0.0.1:65535/0", "redis://127.0.0.1:1023/0",
+            "redis://remote:6380/0", "rediss://127.0.0.1:6380/0", "redis://127.0.0.1:6380/1",
+            "redis://127.0.0.1:6380/0?protocol=2", "redis://:pw@127.0.0.1:6380/0", "redis://127.0.0.1:6380"]
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", if i < 9 { "external" } else { "typo" })
+        std.sys.Env.Test.set("SENKETSU_CACHE_A", urls[i % 9])
+        let result = try cache_config(Cache { name: "a" })
+        observe(if i < 2 { result.is_ok() } else { result is .Err(.InvalidConfig) }, i >= 2)
+    }
+}
+
+priv fn redis_timeouts(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let n: Vec<u64> = [0, 1, 9999]
+        let ms: Vec<u64> = [5000, 1, 9999]
+        std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://localhost:6380/0?read_timeout_ms=${n[i / 3]}&write_timeout_ms=${n[i % 3]}")
+        let c = cache_config(Cache { name: "a" }) ?? return .Violation
+        observe(c.read_timeout_ms == ms[i / 3] && c.write_timeout_ms == ms[i % 3], i / 3 == 0 || i % 3 == 0)
+    }
+}
+
+priv fn redis_errors(i: u64) -> Observation {
+    let prefixes = ["WRONGTYPE", "NOAUTH", "WRONGPASS", "NOPERM", "EXECABORT", "ERR", "READONLY"]
+    let errors: Vec<redis.Error> = [.Timeout("detail"), .Closed, .Io("detail"), .Auth("detail"), .Config("detail")]
+    let wanted: Vec<CacheError> = [.WrongType, .Unauthorized, .Unauthorized, .Unauthorized, .TransactionAborted,
+        .Server, .Server, .Timeout, .Closed, .Connection, .Unauthorized, .InvalidConfig]
+    let got = if i < 7 { cache_error(.Server(redis.ServerError.parse("${prefixes[i]} detail"))) }
+        else { cache_error(errors[i - 7]) }
+    observe(got == wanted[i] && !std.text.show(got).contains("detail"), i >= 7)
+}
+
+priv fn redis_allowlist(i: u64) -> Observation {
+    let verbs = ["GET", "HGET", "PING", "CLIENT", "COPY", "KEYS", "SCAN", "MULTI", "EXEC", "WATCH", "AUTH",
+        "SELECT", "EVAL", "SCRIPT", "SUBSCRIBE", "SORT", "XREAD", "BLPOP", "GEOSEARCHSTORE", "GEORADIUS",
+        "FLUSHALL", "SHUTDOWN", "CONFIG", "GET\r\nSET", "unknown", "UNWATCH", "DISCARD", "MONITOR"]
+    let verb = verbs[i / 6]
+    let args: Vec<str> = [if i % 2 == 1 { std.text.ascii_lower_str(verb) } else { verb.clone() },
+        if i % 6 < 2 { "id" } else { "KILL" }]
+    if i % 6 >= 4 { args.push("more") }
+    let valid = i / 6 < 3 || (i / 6 == 3 && i % 6 < 2)
+    observe((try cache_command("db:", args)).is_ok() == valid, !valid)
+}
+
+priv fn redis_layout(i: u64) -> Observation {
+    let verbs = ["SET", "SMOVE", "MSET", "BITOP", "ZUNIONSTORE", "ZINTERSTORE"]
+    let args: Vec<str> = [verbs[i / 24].clone()]
+    let counts = ["1", "2", "01", "0"]
+    let n = i % 6
+    for j in 0..n { args.push(if j == 1 { counts[i / 6 % 4].clone() } else { "k" }) }
+    let valid = match i / 24 {
+        0 => n > 0, 1 => n >= 2, 2 => n > 0 && n % 2 == 0, 3 => n >= 3,
+        _ => (n == 3 && i / 6 % 4 == 0) || (n == 4 && i / 6 % 4 == 1),
+    }
+    observe((try cache_command("db:", args)).is_ok() == valid, !valid)
+}
+
+priv fn redis_translation(i: u64) -> Observation {
+    let verbs = ["ECHO", "HSET", "LMOVE", "SUNIONSTORE", "MSETNX", "BITOP", "ZINTERSTORE", "PFMERGE", "XADD"]
+    let masks: Vec<u64> = [0, 1, 3, 15, 5, 14, 13, 15, 1]
+    let values = ["key", "db:k", "other:k", "π\r\n+OK", ""]
+    let verb = i / 5
+    let args: Vec<str> = [verbs[verb].clone()]
+    let expected = args.clone()
+    for j in 0..4 {
+        let arg = if verb == 6 && j == 1 { "2" } else { values[(i + j) % 5].clone() }
+        args.push(arg.clone())
+        expected.push(if masks[verb] & (1u64 << j) != 0 { "db:$arg" } else { arg.clone() })
+    }
+    observe((try cache_command("db:", args)) == .Ok(expected), i % 5 != 0)
+}
+
+test "proof cache-name" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-name", 81, redis_name)
+        assert_inputs("cache-binding", 9, redis_binding)
+        assert_inputs("cache-provider", 18, redis_provider)
+        assert_inputs("cache-timeouts", 9, redis_timeouts)
+        assert_inputs("cache-error-classes", 12, redis_errors)
+        assert_inputs("cache-allowlist", 168, redis_allowlist)
+        assert_inputs("cache-key-layout", 144, redis_layout)
+        assert_inputs("cache-key-translation", 45, redis_translation)
+    }
+}
+
+priv fn redis_frame(args: [str]) -> str {
+    let frame = "*${args.len()}\r\n"
+    for arg in args { frame.push("$$${arg.len()}\r\n$arg\r\n") }
+    frame
+}
+
+priv fn redis_received(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Net.readable(peer)? > 0 {
+        if std.sys.Net.recv_upto(peer, mut bytes, 4096)? == 0 { break }
+    }
+    bytes.to_str() ?? return "invalid"
+}
+
+priv fn redis_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(6380), std.sys.ListenOptions { backlog: 4 })?
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RedisOp {
+    Json, Variadic, Finite, Shape, Miss, Expiry, Bytes, Scores, Bounds, Range, StreamFields, Geo, Closed,
+    Conditional, Deadline, ReadChange, Counter, MultiWrite, Transfer, Hash, List, Move, Set, Store, Sort, Bit, Hll, Stream,
+}
+
+priv fn redis_blob(raw: str) -> str { "$$${raw.len()}\r\n$raw" }
+
+priv fn redis_bit(bit: bool) -> str { if bit { ":1" } else { ":0" } }
+
+priv fn redis_options(i: u64) -> CacheExpiry {
+    match i {
+        0 => .Persist, 1 => .Keep, 2 => .Seconds(9), 3 => .Milliseconds(9),
+        4 => .Seconds(0), _ => .Milliseconds(0),
+    }
+}
+
+priv fn redis_expiry_args(mut args: Vec<str>, i: u64) {
+    if i == 2 || i == 3 {
+        args.push(if i == 2 { "EX" } else { "PX" })
+        args.push("9")
+    }
+}
+
+priv fn redis_check(peer: std.os.Fd, args: [str], ok: bool) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let want = if args.len() == 0 { "" } else { redis_frame(args) }
+    ok && redis_received(peer)? == want
+}
+
+priv fn redis_reply(peer: std.os.Fd, raw: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(peer, "$raw\r\n")?
+}
+
+priv fn redis_exchange(op: RedisOp, i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, CacheError } {
+    let key = "senketsu:a:k"
+    let present = i % 2 != 0
+    let occupied = i % 4 >= 2
+    let mode = i / 4
+    match op {
+        .Json => {
+            let replies = ["$$-1", "$$1\r\n0", "$$3\r\nbad", "$$2\r\n{}"]
+            std.sys.Net.send(peer, "${replies[i % 4]}\r\n")?
+            let answer = if i < 4 { try conn.get_json<u64>("k") } else { try conn.reader.get_json<u64>("k") }
+            let valid = match i % 4 {
+                0 => answer is .Ok(.None),
+                1 => answer is .Ok(.Some(0)),
+                _ => answer is .Err(.InvalidJson),
+            }
+            valid && redis_received(peer)? == redis_frame(["GET", key.clone()])
+        },
+        .Closed => {
+            if occupied {
+                std.sys.Net.shutdown_write(peer)?
+                let _ = try conn.get("trigger")
+                if redis_received(peer)? != redis_frame(["GET", "senketsu:a:trigger"]) { return false }
+            } else { conn.poisoned = present }
+            if !occupied { redis_reply(peer, "+OK")? }
+            let answer = if mode == 0 { (try conn.set("k", "v", 0)).err() }
+                else { (try conn.command(["SET", "k", "v"])).err() }
+            if occupied || present { answer == .Some(.Closed) && redis_received(peer)?.is_empty() }
+            else { redis_check(peer, ["SET", key.clone(), "v"], answer.is_none())? }
+        },
+        .Variadic => {
+            let items: Vec<str> = if present { ["v"] } else { [] }
+            let pairs: Vec<(str, str)> = if present { [("f", "v")] } else { [] }
+            redis_reply(peer, if i / 2 == 0 { "+OK" } else { ":1" })?
+            let error = match i / 2 {
+                0 => (try conn.mset(pairs)).err(), 1 => (try conn.hset_multiple("k", pairs)).err(),
+                2 => (try conn.lpush("k", items)).err(), 3 => (try conn.sadd("k", items)).err(),
+                4 => (try conn.del_many(items)).err(), 5 => (try conn.zunionstore("d", items)).err(),
+                6 => (try conn.pfcount(items)).err(), _ => (try conn.bit_or("d", items)).err(),
+            }
+            let tx = CacheTransaction { prefix: "db:", pipe: redis.Pipeline.new() }
+            defer { let CacheTransaction { pipe, .. } = move tx; pipe.discard() }
+            let queued = if i < 8 { try tx.sadd("k", items) } else { try tx.lpush("k", items) }
+            if present { error.is_none() && queued.is_ok() && tx.pipe.len() == 1 && !redis_received(peer)?.is_empty() }
+            else { error == .Some(.InvalidCommand) && queued is .Err(.InvalidCommand) && tx.pipe.len() == 0 && redis_received(peer)?.is_empty() }
+        },
+        .Finite => {
+            let numbers: Vec<f64> = [1.25, std.f64.from_bits(0x7ff0_0000_0000_0000), std.f64.from_bits(0xfff0_0000_0000_0000),
+                std.f64.from_bits(0x7ff8_0000_0000_0000)]
+            let n = numbers[i % 4]
+            redis_reply(peer, if mode < 2 { redis_blob("1.25") } else { ":1" })?
+            let error = match mode {
+                0 => (try conn.incr_float("k", n)).err(), 1 => (try conn.hincr_float("k", "f", n)).err(),
+                2 => (try conn.zadd_multiple("k", [(1.0, "a"), (n, "b")])).err(),
+                3 => (try conn.geo_add("k", n, 0.0, "a")).err(), _ => (try conn.geo_add("k", 0.0, n, "a")).err(),
+            }
+            let tx = CacheTransaction { prefix: "db:", pipe: redis.Pipeline.new() }
+            defer { let CacheTransaction { pipe, .. } = move tx; pipe.discard() }
+            let queued = try tx.zadd("k", "x", n)
+            if i % 4 == 0 { error.is_none() && queued.is_ok() && tx.pipe.len() == 1 && !redis_received(peer)?.is_empty() }
+            else { error == .Some(.InvalidCommand) && queued is .Err(.InvalidCommand) && tx.pipe.len() == 0 && redis_received(peer)?.is_empty() }
+        },
+        .Shape => {
+            let good = [":0", ":1", "+OK", "*1\r\n$$-1", "*1\r\n*2\r\n:1\r\n:2"]
+            let bad = [":-1", ":2", "+QUEUED", "*0", "*1\r\n*1\r\n:1"]
+            redis_reply(peer, if present { good[i / 2].clone() } else { bad[i / 2].clone() })?
+            let error = match i / 2 {
+                0 => (try conn.strlen("k")).err(), 1 => (try conn.getbit("k", 0)).err(),
+                2 => (try conn.ltrim("k", 0, 1)).err(), 3 => (try conn.hmget("k", ["f"])).err(),
+                _ => (try conn.geo_pos("k", ["m"])).err(),
+            }
+            if present { error.is_none() } else { error == .Some(.WrongType) }
+        },
+        .Miss => {
+            let raw = if present { "$$0\r\n" } else { "$$-1" }
+            let expected: Option<str> = if present { .Some("") } else { .None }
+            redis_reply(peer, "*3\r\n$raw\r\n$$-1\r\n$raw")?
+            let answers = if occupied { conn.hmget("k", ["x", "y", "x"])? } else { conn.mget(["k", "y", "k"])? }
+            let args: Vec<str> = if occupied { ["HMGET", key.clone(), "x", "y", "x"] }
+                else { ["MGET", key.clone(), "senketsu:a:y", key.clone()] }
+            redis_check(peer, args, answers == [expected.clone(), .None, expected.clone()])?
+        },
+        .Expiry => {
+            let variant = i / 2
+            let args: Vec<str> = if present { ["GETEX", key.clone()] } else { ["SET", key.clone(), "v"] }
+            if variant == 0 && present { args.push("PERSIST") }
+            if variant == 1 {
+                if present { args[0] = "GET" } else { args.push("KEEPTTL") }
+            }
+            redis_expiry_args(mut args, variant)
+            redis_reply(peer, if present { "$$-1" } else { "+OK" })?
+            let error = if variant == 6 { (try conn.set("k", "v", 0)).err() }
+                else if present { (try conn.get_ex("k", redis_options(variant))).err() }
+                else { (try conn.set_options("k", "v", redis_options(variant))).err() }
+            if variant == 4 || variant == 5 { error == .Some(.InvalidCommand) && redis_received(peer)?.is_empty() }
+            else { redis_check(peer, args, error.is_none())? }
+        },
+        .Bytes => {
+            let raw = if present { "✓" } else { "a" }
+            let n = raw.len()
+            if mode == 0 {
+                let start: i64 = if occupied { -1 } else { 0 }
+                let data = if occupied { raw.byte(n - 1) } else { raw.byte(0) }
+                std.sys.Net.send(peer, [36, 49, 13, 10, data, 13, 10])?
+                redis_check(peer, ["GETRANGE", key.clone(), "$start", "$start"], conn.getrange("k", start, start)? == [data])?
+            } else {
+                let extra: u64 = if occupied { 1 } else { 0 }
+                redis_reply(peer, ":${n + extra}")?
+                if mode == 1 {
+                    redis_check(peer, ["SETRANGE", key.clone(), "$extra", raw.clone()], conn.setrange("k", extra, raw)? == n + extra)?
+                } else {
+                    redis_check(peer, ["APPEND", key.clone(), raw.clone()], conn.append("k", raw)? == n + extra)?
+                }
+            }
+        },
+        .Scores => {
+            let pair = if present { "*2\r\n" } else { "" }
+            let size: u64 = if present { 2 } else { 4 }
+            let tail = if occupied { "" } else { "$$1\r\n2\r\n" }
+            let count = if occupied && !present { size - 1 } else { size }
+            let raw = "*$count\r\n$pair+z\r\n$$1\r\n1\r\n"
+            let second = if occupied && present { "*1\r\n" } else { pair.clone() }
+            std.sys.Net.send(peer, "$raw$second+a\r\n$tail")?
+            let result = if mode == 0 { try conn.zpopmin("k", 2) } else { try conn.zrevrange_withscores("k", 0, 1) }
+            if occupied { result is .Err(.WrongType) } else {
+                result == .Ok([redis.ScoredMember { member: "z", score: 1.0 }, redis.ScoredMember { member: "a", score: 2.0 }])
+            }
+        },
+        .Bounds => {
+            let radii: Vec<f64> = [1.25, 0.0, -1.0, std.f64.from_bits(0x7ff0_0000_0000_0000)]
+            let radius = radii[mode]
+            let count: u64 = if occupied { 0 } else { 2 }
+            redis_reply(peer, "*2\r\n+near\r\n+far")?
+            let result = if present { try conn.geo_radius_by_member("k", "origin", radius, .Miles, count) }
+                else { try conn.geo_radius("k", 2.5, 3.5, radius, .Miles, count) }
+            if occupied || mode >= 2 { result is .Err(.InvalidCommand) && redis_received(peer)?.is_empty() }
+            else {
+                let args: Vec<str> = ["GEOSEARCH", key.clone()]
+                if present { args.push("FROMMEMBER"); args.push("origin") }
+                else { args.push("FROMLONLAT"); args.push("2.5"); args.push("3.5") }
+                for arg in ["BYRADIUS", "$radius", "mi", "ASC", "COUNT", "2"] { args.push(arg.clone()) }
+                redis_check(peer, args, result == .Ok(["near", "far"]))?
+            }
+        },
+        .Geo => {
+            let units: Vec<CacheGeoUnit> = [.Meters, .Kilometers, .Miles, .Feet]
+            let labels = ["m", "km", "mi", "ft"]
+            redis_reply(peer, if present { redis_blob("1.25") } else { "$$-1" })?
+            let d = conn.geo_dist("k", "x", "y", units[mode])?
+            if !redis_check(peer, ["GEODIST", key.clone(), "x", "y", labels[mode].clone()],
+                d == (if present { .Some(1.25) } else { .None }))? { return false }
+            if occupied {
+                redis_reply(peer, "*2\r\n$$-1\r\n*2\r\n$$3\r\n1.5\r\n$$3\r\n2.5")?
+                conn.geo_pos("k", ["a", "b"])? == [.None, .Some((1.5, 2.5))]
+            } else {
+                redis_reply(peer, "*2\r\n$$-1\r\n$$1\r\nh")?
+                conn.geo_hash("k", ["a", "b"])? == [.None, .Some("h")]
+            }
+        },
+        .Range => {
+            let counts: Vec<Option<u64>> = [.None, .Some(0), .Some(2)]
+            let count = counts[i / 2]
+            redis_reply(peer, "*0")?
+            let result = if present { try conn.xrevrange("k", "7", "3", count) } else { try conn.xrange("k", "3", "7", count) }
+            let args: Vec<str> = if present { ["XREVRANGE", key.clone(), "7", "3"] } else { ["XRANGE", key.clone(), "3", "7"] }
+            if count is .Some(2) { args.push("COUNT"); args.push("2") }
+            if count is .Some(0) { result is .Err(.InvalidCommand) && redis_received(peer)?.is_empty() }
+            else { redis_check(peer, args, result == .Ok([]))? }
+        },
+        .StreamFields => {
+            let fields = ["*4\r\n+x\r\n+a\r\n+x\r\n+b", "*0", "*1\r\n+x", "$$-1"]
+            redis_reply(peer, "*1\r\n*2\r\n+1-0\r\n${fields[i / 2]}")?
+            let result = if present { try conn.xrevrange("k", "+", "-") } else { try conn.xrange("k", "-", "+") }
+            if i / 2 == 0 { result == .Ok([CacheStreamEntry { id: "1-0", fields: [("x", "a"), ("x", "b")] }]) }
+            else { result is .Err(.WrongType) }
+        },
+        _ => redis_atomic(op, mode, present, occupied, mut conn, peer)?,
+    }
+}
+
+priv fn redis_atomic(op: RedisOp, mode: u64, source: bool, dest: bool, mut c: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, CacheError } {
+    let k = "senketsu:a:k"
+    let d = "senketsu:a:d"
+    let raw = if source { "$$1\r\nv" } else { "$$-1" }
+    let value: Option<str> = if source { .Some("v") } else { .None }
+    match op {
+        .Conditional => {
+            let flags: Vec<CacheCondition> = [.Always, .Missing, .Present]
+            let allowed = mode % 3 == 0 || (mode % 3 == 1 && !source) || (mode % 3 == 2 && source)
+            let args: Vec<str> = ["SET", k.clone(), "v"]
+            redis_expiry_args(mut args, mode / 3)
+            if mode % 3 != 0 { args.push(if mode % 3 == 1 { "NX" } else { "XX" }) }
+            if mode / 3 == 1 { args.push("KEEPTTL") }
+            redis_reply(peer, if allowed { "+OK" } else { "$$-1" })?
+            let wrote = c.set_options("k", "v", redis_options(mode / 3), flags[mode % 3])?
+            redis_check(peer, args, wrote == allowed)?
+        },
+        .Deadline => {
+            let ttl: i64 = if !source { -2 } else if dest { -1 } else { 10 }
+            let args: Vec<str> = if mode == 0 { ["TTL", k.clone()] } else if mode == 1 { ["PTTL", k.clone()] }
+                else { ["EXPIRETIME", k.clone()] }
+            redis_reply(peer, ":$ttl")?
+            let read = match mode { 0 => c.ttl("k")?, 1 => c.pttl("k")?, _ => c.expire_time("k")? }
+            if !redis_check(peer, args, read == ttl)? { return false }
+            let changed = if mode == 3 { ttl > 0 } else { source }
+            redis_reply(peer, redis_bit(changed))?
+            match mode {
+                0 => redis_check(peer, ["EXPIRE", k.clone(), "-1"], c.expire("k", -1)? == changed)?,
+                1 => redis_check(peer, ["PEXPIRE", k.clone(), "0"], c.pexpire("k", 0)? == changed)?,
+                2 => redis_check(peer, ["EXPIREAT", k.clone(), "60"], c.expire_at("k", 60)? == changed)?,
+                _ => redis_check(peer, ["PERSIST", k.clone()], c.persist("k")? == changed)?,
+            }
+        },
+        .ReadChange => {
+            redis_reply(peer, raw)?
+            let args: Vec<str> = ["GETEX", k.clone()]
+            if mode == 0 { args.push("PERSIST") }
+            if mode == 1 { args[0] = "GET" }
+            if mode == 4 { args[0] = "GETDEL" }
+            redis_expiry_args(mut args, mode)
+            let got = if mode == 4 { c.get_del("k")? } else { c.get_ex("k", redis_options(mode))? }
+            redis_check(peer, args, got == value)?
+        },
+        .Counter => {
+            let bad = source && dest
+            let n: i64 = if source { 4 } else { -2 }
+            redis_reply(peer, if bad { "-ERR value or overflow" } else { ":$n" })?
+            let got = if mode == 0 { try c.incr("k", -2) } else { try c.decr("k", 2) }
+            let args = if mode == 0 { ["INCRBY", k.clone(), "-2"] } else { ["DECRBY", k.clone(), "2"] }
+            redis_check(peer, args, if bad { got is .Err(.Server) } else { got == .Ok(n) })?
+        },
+        .MultiWrite => {
+            let pairs = [("k", "one"), ("d", "two")]
+            if mode == 0 {
+                redis_reply(peer, "+OK")?
+                redis_check(peer, ["MSET", k.clone(), "one", d.clone(), "two"], (try c.mset(pairs)).is_ok())?
+            } else {
+                redis_reply(peer, redis_bit(!source && !dest))?
+                redis_check(peer, ["MSETNX", k.clone(), "one", d.clone(), "two"], c.mset_nx(pairs)? == (!source && !dest))?
+            }
+        },
+        .Transfer => {
+            let missing = !source && mode != 2
+            let answer = if missing { "-ERR source" } else if mode == 0 { "+OK" } else { redis_bit(source && !dest) }
+            redis_reply(peer, answer)?
+            let result = match mode {
+                0 => (try c.rename("k", "d")).map { move _ => true },
+                1 => try c.rename_nx("k", "d"), _ => try c.copy_key("k", "d"),
+            }
+            let verbs = ["RENAME", "RENAMENX", "COPY"]
+            let ok = if missing { result is .Err(.Server) } else { result == .Ok(mode == 0 || (source && !dest)) }
+            redis_check(peer, [verbs[mode].clone(), k.clone(), d.clone()], ok)?
+        },
+        .Hash => {
+            let n: u64 = if source && dest { 0 } else if !source && !dest { 2 } else { 1 }
+            if mode == 0 {
+                redis_reply(peer, ":$n")?
+                let changed = c.hset_multiple("k", [("a", "1"), ("b", "2")])?
+                redis_check(peer, ["HSET", k.clone(), "a", "1", "b", "2"], changed == n)?
+            } else {
+                redis_reply(peer, redis_bit(!source))?
+                redis_check(peer, ["HSETNX", k.clone(), "a", "1"], c.hset_nx("k", "a", "1")? != source)?
+            }
+        },
+        .List => {
+            let left = !dest
+            if mode == 0 {
+                redis_reply(peer, if source { ":3" } else { ":0" })?
+                let n = if left { c.lpush_exists("k", ["a", "b"])? } else { c.rpush_exists("k", ["a", "b"])? }
+                redis_check(peer, [if left { "LPUSHX" } else { "RPUSHX" }, k.clone(), "a", "b"], n == (if source { 3 } else { 0 }))?
+            } else {
+                let reversed = !left && mode != 1
+                let expected: Vec<str> = if !source { [] } else if reversed { ["b", "a"] } else { ["a", "b"] }
+                let reply = if !source { "*0" } else if reversed { "*2\r\n+b\r\n+a" } else { "*2\r\n+a\r\n+b" }
+                redis_reply(peer, reply)?
+                if mode == 1 { return redis_check(peer, ["LRANGE", k.clone(), "-2", "-1"], c.lrange("k", -2, -1)? == expected)? }
+                let n: u64 = if mode == 2 { 0 } else { 2 }
+                let got = if left { try c.lpop_count("k", n) } else { try c.rpop_count("k", n) }
+                if n == 0 { got is .Err(.InvalidCommand) && redis_received(peer)?.is_empty() }
+                else { redis_check(peer, [if left { "LPOP" } else { "RPOP" }, k.clone(), "2"], got == .Ok(expected))? }
+            }
+        },
+        .Move => {
+            let sides: Vec<CacheDirection> = [.Left, .Right]
+            let labels = ["LEFT", "RIGHT"]
+            redis_reply(peer, raw)?
+            let got = c.lmove("k", "d", sides[mode / 2], sides[mode % 2])?
+            redis_check(peer, ["LMOVE", k.clone(), d.clone(), labels[mode / 2].clone(), labels[mode % 2].clone()], got == value)?
+        },
+        .Set => {
+            if mode == 0 {
+                redis_reply(peer, "*3\r\n${redis_bit(source)}\r\n${redis_bit(dest)}\r\n${redis_bit(source)}")?
+                let bits = c.smismember("k", ["a", "b", "a"])?
+                redis_check(peer, ["SMISMEMBER", k.clone(), "a", "b", "a"], bits == [source, dest, source])?
+            } else if mode == 1 {
+                redis_reply(peer, redis_bit(source))?
+                redis_check(peer, ["SMOVE", k.clone(), d.clone(), "a"], c.smove("k", "d", "a")? == source)?
+            } else {
+                redis_reply(peer, redis_bit(!source))?
+                redis_check(peer, ["SADD", k.clone(), "a", "a"], c.sadd("k", ["a", "a"])? == (if source { 0 } else { 1 }))?
+            }
+        },
+        .Store => {
+            let keys = ["k", "other"]
+            let verbs = ["SDIFFSTORE", "SINTERSTORE", "SUNIONSTORE"]
+            let member = match mode { 0 => source && !dest, 1 => source && dest, _ => source || dest }
+            redis_reply(peer, redis_bit(member))?
+            let n = match mode { 0 => c.sdiffstore("d", keys)?, 1 => c.sinterstore("d", keys)?, _ => c.sunionstore("d", keys)? }
+            redis_check(peer, [verbs[mode].clone(), d.clone(), k.clone(), "senketsu:a:other"], n == (if member { 1 } else { 0 }))?
+        },
+        .Sort => {
+            let reverse = dest
+            let args: Vec<str> = match mode {
+                0 => [if reverse { "ZREVRANGE" } else { "ZRANGE" }, k.clone(), "-2", "-1"],
+                1 => ["ZRANGEBYSCORE", k.clone(), "1.25", "2.5"],
+                _ => [if reverse { "ZPOPMAX" } else { "ZPOPMIN" }, k.clone(), "2"],
+            }
+            let desc = reverse && mode != 1
+            let names: Vec<str> = if !source { [] } else if desc { ["b", "a"] } else { ["a", "b"] }
+            if mode == 2 {
+                let a = redis.ScoredMember { member: "a", score: 1.25 }
+                let b = redis.ScoredMember { member: "b", score: 2.5 }
+                redis_reply(peer, if !source { "*0" } else if desc { "*4\r\n+b\r\n+2.5\r\n+a\r\n+1.25" } else { "*4\r\n+a\r\n+1.25\r\n+b\r\n+2.5" })?
+                let got = if reverse { c.zpopmax("k", 2)? } else { c.zpopmin("k", 2)? }
+                let want: Vec<redis.ScoredMember> = if !source { [] } else if desc { [b.clone(), a.clone()] } else { [a.clone(), b.clone()] }
+                redis_check(peer, args, got == want)?
+            } else {
+                redis_reply(peer, if !source { "*0" } else if desc { "*2\r\n+b\r\n+a" } else { "*2\r\n+a\r\n+b" })?
+                let got = if mode == 1 { c.zrangebyscore("k", 1.25, 2.5)? }
+                    else if reverse { c.zrevrange("k", -2, -1)? } else { c.zrange("k", -2, -1)? }
+                redis_check(peer, args, got == names)?
+            }
+        },
+        .Bit => {
+            if mode == 0 {
+                redis_reply(peer, redis_bit(source))?
+                redis_check(peer, ["SETBIT", k.clone(), "9", if dest { "1" } else { "0" }], c.setbit("k", 9, dest)? == source)?
+            } else {
+                let n: u64 = if source || dest { 1 } else { 0 }
+                redis_reply(peer, ":$n")?
+                if mode == 1 { redis_check(peer, ["BITCOUNT", k.clone(), "-1", "-1"], c.bitcount_range("k", -1, -1)? == n)? }
+                else { redis_check(peer, ["BITOP", "XOR", d.clone(), k.clone(), "senketsu:a:o"], c.bit_xor("d", ["k", "o"])? == n)? }
+            }
+        },
+        .Hll => {
+            if mode == 0 {
+                redis_reply(peer, redis_bit(!source))?
+                redis_check(peer, ["PFADD", k.clone(), "k", "d"], c.pfadd("k", ["k", "d"])? != source)?
+            } else if mode == 1 {
+                let n: u64 = if source || dest { 3 } else { 0 }
+                redis_reply(peer, ":$n")?
+                redis_check(peer, ["PFCOUNT", k.clone(), d.clone()], c.pfcount(["k", "d"])? == n)?
+            } else {
+                redis_reply(peer, if dest { "-WRONGTYPE error" } else { "+OK" })?
+                let result = try c.pfmerge("d", ["k", "o"])
+                redis_check(peer, ["PFMERGE", d.clone(), k.clone(), "senketsu:a:o"],
+                    if dest { result is .Err(.WrongType) } else { result.is_ok() })?
+            }
+        },
+        .Stream => {
+            let id = if mode == 0 { "*" } else { "1-0" }
+            let denied = source && mode == 1
+            let assigned = if mode == 0 { "9-0" } else { "1-0" }
+            redis_reply(peer, if denied { "-ERR old ID" } else { redis_blob(assigned) })?
+            let args: Vec<str> = ["XADD", k.clone()]
+            if dest { args.push("MAXLEN"); args.push("2") }
+            for part in [id.clone(), "x", "a", "x", "b"] { args.push(part.clone()) }
+            let r = try c.xadd("k", id, [("x", "a"), ("x", "b")], if dest { .Some(2) } else { .None })
+            redis_check(peer, args, if denied { r is .Err(.Server) } else { r == .Ok(assigned.clone()) })?
+        },
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RedisKeys {
+    mode: u64,
+    initial: u64,
+    current: u64,
+    changed: u64 = 0,
+    applied: bool = false,
+}
+
+@derive(Copy)
+priv struct RedisCommand { op: RedisOp, modes: u64 }
+
+impl SafetyRule<RedisKeys, u64> for RedisCommand {
+    fn init(m: Self, mut out: Vec<RedisKeys>) {
+        for mode in 0..m.modes {
+            for mask in 0..4 { out.push(RedisKeys { mode, initial: mask, current: mask }) }
+        }
+    }
+    fn actions(_m: Self, s: RedisKeys, mut out: Vec<u64>) {
+        if s.applied { return }
+        out.push(0)
+        for mask in [1u64, 2u64] { if s.changed & mask == 0 { out.push(mask) } }
+    }
+    fn step(_m: Self, s: RedisKeys, a: u64) -> Option<RedisKeys> {
+        let n = s
+        if a == 0 { n.applied = true }
+        else { n.current ^= a; n.changed |= a }
+        .Some(n)
+    }
+    fn audit(m: Self, s: RedisKeys) -> Observation {
+        if !s.applied { return .Pending }
+        observe(redis_io(m.op, s.mode * 4 + s.current), s.initial != s.current)
+    }
+}
+
+test "proof cache-conditional-write" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-conditional-write", RedisCommand { op: .Conditional, modes: 12 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-expiry-state", RedisCommand { op: .Deadline, modes: 4 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-read-change", RedisCommand { op: .ReadChange, modes: 5 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-counters", RedisCommand { op: .Counter, modes: 2 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-multi-write", RedisCommand { op: .MultiWrite, modes: 2 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-key-transfer", RedisCommand { op: .Transfer, modes: 3 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-hash-fields", RedisCommand { op: .Hash, modes: 2 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-list-order", RedisCommand { op: .List, modes: 4 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-list-move", RedisCommand { op: .Move, modes: 4 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-set-membership", RedisCommand { op: .Set, modes: 3 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-set-stores", RedisCommand { op: .Store, modes: 3 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-sorted-sets", RedisCommand { op: .Sort, modes: 3 })
+    }
+}
+test "proof cache-bitmaps" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-bitmaps", RedisCommand { op: .Bit, modes: 3 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-estimators", RedisCommand { op: .Hll, modes: 3 })
+        assert_rule<RedisCommand, RedisKeys, u64>("cache-stream-write", RedisCommand { op: .Stream, modes: 2 })
+    }
+}
+
+priv fn redis_io(op: RedisOp, i: u64) -> bool {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2")
+        let listener = redis_listener() ?? return false
+        defer std.sys.Net.close_quiet(move listener)
+        let conn = (Cache { name: "a" }).connect() ?? return false
+        defer conn.close()
+        let peer = std.sys.Net.accept(listener) ?? return false
+        defer std.sys.Net.close_quiet(move peer)
+        redis_exchange(op, i, mut conn, peer) ?? false
+    }
+}
+
+priv fn redis_json(i: u64) -> Observation { observe(redis_io(.Json, i), i % 4 >= 2) }
+priv fn redis_closed(i: u64) -> Observation { observe(redis_io(.Closed, i), i % 4 != 0) }
+priv fn redis_variadic(i: u64) -> Observation { observe(redis_io(.Variadic, i), i % 2 == 0) }
+priv fn redis_finite(i: u64) -> Observation { observe(redis_io(.Finite, i), i % 4 != 0) }
+priv fn redis_shape(i: u64) -> Observation { observe(redis_io(.Shape, i), i % 2 == 0) }
+priv fn redis_misses(i: u64) -> Observation { observe(redis_io(.Miss, i), i % 2 == 0) }
+priv fn redis_expiry(i: u64) -> Observation { observe(redis_io(.Expiry, i), i >= 8 && i < 12) }
+priv fn redis_bytes(i: u64) -> Observation { observe(redis_io(.Bytes, i), i % 2 == 1) }
+priv fn redis_scores(i: u64) -> Observation { observe(redis_io(.Scores, i), i % 4 >= 2) }
+priv fn redis_bounds(i: u64) -> Observation { observe(redis_io(.Bounds, i), i >= 8 || i % 4 >= 2) }
+priv fn redis_geo(i: u64) -> Observation { observe(redis_io(.Geo, i), i % 2 == 0) }
+priv fn redis_range(i: u64) -> Observation { observe(redis_io(.Range, i), i / 2 == 1) }
+priv fn redis_fields(i: u64) -> Observation { observe(redis_io(.StreamFields, i), i >= 2) }
+test "proof cache-json" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-json", 8, redis_json)
+        assert_inputs("cache-closed", 8, redis_closed)
+        assert_inputs("cache-variadic", 16, redis_variadic)
+        assert_inputs("cache-finite", 20, redis_finite)
+        assert_inputs("cache-reply-shape", 10, redis_shape)
+        assert_inputs("cache-misses", 4, redis_misses)
+        assert_inputs("cache-expiry-options", 13, redis_expiry)
+        assert_inputs("cache-byte-ranges", 12, redis_bytes)
+        assert_inputs("cache-scored-replies", 8, redis_scores)
+        assert_inputs("cache-geo-bounds", 16, redis_bounds)
+        assert_inputs("cache-geo", 16, redis_geo)
+        assert_inputs("cache-stream-range", 6, redis_range)
+    }
+}
+test "proof cache-stream-fields" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-stream-fields", 8, redis_fields)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RedisSlot { Write, Local, Queue, Unexpected, Runtime }
+@derive(Copy, Eq, Hash)
+priv enum RedisBatchRule { Pipeline, Validation, Queue, Execution }
+@derive(Eq, Hash)
+priv struct RedisBatch {
+    slots: Vec<RedisSlot> = [],
+    send: bool = false,
+    aborted: bool = false,
+}
+@derive(Copy)
+priv struct RedisBatchModel { rule: RedisBatchRule }
+
+priv fn check_redis_batch(s: RedisBatch, pipeline: bool, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
+    let commands: Vec<Vec<str>> = []
+    let expected: Vec<Result<redis.Value, CacheError>> = []
+    let queue_error: Option<CacheError> = .None
+    let next: i64 = 0
+    let wire = ""
+    let response = ""
+    let queue = ""
+    for slot in s.slots {
+        if slot is .Local {
+            commands.push(["SELECT", "1"])
+            expected.push(.Err(.InvalidCommand))
+            continue
+        }
+        let verb = match slot { .Runtime => "LLEN", .Queue | .Unexpected => "SET", _ => "INCR" }
+        commands.push([verb.clone(), "x"])
+        wire.push(redis_frame([verb.clone(), "senketsu:a:x"]))
+        if slot is .Queue | .Unexpected {
+            if queue_error.is_none() { queue_error = .Some(if slot is .Queue { .Server } else { .TransactionAborted }) }
+            queue.push(if slot is .Queue { "-ERR arity\r\n" } else { "+OK\r\n" })
+            response.push("-ERR arity\r\n")
+            expected.push(.Err(.Server))
+        } else {
+            queue.push("+QUEUED\r\n")
+            if slot is .Runtime {
+                response.push("-WRONGTYPE data\r\n")
+                expected.push(.Err(.WrongType))
+            } else {
+                next += 1
+                response.push(":$next\r\n")
+                expected.push(.Ok(.Int(next)))
+            }
+        }
+    }
+    if pipeline {
+        if !response.is_empty() { std.sys.Net.send(peer, response)? }
+        return conn.pipeline(commands)? == expected && redis_received(peer)? == wire
+    }
+    if s.slots.contains(.Local) {
+        return (try conn.transaction(commands)) is .Err(.InvalidCommand) && redis_received(peer)?.is_empty()
+    }
+    let start = redis_frame(["MULTI"])
+    if queue_error is .Some(e) {
+        redis_reply(peer, "+OK\r\n$queue+OK")?
+        return (try conn.transaction(commands)).err() == .Some(e)
+            && redis_received(peer)? == "$start$wire${redis_frame(["DISCARD"])}"
+    }
+    let execution = if s.aborted { "*-1\r\n" } else { "*${commands.len()}\r\n$response" }
+    std.sys.Net.send(peer, "+OK\r\n$queue$execution")?
+    let result = try conn.transaction(commands)
+    let ok = if s.aborted { result is .Err(.TransactionAborted) } else { result == .Ok(expected) }
+    ok && redis_received(peer)? == "$start$wire${redis_frame(["EXEC"])}"
+}
+
+impl SafetyRule<RedisBatch, RedisSlot> for RedisBatchModel {
+    fn init(_m: Self, mut out: Vec<RedisBatch>) { out.push(RedisBatch {}) }
+    fn actions(m: Self, s: RedisBatch, mut out: Vec<RedisSlot>) {
+        if s.send { return }
+        if s.slots.len() == 3 {
+            out.push(.Write)
+            if m.rule is .Execution { out.push(.Runtime) }
+            return
+        }
+        out.push(.Write)
+        if m.rule is .Pipeline | .Validation { out.push(.Local) }
+        if m.rule is .Pipeline | .Queue { out.push(.Queue) }
+        if m.rule is .Queue { out.push(.Unexpected) }
+        if m.rule is .Pipeline | .Execution { out.push(.Runtime) }
+    }
+    fn step(_m: Self, s: RedisBatch, a: RedisSlot) -> Option<RedisBatch> {
+        let n = s.clone()
+        if s.slots.len() < 3 { n.slots.push(a) } else { n.send = true; n.aborted = a is .Runtime }
+        .Some(move n)
+    }
+    fn audit(m: Self, s: RedisBatch) -> Observation {
+        if !s.send { return .Pending }
+        provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+            std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+            std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2")
+            let listener = redis_listener() ?? return .Violation
+            defer std.sys.Net.close_quiet(move listener)
+            let conn = (Cache { name: "a" }).connect() ?? return .Violation
+            defer conn.close()
+            let peer = std.sys.Net.accept(listener) ?? return .Violation
+            defer std.sys.Net.close_quiet(move peer)
+            let adverse = match m.rule {
+                .Pipeline => s.slots.contains(.Local) && s.slots.contains(.Runtime) && s.slots.contains(.Write),
+                .Validation => s.slots[0] is .Write && s.slots[2] is .Local,
+                .Queue => s.slots[0] is .Write && !(s.slots[2] is .Write),
+                .Execution => s.slots[1] is .Runtime && s.slots[2] is .Write && !s.aborted,
+            }
+            observe(check_redis_batch(s, m.rule is .Pipeline, mut conn, peer) ?? false, adverse)
+        }
+    }
+}
+
+test "proof cache-pipeline" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-pipeline", RedisBatchModel { rule: .Pipeline })
+        assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-transaction-validation", RedisBatchModel { rule: .Validation })
+        assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-transaction-queue", RedisBatchModel { rule: .Queue })
+        assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-transaction-exec", RedisBatchModel { rule: .Execution })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RedisWatchRule { Namespace, Affinity, Conflict, Limit, Callback, Result, Cleanup, Replay }
+@derive(Copy, Eq, Hash)
+priv enum RedisWatchStep { Begin, Read, Write, Commit, Empty, Cancel, Local, QueueError, Lost, FirstError, LastError, Exhausted }
+@derive(Copy, Eq, Hash)
+priv struct RedisWatch {
+    phase: RedisWatchStep = .Begin,
+    conflicts: u64 = 0,
+    pooled: bool = false,
+    guard: bool = false,
+    poison: bool = false,
+}
+@derive(Copy)
+priv struct RedisWatchModel { rule: RedisWatchRule }
+
+priv fn redis_watch_trace(s: RedisWatch, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
+    let logical = if s.guard { "senketsu:b:k" } else { "k" }
+    let key = "senketsu:a:$logical"
+    let watch = redis_frame(["WATCH", key.clone(), "senketsu:a:guard"])
+    let get = redis_frame(["GET", key.clone()])
+    let multi = redis_frame(["MULTI"])
+    let incr = redis_frame(["INCRBY", "senketsu:a:commits", "1"])
+    let exec = redis_frame(["EXEC"])
+    let unwatch = redis_frame(["UNWATCH"])
+    let cleanup = if s.poison { "-ERR cleanup\r\n" } else { "+OK\r\n" }
+    let attempts = if s.phase is .Empty { 0 } else { std.num.min(s.conflicts + 1, 64) }
+    let replies = ""
+    let requests = ""
+    for n in 0..attempts {
+        let old = if s.guard { 7 } else { n }
+        let final_attempt = n >= s.conflicts
+        requests.push("$watch$get")
+        replies.push("+OK\r\n${redis_blob("$old")}\r\n")
+        if final_attempt && s.phase is .Cancel | .Local {
+            requests.push(unwatch)
+            replies.push(cleanup)
+            break
+        }
+        let set = redis_frame(["SET", key.clone(), "${old + 1}"])
+        requests.push("$multi$set$incr")
+        replies.push("+OK\r\n+QUEUED\r\n")
+        if final_attempt && s.phase is .QueueError {
+            requests.push("${redis_frame(["DISCARD"])}$unwatch")
+            replies.push("-ERR invalid\r\n$cleanup+OK\r\n")
+            break
+        }
+        requests.push(exec)
+        replies.push("+QUEUED\r\n")
+        if !final_attempt { replies.push("*-1\r\n"); continue }
+        match s.phase {
+            .FirstError => replies.push("*2\r\n-WRONGTYPE bad\r\n-ERR second\r\n"),
+            .LastError => replies.push("*2\r\n+OK\r\n-NOPERM denied\r\n"),
+            .Lost => (),
+            _ => replies.push("*2\r\n+OK\r\n:1\r\n"),
+        }
+    }
+    if !replies.is_empty() { std.sys.Net.send(peer, replies)? }
+    if s.phase is .Lost { std.sys.Net.shutdown_write(peer)? }
+    let calls: u64 = 0
+    let keys: Vec<str> = if s.phase is .Empty { [] } else { [logical.clone(), "guard"] }
+    let result = try conn.watch(keys) { mut read, mut tx =>
+        calls += 1
+        let old = read.get_json<u64>(logical)? ?? fail CacheError.WrongType
+        tx.set_json(logical, old + 1, 0)
+        tx.incr("commits", 1)
+        if calls > s.conflicts {
+            if s.phase is .Cancel { fail CacheError.InvalidJson }
+            if s.phase is .Local { tx.command(["SELECT", "0"])? }
+        }
+        old + 1
+    }
+    let expected: Result<u64, CacheError> = match s.phase {
+        .Commit => .Ok(if s.guard { 8 } else { attempts }),
+        .Empty | .Local => .Err(.InvalidCommand), .Cancel => .Err(.InvalidJson),
+        .QueueError => .Err(.Server), .FirstError => .Err(.WrongType), .LastError => .Err(.Unauthorized),
+        .Lost => .Err(.Connection), .Exhausted => .Err(.Aborted),
+        _ => return false,
+    }
+    result == expected && calls == attempts && redis_received(peer)? == requests && conn.is_closed() == (s.poison || s.phase is .Lost)
+}
+
+priv fn redis_watch_check(s: RedisWatch) -> bool {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2")
+        let listener = redis_listener() ?? return false
+        defer std.sys.Net.close_quiet(move listener)
+        let cache = Cache { name: "a" }
+        if !s.pooled {
+            let c = cache.connect() ?? return false
+            defer c.close()
+            let peer = std.sys.Net.accept(listener) ?? return false
+            defer std.sys.Net.close_quiet(move peer)
+            return redis_watch_trace(s, mut c, peer) ?? false
+        }
+        let pool = cache.pool(1) ?? return false
+        defer pool.close()
+        let valid = {
+            let lease = pool.acquire() ?? return false
+            defer lease.release()
+            let peer = std.sys.Net.accept(listener) ?? return false
+            defer std.sys.Net.close_quiet(move peer)
+            redis_watch_trace(s, mut lease.conn, peer) ?? false
+        }
+        valid && pool.stats().idle == (if s.poison || s.phase is .Lost { 0 } else { 1 })
+    }
+}
+
+impl SafetyRule<RedisWatch, RedisWatchStep> for RedisWatchModel {
+    fn init(m: Self, mut out: Vec<RedisWatch>) {
+        for pooled in [true, false] {
+            out.push(RedisWatch { pooled })
+            if m.rule is .Namespace | .Conflict { out.push(RedisWatch { pooled, guard: true }) }
+            if m.rule is .Cleanup { out.push(RedisWatch { pooled, poison: true }) }
+        }
+    }
+    fn actions(m: Self, s: RedisWatch, mut out: Vec<RedisWatchStep>) {
+        match s.phase {
+            .Begin => {
+                out.push(.Read)
+                if m.rule is .Affinity && s.conflicts == 0 { out.push(.Empty) }
+            },
+            .Read => {
+                if !s.poison { out.push(.Commit) }
+                if m.rule is .Limit || s.conflicts < 2 { out.push(.Write) }
+                match m.rule {
+                    .Callback => { out.push(.Cancel); out.push(.Local) },
+                    .Cleanup => { out.push(.Cancel); out.push(.QueueError) },
+                    .Result => { out.push(.FirstError); out.push(.LastError) },
+                    .Replay => { out.push(.Lost); out.push(.QueueError) },
+                    _ => (),
+                }
+            },
+            .Write => out.push(.Commit),
+            _ => (),
+        }
+    }
+    fn step(_m: Self, s: RedisWatch, a: RedisWatchStep) -> Option<RedisWatch> {
+        let n = s
+        n.phase = a
+        if s.phase is .Write && a is .Commit {
+            n.conflicts += 1
+            n.phase = if n.conflicts == 64 { .Exhausted } else { .Begin }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: RedisWatch) -> Observation {
+        if s.phase is .Begin | .Read | .Write { return .Pending }
+        let adverse = match m.rule {
+            .Namespace => s.guard && s.pooled, .Affinity => s.phase is .Empty,
+            .Conflict => s.conflicts > 0, .Limit => s.phase is .Exhausted,
+            .Callback => s.phase is .Cancel | .Local, .Result => s.phase is .FirstError | .LastError,
+            .Cleanup => s.poison, .Replay => s.phase is .Lost,
+        }
+        observe(redis_watch_check(s), adverse)
+    }
+}
+
+test "proof cache-namespace" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<RedisWatchModel, RedisWatch, RedisWatchStep>("cache-namespace", RedisWatchModel { rule: .Namespace })
+        assert_rule<RedisWatchModel, RedisWatch, RedisWatchStep>("cache-watch-affinity", RedisWatchModel { rule: .Affinity })
+        assert_rule<RedisWatchModel, RedisWatch, RedisWatchStep>("cache-watch-conflict", RedisWatchModel { rule: .Conflict })
+        assert_rule<RedisWatchModel, RedisWatch, RedisWatchStep>("cache-watch-limit", RedisWatchModel { rule: .Limit })
+        assert_rule<RedisWatchModel, RedisWatch, RedisWatchStep>("cache-watch-callback", RedisWatchModel { rule: .Callback })
+        assert_rule<RedisWatchModel, RedisWatch, RedisWatchStep>("cache-watch-result", RedisWatchModel { rule: .Result })
+        assert_rule<RedisWatchModel, RedisWatch, RedisWatchStep>("cache-session-cleanup", RedisWatchModel { rule: .Cleanup })
+        assert_rule<RedisWatchModel, RedisWatch, RedisWatchStep>("cache-no-replay", RedisWatchModel { rule: .Replay })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RedisLeaseRule { Admission, Reservation, Reuse, Lifetime, Probe }
+@derive(Copy, Eq, Hash)
+priv enum RedisLeaseAction { Create, DialFailed, Acquire, Compete, Poison, Close, Release, Hit, Miss, Denied, Gone }
+@derive(Copy, Eq, Hash)
+priv struct RedisLeaseHistory {
+    phase: RedisLeaseAction = .Create,
+    failed: bool = false,
+    full: bool = false,
+    poisoned: bool = false,
+}
+@derive(Copy)
+priv struct RedisLeaseModel { rule: RedisLeaseRule }
+
+priv fn redis_pool_history(s: RedisLeaseHistory) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sim.NetCtrl }
+    fails { CacheError, std.sys.IoError } {
+    let cache = Cache { name: "a" }
+    match move (try cache.pool(0)) {
+        .Ok(p) => { p.close(); return false },
+        .Err(e) => if e != .InvalidConfig { return false },
+    }
+    let p = cache.pool(1)?
+    let lazy = std.sim.NetCtrl.open_socket_count() == 0 && p.stats().in_use == 0 && p.stats().idle == 0
+    if s.failed {
+        match move (try p.acquire()) {
+            .Ok(l) => { l.release(); p.close(); return false },
+            .Err(e) => if e != .Connection || p.stats().in_use != 0 || p.stats().idle != 0 { p.close(); return false },
+        }
+    }
+    let listener = redis_listener() ?? { p.close(); return false }
+    defer std.sys.Net.close_quiet(move listener)
+    let lease = p.acquire() ?? { p.close(); return false }
+    let peer = std.sys.Net.accept(listener) ?? { lease.release(); p.close(); return false }
+    defer std.sys.Net.close_quiet(move peer)
+    if s.full {
+        match move (try p.acquire()) {
+            .Ok(l) => { l.release(); lease.release(); p.close(); return false },
+            .Err(e) => if e != .PoolFull { lease.release(); p.close(); return false },
+        }
+    }
+    let before = p.stats()
+    let reserved = before.in_use == 1 && before.idle == 0 && before.rejected_full == (if s.full { 1 } else { 0 })
+    if s.phase is .Close {
+        p.close()
+        let ok = {
+            defer lease.release()
+            redis_reply(peer, "$$1\r\nv")?
+            lease.conn.get("k")? == .Some("v")
+        }
+        return ok && reserved && lazy && std.sim.NetCtrl.open_socket_count() == 2
+    }
+    if s.poisoned { lease.conn.poisoned = true }
+    lease.release()
+    defer p.close()
+    if !lazy || !reserved || p.stats().in_use != 0 || p.stats().idle != (if s.poisoned { 0 } else { 1 }) { return false }
+    if s.phase is .Release {
+        let next = p.acquire()?
+        defer next.release()
+        let stats = p.stats()
+        if stats.in_use != 1 || stats.idle != 0 || stats.hits != (if s.poisoned { 0 } else { 1 }) { return false }
+        if s.poisoned {
+            let fresh = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move fresh)
+            redis_reply(fresh, "$$-1")?
+            return next.conn.get("k")?.is_none() && redis_received(fresh)? == redis_frame(["GET", "senketsu:a:k"])
+        }
+        redis_reply(peer, "$$1\r\nv")?
+        return next.conn.get("k")? == .Some("v") && redis_received(peer)? == redis_frame(["GET", "senketsu:a:k"])
+    }
+    match s.phase {
+        .Hit => redis_reply(peer, "$$1\r\nv")?, .Miss => redis_reply(peer, "$$-1")?,
+        .Denied => redis_reply(peer, "-NOPERM denied")?, .Gone => std.sys.Net.shutdown_write(peer)?,
+        _ => return false,
+    }
+    let ok = p.probe("k")
+    if ok != (s.phase is .Hit | .Miss) || redis_received(peer)? != redis_frame(["GET", "senketsu:a:k"]) { return false }
+    if s.phase is .Gone {
+        let fresh = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move fresh)
+        return p.stats().idle == 0 && redis_received(fresh)? == redis_frame(["GET", "senketsu:a:k"])
+    }
+    p.stats().idle == 1 && std.sim.NetCtrl.open_socket_count() == 3
+}
+
+impl SafetyRule<RedisLeaseHistory, RedisLeaseAction> for RedisLeaseModel {
+    fn init(_m: Self, mut out: Vec<RedisLeaseHistory>) { out.push(RedisLeaseHistory {}) }
+    fn actions(m: Self, s: RedisLeaseHistory, mut out: Vec<RedisLeaseAction>) {
+        match s.phase {
+            .Create => {
+                out.push(.Acquire)
+                if m.rule is .Reservation { out.push(.DialFailed) }
+            },
+            .DialFailed => out.push(.Acquire),
+            .Acquire | .Compete => {
+                if !s.full { out.push(.Compete) }
+                out.push(.Release)
+                match m.rule {
+                    .Lifetime => out.push(.Close), .Reuse => out.push(.Poison),
+                    .Probe => { out.push(.Hit); out.push(.Miss); out.push(.Gone); out.push(.Denied) },
+                    _ => (),
+                }
+            },
+            .Poison => out.push(.Release),
+            _ => (),
+        }
+    }
+    fn step(_m: Self, s: RedisLeaseHistory, a: RedisLeaseAction) -> Option<RedisLeaseHistory> {
+        let n = s
+        n.phase = a
+        if a is .DialFailed { n.failed = true }
+        if a is .Compete { n.full = true }
+        if a is .Poison { n.poisoned = true }
+        .Some(n)
+    }
+    fn audit(m: Self, s: RedisLeaseHistory) -> Observation {
+        if s.phase is .Create | .DialFailed | .Acquire | .Compete | .Poison { return .Pending }
+        let adverse = match m.rule {
+            .Admission => s.full, .Reservation => s.failed, .Reuse => s.poisoned,
+            .Lifetime => s.phase is .Close, .Probe => s.phase is .Gone | .Denied,
+        }
+        provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+            std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+            std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2")
+            let ok = redis_pool_history(s) ?? false
+            observe(ok && std.sim.NetCtrl.open_socket_count() == 0, adverse)
+        }
+    }
+}
+
+test "proof cache-pool-admission" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<RedisLeaseModel, RedisLeaseHistory, RedisLeaseAction>("cache-pool-admission", RedisLeaseModel { rule: .Admission })
+        assert_rule<RedisLeaseModel, RedisLeaseHistory, RedisLeaseAction>("cache-pool-reservation", RedisLeaseModel { rule: .Reservation })
+        assert_rule<RedisLeaseModel, RedisLeaseHistory, RedisLeaseAction>("cache-pool-reuse", RedisLeaseModel { rule: .Reuse })
+        assert_rule<RedisLeaseModel, RedisLeaseHistory, RedisLeaseAction>("cache-pool-lifetime", RedisLeaseModel { rule: .Lifetime })
+        assert_rule<RedisLeaseModel, RedisLeaseHistory, RedisLeaseAction>("cache-probe", RedisLeaseModel { rule: .Probe })
+    }
+}
+
+priv fn fixture_settings(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let pass = "a".repeat(48)
+        let pg_urls = [
+            "postgres://postgres:$pass@127.0.0.1:1024/_sdk_test?sslmode=disable",
+            "postgres://postgres:$pass@127.0.0.1:5555/_sdk_test?sslmode=disable",
+            "postgres://postgres:$pass@localhost:5555/_sdk_test?sslmode=disable",
+            "postgres://postgres:$pass@127.0.0.1:1023/_sdk_test?sslmode=disable",
+            "postgres://postgres:$pass@127.0.0.1:5555/live?sslmode=disable",
+            "postgres://postgres:$pass@127.0.0.1:5555/_sdk_test?sslmode=require",
+            "postgres://postgres:$pass@127.0.0.1:5555/_sdk_test?sslmode=disable&options=x",
+            "postgres://guest:$pass@127.0.0.1:5555/_sdk_test?sslmode=disable",
+            "postgres://postgres:abc@127.0.0.1:5555/_sdk_test?sslmode=disable",
+            "postgres://postgres:${"A".repeat(48)}@127.0.0.1:5555/_sdk_test?sslmode=disable",
+            "",
+        ]
+        let urls = ["redis://127.0.0.1:1024/0", "redis://127.0.0.1:6380/0?protocol=2", "redis://127.0.0.1:1023/0",
+            "redis://remote:6380/0", "redis://127.0.0.1:6380/1", "redis://:pw@127.0.0.1:6380/0", "rediss://127.0.0.1:6380/0", ""]
+        let db = i / 8 % 11
+        let cache = i % 8
+        if i >= 88 { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+        if db < 10 { std.sys.Env.Test.set("SENKETSU_DB_SDK_TEST", pg_urls[db]) }
+        if cache < 7 { std.sys.Env.Test.set("SENKETSU_CACHE_TEST_REDIS", urls[cache]) }
+        let allowed = i < 88 && db < 2 && cache < 2
+        let result = try test_settings()
+        observe(if allowed { result.is_ok() } else { result is .Err(.UnsafeFixture) }, !allowed)
+    }
+}
+
+priv fn fixture_data(id: str) -> TestData fails { TestError } {
+    let env = std.sys.EnvMap.from([("SENKETSU_DB_SHOP", "postgres://localhost/$id"), ("SENKETSU_STORAGE", "/tmp/$id")]) ?? fail .UnsafeFixture
+    TestData { id: id.clone(), database: Database { name: "shop" }, env, redis_config: redis.Config { port: 6380, protocol: .Resp2 } }
+}
+
+priv fn fixture_redis(i: u64) -> Observation {
+    let ids = ["skt_a", "skt_b"]
+    let caches = ["one", "two", "two:", "bad_name"]
+    let keys = ["k", "skt_a:one:k", "skt_b:two:k"]
+    let id = ids[i / 12]
+    let name = caches[i / 3 % 4]
+    let key = keys[i % 3]
+    let data = fixture_data(id) ?? return .Violation
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let listener = redis_listener() ?? return .Violation
+        defer std.sys.Net.close_quiet(move listener)
+        let c = data.cache(Cache { name: name.clone() }) catch { e => return observe(i / 3 % 4 >= 2 && e == .InvalidName, true) }
+        defer c.close()
+        let peer = std.sys.Net.accept(listener) ?? return .Violation
+        defer std.sys.Net.close_quiet(move peer)
+        redis_reply(peer, "+OK") ?? return .Violation
+        c.set(key, "v", 0) ?? return .Violation
+        let wire = redis_received(peer) ?? return .Violation
+        observe(i / 3 % 4 < 2 && wire == redis_frame(["SET", "$id:$name:$key", "v"]), i % 3 != 0)
+    }
+}
+
+priv fn fixture_envelope(i: u64) -> Observation {
+    let ids = ["skt_a", "skt_b"]
+    let writer = fixture_data(ids[i % 2]) ?? return .Violation
+    let reader = fixture_data(ids[i / 2 % 2]) ?? return .Violation
+    let envelope = writer.envelope<u64>(42)
+    if i >= 4 { envelope.payload = if i >= 8 { "false" } else { "!" } }
+    let accepted = writer.id() == reader.id() && i < 4
+    let ok = try { envelope.decode<u64>(reader)? == 42 && accepted } catch {
+        TestError.WrongScope => writer.id() != reader.id(),
+        std.json.Bad { .. } => i >= 4 && writer.id() == reader.id(),
+        TestError.UnsafeFixture | TestError.LateFixture | TestError.FailedFixture | TestError.WrongTopic |
+            TestError.AlreadyDelivering | TestError.DeliveryLimit | TestError.Timeout { .. } => false,
+    }
+    observe(ok, !accepted)
+}
+
+priv fn fixture_plan() -> Catalog {
+    Catalog { app: "shop", services: [
+        Service { name: "web", calls: ["orders"], routes: [Route { method: "GET", path: "/a", public: true }] },
+        Service { name: "orders", routes: [Route { method: "GET", path: "/b", public: true }] },
+    ] }
+}
+
+priv fn fixture_service(i: u64) -> Observation {
+    let callers = ["web", "unknown", "orders"]
+    let paths = ["/a", "/b"]
+    let path = paths[i % 2]
+    provide { http.Client.Stub(.empty()) } {
+        let result = try fixture_plan().test_peer(callers[i / 2], "orders", path)
+        let url = "http://orders.invalid$path"
+        let reply = try http.Client.execute(http.ClientRequest.new(.Get, url))
+        if i >= 2 { return observe(result is .Err(.Forbidden) && reply.is_err(), true) }
+        let .Ok(response) = reply else { return .Violation }
+        let body = std.bytes.to_str(response.body) ?? return .Violation
+        let other = try http.Client.execute(http.ClientRequest.new(.Get, "${url}x"))
+        observe(result.is_ok() && response.status == 501 && body.contains("orders $path") && other.is_err(), false)
+    }
+}
+
+priv fn fixture_system(i: u64) -> Observation {
+    let ports: Vec<u16> = [0, 1023, 1024, 65535]
+    let port = ports[i % 4]
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_ORDERS", "http://ambient.test")
+        let client = try fixture_plan().system_peer(if i < 4 { "web" } else { "unknown" }, "orders", port)
+        let ok = match client {
+            .Err(.Configuration) => port < 1024,
+            .Err(.Forbidden) => port >= 1024 && i >= 4,
+            .Ok(c) => i < 4 && port >= 1024 && c.origin == "http://127.0.0.1:$port" && c.forward_fields,
+            _ => false,
+        }
+        observe(ok, port < 1024 || i >= 4)
+    }
+}
+
+priv layer FixtureDispatch(active: Vec<TestData>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { fixture_plan().mount(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let data = TestData.from_peer(active, req) ?? return http.Response.status(403)
+        let service = fixture_plan().services[req.route_id.to_u64() / 65536].name.clone()
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+            let ctx = Context.start(RequestInfo { service: service.clone(), method: "GET", pattern: req.pattern.clone(),
+                parent: req.header("traceparent") ?? "" }) ?? return http.Response.status(503)
+            let id = ctx.id()
+            let trace = ctx.finish(200)
+            http.Response.ok("$service:${data.id()}").with_header("X-Trace-Id", id)
+                .with_header("record", std.enc.base64_str(std.json.encode(trace), .UrlNoPad))
+        }
+    }
+}
+
+priv fn fixture_dispatch(i: u64, trace: bool) -> Observation {
+    let a = fixture_data("skt_a") ?? return .Violation
+    let b = fixture_data("skt_b") ?? return .Violation
+    let active: Vec<TestData> = [a.clone(), b.clone()]
+    let tid = "0123456789abcdef0123456789abcdef"
+    let sid = "fedcba9876543210"
+    let parent = "00-$tid-$sid-01"
+    let variant = i / 2
+    let data = if variant == 1 { b.clone() } else { a.clone() }
+    let path = if i % 2 == 0 { "/a" } else { "/b" }
+    let owner = if i % 2 == 0 { "web" } else { "orders" }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, FixtureDispatch(active) } {
+        let ctx = Context.start(RequestInfo { service: "web", method: "GET", pattern: "/", parent: parent.clone() }) ?? return .Violation
+        data.attach(mut ctx) ?? return .Violation
+        let encoded = ctx.message_fields().lookup("test-id") ?? return .Violation
+        let headers = "traceparent: $parent\r\n"
+        if variant != 2 {
+            let id = match variant { 3 => "%%%", 4 => std.enc.base64_str("\"unknown\"", .UrlNoPad), _ => encoded.clone() }
+            headers.push("x-senketsu-meta-ctx-test-id: $id\r\n")
+        }
+        let response = http.call(.Get, path, headers)
+        let record = response.header("record")
+        if variant >= 2 { return observe(response.status == 403 && record.is_none(), true) }
+        let text = std.bytes.to_str(response.body.as_bytes()) ?? return .Violation
+        let ok = response.status == 200 && text == "$owner:${data.id()}"
+        if !trace { return observe(ok, false) }
+        let bytes = std.enc.base64_decode_vec(record ?? "", .UrlNoPad) ?? return .Violation
+        let log = std.json.decode<Trace>(std.bytes.to_str(bytes) ?? return .Violation) ?? return .Violation
+        observe(ok && log.service == owner && log.status == response.status &&
+            log.id == tid && log.spans[0].parent == sid && response.header("X-Trace-Id") == .Some(tid.clone()), false)
+    }
+}
+
+priv fn fixture_context(i: u64) -> Observation { fixture_dispatch(i, false) }
+priv fn fixture_trace(i: u64) -> Observation { fixture_dispatch(i, true) }
+
+test "proof cache-fixture-settings" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-fixture-settings", 176, fixture_settings)
+        assert_inputs("cache-fixture-redis", 24, fixture_redis)
+        assert_inputs("cache-fixture-envelope", 12, fixture_envelope)
+        assert_inputs("cache-fixture-service-peer", 6, fixture_service)
+        assert_inputs("cache-fixture-system-peer", 8, fixture_system)
+        assert_inputs("cache-fixture-context", 10, fixture_context)
+        assert_inputs("cache-fixture-trace", 10, fixture_trace)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum FixtureLogRule { Publish, Delivery, Retry, Guard }
+@derive(Copy, Eq, Hash)
+priv enum FixtureLogAction { Publish, A, B, FailHead, FailTail, PublishInside, Nested, Wrong }
+@derive(Copy)
+priv struct FixtureLogModel { rule: FixtureLogRule }
+
+priv fn fixture_append(mut q: TestTopic<u64>, id: u64) -> bool {
+    let fields: Map<str, str> = Map.new()
+    fields.insert("sequence", "$id")
+    q.publish_with(id * 10, move fields) == id
+}
+
+priv fn fixture_history(actions: [FixtureLogAction]) -> bool fails { TestError } {
+    let topic = Topic.new<u64>("items")
+    let q = TestTopic.record(topic)
+    let length: u64 = 2
+    for id in 1..=length { if !fixture_append(mut q, id) { return false } }
+    let acked: Vec<u64> = [0, 0]
+    let failed: Vec<u64> = [0, 0]
+    for action in actions {
+        if action is .Publish {
+            length += 1
+            if !fixture_append(mut q, length) { return false }
+            continue
+        }
+        let who: u64 = if action is .B { 1 } else { 0 }
+        let sub = if action is .Wrong { Topic.new<u64>("other").subscription("a") }
+            else { topic.subscription(if who == 0 { "a" } else { "b" }) }
+        sub.policy = .{ max_attempts: 1, retry_ms: 600_000 }
+        let first = acked[who] + 1
+        let pending = first <= length
+        let fail_id: u64 = if action is .FailHead { first } else if action is .FailTail { length } else { 0 }
+        let stop = pending && fail_id != 0
+        if action is .PublishInside && pending { length += 1 }
+        let called: u64 = 0
+        let valid = true
+        let result = try q.deliver(sub) { mut out, move msg =>
+            let id = first + called
+            let attempt = if called == 0 { failed[who] + 1 } else { 1 }
+            called += 1
+            if msg.id != id || msg.attempt != attempt || msg.data != id * 10 || msg.fields.lookup("sequence") != .Some("$id") { valid = false }
+            if action is .Nested {
+                let nested = try out.deliver(topic.subscription("b")) { mut _, move _ => valid = false }
+                if !(nested is .Err(.AlreadyDelivering)) { valid = false }
+            }
+            if action is .PublishInside && called == 1 && !fixture_append(mut out, length) { valid = false }
+            if msg.id == fail_id { fail TestError.WrongScope }
+        }
+        if !valid { return false }
+        if action is .Wrong {
+            if !(result is .Err(.WrongTopic)) || called != 0 { return false }
+        } else if stop {
+            if !(result is .Err(.WrongScope)) || called != fail_id - acked[who] { return false }
+            failed[who] = if fail_id == first { failed[who] + 1 } else { 1 }
+            acked[who] = fail_id - 1
+        } else {
+            if !(result is .Ok(n) && n == length - acked[who]) || called != length - acked[who] { return false }
+            acked[who] = length
+            failed[who] = 0
+        }
+    }
+    if q.published().len() != length || q.busy { return false }
+    for i in 0..length {
+        let msg = q.published()[i]
+        if msg.id != i + 1 || msg.data != (i + 1) * 10 || msg.attempt != 0 || msg.fields.lookup("sequence") != .Some("${i+1}") { return false }
+    }
+    for i in 0..2 {
+        let cursor = q.cursors.lookup(if i == 0 { "a" } else { "b" }) ?? TestCursor {}
+        if cursor.position != acked[i] || cursor.attempt != failed[i] { return false }
+    }
+    true
+}
+
+impl SafetyRule<Vec<FixtureLogAction>, FixtureLogAction> for FixtureLogModel {
+    fn init(_m: Self, mut out: Vec<Vec<FixtureLogAction>>) { out.push([]) }
+    fn actions(m: Self, s: Vec<FixtureLogAction>, mut out: Vec<FixtureLogAction>) {
+        if s.len() == 3 { return }
+        out.push(.A)
+        out.push(.B)
+        match m.rule {
+            .Publish => { out.push(.Publish); out.push(.FailHead) },
+            .Delivery => { out.push(.Publish); out.push(.PublishInside) },
+            .Retry => { out.push(.FailHead); out.push(.FailTail) },
+            .Guard => { out.push(.Nested); out.push(.Wrong) },
+        }
+    }
+    fn step(_m: Self, s: Vec<FixtureLogAction>, a: FixtureLogAction) -> Option<Vec<FixtureLogAction>> {
+        let next = s.clone()
+        next.push(a)
+        .Some(move next)
+    }
+    fn audit(m: Self, s: Vec<FixtureLogAction>) -> Observation {
+        if s.is_empty() { return .Pending }
+        let adverse = match m.rule {
+            .Publish => s.contains(.FailHead) && s.contains(.Publish),
+            .Delivery => s[0] is .PublishInside && s.contains(.B),
+            .Retry => s[0] is .FailTail && s.contains(.A),
+            .Guard => s[0] is .Nested | .Wrong && s.contains(.A),
+        }
+        observe(fixture_history(s) ?? false, adverse)
+    }
+}
+
+@derive(Copy)
+priv struct FixtureLimit {}
+impl SafetyRule<u64, u64> for FixtureLimit {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(9999) }
+    fn actions(_m: Self, s: u64, mut out: Vec<u64>) {
+        if s < 10002 { out.push(1) }
+    }
+    fn step(_m: Self, s: u64, a: u64) -> Option<u64> { .Some(s + a) }
+    fn audit(_m: Self, s: u64) -> Observation {
+        let topic = Topic.new<u64>("loop")
+        let sub = topic.subscription("s")
+        let q = TestTopic.record(topic)
+        let _ = q.publish(1)
+        let calls: u64 = 0
+        let valid = true
+        let result = try q.deliver(sub) { mut out, move msg =>
+            calls += 1
+            if msg.id != calls || msg.attempt != 1 { valid = false }
+            if msg.id < s { let _ = out.publish(msg.id + 1) }
+        }
+        let exceeded = s > 10000
+        if exceeded {
+            if !(result is .Err(.DeliveryLimit)) || calls != 10000 { return .Violation }
+        } else if !(result is .Ok(n) && n == s) { return .Violation }
+        let count = q.deliver(sub) { mut _, move msg =>
+            if msg.id != 10001 || msg.attempt != 1 { valid = false }
+        } ?? return .Violation
+        observe(valid && count == (if exceeded { 1 } else { 0 }) && calls == std.num.min(s, 10000), exceeded)
+    }
+}
+
+test "proof cache-fixture-publish" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<FixtureLogModel, Vec<FixtureLogAction>, FixtureLogAction>("cache-fixture-publish", FixtureLogModel { rule: .Publish })
+        assert_rule<FixtureLogModel, Vec<FixtureLogAction>, FixtureLogAction>("cache-fixture-delivery", FixtureLogModel { rule: .Delivery })
+        assert_rule<FixtureLogModel, Vec<FixtureLogAction>, FixtureLogAction>("cache-fixture-retry", FixtureLogModel { rule: .Retry })
+        assert_rule<FixtureLogModel, Vec<FixtureLogAction>, FixtureLogAction>("cache-fixture-delivery-guard", FixtureLogModel { rule: .Guard })
+        assert_rule<FixtureLimit, u64, u64>("cache-fixture-delivery-limit", FixtureLimit {})
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum FixtureResourceRule { Create, Environment, Scan, Close }
+@derive(Copy, Eq, Hash)
+priv enum FixturePhase { New, Directory, Database, Migrated, Ready, FirstPage, SecondPage, Drop, Failed, Closed }
+@derive(Copy, Eq, Hash)
+priv enum FixtureEffect { Proceed, Fail, Collision, Write, Neighbor, Empty, Mixed }
+@derive(Copy, Eq, Hash)
+priv struct FixtureResources {
+    phase: FixturePhase = .New,
+    db: u64 = 2,
+    files: u64 = 2,
+    redis: u64 = 4,
+    migrations: bool = false,
+    broker: bool = false,
+    tracking: bool = false,
+    collision: bool = false,
+    published: bool = false,
+    neighbor: bool = false,
+    wrote: bool = false,
+    empty: bool = false,
+    mixed: bool = false,
+    failed: bool = false,
+    dropped: bool = false,
+}
+@derive(Copy)
+priv struct FixtureResourcesModel { rule: FixtureResourceRule }
+
+priv fn fixture_scan(mut s: FixtureResources, page: [str]) {
+    for key in page {
+        if !key.starts_with("skt_a:") { s.failed = true; return }
+    }
+    for key in page {
+        let bit: u64 = if key == "skt_a:one:k" { 1 } else if key == "skt_a:two:k" { 2 } else { 4 }
+        s.redis &= ~bit
+    }
+}
+
+priv fn fixture_environment_ok() -> bool {
+    let owner = fixture_data("skt_a") ?? return false
+    let other = fixture_data("skt_ab") ?? return false
+    let copy = owner.clone()
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_DB_OTHER", "ambient")
+        std.sys.Env.Test.set("SENKETSU_STORAGE", "shared")
+        provide { std.sys.Env.Fixed(copy.environment()) } {
+            let sql = std.sys.Env.var("SENKETSU_DB_SHOP")
+            let root = std.sys.Env.var("SENKETSU_STORAGE")
+            sql == .Some("postgres://localhost/skt_a") && root == .Some("/tmp/skt_a")
+                && root != other.environment().get("SENKETSU_STORAGE") && sql != other.environment().get("SENKETSU_DB_SHOP")
+                && std.sys.Env.var("SENKETSU_DB_OTHER").is_none()
+        }
+    }
+}
+
+impl SafetyRule<FixtureResources, FixtureEffect> for FixtureResourcesModel {
+    fn init(_m: Self, mut out: Vec<FixtureResources>) { out.push(FixtureResources {}) }
+    fn actions(m: Self, s: FixtureResources, mut out: Vec<FixtureEffect>) {
+        if s.phase is .Closed | .Failed { return }
+        out.push(.Proceed)
+        if s.phase is .Directory { out.push(.Collision) }
+        if s.phase is .Ready {
+            if !s.wrote { out.push(.Write) }
+            if !s.neighbor { out.push(.Neighbor) }
+        } else if s.phase is .FirstPage | .SecondPage {
+            out.push(.Fail)
+            out.push(.Mixed)
+            if s.phase is .FirstPage { out.push(.Empty) }
+        } else if !(s.phase is .Drop) && m.rule is .Create { out.push(.Fail) }
+    }
+    fn step(_m: Self, s: FixtureResources, a: FixtureEffect) -> Option<FixtureResources> {
+        let n = s
+        if a is .Fail | .Collision && !(s.phase is .FirstPage | .SecondPage) {
+            if a is .Collision { n.db |= 1; n.collision = true }
+            if s.phase is .Database | .Migrated { n.db &= ~1u64 }
+            if !(s.phase is .New) { n.files &= ~1u64 }
+            n.phase = .Failed
+            return .Some(n)
+        }
+        match s.phase {
+            .New => { n.files |= 1; n.phase = .Directory },
+            .Directory => { n.db |= 1; n.phase = .Database },
+            .Database => { n.migrations = true; n.phase = .Migrated },
+            .Migrated => { n.broker = true; n.tracking = true; n.published = true; n.phase = .Ready },
+            .Ready => match a {
+                .Write => { n.redis |= 3; n.wrote = true },
+                .Neighbor => { n.neighbor = true; n.db |= 4; n.files |= 4; n.redis |= 8 },
+                _ => n.phase = .FirstPage,
+            },
+            .FirstPage | .SecondPage => {
+                if a is .Fail { n.failed = true }
+                else if a is .Mixed {
+                    n.mixed = true
+                    fixture_scan(mut n, ["skt_a:two:k", "skt_ab:one:k"])
+                } else if a is .Empty { n.empty = true }
+                else if s.phase is .FirstPage { fixture_scan(mut n, ["skt_a:one:k"]) }
+                else { fixture_scan(mut n, ["skt_a:one:k", "skt_a:two:k"]) }
+                n.phase = if n.failed || s.phase is .SecondPage { .Drop } else { .SecondPage }
+            },
+            .Drop => { n.db &= ~1u64; n.files &= ~1u64; n.dropped = true; n.phase = .Closed },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: FixtureResources) -> Observation {
+        let outside: u64 = if s.neighbor { 6 } else { 2 }
+        if s.db & 6 != outside || s.files & 6 != outside || s.redis & 12 != outside * 2 { return .Violation }
+        match m.rule {
+            .Create => {
+                if s.phase is .Failed { return observe(!s.published && s.db == (if s.collision { 3 } else { 2 }) && s.files == 2, true) }
+                if !s.published { return .Pending }
+                observe(s.migrations && s.broker && s.tracking && !s.collision, false)
+            },
+            .Environment => {
+                if !(s.phase is .Ready) { return .Pending }
+                observe(s.db & 1 != 0 && s.files & 1 != 0 && fixture_environment_ok(), s.neighbor && s.wrote)
+            },
+            .Scan => {
+                if !(s.phase is .Closed) || !s.wrote { return .Pending }
+                if s.mixed { return observe(s.failed && s.redis & 2 != 0, true) }
+                if s.failed { return .Pending }
+                observe(s.redis & 3 == 0, s.empty)
+            },
+            .Close => {
+                if !(s.phase is .Closed) { return .Pending }
+                observe(s.dropped && s.db == outside && s.files == outside && (s.failed || s.redis & 3 == 0), s.failed)
+            },
+        }
+    }
+}
+
+test "proof cache-fixture-create" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<FixtureResourcesModel, FixtureResources, FixtureEffect>("cache-fixture-create", FixtureResourcesModel { rule: .Create })
+        assert_rule<FixtureResourcesModel, FixtureResources, FixtureEffect>("cache-fixture-environment", FixtureResourcesModel { rule: .Environment })
+        assert_rule<FixtureResourcesModel, FixtureResources, FixtureEffect>("cache-fixture-scan", FixtureResourcesModel { rule: .Scan })
+        assert_rule<FixtureResourcesModel, FixtureResources, FixtureEffect>("cache-fixture-close", FixtureResourcesModel { rule: .Close })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum FixtureWorkRule { Track, Worker, Settlement, Deadline }
+@derive(Copy, Eq, Hash)
+priv enum FixtureJob { Empty, Queued, Leased, Retry, Done, Dead }
+@derive(Copy, Eq, Hash)
+priv enum FixtureWorkStep { StartA, StartB, FinishA, FinishB, ErrorA, Other, Publish, Claim, Ack, Retry, Stop, Poll, BadSnapshot, Advance }
+@derive(Copy, Eq, Hash)
+priv enum FixturePoll { Busy, Quiet, Waiting, Timeout, Error }
+@derive(Eq, Hash)
+priv struct FixtureWork {
+    callers: u64 = 0,
+    rows: u64 = 0,
+    failed: bool = false,
+    foreign: bool = false,
+    job: FixtureJob = .Empty,
+    stored: bool = false,
+    terminal: bool = false,
+    attempts: u64 = 0,
+    rejected: u64 = 0,
+    persisted: bool = false,
+    stopped: bool = false,
+    stop_at: u64 = 0,
+    timeout: u64 = 0,
+    elapsed: u64 = 0,
+    polled: bool = false,
+    status: FixturePoll = .Busy,
+    requests: u64 = 0,
+    deliveries: u64 = 0,
+}
+@derive(Copy)
+priv struct FixtureWorkModel { rule: FixtureWorkRule }
+
+impl SafetyRule<FixtureWork, FixtureWorkStep> for FixtureWorkModel {
+    fn init(m: Self, mut out: Vec<FixtureWork>) {
+        out.push(FixtureWork {})
+        if m.rule is .Deadline {
+            out.push(FixtureWork { timeout: 7 })
+            out.push(FixtureWork { timeout: 30000 })
+        }
+    }
+    fn actions(m: Self, s: FixtureWork, mut out: Vec<FixtureWorkStep>) {
+        if s.status is .Quiet | .Timeout | .Error { return }
+        if s.status is .Waiting { out.push(.Advance); return }
+        if !(m.rule is .Worker) {
+            if s.callers & 1 == 0 { out.push(.StartA) } else { out.push(.FinishA); out.push(.ErrorA) }
+            if s.callers & 2 == 0 { out.push(.StartB) } else { out.push(.FinishB) }
+            if !s.foreign { out.push(.Other) }
+        }
+        if m.rule is .Track { return }
+        match s.job {
+            .Empty => out.push(.Publish),
+            .Queued | .Retry => if !s.stopped { out.push(.Claim) },
+            .Leased => { out.push(.Ack); out.push(.Retry) },
+            _ => (),
+        }
+        if m.rule is .Worker {
+            if !s.stopped { out.push(.Stop) }
+        } else {
+            out.push(.Poll)
+            if m.rule is .Settlement { out.push(.BadSnapshot) }
+        }
+    }
+    fn step(_m: Self, s: FixtureWork, a: FixtureWorkStep) -> Option<FixtureWork> {
+        let n = s.clone()
+        match a {
+            .StartA => { n.rows |= 1; n.callers += 1 },
+            .StartB => { n.rows |= 2; n.callers += 2 },
+            .FinishA | .ErrorA => { n.callers -= 1; n.rows &= 2; n.failed = a is .ErrorA },
+            .FinishB => { n.callers -= 2; n.rows &= 1 },
+            .Other => n.foreign = true,
+            .Publish => { n.stored = true; n.job = .Queued },
+            .Claim => { n.attempts += 1; n.job = .Leased },
+            .Ack => { n.persisted = true; n.stored = false; n.job = .Done },
+            .Retry => {
+                n.rejected += 1
+                if n.attempts == 2 { n.job = .Dead; n.terminal = true } else { n.job = .Retry }
+            },
+            .Stop => { n.stopped = true; n.stop_at = s.attempts },
+            .BadSnapshot => n.status = .Error,
+            .Advance => {
+                n.elapsed = if s.timeout > 10 && s.elapsed == 0 { s.timeout - 1 } else { s.timeout }
+                n.status = .Busy
+            },
+            .Poll => {
+                n.polled = true
+                n.requests = (s.rows & 1) + (s.rows >> 1)
+                n.deliveries = if s.stored && !s.terminal { 1 } else { 0 }
+                n.status = if n.requests + n.deliveries == 0 { .Quiet }
+                    else if n.elapsed >= s.timeout { .Timeout } else { .Waiting }
+            },
+        }
+        .Some(move n)
+    }
+    fn audit(m: Self, s: FixtureWork) -> Observation {
+        let pending = s.job is .Queued | .Leased | .Retry
+        let quiet = s.callers == 0 && !pending
+        let requests: u64 = match s.callers { 0 => 0, 3 => 2, _ => 1 }
+        let counts = s.requests == requests && s.deliveries == (if pending { 1 } else { 0 })
+        match m.rule {
+            .Track => observe(s.rows == s.callers, s.failed && s.callers == 2),
+            .Worker => {
+                if s.stopped && s.attempts != s.stop_at { return .Violation }
+                if s.job is .Leased && s.attempts != s.rejected + 1 { return .Violation }
+                if s.job is .Done { return observe(s.persisted && !s.stored && s.attempts == s.rejected + 1, s.rejected != 0) }
+                if s.job is .Retry | .Dead { return observe(!s.persisted && s.stored && s.rejected == s.attempts, true) }
+                .Pending
+            },
+            .Settlement => {
+                if !s.polled && !(s.status is .Error) { return .Pending }
+                if s.status is .Error { return observe(!s.polled, true) }
+                observe(counts && (s.status is .Quiet) == quiet, pending && s.foreign)
+            },
+            .Deadline => {
+                if s.status is .Busy { return .Pending }
+                let expected: FixturePoll = if quiet { .Quiet } else if s.elapsed < s.timeout { .Waiting } else { .Timeout }
+                observe(counts && s.status == expected, s.status is .Timeout && s.callers != 0 && pending)
+            },
+        }
+    }
+}
+
+test "proof cache-fixture-tracking" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<FixtureWorkModel, FixtureWork, FixtureWorkStep>("cache-fixture-tracking", FixtureWorkModel { rule: .Track })
+        assert_rule<FixtureWorkModel, FixtureWork, FixtureWorkStep>("cache-fixture-worker", FixtureWorkModel { rule: .Worker })
+        assert_rule<FixtureWorkModel, FixtureWork, FixtureWorkStep>("cache-fixture-settlement", FixtureWorkModel { rule: .Settlement })
+        assert_rule<FixtureWorkModel, FixtureWork, FixtureWorkStep>("cache-fixture-deadline", FixtureWorkModel { rule: .Deadline })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum FixtureLoad { Load, Fail, Data }
+@derive(Copy)
+priv struct FixtureLoadModel {}
+
+priv fn fixture_load_history(history: [FixtureLoad]) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs }
+    fails { pg.Error, std.sys.IoError, TestError } {
+    std.sys.Fs.make_dir_all("/tmp")?
+    let data = fixture_data("skt_a")?
+    let listener = redis_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(6380), .None)?
+    let peer = std.sys.Net.accept(listener) ?? { std.sys.Net.close_quiet(move socket); return false }
+    defer std.sys.Net.close_quiet(move peer)
+    let ready: Vec<u8> = ['R', 0, 0, 0, 8, 0, 0, 0, 0, 'Z', 0, 0, 0, 5, 'I']
+    std.sys.Net.send(peer, ready) ?? { std.sys.Net.close_quiet(move socket); return false }
+    let config = pg.Config { host: "127.0.0.1", user: "postgres", database: "_sdk_test", sslmode: .Disable }
+    let admin = pg.connect_with_stream(config, move pg.TcpTransport.new(move socket))?
+    let files = std.r#test.TempDir.with_prefix("fixture") catch { e => { admin.close(); fail e } }
+    let owner = TestScope { admin: move admin, files: move files, data }
+    defer {
+        let TestScope { admin, files, .. } = move owner
+        files.close_quiet()
+        admin.close()
+    }
+    let calls: u64 = 0
+    for i in 0..history.len() {
+        if history[i] is .Data {
+            let result = try owner.data()
+            if history[0] is .Fail {
+                if !(result is .Err(.FailedFixture)) { return false }
+            } else if !(result is .Ok(d) && d.id() == "skt_a") { return false }
+        } else {
+            let result = try owner.load { _ =>
+                calls += 1
+                if history[i] is .Fail { fail TestError.WrongScope }
+            }
+            if i > 0 {
+                if !(result is .Err(.LateFixture)) { return false }
+            } else if history[i] is .Fail {
+                if !(result is .Err(.WrongScope)) { return false }
+            } else if result.is_err() { return false }
+        }
+    }
+    calls == (if history[0] is .Data { 0 } else { 1 })
+}
+
+impl SafetyRule<Vec<FixtureLoad>, FixtureLoad> for FixtureLoadModel {
+    fn init(_m: Self, mut out: Vec<Vec<FixtureLoad>>) { out.push([]) }
+    fn actions(_m: Self, s: Vec<FixtureLoad>, mut out: Vec<FixtureLoad>) {
+        if s.len() < 3 { out.push(.Load); out.push(.Fail); out.push(.Data) }
+    }
+    fn step(_m: Self, s: Vec<FixtureLoad>, a: FixtureLoad) -> Option<Vec<FixtureLoad>> {
+        let n = s.clone()
+        n.push(a)
+        .Some(move n)
+    }
+    fn audit(_m: Self, s: Vec<FixtureLoad>) -> Observation {
+        if s.is_empty() { return .Pending }
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+            std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+            observe(fixture_load_history(s) ?? false, s[0] is .Fail && s.contains(.Data))
+        }
+    }
+}
+
+test "proof cache-fixture-load" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<FixtureLoadModel, Vec<FixtureLoad>, FixtureLoad>("cache-fixture-load", FixtureLoadModel {})
+    }
+}

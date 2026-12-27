@@ -1,0 +1,660 @@
+namespace senketsu
+
+@derive(Eq, Hash, Copy)
+priv enum Writer { Ready, Locked, Checked, Won, Rejected }
+
+@derive(Eq, Hash, Copy)
+priv struct RaceState {
+    left: Writer = .Ready,
+    right: Writer = .Ready,
+    live: u8 = 0,
+}
+
+@derive(Copy)
+priv struct ConditionalRace {
+    replace: bool = false,
+    unlocked: bool = false,
+}
+
+priv fn race_attrs(live: u8) -> ObjectAttrs {
+    ObjectAttrs { key: "item", size: 1, revision: "r$live", etag: "e$live", content_type: "text/plain", metadata: Map.new() }
+}
+
+impl SafetyRule<RaceState, u8> for ConditionalRace {
+    fn init(_m: Self, mut out: Vec<RaceState>) { out.push(RaceState {}) }
+
+    fn actions(_m: Self, _s: RaceState, mut out: Vec<u8>) {
+        out.push(1)
+        out.push(2)
+    }
+
+    fn step(m: Self, s: RaceState, a: u8) -> Option<RaceState> {
+        let peer = if a == 1 { s.right } else { s.left }
+        let next = s
+        let writer: Writer = match (if a == 1 { s.left } else { s.right }) {
+            .Ready => {
+                if !m.unlocked && (peer is .Locked | .Checked) { return .None }
+                .Locked
+            },
+            .Locked => {
+                let condition: UploadCondition = if m.replace { .MatchEtag { etag: "e0" } } else { .Absent }
+                if (!m.replace && s.live == 0) || (try bucket_check(race_attrs(s.live), condition)).is_ok() {
+                    .Checked
+                } else {
+                    .Rejected
+                }
+            },
+            .Checked => {
+                next.live = a
+                .Won
+            },
+            .Won | .Rejected => return .None,
+        }
+        if a == 1 { next.left = writer } else { next.right = writer }
+        .Some(next)
+    }
+
+    fn audit(_m: Self, s: RaceState) -> Observation {
+        if (s.left is .Won) != (s.live == 1) || (s.right is .Won) != (s.live == 2) { return .Violation }
+        if s.left is .Rejected { return observe(s.right is .Won, true) }
+        if s.right is .Rejected { return observe(s.left is .Won, false) }
+        .Pending
+    }
+}
+
+test "proof storage-create-race" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ConditionalRace, RaceState, u8>("storage-create-race", ConditionalRace {})
+    }
+}
+
+test "removing exclusive access permits two create winners" {
+    let spec = verify.spec<RuleModel<ConditionalRace>, RaceState, u8>(RuleModel { rule: ConditionalRace { unlocked: true } })
+    let found = spec.try_explore(.{})
+    if found.verdict is verify.Proof.Violated { witness: .Trace { steps, .. }, .. } {
+        assert steps.len() == 6
+    } else {
+        assert false
+    }
+}
+
+test "proof storage-etag-race" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ConditionalRace, RaceState, u8>("storage-etag-race", ConditionalRace { replace: true })
+    }
+}
+
+priv fn storage_key_case(i: u64) -> Observation {
+    let limit = "é"
+    for _ in 0..9 { limit = "$limit$limit" }
+    let keys = ["x", "a/b.c", limit.clone(), "", "${limit}a", "/", "/a", "a/", "a//b", "a/./b", "..", "a/../b",
+        "a\\b", "x:y", "\0", "x\n", "x\x7f"]
+    observe(storage_key_valid(keys[i]) == (i < 3), i >= 3)
+}
+
+priv fn storage_name_case(i: u64) -> Observation {
+    let limit = "a"
+    for _ in 0..62 { limit.push("1") }
+    let names = ["a", "a-1", limit.clone(), "${limit}x", "", "A", "1a", "abc_", "/x", "é"]
+    observe(storage_slug(names[i]) == (i < 3), i >= 3)
+}
+
+priv fn storage_leaf_case(i: u64) -> Observation {
+    let buckets = ["a", "b-c"]
+    let keys = ["file", "sub/file", "a b?file", "é/file"]
+    let bucket = Bucket { name: buckets[i / 4].clone() }
+    let key = keys[i % 4]
+    let leaf = bucket_leaf(bucket, key)
+    observe(leaf == "${bucket.name}.${bucket_digest(key)}.obj" && !leaf.contains("/"), i % 4 != 0)
+}
+
+priv fn storage_access(i: u64, check_file: bool) -> Observation fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "docs" }
+        std.sys.Fs.make_dir_all("/store")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.symlink("/outside", "/alias")?
+        std.sys.write_text("/file", "data")?
+        let roots = ["/store", "/store/./new", "", "/store/../other", "/alias/nested", "/file/nested"]
+        std.sys.Env.Test.set("SENKETSU_STORAGE", if check_file { "/store" } else { roots[i] })
+        if check_file && i > 0 {
+            let path = if i % 2 == 1 { "/store/docs.lock" } else { "/store/${bucket_leaf(bucket, "key")}" }
+            if i <= 2 { std.sys.Fs.symlink("/file", path)? } else { std.sys.Fs.make_dir_all(path)? }
+        }
+        let reject = if check_file { i > 0 } else { i >= 2 }
+        let result = try bucket.upload("key", b"ok")
+        observe(result.is_err() == reject && std.sys.Fs.list("/outside")?.is_empty(), reject)
+    }
+}
+
+priv fn storage_root_case(i: u64) -> Observation { storage_access(i, false) ?? .Violation }
+priv fn storage_file_case(i: u64) -> Observation { storage_access(i, true) ?? .Violation }
+
+@derive(Copy, Eq, Hash)
+priv struct LayoutFacts {
+    mode: u64,
+    plain_access: bool,
+    previous_visible: bool,
+    sha_directory: bool,
+    local_unchanged: bool,
+}
+
+priv fn storage_namespaces(i: u64) -> LayoutFacts needs { OpenSsl } fails { BucketError, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "docs" }
+        let store = bucket.profiled()
+        let local = bucket.upload("key", b"local")?
+        if i >= 2 { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+        let accepted = if i % 2 == 0 { (try bucket.download("key")).is_ok() } else { (try bucket.delete("missing")) is .Err(.NotFound) }
+        let visible = store.exists("key")?
+        let _ = store.upload("key", b"remote")?
+        let sha = std.sys.Fs.exists(".senketsu/storage/sha256")?
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "local")
+        LayoutFacts { mode: i, plain_access: accepted, previous_visible: visible, sha_directory: sha,
+            local_unchanged: bucket.attrs("key")?.revision == local.revision }
+    }
+}
+
+priv struct StorageLayout { results: Vec<LayoutFacts> }
+
+impl SafetyRule<Option<LayoutFacts>, u64> for StorageLayout {
+    fn init(_m: Self, mut out: Vec<Option<LayoutFacts>>) { out.push(.None) }
+    fn actions(m: Self, s: Option<LayoutFacts>, mut out: Vec<u64>) {
+        if s.is_none() { for i in 0..m.results.len() { out.push(i) } }
+    }
+    fn step(m: Self, _s: Option<LayoutFacts>, i: u64) -> Option<Option<LayoutFacts>> {
+        .Some(.Some(m.results[i]))
+    }
+    fn audit(_m: Self, s: Option<LayoutFacts>) -> Observation {
+        let .Some(facts) = s else { return .Pending }
+        let external = facts.mode >= 2
+        observe(facts.plain_access != external && facts.previous_visible != external &&
+            facts.sha_directory == external && facts.local_unchanged == external, external)
+    }
+}
+
+priv fn storage_layout() -> StorageLayout needs { OpenSsl } fails { BucketError, std.sys.IoError } {
+    let results: Vec<LayoutFacts> = []
+    for i in 0..4 { results.push(storage_namespaces(i)?) }
+    StorageLayout { results }
+}
+
+priv fn storage_record(i: u64) -> Observation fails { BucketError, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "docs" }
+        let attrs = bucket.upload("key", b"abc")?
+        let path = ".senketsu/storage/${bucket_leaf(bucket, "key")}"
+        match i {
+            1 => attrs.key = "other",
+            2 => attrs.size = 4,
+            3 => attrs.revision = "bad",
+            4 => attrs.etag = "bad",
+            5 => attrs.retain_until = .Some(0),
+            6 => attrs.key = "..",
+            _ => {},
+        }
+        let raw = bucket_header(attrs)?
+        raw.push_str("abc")
+        if i == 7 { std.sys.Fs.write(path, [255, 255, 255, 255])? }
+        else if i == 8 { std.sys.Fs.write(path, [0])? }
+        else { std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move raw))? }
+        let r = try bucket.attrs("key")
+        observe(if i == 0 { r.is_ok() } else { r is .Err(.Corrupt) }, i != 0)
+    }
+}
+
+priv fn storage_header_case(i: u64) -> Observation { storage_record(i) ?? .Violation }
+
+priv fn storage_header_size(i: u64) -> Observation {
+    let attrs = race_attrs(1)
+    let size = std.json.encode(attrs).len()
+    for _ in 0..(65535 + i - size) { attrs.content_type.push("a") }
+    observe((try bucket_header(attrs)).is_ok() == (i <= 1), i > 1)
+}
+
+priv fn storage_corruption(i: u64, copy: bool) -> Observation fails { BucketError, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "docs" }
+        let attrs = bucket.upload("key", b"abc")?
+        let path = ".senketsu/storage/${bucket_leaf(bucket, "key")}"
+        if i >= 2 {
+            let raw = std.sys.Fs.read(path)?
+            let last = raw.len() - 1
+            raw[last] = 0
+            std.sys.Fs.write(path, raw)?
+        }
+        if copy {
+            let r = if i % 2 == 0 { try bucket.replace_metadata_if_match("key", Map.new(), attrs.revision) }
+                else { try bucket.replace_metadata_if_etag("key", Map.new(), attrs.etag) }
+            return observe(r.is_ok() == (i < 2) && (bucket.attrs("key")?.revision == attrs.revision) == (i >= 2), i >= 2)
+        }
+        let r = if i % 2 == 0 { try bucket.download("key") } else { try bucket.download_range("key", 0, 4) }
+        observe(if i >= 2 { r is .Err(.Corrupt) } else { r is .Ok(bytes) && bytes == std.bytes.of_str("abc") }, i >= 2)
+    }
+}
+
+priv fn storage_copy_case(i: u64) -> Observation { storage_corruption(i, true) ?? .Violation }
+priv fn storage_read_case(i: u64) -> Observation { storage_corruption(i, false) ?? .Violation }
+
+priv fn storage_range(i: u64) -> Observation fails { BucketError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let lengths = [0u64, 1, 3, std.u64.MAX]
+        let offset = lengths[i / 4]
+        let count = lengths[i % 4]
+        let bucket = Bucket { name: "docs" }
+        let _ = bucket.upload("key", b"abc")?
+        let r = try bucket.download_range("key", offset, count)
+        if offset >= 3 || count == 0 { return observe(r is .Err(.InvalidRange), true) }
+        let expected = if offset == 0 { if count == 1 { "a" } else { "abc" } } else if count == 1 { "b" } else { "bc" }
+        observe(r is .Ok(bytes) && bytes == std.bytes.of_str(expected), false)
+    }
+}
+
+priv fn storage_range_case(i: u64) -> Observation { storage_range(i) ?? .Violation }
+
+test "proof storage-key" {
+    provide { std.sys.SystemStdio, OpenSsl } {
+        assert_inputs("storage-key", 17, storage_key_case)
+        assert_inputs("storage-name", 10, storage_name_case)
+        assert_inputs("storage-flat", 8, storage_leaf_case)
+        assert_inputs("storage-root", 6, storage_root_case)
+        assert_inputs("storage-file", 5, storage_file_case)
+        assert_rule<StorageLayout, Option<LayoutFacts>, u64>("storage-profile", storage_layout()?)
+        assert_inputs("storage-header", 9, storage_header_case)
+        assert_inputs("storage-metadata-limit", 3, storage_header_size)
+        assert_inputs("storage-full-read", 4, storage_read_case)
+        assert_inputs("storage-copy", 4, storage_copy_case)
+        assert_inputs("storage-range", 16, storage_range_case)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ObjectEdit { None, Same, Replace, Restore, Metadata, Delete }
+
+@derive(Copy)
+priv enum ObjectRule { Read, Write, Revision, Etag, Metadata, Archive, Version }
+
+@derive(Copy, Eq, Hash)
+priv struct ObjectHistory {
+    edit: ObjectEdit = .None,
+    result: Observation = .Pending,
+}
+
+priv fn inspect_history(rule: ObjectRule, edit: ObjectEdit, action: u8) -> Observation
+    fails { BucketError, NotFound } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "media", versioned: true, object_retention: true }
+        let original = Map.new<str, str>()
+        original.insert("old", "1")
+        let hold: Option<i64> = if rule is .Metadata && action % 2 == 1 { .Some(9) } else { .None }
+        let first = bucket.upload_with("k", b"a", metadata: original, content_type: "text/custom", retain_until: hold)?
+        let tags = Map.new<str, str>()
+        tags.insert("new", "2")
+        match edit {
+            .Same => { let _ = bucket.upload("k", b"a")? },
+            .Replace => { let _ = bucket.upload("k", b"b")? },
+            .Restore => {
+                let _ = bucket.upload("k", b"b")?
+                let _ = bucket.upload("k", b"a")?
+            },
+            .Metadata => { let _ = bucket.replace_metadata_if_match("k", tags, first.revision)? },
+            .Delete => bucket.delete("k")?,
+            .None => {},
+        }
+        let deleted = edit is .Delete
+        let changed = !(edit is .None)
+        let by_etag = action % 2 == 1
+        let stale = if by_etag { edit is .Replace | .Delete } else { changed }
+        let previous = try bucket.attrs("k")
+        match rule {
+            .Read => {
+                let r = if by_etag { try bucket.download_if_etag("k", first.etag) }
+                    else { try bucket.download_range_if_match("k", 0, 1, first.revision) }
+                if deleted { return observe(r is .Err(.NotFound), true) }
+                if stale { return observe(r is .Err(.PreconditionFailed), true) }
+                observe(r is .Ok(bytes) && bytes == std.bytes.of_str("a"), false)
+            },
+            .Write => {
+                let guarded = match action {
+                    0 => (try bucket.upload_if_match("k", b"x", first.revision)).ok().is_some(),
+                    1 => (try bucket.upload_if_etag("k", b"x", first.etag)).ok().is_some(),
+                    2 => (try bucket.delete_if_match("k", first.revision)).is_ok(),
+                    3 => (try bucket.delete_if_etag("k", first.etag)).is_ok(),
+                    4 => (try bucket.replace_metadata_if_match("k", tags, first.revision)).is_ok(),
+                    _ => (try bucket.replace_metadata_if_etag("k", tags, first.etag)).is_ok(),
+                }
+                if guarded == stale { return .Violation }
+                if stale && !deleted {
+                    let .Ok(before) = previous else { return .Violation }
+                    if bucket.attrs("k")?.revision != before.revision { return .Violation }
+                }
+                observe((!deleted || !bucket.exists("k")?) && bucket.download_version("k", first.revision)? == std.bytes.of_str("a"), stale)
+            },
+            .Revision => observe((bucket.attrs("k")?.revision != first.revision) == changed, edit is .Same | .Metadata),
+            .Etag => observe((bucket.attrs("k")?.etag != first.etag) == (edit is .Replace), edit is .Replace | .Restore),
+            .Metadata => {
+                let current = bucket.attrs("k")?
+                observe(current.metadata.len() == 1 && current.metadata.get("new")? == "2" &&
+                    current.content_type == first.content_type && current.retain_until == hold &&
+                    bucket.download("k")? == std.bytes.of_str("a"), hold.is_some())
+            },
+            .Archive => {
+                let saved = bucket.attrs_version("k", first.revision)?
+                observe(saved.metadata.get("old")? == "1" && saved.etag == first.etag &&
+                    bucket.download_version("k", first.revision)? == std.bytes.of_str("a") &&
+                    bucket.exists("k")? != deleted, deleted)
+            },
+            .Version => {
+                bucket.versioned = action != 3
+                let requested = match action { 1 => "bad", 2 => bucket_digest("missing"), _ => first.revision.clone() }
+                let result = try bucket.download_version_range("k", requested, 0, 1)
+                if action == 2 { return observe(result is .Err(.NotFound), true) }
+                if action != 0 { return observe(result is .Err(.InvalidRevision), true) }
+                observe(result is .Ok(bytes) && bytes == std.bytes.of_str("a"), false)
+            },
+        }
+    }
+}
+
+@derive(Copy)
+priv struct HistoryRule { rule: ObjectRule }
+
+impl SafetyRule<ObjectHistory, u8> for HistoryRule {
+    fn init(_m: Self, mut out: Vec<ObjectHistory>) { out.push(ObjectHistory {}) }
+    fn actions(m: Self, s: ObjectHistory, mut out: Vec<u8>) {
+        if !(s.result is .Pending) { return }
+        if s.edit is .None {
+            if !(m.rule is .Metadata) {
+                out.push(6)
+                out.push(7)
+                out.push(8)
+                if !(m.rule is .Revision | .Etag) { out.push(10) }
+            }
+            out.push(9)
+        }
+        if m.rule is .Metadata && !(s.edit is .Metadata) { return }
+        let count: u8 = match m.rule { .Write => 6, .Version => 4, .Read | .Metadata => 2, _ => 1 }
+        for i: u8 in 0..count { out.push(i) }
+    }
+    fn step(m: Self, s: ObjectHistory, a: u8) -> Option<ObjectHistory> {
+        if a >= 6 {
+            let edits = [ObjectEdit.Same, .Replace, .Restore, .Metadata, .Delete]
+            return .Some(ObjectHistory { edit: edits[a.to_u64() - 6] })
+        }
+        .Some(ObjectHistory { edit: s.edit, result: inspect_history(m.rule, s.edit, a) ?? .Violation })
+    }
+    fn audit(_m: Self, s: ObjectHistory) -> Observation { s.result }
+}
+
+test "proof storage-read-guard" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<HistoryRule, ObjectHistory, u8>("storage-read-guard", HistoryRule { rule: .Read })
+        assert_rule<HistoryRule, ObjectHistory, u8>("storage-condition", HistoryRule { rule: .Write })
+        assert_rule<HistoryRule, ObjectHistory, u8>("storage-revision", HistoryRule { rule: .Revision })
+        assert_rule<HistoryRule, ObjectHistory, u8>("storage-etag", HistoryRule { rule: .Etag })
+        assert_rule<HistoryRule, ObjectHistory, u8>("storage-metadata", HistoryRule { rule: .Metadata })
+        assert_rule<HistoryRule, ObjectHistory, u8>("storage-archive", HistoryRule { rule: .Archive })
+        assert_rule<HistoryRule, ObjectHistory, u8>("storage-version-read", HistoryRule { rule: .Version })
+    }
+}
+
+priv fn storage_archive_retry(i: u64) -> Observation fails { std.sys.IoError, BucketError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "docs", versioned: true }
+        let first = bucket.upload("k", b"old")?
+        let path = ".senketsu/storage/${bucket_leaf(bucket, "k")}"
+        let archive = "${path}.${first.revision}"
+        if i == 1 { std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(archive))? }
+        if i == 2 { std.sys.Fs.write(archive, std.sys.Fs.read(path)?)? }
+        let result = try bucket.upload("k", b"new")
+        observe(result.is_ok() == (i != 2) && bucket.attrs("k")?.revision == (if result is .Ok(r) { r.revision } else { first.revision }), i == 2)
+    }
+}
+
+priv fn storage_retry_case(i: u64) -> Observation { storage_archive_retry(i) ?? .Violation }
+
+priv fn storage_chunks(i: u64) -> Observation fails { BucketError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "docs" }
+        let first = bucket.upload("k", b"old")?
+        let declared = [0u64, 1, 2, 3, std.u64.MAX]
+        let size = declared[i % 5]
+        let lengths = [i / 5 % 4, i / 20 % 4]
+        let calls: u64 = 0
+        let result = try bucket.upload_stream("k", size, .{}) {
+            if calls >= 2 || lengths[calls] == 3 { .None } else {
+                let len = lengths[calls]
+                calls += 1
+                .Some(Vec.filled<u8>(len, 120))
+            }
+        }
+        let valid = if lengths[0] == 3 { size == 0 }
+            else if lengths[1] == 3 { lengths[0] > 0 && size == lengths[0] }
+            else { lengths[0] > 0 && lengths[1] > 0 && size == lengths[0] + lengths[1] }
+        if !valid { return observe(result is .Err(.InvalidSize) && bucket.attrs("k")?.revision == first.revision, true) }
+        observe(result.is_ok() && bucket.download("k")? == Vec.filled<u8>(size, 120), false)
+    }
+}
+
+priv fn storage_chunks_case(i: u64) -> Observation { storage_chunks(i) ?? .Violation }
+
+priv fn storage_recheck(i: u64) -> Observation fails { BucketError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "docs" }
+        let guard = i % 3
+        let condition: UploadCondition = if guard == 0 { .Absent } else {
+            let saved = bucket.upload("k", b"old")?
+            if guard == 1 { .Match { revision: saved.revision } } else { .MatchEtag { etag: saved.etag } }
+        }
+        let calls: u64 = 0
+        let result = try bucket.upload_stream("k", 1, UploadOptions { condition }) {
+            if calls == i / 3 { let _ = bucket.upload("k", b"winner")? }
+            calls += 1
+            if calls == 1 { .Some([120]) } else { .None }
+        }
+        if i < 6 { return observe(result is .Err(.PreconditionFailed) && bucket.download("k")? == std.bytes.of_str("winner"), true) }
+        observe(result.is_ok() && bucket.download("k")? == [120], false)
+    }
+}
+
+priv fn storage_recheck_case(i: u64) -> Observation { storage_recheck(i) ?? .Violation }
+
+priv fn storage_interruption(i: u64) -> Observation needs { std.sys.Fs, std.sys.Env } fails { BucketError, std.sys.IoError } {
+    let bucket = Bucket { name: "docs", versioned: true }
+    let first = bucket.upload("k", b"old")?
+    let result = match i {
+        0 => try bucket.upload("k", b"new"),
+        1 => provide { BucketRenameInterrupted } { try bucket.upload("k", b"new") },
+        2 => provide { BucketPartialWrite } { try bucket.upload("k", Vec.filled<u8>(65536, 99)) },
+        3 => {
+            let path = ".senketsu/storage/${bucket_leaf(bucket, "k")}.${first.revision}"
+            std.sys.write_text(path, "other")?
+            try bucket.upload("k", b"new")
+        },
+        _ => try bucket.upload_stream("k", 2, .{}) { fail BucketError.InvalidSize },
+    }
+    let live = bucket.attrs("k")?
+    let expected = if i == 0 { "new" } else { "old" }
+    observe(result.is_ok() == (i == 0) && (first.revision == live.revision) == (i != 0) &&
+        bucket.download("k")? == std.bytes.of_str(expected) && bucket.list("")?.len() == 1, i != 0)
+}
+
+priv fn storage_publish_case(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } { storage_interruption(i) ?? .Violation }
+}
+
+test "proof storage-version-retry" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("storage-version-retry", 3, storage_retry_case)
+        assert_inputs("storage-stream-size", 80, storage_chunks_case)
+        assert_inputs("storage-stream-condition", 9, storage_recheck_case)
+        assert_inputs("storage-publish", 5, storage_publish_case)
+    }
+}
+
+priv fn storage_hold_case(i: u64) -> Observation {
+    let deadlines = [0i64, -1, 1, 9223372036, 9223372037]
+    let bucket = Bucket { name: "docs", object_retention: i >= 5 }
+    let allowed = i == 7 || i == 8
+    observe((try bucket_retention(bucket, .Some(deadlines[i % 5]))).is_ok() == allowed, !allowed)
+}
+
+priv fn storage_retention(i: u64, op: u64) -> Observation fails { BucketError } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let store = Bucket { name: "docs", object_retention: true }
+        let saved = store.upload_with("k", b"old", retain_until: .Some(10))?
+        let times = [9u64, 10, 11]
+        std.sys.Clock.Test.advance(std.time.seconds(times[i % 3].to_i64()))
+        let expired = i % 3 != 0
+        if op == 1 {
+            let deadlines = [9i64, 10, 11, 12, std.i64.MAX]
+            let until = deadlines[i / 3]
+            let extended = try store.extend_retention("k", until)
+            let allowed = until >= 10 && until > times[i % 3].to_i64() && until <= 12
+            let now = store.attrs("k")?
+            return observe(extended.is_ok() == allowed && now.retain_until == .Some(if allowed { until } else { 10 }) &&
+                (now.revision != saved.revision) == allowed && now.etag == saved.etag, !allowed)
+        }
+        if op == 2 {
+            if i / 3 % 2 == 1 { let _ = store.replace_metadata_if_match("k", Map.new(), saved.revision)? }
+            if i >= 6 { store.object_retention = false }
+            let before = store.attrs("k")?
+            let released = try store.release_expired_retention("k", saved.revision)
+            let allowed = expired && i < 3
+            let now = store.attrs("k")?
+            return observe(released.is_ok() == allowed && now.retain_until.is_none() == allowed &&
+                (before.revision != now.revision) == allowed && now.etag == saved.etag, !allowed)
+        }
+        let clear = i / 3 % 2 == 1 && expired
+        if clear { let _ = store.release_expired_retention("k", saved.revision)? }
+        store.object_retention = i < 12
+        let allowed = if i / 6 % 2 == 1 { (try store.delete("k")).is_ok() } else { (try store.upload("k", b"new")).is_ok() }
+        observe(allowed == clear && (clear || store.attrs("k")?.revision == saved.revision), !clear)
+    }
+}
+
+priv fn storage_held(i: u64) -> Observation { storage_retention(i, 0) ?? .Violation }
+priv fn storage_extend(i: u64) -> Observation { storage_retention(i, 1) ?? .Violation }
+priv fn storage_release(i: u64) -> Observation { storage_retention(i, 2) ?? .Violation }
+
+test "proof storage-hold-input" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("storage-hold-input", 10, storage_hold_case)
+        assert_inputs("storage-hold", 24, storage_held)
+        assert_inputs("storage-extension", 15, storage_extend)
+        assert_inputs("storage-release", 12, storage_release)
+    }
+}
+
+priv fn storage_cursor_case(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "docs" }
+        let sizes = [0u64, 1, 1000, 1001]
+        let keys: Vec<Option<str>> = [.None, .Some("a/1"), .Some("b/1"), .Some("a/..")]
+        let valid = i % 4 >= 1 && i % 4 <= 2 && i / 4 < 2
+        observe((try bucket.list_page("a/", sizes[i % 4], keys[i / 4])).is_ok() == valid, !valid)
+    }
+}
+
+priv fn storage_pages(i: u64) -> Observation fails { BucketError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "docs", versioned: true }
+        let keys = ["a", "b", "c"]
+        let expected: Vec<str> = []
+        let _ = bucket.upload("outside", b"x")?
+        for j in 0..3 {
+            if (i & (1u64 << j)) == 0 { continue }
+            let key = keys[2 - j]
+            let _ = bucket.upload("in/$key", b"x")?
+            expected.push("in/$key")
+        }
+        expected.sort()
+        let limit = 1 + i / 8 % 2
+        let delete = i >= 16
+        let cursor: Option<str> = .None
+        let seen: Vec<str> = []
+        for _ in 0..3 {
+            let page = bucket.list_page("in/", limit, cursor)?
+            if page.items.len() != std.num.min(limit, expected.len() - seen.len()) { return .Violation }
+            for item in page.items { seen.push(item.key.clone()) }
+            if seen.len() == expected.len() {
+                return observe(page.next_cursor.is_none() && seen == expected, delete && seen.len() > limit)
+            }
+            let .Some(last) = page.next_cursor else { return .Violation }
+            if last != expected[seen.len() - 1] { return .Violation }
+            if delete { bucket.delete(last)? }
+            cursor = .Some(last)
+        }
+        .Violation
+    }
+}
+
+priv fn storage_page_case(i: u64) -> Observation { storage_pages(i) ?? .Violation }
+
+priv fn storage_url_case(i: u64) -> Observation {
+    let bases: Vec<Option<str>> = [.None, .Some("http://cdn.example"), .Some("https://user@cdn.example"),
+        .Some("https://cdn.example/?q"), .Some("https://cdn.example/#f"), .Some("https://cdn.example\\x"),
+        .Some("https://cdn.example/base"), .Some("https://cdn.example/base/")]
+    let bucket = Bucket { name: "docs", public_base_url: bases[i % 8].clone() }
+    let r = try bucket.public_url(if i < 8 { "a/b ?%#" } else { "../key" })
+    if i == 6 || i == 7 { return observe(r is .Ok(url) && url == "https://cdn.example/base/a/b%20%3F%25%23", false) }
+    observe(r.is_err(), true)
+}
+
+priv fn lifecycle_shape(i: u64) -> Observation {
+    let bucket = Bucket { name: "docs" }
+    if i < 3 {
+        let invalid = ["[{}]", r#"[{"delete_after_days":1,"bad":1}]"#, r#"[{"delete_after_days":1.5}]"#]
+        return observe((try bucket.parse_lifecycle(invalid[i])).is_err(), true)
+    }
+    let days = [0u64, 1, 36500, 36501]
+    let d = (i - 3) % 4
+    let count = 100 + (i - 3) / 4
+    let rules = Vec.filled<LifecycleRule>(count, LifecycleRule { delete_after_days: .Some(days[d]) })
+    let valid = count == 100 && (d == 1 || d == 2)
+    observe((try bucket.validate_lifecycle(rules)).is_ok() == valid, !valid)
+}
+
+priv fn lifecycle_tiers(i: u64) -> Observation {
+    let bucket = Bucket { name: "docs" }
+    let infrequent: Vec<Option<u64>> = [.None, .Some(29), .Some(30)]
+    let cold: Vec<Option<u64>> = [.None, .Some(59), .Some(60)]
+    let rule = LifecycleRule { move_to_infrequent_after_days: infrequent[i % 3], move_to_cold_after_days: cold[i / 3 % 3],
+        delete_after_days: .Some(90) }
+    let combinations: Vec<u64> = [0, 2, 3, 6, 8, 9]
+    let valid = combinations.contains(i)
+    observe((try bucket.validate_lifecycle([rule], automatic_tiering: i >= 9)).is_ok() == valid, !valid)
+}
+
+priv fn lifecycle_delete(i: u64) -> Observation {
+    let bucket = Bucket { name: "docs", versioned: true }
+    let protections = [0u64, 30, 31, 32, 36501]
+    let days = 30 + i % 3
+    let archived = i >= 15
+    let hold = protections[i / 3 % 5]
+    let rule = LifecycleRule { move_to_infrequent_after_days: .Some(30) }
+    if archived { rule.delete_noncurrent_after_days = .Some(days) } else { rule.delete_after_days = .Some(days) }
+    let valid = hold > 0 && hold <= days && (archived || days != 30)
+    observe((try bucket.validate_lifecycle([rule], retention_days: .Some(hold))).is_ok() == valid, !valid)
+}
+
+priv fn lifecycle_versions(i: u64) -> Observation {
+    let bucket = Bucket { name: "docs", versioned: i >= 4 }
+    let rule = LifecycleRule { delete_after_days: .Some(30) }
+    if i % 2 == 1 { rule.keep_noncurrent_versions = .Some(2) }
+    if i / 2 % 2 == 1 { rule.delete_noncurrent_after_days = .Some(10) }
+    let valid = i == 0 || i >= 4
+    observe((try bucket.validate_lifecycle([rule])).is_ok() == valid, !valid)
+}
+
+test "proof storage-cursor" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("storage-cursor", 16, storage_cursor_case)
+        assert_inputs("storage-page", 32, storage_page_case)
+        assert_inputs("storage-public-url", 16, storage_url_case)
+        assert_inputs("storage-lifecycle-shape", 11, lifecycle_shape)
+        assert_inputs("storage-lifecycle-tiers", 18, lifecycle_tiers)
+        assert_inputs("storage-lifecycle-delete", 30, lifecycle_delete)
+        assert_inputs("storage-lifecycle-version", 8, lifecycle_versions)
+    }
+}

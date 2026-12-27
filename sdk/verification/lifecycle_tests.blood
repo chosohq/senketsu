@@ -1,0 +1,532 @@
+namespace senketsu
+
+priv fn sweep_upload(i: u64) -> Observation fails { BucketError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let classes = [StorageClass.Standard, .Infrequent, .Cold, .Auto]
+        let bucket = Bucket { name: "media", storage_class: classes[i % 4] }
+        let selection = i / 4 % 5
+        let options = UploadOptions { storage_class: if selection == 4 { .None } else { .Some(classes[selection]) } }
+        if i < 20 { let _ = bucket.upload_stream("k", 0, options) { .None }? }
+        else { let _ = bucket.upload_with("k", b"data", options)? }
+        let attrs = bucket.attrs("k")?
+        let wanted = if selection == 4 { bucket.storage_class } else { classes[selection] }
+        observe(attrs.effective_storage_class() == wanted && attrs.storage_class.is_none() == (wanted is .Standard),
+            selection != 4 && bucket.storage_class != wanted)
+    }
+}
+
+priv fn sweep_class_case(i: u64) -> Observation { sweep_upload(i) ?? .Violation }
+
+priv fn sweep_auto(i: u64) -> Observation {
+    let bucket = Bucket { name: "media", storage_class: if i % 2 == 1 { .Auto } else { .Standard } }
+    let rule = match i / 4 {
+        0 => LifecycleRule { delete_after_days: .Some(1) },
+        1 => LifecycleRule { move_to_cold_after_days: .Some(30) },
+        _ => LifecycleRule { move_to_infrequent_after_days: .Some(30) },
+    }
+    let reject = i >= 4 && i % 4 != 0
+    observe((try bucket.validate_lifecycle([rule], automatic_tiering: i % 4 >= 2)).is_err() == reject, reject)
+}
+
+priv fn sweep_current(i: u64, warming: bool) -> Observation {
+    let classes = [StorageClass.Standard, .Infrequent, .Cold, .Auto]
+    let item = LifecycleItem { key: "tmp/a", revision: "live", tier: classes[i % 4], retain_until: 0,
+        created_ns: 1, noncurrent_ns: 0, id: .None }
+    let days = [29u64, 30, 59, 60, 89, 90][i / 4 % 6]
+    let early = LifecycleRule { prefix: "tmp", move_to_infrequent_after_days: .Some(30) }
+    let late = LifecycleRule { prefix: "tmp/", move_to_cold_after_days: .Some(60) }
+    let expiry = LifecycleRule { delete_after_days: .Some(90) }
+    let rules: Vec<LifecycleRule> = if i < 24 { [early, late, expiry] } else { [expiry, late, early] }
+    let result = lifecycle_current(item, rules, days)
+    if warming {
+        let allowed = match result {
+            .Some(.MoveToInfrequent) => i % 4 == 0,
+            .Some(.MoveToCold) => i % 4 < 2,
+            .Some(.Expire) => days == 90,
+            .Some(.DeleteNoncurrent) => false,
+            .None => i % 4 >= 2 || days < 30 || (i % 4 == 1 && days < 60),
+        }
+        return observe(allowed, i % 4 >= 2 && days >= 30 && days < 90)
+    }
+    let expected: Option<LifecycleActionKind> = if days == 90 { .Some(.Expire) }
+        else if i % 4 < 2 && days >= 60 { .Some(.MoveToCold) }
+        else if i % 4 == 0 && days >= 30 { .Some(.MoveToInfrequent) } else { .None }
+    observe(result == expected, days >= 60 && i >= 24)
+}
+
+priv fn sweep_priority(i: u64) -> Observation { sweep_current(i, false) }
+priv fn sweep_direction(i: u64) -> Observation { sweep_current(i, true) }
+
+priv fn sweep_pruning(i: u64) -> Observation {
+    let age = i % 4
+    let rank = i / 4 % 4
+    let key = ["tmp/a", "tmp/b", "tmp2/a", "other"][i / 16 % 4]
+    let broad = LifecycleRule { prefix: "tmp/", delete_noncurrent_after_days: .Some(2), keep_noncurrent_versions: .Some(1) }
+    let narrow = LifecycleRule { prefix: "tmp/a", delete_noncurrent_after_days: .Some(1), keep_noncurrent_versions: .Some(3) }
+    let count = LifecycleRule { prefix: "tmp2/", keep_noncurrent_versions: .Some(2) }
+    let rules: Vec<LifecycleRule> = if i < 64 { [broad, narrow, count] } else { [count, narrow, broad] }
+    let eligible = match key {
+        "tmp/a" => rank == 3 && age >= 2,
+        "tmp/b" => rank > 0 && age >= 2,
+        "tmp2/a" => rank >= 2,
+        _ => false,
+    }
+    observe(lifecycle_prune(key, rules, age, rank) == eligible, !eligible)
+}
+
+test "proof lifecycle-upload-class" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("lifecycle-upload-class", 40, sweep_class_case)
+        assert_inputs("lifecycle-auto", 12, sweep_auto)
+        assert_inputs("lifecycle-precedence", 48, sweep_priority)
+        assert_inputs("lifecycle-no-warming", 48, sweep_direction)
+        assert_inputs("lifecycle-prune", 128, sweep_pruning)
+    }
+}
+
+priv fn sweep_now(elapsed: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.nanos((LIFECYCLE_START + elapsed).to_u64()))
+}
+
+priv fn sweep_preview(i: u64) -> Observation fails { std.sys.IoError, BucketError } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let root = "/layout"
+        std.sys.Env.Test.set("SENKETSU_STORAGE", root)
+        sweep_now(2 * BUCKET_DAY_NS)
+        let bucket = Bucket { name: "media" }
+        if i > 0 { std.sys.Fs.make_dir_all(root)? }
+        if i >= 2 {
+            let _ = bucket.upload("k", b"body")?
+            lifecycle_set_created(root, bucket, "k")?
+            if i == 3 { std.sys.Fs.remove("/layout/media.lock")? }
+        }
+        let result = try bucket.preview_lifecycle([LifecycleRule { delete_after_days: .Some(1) }])
+        if i == 0 { return observe(result.is_ok() && !std.sys.Fs.exists(root)?, false) }
+        if i == 3 { return observe(result is .Err(.InvalidRoot) && !std.sys.Fs.exists("/layout/media.lock")?, true) }
+        if i == 1 { return observe(result.is_ok() && std.sys.Fs.list(root)?.is_empty(), false) }
+        observe(result.is_ok() && bucket.download("k")? == std.bytes.of_str("body"), false)
+    }
+}
+
+priv layer SweepPast: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: -1 } }
+    ..
+}
+
+priv fn sweep_negative() -> Observation needs { std.sys.Clock } {
+    provide { SweepPast } {
+        observe((try bucket_clock_ns()) is .Err(.InvalidClock) && (try lifecycle_now()) is .Err(.InvalidClock), true)
+    }
+}
+
+priv fn sweep_clock_case(i: u64) -> Observation {
+    if i == 5 { return sweep_apply(6, 1) ?? .Violation }
+    provide { std.sys.Clock.Test } {
+        if i == 4 { return sweep_negative() }
+        let values = [0u64, 1, std.i64.MAX.to_u64() - 1, std.i64.MAX.to_u64()]
+        std.sys.Clock.Test.advance(std.time.nanos(values[i]))
+        let clock = try bucket_clock_ns()
+        let sweep = try lifecycle_now()
+        observe(clock.is_ok() == (i < 3) && sweep.is_ok() == (i == 1 || i == 2), i == 0 || i == 3)
+    }
+}
+
+priv fn sweep_scope(i: u64, check: u64) -> Observation fails { std.sys.IoError, BucketError } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let root = "/objects"
+        std.sys.Env.Test.set("SENKETSU_STORAGE", root)
+        let bucket = Bucket { name: "docs" }
+        let other = Bucket { name: "docs-other" }
+        let _ = other.upload("tmp/a", b"other")?
+        let revisions: Vec<str> = []
+        let keys = ["tmp/z", "tmp/a", "tmp2/file", "tmp"]
+        for key in keys {
+            let saved = bucket.upload(key, b"private-body")?
+            lifecycle_set_created(root, bucket, key)?
+            revisions.push(saved.revision.clone())
+        }
+        let times = [BUCKET_DAY_NS - 1, BUCKET_DAY_NS, BUCKET_DAY_NS + 1]
+        sweep_now(times[i % 3])
+        let prefix = ["tmp/", "tmp", "tmp/a", "absent", ""][i / 3 % 5]
+        let rules: Vec<LifecycleRule> = if i >= 15 { [] } else { [LifecycleRule { prefix: prefix.clone(), delete_after_days: .Some(1) }] }
+        let preview = bucket.preview_lifecycle(rules)?
+        let n = preview.report.actions.len()
+        if check == 0 {
+            let sizes = [2u64, 4, 1, 0, 4]
+            let wanted = if i >= 15 || i % 3 == 0 { 0 } else { sizes[i / 3] }
+            let _ = bucket.apply_lifecycle(preview)?
+            return observe(n == wanted && bucket.list("")?.len() == 4 - wanted &&
+                other.download("tmp/a")? == std.bytes.of_str("other"), wanted == 0)
+        }
+        if check == 1 { return observe(n == (if i == 0 { 0 } else { 2 }), i == 0) }
+        let json = std.json.encode(preview.report)
+        let expected = LifecycleReport {}
+        for j in [3u64, 1, 0, 2] {
+            if i % 3 != 0 && keys[j].starts_with(prefix) {
+                expected.actions.push(LifecycleAction { key: keys[j].clone(), revision: revisions[j].clone(), kind: .Expire })
+            }
+        }
+        observe(preview.report == expected && preview.report == bucket.preview_lifecycle(rules)?.report &&
+            !json.contains("private-body") && !json.contains(root) && !json.contains("etag") &&
+            !json.contains("metadata"), n == 0)
+    }
+}
+
+priv fn sweep_read_only(i: u64) -> Observation { sweep_preview(i) ?? .Violation }
+priv fn sweep_prefix_case(i: u64) -> Observation { sweep_scope(i, 0) ?? .Violation }
+priv fn sweep_age_case(i: u64) -> Observation { sweep_scope(i, 1) ?? .Violation }
+priv fn sweep_report_case(i: u64) -> Observation { sweep_scope(i, 2) ?? .Violation }
+
+test "proof lifecycle-preview-only" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("lifecycle-preview-only", 4, sweep_read_only)
+        assert_inputs("lifecycle-clock", 6, sweep_clock_case)
+        assert_inputs("lifecycle-prefix", 18, sweep_prefix_case)
+        assert_inputs("lifecycle-age", 3, sweep_age_case)
+        assert_inputs("lifecycle-report", 15, sweep_report_case)
+    }
+}
+
+priv layer SweepArchiveClock(delta: i64): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        stat.changed = std.time.Timestamp { ns: stat.modified.ns + delta }
+        stat
+    }
+    ..
+}
+
+priv fn sweep_timestamps(i: u64) -> Observation needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { BucketError, std.sys.IoError } {
+    let bucket = Bucket { name: "docs", versioned: true }
+    let root = ".senketsu/storage"
+    let _ = bucket.upload("k", b"body")?
+    let times = [LIFECYCLE_START, 0, LIFECYCLE_START + 1]
+    lifecycle_set_created(root, bucket, "k", times[i % 3])?
+    if i >= 3 { bucket.delete("k")? }
+    let shift = [0i64, 0, -1, 1][i / 3]
+    sweep_now(0)
+    let rules = [LifecycleRule { delete_after_days: .Some(1), delete_noncurrent_after_days: .Some(1) }]
+    let result = provide { SweepArchiveClock(shift) } { try bucket.preview_lifecycle(rules) }
+    let valid = i == 0 || i == 3
+    observe(if valid { result.is_ok() } else { result is .Err(.InvalidClock) }, !valid)
+}
+
+priv fn sweep_archive_cases(i: u64, check: u64) -> Observation
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { BucketError, std.sys.IoError } {
+    let bucket = Bucket { name: "media", versioned: true, object_retention: true }
+    let root = ".senketsu/storage"
+    if check == 0 {
+        let saved = bucket.upload("k", b"a")?
+        lifecycle_set_created(root, bucket, "k")?
+        if i >= 2 { bucket.delete("k")? } else {
+            let _ = bucket.upload("k", b"b")?
+            lifecycle_set_created(root, bucket, "k")?
+        }
+        sweep_now(2 * BUCKET_DAY_NS - (if i % 2 == 0 { 1 } else { 0 }))
+        let report = bucket.preview_lifecycle([LifecycleRule { delete_noncurrent_after_days: .Some(1) }])?
+        let _ = bucket.apply_lifecycle(report)?
+        let due = i % 2 == 1
+        return observe(report.report.actions.len() == i % 2 && bucket.exists("k")? == (i < 2) &&
+            (try bucket.download_version("k", saved.revision)).is_ok() != due, !due)
+    }
+    if check == 1 {
+        let saved = bucket.upload("k", b"a")?
+        lifecycle_set_created(root, bucket, "k")?
+        let file = "$root/${bucket_leaf(bucket, "k")}"
+        let archive = "$file.${saved.revision}"
+        if i == 1 { std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str(archive))? }
+        if i == 2 {
+            std.sys.Fs.write(archive, std.sys.Fs.read(file)?)?
+            std.sys.Fs.set_times_nofollow(archive, .Omit, .At { value: std.time.Timestamp { ns: LIFECYCLE_START } })?
+        }
+        sweep_now(3 * BUCKET_DAY_NS)
+        let r = try bucket.preview_lifecycle([LifecycleRule { delete_noncurrent_after_days: .Some(1) }])
+        if i == 2 { return observe(r is .Err(.Corrupt), true) }
+        return observe(r is .Ok(plan) && plan.report.actions.is_empty(), false)
+    }
+    let held = i % 2 == 1
+    let until = LIFECYCLE_START / 1_000_000_000 + 5 * 86400
+    let oldest: Vec<str> = []
+    for key in ["b", "a"] {
+        let saved = bucket.upload_with(key, b"first", retain_until: if held { .Some(until) } else { .None })?
+        oldest.push(saved.revision.clone())
+        lifecycle_set_created(root, bucket, key)?
+        let second = bucket.replace_metadata_if_match(key, Map.new(), saved.revision)?
+        lifecycle_set_created(root, bucket, key, LIFECYCLE_START + BUCKET_DAY_NS)?
+        let third = bucket.replace_metadata_if_match(key, Map.new(), second.revision)?
+        lifecycle_set_created(root, bucket, key, LIFECYCLE_START + BUCKET_DAY_NS)?
+        let _ = bucket.replace_metadata_if_match(key, Map.new(), third.revision)?
+        lifecycle_set_created(root, bucket, key, LIFECYCLE_START + 2 * BUCKET_DAY_NS)?
+    }
+    let expire = check == 3 && i >= 2
+    let age: i64 = if check == 4 && i >= 2 { 5 } else { 4 }
+    sweep_now(age * BUCKET_DAY_NS)
+    let rules = [LifecycleRule { keep_noncurrent_versions: .Some(1),
+        delete_after_days: if expire { .Some(2) } else { .None } }]
+    let policy: Option<u64> = if check == 4 { .Some(5) } else { .None }
+    let plan = bucket.preview_lifecycle(rules, retention_days: policy)?
+    let projected = expire && !held
+    let blocked = (held && age < 5) || (check == 4 && age < 5)
+    let per_key: u64 = if projected { 4 } else if expire { 2 } else { 1 }
+    let selected = if blocked { plan.report.retained.clone() } else { plan.report.actions.clone() }
+    if selected.len() != 2 * per_key || (blocked && !plan.report.actions.is_empty()) { return .Violation }
+    for j in 0..2 {
+        let base = j * per_key
+        let key = if j == 0 { "a" } else { "b" }
+        let last = selected[base + per_key - 1]
+        if last.key != key || last.revision != oldest[1 - j] || !(last.kind is .DeleteNoncurrent) { return .Violation }
+        if projected && (!(selected[base].kind is .Expire) || selected[base + 1].revision >= selected[base + 2].revision) {
+            return .Violation
+        }
+    }
+    let _ = bucket.apply_lifecycle(plan)?
+    if projected && (bucket.exists("a")? || (try bucket.attrs_version("a", selected[0].revision)).is_err()) { return .Violation }
+    if check == 4 { return observe((try bucket.attrs_version("a", oldest[1])).is_ok() == blocked, blocked) }
+    observe(bucket.exists("a")? != projected, if check == 3 { !projected } else { held })
+}
+
+priv fn sweep_archives(i: u64, check: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        if check == 5 { return sweep_timestamps(i) ?? .Violation }
+        sweep_archive_times(i, check) ?? .Violation
+    }
+}
+
+priv fn sweep_archive_times(i: u64, check: u64) -> Observation
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { BucketError, std.sys.IoError } {
+    provide { LifecycleArchiveTimes } { sweep_archive_cases(i, check)? }
+}
+
+priv fn sweep_archive_age(i: u64) -> Observation { sweep_archives(i, 0) }
+priv fn sweep_link(i: u64) -> Observation { sweep_archives(i, 1) }
+priv fn sweep_count(i: u64) -> Observation { sweep_archives(i, 2) }
+priv fn sweep_projected(i: u64) -> Observation { sweep_archives(i, 3) }
+priv fn sweep_minimum(i: u64) -> Observation { sweep_archives(i, 4) }
+priv fn sweep_file_time(i: u64) -> Observation { sweep_archives(i, 5) }
+
+test "proof lifecycle-file-time" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("lifecycle-file-time", 12, sweep_file_time)
+        assert_inputs("lifecycle-archive-age", 4, sweep_archive_age)
+        assert_inputs("lifecycle-interrupted", 3, sweep_link)
+        assert_inputs("lifecycle-count", 2, sweep_count)
+        assert_inputs("lifecycle-projection", 4, sweep_projected)
+        assert_inputs("lifecycle-minimum", 4, sweep_minimum)
+    }
+}
+
+priv fn sweep_tier(i: u64, check: u64) -> Observation fails { BucketError, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let bucket = Bucket { name: "docs", object_retention: true, versioned: i % 2 == 1 }
+        let root = ".senketsu/storage"
+        let path = "$root/${bucket_leaf(bucket, "k")}"
+        let deadline = LIFECYCLE_START / 1_000_000_000 + 30 * 86400
+        let tags = Map.new<str, str>()
+        tags.insert("id", "original")
+        let saved = bucket.upload_with("k", b"body", metadata: tags, content_type: "text/custom",
+            retain_until: if check == 2 || check == 1 { .Some(deadline) } else { .None })?
+        lifecycle_set_created(root, bucket, "k")?
+        if check == 0 {
+            sweep_now(BUCKET_DAY_NS)
+            if i >= 2 { let _ = bucket.extend_retention("k", deadline)? }
+            else { let _ = bucket.replace_metadata_if_match("k", Map.new(), saved.revision)? }
+            if std.sys.Fs.stat(path)?.modified.ns != LIFECYCLE_START { return .Violation }
+            std.sys.Clock.Test.advance(std.time.seconds(29 * 86400))
+        } else {
+            sweep_now(30 * BUCKET_DAY_NS - (if check == 2 && i / 4 == 0 { 2 } else { 0 }))
+        }
+        let expiry = (check == 2 || check == 3) && i % 4 >= 2
+        let rule = if expiry { LifecycleRule { delete_after_days: .Some(29) } }
+            else { LifecycleRule { move_to_cold_after_days: .Some(29) } }
+        bucket.object_retention = false
+        let preview = bucket.preview_lifecycle([rule])?
+        let corrupt = check == 1 && i >= 2
+        if corrupt {
+            let raw = std.sys.Fs.read(path)?
+            let last = raw.len() - 1
+            raw[last] = 0
+            std.sys.Fs.write(path, raw)?
+            lifecycle_set_created(root, bucket, "k")?
+        }
+        let result = try bucket.apply_lifecycle(preview)
+        if corrupt {
+            return observe(result is .Err(.Corrupt) && bucket.attrs("k")?.revision == saved.revision, true)
+        }
+        let .Ok(report) = result else { return .Violation }
+        if check == 2 && i < 4 {
+            return observe(report.actions.is_empty() && report.retained.len() == 1 &&
+                bucket.attrs("k")?.revision == saved.revision, true)
+        }
+        if report.actions.len() != 1 || !report.retained.is_empty() { return .Violation }
+        if check == 0 { return observe(std.sys.Fs.stat(path)?.modified.ns == LIFECYCLE_START, i >= 2) }
+        if check == 3 {
+            let archive = "$path.${saved.revision}"
+            if std.sys.Fs.exists(archive)? != bucket.versioned { return .Violation }
+            if bucket.versioned && bucket.download_version("k", saved.revision)? != std.bytes.of_str("body") { return .Violation }
+            return observe(bucket.exists("k")? != expiry, !bucket.versioned)
+        }
+        if expiry { return observe(!bucket.exists("k")?, false) }
+        let after = bucket.attrs("k")?
+        observe(after.effective_storage_class() is .Cold && after.revision != saved.revision &&
+            after.metadata == saved.metadata && after.content_type == saved.content_type && after.etag == saved.etag &&
+            after.retain_until == saved.retain_until && bucket.download("k")? == std.bytes.of_str("body"), false)
+    }
+}
+
+priv fn sweep_edit_case(i: u64) -> Observation { sweep_tier(i, 0) ?? .Violation }
+priv fn sweep_copy_case(i: u64) -> Observation { sweep_tier(i, 1) ?? .Violation }
+priv fn sweep_hold_case(i: u64) -> Observation { sweep_tier(i, 2) ?? .Violation }
+priv fn sweep_expiry_case(i: u64) -> Observation { sweep_tier(i, 3) ?? .Violation }
+
+test "proof lifecycle-metadata" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("lifecycle-metadata", 4, sweep_edit_case)
+        assert_inputs("lifecycle-transition", 4, sweep_copy_case)
+        assert_inputs("lifecycle-hold", 8, sweep_hold_case)
+        assert_inputs("lifecycle-expire", 4, sweep_expiry_case)
+    }
+}
+
+priv layer SweepFault(target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with(target) { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+priv fn sweep_fault(bucket: Bucket, plan: LifecyclePreview, key: str) -> LifecycleReport
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { BucketError } {
+    provide { SweepFault(bucket_leaf(bucket, key)) } { bucket.apply_lifecycle(plan)? }
+}
+
+priv fn sweep_apply(i: u64, check: u64) -> Observation fails { BucketError, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let store = Bucket { name: "docs", object_retention: true }
+        let root = "/sweep"
+        std.sys.Env.Test.set("SENKETSU_STORAGE", root)
+        let keys = ["a", "b", "c"]
+        let deadline = LIFECYCLE_START / 1_000_000_000 + 2 * 86400
+        for key in keys {
+            let held = check == 1 && i == 5 && key == "c"
+            let _ = store.upload_with(key, b"body", retain_until: if held { .Some(deadline) } else { .None })?
+            let later = check == 1 && i == 4 && key == "c"
+            lifecycle_set_created(root, store, key, LIFECYCLE_START + (if later { BUCKET_DAY_NS } else { 0 }))?
+        }
+        sweep_now(2 * BUCKET_DAY_NS - 2)
+        let rules: Vec<LifecycleRule> = if check == 2 && i == 0 { [] } else { [LifecycleRule { delete_after_days: .Some(1) }] }
+        let plan = store.preview_lifecycle(rules)?
+        if check == 0 {
+            let other = store.clone()
+            if i == 1 { other.versioned = true }
+            if i == 2 { other.name = "elsewhere" }
+            if i == 3 { std.sys.Env.Test.set("SENKETSU_STORAGE", "/other") }
+            let result = try other.apply_lifecycle(plan)
+            std.sys.Env.Test.set("SENKETSU_STORAGE", root)
+            if i == 0 { return observe(result.is_ok() && store.list("")?.is_empty(), false) }
+            return observe(result is .Err(.PreconditionFailed) && store.list("")?.len() == 3, true)
+        }
+        if check == 1 {
+            match i {
+                1 => plan.report.actions.clear(),
+                2 => {
+                    let _ = store.upload("c", b"replacement")?
+                    lifecycle_set_created(root, store, "c")?
+                },
+                3 => std.sys.Fs.write("$root/${bucket_leaf(store, "c")}", [0])?,
+                4 | 5 => std.sys.Clock.Test.advance(std.time.nanos(2)),
+                6 => {
+                    std.sys.Clock.Test.reset()
+                    sweep_now(BUCKET_DAY_NS)
+                },
+                _ => {},
+            }
+            let result = try store.apply_lifecycle(plan)
+            if i == 0 { return observe(result.is_ok() && !store.exists("a")?, false) }
+            let expected = match i {
+                3 => result is .Err(.Corrupt),
+                6 => result is .Err(.InvalidClock),
+                _ => result is .Err(.PreconditionFailed),
+            }
+            return observe(expected && store.exists("a")? && store.exists("b")?, true)
+        }
+        if check == 2 {
+            let _ = store.apply_lifecycle(plan)?
+            let retry = try store.apply_lifecycle(plan)
+            let fresh = store.preview_lifecycle(rules)?
+            return observe(retry.is_ok() == (i == 0) && fresh.report.actions.is_empty() && store.exists("a")? == (i == 0), i != 0)
+        }
+        let target = if i == 3 { "unused" } else { keys[i].clone() }
+        let result = try sweep_fault(store, plan, target)
+        for j in 0..3 { if store.exists(keys[j])? != (j >= i) { return .Violation } }
+        observe(result.is_ok() == (i == 3), i < 3)
+    }
+}
+
+priv fn sweep_binding(i: u64) -> Observation { sweep_apply(i, 0) ?? .Violation }
+priv fn sweep_preflight(i: u64) -> Observation { sweep_apply(i, 1) ?? .Violation }
+priv fn sweep_retry(i: u64) -> Observation { sweep_apply(i, 2) ?? .Violation }
+priv fn sweep_partial(i: u64) -> Observation { sweep_apply(i, 3) ?? .Violation }
+
+@derive(Copy, Eq, Hash)
+priv enum SweepEvent { Preview, Write, Apply }
+
+@derive(Copy, Eq, Hash)
+priv struct SweepRaceState {
+    previewed: bool = false,
+    first: Option<SweepEvent> = .None,
+    outcome: Observation = .Pending,
+}
+
+priv fn sweep_race(expire_first: bool) -> Observation fails { BucketError, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let store = Bucket { name: "media", versioned: true }
+        let before = store.upload("k", b"old")?
+        lifecycle_set_created(".senketsu/storage", store, "k")?
+        sweep_now(2 * BUCKET_DAY_NS)
+        let plan = store.preview_lifecycle([LifecycleRule { delete_after_days: .Some(1) }])?
+        let result = if expire_first {
+            let _ = store.apply_lifecycle(plan)?
+            (try store.upload_if_match("k", b"new", before.revision)) is .Err(.PreconditionFailed) && !store.exists("k")?
+        } else {
+            let _ = store.upload_if_match("k", b"new", before.revision)?
+            lifecycle_set_created(".senketsu/storage", store, "k")?
+            (try store.apply_lifecycle(plan)) is .Err(.PreconditionFailed) && store.download("k")? == std.bytes.of_str("new")
+        }
+        observe(result && store.download_version("k", before.revision)? == std.bytes.of_str("old"), !expire_first)
+    }
+}
+
+@derive(Copy)
+priv struct SweepRace {}
+
+impl SafetyRule<SweepRaceState, SweepEvent> for SweepRace {
+    fn init(_m: Self, mut out: Vec<SweepRaceState>) { out.push(SweepRaceState {}) }
+    fn actions(_m: Self, s: SweepRaceState, mut out: Vec<SweepEvent>) {
+        if !(s.outcome is .Pending) { return }
+        if !s.previewed { out.push(.Preview); return }
+        if s.first != .Some(.Write) { out.push(.Write) }
+        if s.first != .Some(.Apply) { out.push(.Apply) }
+    }
+    fn step(_m: Self, s: SweepRaceState, a: SweepEvent) -> Option<SweepRaceState> {
+        let next = s
+        if a is .Preview { next.previewed = true }
+        else if s.first.is_none() { next.first = .Some(a) }
+        else { next.outcome = sweep_race(s.first == .Some(.Apply)) ?? .Violation }
+        .Some(next)
+    }
+    fn audit(_m: Self, s: SweepRaceState) -> Observation { s.outcome }
+}
+
+test "proof lifecycle-binding" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("lifecycle-binding", 4, sweep_binding)
+        assert_inputs("lifecycle-preflight", 7, sweep_preflight)
+        assert_inputs("lifecycle-replay", 2, sweep_retry)
+        assert_inputs("lifecycle-partial", 4, sweep_partial)
+        assert_rule<SweepRace, SweepRaceState, SweepEvent>("lifecycle-writer", SweepRace {})
+    }
+}
