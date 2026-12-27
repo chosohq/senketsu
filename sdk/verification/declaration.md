@@ -78,33 +78,33 @@ DELETE, HEAD and OPTIONS.
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| declaration-app-name | sdk/catalog.blood:111 | The application name must be an ordinary label. |
-| declaration-service-count | sdk/catalog.blood:111 | A catalog must contain 1–65535 services. |
-| declaration-service-name | sdk/catalog.blood:117 | Service names must be components. |
-| declaration-service-identity | sdk/catalog.blood:117 | No two services may have the same name, even in different domains or folders. |
-| declaration-route-capacity | sdk/catalog.blood:120 | A service may declare at most 65536 routes, preserving distinct packed route IDs. |
-| declaration-route-form | sdk/catalog.blood:123 | A declared route needs a supported HTTP method and an absolute path with no query, fragment, space or doubled slash. |
-| declaration-route-identity | sdk/catalog.blood:128 | The same service cannot repeat a method and path even at different visibility levels. |
-| declaration-public-identity | sdk/catalog.blood:132 | Public method and path pairs must be unique across services. |
-| declaration-public-reservations | sdk/catalog.blood:131 | Public declarations may not claim /healthz, /readyz, /dev or its descendants. |
-| declaration-public-patterns | sdk/catalog.blood:198 | Public routes must compile together without malformed patterns or ambiguous captures. |
-| declaration-call-target | sdk/catalog.blood:140 | A service may call only a different declared service. |
-| declaration-call-identity | sdk/catalog.blood:140 | Each caller may declare a target at most once. |
-| declaration-call-direction | sdk/catalog.blood:105 | Call permission requires a direct edge from the requested caller to the target, never its reverse or a transitive path. |
-| declaration-resource-kind | sdk/catalog.blood:177 | A resource must have a kind in the action matrix even if no service uses it. |
-| declaration-resource-name | sdk/catalog.blood:73 | Resource names use ordinary labels except for topics allowing interior dots, databases using interior underscores instead of hyphens and excluding the senketsu_ prefix, and secret or config using 1–63 character ASCII identifiers. |
-| declaration-resource-owner | sdk/catalog.blood:161 | Each resource names a declared service except explicitly shared and global secrets, which have no private owner. |
-| declaration-resource-identity | sdk/catalog.blood:162 | Resource keys must be unique; service-scoped secret and config names can recur across owners. |
-| declaration-owner-lookup | sdk/catalog.blood:98 | Catalog membership requires an exact owner, kind and name match, not merely a matching use. |
-| declaration-subscription-topic | sdk/catalog.blood:167 | A subscription must name an existing topic in its detail, regardless of owner or declaration order. |
-| declaration-subscription-identity | sdk/catalog.blood:158 | Different topics may use the same local name; no topic can repeat a name, even across services. |
-| declaration-subscription-lookup | sdk/catalog.blood:93 | Membership requires the owning service and exact topic for a shared name. An unambiguous short lookup remains valid. |
-| declaration-subscription-consume | sdk/catalog.blood:182 | Consumption must name the owning service's exact declared queue and may not repeat the same grant. |
-| declaration-cron-schedule | sdk/catalog.blood:174 | A cron detail must pass job schedule validation before the catalog is accepted. |
-| declaration-use-service | sdk/catalog.blood:189 | A use must originate from a declared service. |
-| declaration-use-action | sdk/catalog.blood:47 | Each declared action must be valid for its resource kind under the action matrix. |
-| declaration-use-resolution | sdk/catalog.blood:186 | Uses must resolve a declared key; private secret and config uses are confined to their service. |
-| declaration-use-identity | sdk/catalog.blood:189 | No service may repeat a use of the same kind, name and action. |
+| declaration-app-name | sdk/catalog.blood:115 | The application name must be an ordinary label. |
+| declaration-service-count | sdk/catalog.blood:115 | A catalog must contain 1–65535 services. |
+| declaration-service-name | sdk/catalog.blood:121 | Service names must be components. |
+| declaration-service-identity | sdk/catalog.blood:121 | No two services may have the same name, even in different domains or folders. |
+| declaration-route-capacity | sdk/catalog.blood:124 | A service may declare at most 65536 routes, preserving distinct packed route IDs. |
+| declaration-route-form | sdk/catalog.blood:127 | A declared route needs a supported HTTP method and an absolute path with no query, fragment, space or doubled slash. |
+| declaration-route-identity | sdk/catalog.blood:132 | The same service cannot repeat a method and path even at different visibility levels. |
+| declaration-public-identity | sdk/catalog.blood:136 | Public method and path pairs must be unique across services. |
+| declaration-public-reservations | sdk/catalog.blood:135 | Public declarations may not claim /healthz, /readyz, /dev or its descendants. |
+| declaration-public-patterns | sdk/catalog.blood:205 | Public routes must compile together without malformed patterns or ambiguous captures. |
+| declaration-call-target | sdk/catalog.blood:144 | A service may call only a different declared service. |
+| declaration-call-identity | sdk/catalog.blood:144 | Each caller may declare a target at most once. |
+| declaration-call-direction | sdk/catalog.blood:109 | Call permission requires a direct edge from the requested caller to the target, never its reverse or a transitive path. |
+| declaration-resource-kind | sdk/catalog.blood:181 | A resource must have a kind in the action matrix even if no service uses it. |
+| declaration-resource-name | sdk/catalog.blood:77 | Resource names use ordinary labels except for topics allowing interior dots, databases using interior underscores instead of hyphens and excluding the senketsu_ prefix, and secret or config using 1–63 character ASCII identifiers. |
+| declaration-resource-owner | sdk/catalog.blood:165 | Each resource names a declared service except explicitly shared and global secrets, which have no private owner. |
+| declaration-resource-identity | sdk/catalog.blood:166 | Resource keys must be unique; service-scoped secret and config names can recur across owners. |
+| declaration-owner-lookup | sdk/catalog.blood:102 | Catalog membership requires an exact owner, kind and name match, not merely a matching use. |
+| declaration-subscription-topic | sdk/catalog.blood:171 | A subscription must name an existing topic in its detail, regardless of owner or declaration order. |
+| declaration-subscription-identity | sdk/catalog.blood:162 | Different topics may use the same local name; no topic can repeat a name, even across services. |
+| declaration-subscription-lookup | sdk/catalog.blood:97 | Membership requires the owning service and exact topic for a shared name. An unambiguous short lookup remains valid. |
+| declaration-subscription-consume | sdk/catalog.blood:186 | Consumption must name the owning service's exact declared queue and may not repeat the same grant. |
+| declaration-cron-schedule | sdk/catalog.blood:178 | A cron detail must pass job schedule validation before the catalog is accepted. |
+| declaration-use-service | sdk/catalog.blood:193 | A use must originate from a declared service. |
+| declaration-use-action | sdk/catalog.blood:49 | Each declared action must be valid for its resource kind under the action matrix. |
+| declaration-use-resolution | sdk/catalog.blood:190 | Uses must resolve a declared key; private secret and config uses are confined to their service. |
+| declaration-use-identity | sdk/catalog.blood:193 | No service may repeat a use of the same kind, name and action. |
 | declaration-source-isolation | bin/senketsu:219 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
 | declaration-source-package | bin/discover.mjs:90 | Discovery needs successful frozen checks, resolved symbols and at least one local production workspace member other than the SDK at or below the selected root. |
 | declaration-source-dependencies | bin/discover.mjs:93 | Analysis includes the transitive closure of local production dependencies, not unrelated workspace apps, downloaded packages, test-only members or the SDK. |
