@@ -121,6 +121,13 @@ fields. Custom headers cannot override the host, transport controls or
 Senketsu metadata. Pass a different `Catalog.client` peer for a local
 fixture, not an arbitrary URL as the request path.
 
+For HTTP queries and mutations, `peer.with_redirects()?` enables the
+[service client's redirect policy](../../sdk/routing/README.md#service-clients)
+for both typed and raw calls. `GraphqlCall.timeout_ms` applies to each hop,
+and `response` captures the final response, not intermediate redirects.
+Keep the underlying `http.Client` single-hop. Redirects remain off by default
+and are never followed on subscription upgrades.
+
 Strict operations treat nonempty GraphQL errors as terminal even with data.
 `graphql_errors` preserves ordered objects, paths, locations, extensions and
 other fields; `partial_data` preserves the accompanying JSON. Only the first
