@@ -1,0 +1,254 @@
+namespace senketsu
+
+priv fn drain_budget(i: u64) -> Observation {
+    let values = ["", "1", "5000", "3600000", "", "0", "3600001", "-1", "1s", "18446744073709551616"]
+    provide { std.sys.Env.Test } {
+        if i > 0 { std.sys.Env.Test.set("SENKETSU_SHUTDOWN_MS", values[i]) }
+        if i >= 4 { return observe((try shutdown_ms()).is_err(), true) }
+        let ms = shutdown_ms() ?? return .Violation
+        let ns = shutdown_budget(ms) ?? return .Violation
+        observe(ns == [5000000000u64, 1000000, 5000000000, 3600000000000][i], false)
+    }
+}
+
+priv fn drain_clock(i: u64) -> Observation {
+    let now = [9u64, 10, 11, 12, 13, std.u64.MAX][i % 6]
+    let d = Drain {}
+    if !d.stop(10) { return .Violation }
+    if i >= 6 && d.stop(now) { return .Violation }
+    let expected = [0u64, 2, 1, 0, 0, 0][i % 6]
+    observe(d.remaining(now, 2) == expected && (d.result(now, 2, true) == .Timeout) == (expected == 0), expected == 0)
+}
+
+priv fn check_dispatch(stop: Shutdown, path: str, blocked: bool) -> bool
+    needs { http.App, std.sys.Clock, std.sys.Signals } {
+    provide { StopIntake(stop) } {
+        let first = http.call(.Get, path)
+        let again = http.call(.Get, path)
+        first.status == (if blocked { 503 } else { 200 }) && again.status == first.status
+    }
+}
+
+priv fn drain_dispatch(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed, std.sys.Signals.Test, EdgeBase, Lifecycle.Idle, Probes } {
+        let signals = std.sys.Signals.open([.Int, .Term]) ?? return .Violation
+        let stop = Shutdown.new(move signals, .None)
+        let path = ["/app", "/healthz", "/readyz"][i / 5]
+        let blocked = i % 5 >= 2
+        match i % 5 {
+            1 => std.sys.Signals.Test.inject(.Hup)
+            2 => std.sys.Signals.Test.inject(.Int)
+            3 => std.sys.Signals.Test.inject(.Term)
+            4 => stop.begin()
+            _ => {}
+        }
+        let valid = check_dispatch(stop, path, blocked)
+        stop.close() ?? return .Violation
+        observe(valid, blocked)
+    }
+}
+
+priv fn drain_watcher(i: u64) -> Observation {
+    provide { std.sys.Signals.Test, std.sys.Poll.Test } {
+        if i == 0 {
+            let watcher = std.sys.Signals.open([.Int, .Term]) ?? return .Violation
+            let stop = Shutdown.new(move watcher, .None)
+            let watched = std.sys.Signals.Test.open_count() == 1
+            stop.close() ?? return .Violation
+            return observe(watched && std.sys.Signals.Test.open_count() == 0, false)
+        }
+        let (stop, poller) = watch_shutdown() ?? return observe(std.sys.Signals.Test.open_count() == 0, true)
+        stop.close() ?? ()
+        std.sys.Poll.close(mut poller) ?? ()
+        .Violation
+    }
+}
+
+priv fn drain_listener(i: u64) -> Observation {
+    let state = Intake {}
+    let native = i & 1 != 0
+    let stopping = i & 2 != 0
+    let detached = i & 4 != 0
+    if stopping { let _ = state.drain.stop(0) }
+    if state.attach(native, 17) == stopping { return .Violation }
+    if detached { state.detach() }
+    let _ = state.drain.stop(1)
+    if state.attach(true, 18) { return .Violation }
+    let attached = native && !stopping && !detached
+    observe(state.listener == (if attached { .Some(17) } else { .None }), !attached)
+}
+
+priv fn drain_embedded(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed, std.sys.Signals.Test } {
+        let signals = std.sys.Signals.open([.Int, .Term]) ?? return .Violation
+        let stop = Shutdown.new(move signals, .None)
+        let claims: u64 = 0
+        for j in 0..8 {
+            if j == i { std.sys.Signals.Test.inject(.Term) }
+            if stop.wait() { break }
+            claims += 1
+        }
+        stop.close() ?? return .Violation
+        observe(claims == i, i < 8)
+    }
+}
+
+priv fn drain_otlp(i: u64) -> Observation {
+    let stats = otel.BatchStats {
+        enqueued: i % 3, exported: i / 3 % 3, queued: i / 9 % 2, dropped: i / 18 % 2,
+        rejected: i / 36 % 2, export_errors: i / 72,
+    }
+    let ok = i == 0 || i == 4 || i == 8
+    observe(export_complete(stats) == ok, !ok)
+}
+
+test "proof shutdown-budget" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("shutdown-budget", 10, drain_budget)
+        assert_inputs("shutdown-clock", 12, drain_clock)
+        assert_inputs("shutdown-dispatch", 15, drain_dispatch)
+        assert_inputs("shutdown-watcher", 2, drain_watcher)
+        assert_inputs("shutdown-listener", 8, drain_listener)
+        assert_inputs("shutdown-embedded", 9, drain_embedded)
+        assert_inputs("shutdown-otlp", 144, drain_otlp)
+    }
+}
+
+@derive(Eq, Hash)
+priv struct DrainState {
+    control: Drain = Drain {},
+    now: u64 = 0,
+    first: Option<u64> = .None,
+    duplicate: bool = false,
+    admitted: u8 = 0,
+    at_stop: u8 = 0,
+    finished: u8 = 0,
+    finished_late: bool = false,
+    releases: u8 = 0,
+    failed: bool = false,
+    exports: u8 = 0,
+    export_at: u64 = 0,
+    forced: bool = false,
+    stalled: bool = false,
+    result: Option<ShutdownResult> = .None,
+}
+
+@derive(Copy)
+priv enum DrainStep { Stop, Admit, Finish, Release(bool), Tick, Flush, Complete(bool) }
+@derive(Copy)
+priv enum DrainRule { First, Admission, Release, Flush, Forced, ExportLimit, Outcome }
+@derive(Copy)
+priv struct DrainModel { rule: DrainRule }
+
+impl SafetyRule<DrainState, DrainStep> for DrainModel {
+    fn init(_m: Self, mut out: Vec<DrainState>) { out.push(DrainState {}) }
+    fn actions(_m: Self, s: DrainState, mut out: Vec<DrainStep>) {
+        if s.result.is_some() { return }
+        out.push(.Stop)
+        out.push(.Admit)
+        out.push(.Finish)
+        out.push(.Release(true))
+        out.push(.Release(false))
+        out.push(.Tick)
+        out.push(.Flush)
+        out.push(.Complete(true))
+        out.push(.Complete(false))
+    }
+    fn step(_m: Self, s: DrainState, a: DrainStep) -> Option<DrainState> {
+        let n = s.clone()
+        match a {
+            .Stop | .Release(_) => {
+                if a is .Release(ok) {
+                    if s.releases != 0 || s.admitted != s.finished { return .None }
+                    n.releases += 1
+                    n.failed = !ok
+                }
+                if s.first.is_none() {
+                    n.first = .Some(s.now)
+                    n.at_stop = s.admitted
+                } else { n.duplicate = true }
+                let _ = n.control.stop(s.now, n.failed)
+            }
+            .Admit => {
+                if !s.control.accepts() || s.admitted >= 2 || s.admitted != s.finished { return .None }
+                n.admitted += 1
+            }
+            .Finish => {
+                if s.admitted == s.finished { return .None }
+                n.finished += 1
+                n.finished_late = s.first.is_some()
+            }
+            .Tick => {
+                if s.first.is_none() || (s.exports == 0 && s.control.remaining(s.now, 2) == 0) { return .None }
+                n.now += 1
+                if s.exports != 0 && n.now == s.export_at + 5 {
+                    n.stalled = true
+                    n.result = .Some(.Timeout)
+                }
+            }
+            .Flush => {
+                if s.first.is_none() || s.exports != 0 { return .None }
+                if s.releases == 0 && s.control.remaining(s.now, 2) != 0 { return .None }
+                n.exports += 1
+                n.export_at = s.now
+                n.forced = s.releases == 0
+            }
+            .Complete(ok) => {
+                if s.exports == 0 { return .None }
+                n.failed = s.failed || !ok
+                n.result = .Some(if s.forced { .Timeout } else { s.control.result(s.now, 2, ok) })
+            }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: DrainState) -> Observation {
+        let active = s.admitted != s.finished
+        if s.finished > s.admitted || (active && s.releases != 0) || s.releases > 1 || s.exports > 1 { return .Violation }
+        if s.first.is_some() && (s.at_stop != s.admitted || s.control.accepts()) { return .Violation }
+        if s.exports != 0 && (s.first.is_none() || (s.releases == 0 && !s.forced)) { return .Violation }
+        if s.forced && s.export_at < (s.first ?? 0) + 2 { return .Violation }
+        if s.result.is_some() && s.exports != 1 { return .Violation }
+        match m.rule {
+            .First => observe(s.control.started == s.first && s.control.accepts() == s.first.is_none(), s.duplicate)
+            .Admission => {
+                if s.finished == 0 { return .Pending }
+                observe(!s.finished_late || s.finished == s.at_stop, s.finished_late)
+            }
+            .Release => {
+                if s.exports == 0 { return .Pending }
+                observe(s.forced || (s.releases == 1 && !active), s.forced && active)
+            }
+            .Flush => {
+                if s.exports == 0 { return .Pending }
+                observe(s.exports == 1 && (s.forced || s.releases == 1), s.forced && s.releases == 1)
+            }
+            .Forced => {
+                let .Some(result) = s.result else { return .Pending }
+                observe(!s.forced || (result == .Timeout && result.code() == 1), s.forced && !s.stalled)
+            }
+            .ExportLimit => {
+                let .Some(result) = s.result else { return .Pending }
+                let elapsed = s.now - s.export_at
+                observe(EXPORT_LIMIT_MS == 5000 && elapsed <= 5 && s.stalled == (elapsed == 5) && (!s.stalled || result.code() == 1), s.stalled)
+            }
+            .Outcome => {
+                let .Some(result) = s.result else { return .Pending }
+                let late = s.now >= (s.first ?? 0) + 2
+                let expected: ShutdownResult = if late { .Timeout } else if s.failed { .Failed } else { .Success }
+                observe(result == expected && (result.code() == 0) == (!late && !s.failed), s.failed && !late)
+            }
+        }
+    }
+}
+
+test "proof shutdown-first-stop" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DrainModel, DrainState, DrainStep>("shutdown-first-stop", DrainModel { rule: .First })
+        assert_rule<DrainModel, DrainState, DrainStep>("shutdown-admission", DrainModel { rule: .Admission })
+        assert_rule<DrainModel, DrainState, DrainStep>("shutdown-release", DrainModel { rule: .Release })
+        assert_rule<DrainModel, DrainState, DrainStep>("shutdown-flush", DrainModel { rule: .Flush })
+        assert_rule<DrainModel, DrainState, DrainStep>("shutdown-forced", DrainModel { rule: .Forced })
+        assert_rule<DrainModel, DrainState, DrainStep>("shutdown-export-timeout", DrainModel { rule: .ExportLimit })
+        assert_rule<DrainModel, DrainState, DrainStep>("shutdown-outcome", DrainModel { rule: .Outcome })
+    }
+}

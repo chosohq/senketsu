@@ -35,7 +35,10 @@ Blood 0.0.25's TLS is pre-alpha and unaudited.
 
 - For long-running workloads, drive a single periodic flusher in a scoped task.
   Stop producers, join the task, then flush before leaving `provide`, including on
-  error paths. There is no implicit timer or final flush.
+  error paths. There is no implicit timer or final flush. For
+  [managed shutdown](../../docs/shutdown.md), provide
+  `senketsu.FinalExport.Otlp(move config)` beside `Telemetry.Otlp`; the
+  controller then owns the last flush, including after a drain timeout.
 - Defaults: 2,048 queued spans, 512 per HTTP request, protobuf. Full queues drop
   new spans. A flush drains at most the entry count; the native exporter handles
   retries and partial success. A failed batch is dropped, `otel.Error` propagates,

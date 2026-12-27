@@ -51,7 +51,8 @@ IAM or cloud-provider enforcement. See docs/release.md:17 and deploy/isolated/RE
 | workloads-progress-start | examples/storefront/progress.blood:13 | Only an isolated worker with checks explicitly enabled clears prior progress at startup, failing startup if cleanup fails. |
 | workloads-progress-write | examples/storefront/progress.blood:21 | Enabled completion writes the monotonic marker atomically at first completion and after at least five seconds or a clock regression, advancing last-write state only on success. |
 | workloads-health-fence | examples/storefront/progress.blood:32 | Health requires an enabled check and a readable unsigned marker no later than now and at most 45 seconds old, inclusive. |
-| workloads-local-poll | examples/storefront/isolation.blood:68 | Local progress follows a nonthrowing receipt poll including idle, never a signal, claim or resolution failure; failed readiness I/O terminates the worker. |
-| workloads-cloud-poll | examples/storefront/cloud.blood:95 | Cloud progress requires both forward and pull to return without errors, counting idle as progress and suppressing a write on either error. |
-| workloads-stop-fence | examples/storefront/cloud.blood:88 | A split worker stopping before polling cannot advance progress, and a stop after forwarding prevents the next pull and progress update. |
-| workloads-poll-delay | examples/storefront/cloud.blood:96 | Isolated workers poll immediately after work and delay when idle, 250 ms locally or 500 ms in cloud mode if neither stage handled work. |
+| workloads-local-poll | examples/storefront/isolation.blood:83 | Local progress follows a nonthrowing receipt poll including idle, never a signal, claim or resolution failure; failed readiness I/O terminates the worker. |
+| workloads-cloud-poll | examples/storefront/cloud.blood:102 | Cloud progress requires both forward and pull to return without errors, counting idle as progress and suppressing a write on either error. |
+| workloads-stop-fence | examples/storefront/cloud.blood:96 | A split worker stopping before polling cannot advance progress, and a stop after forwarding prevents the next pull and progress update. |
+| workloads-progress-stop | examples/storefront/isolation.blood:85 | A stop observed after a receipt poll suppresses the next progress write in both local and cloud workers. |
+| workloads-poll-delay | examples/storefront/cloud.blood:103 | Isolated workers poll immediately after work and delay when idle, 250 ms locally or 500 ms in cloud mode if neither stage handled work. |
