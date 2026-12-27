@@ -21,7 +21,7 @@ settlement and atomic provider create-if-absent; publication, receipt storage
 and acknowledgment are separate effects. A lost reply may follow a successful
 write. Duplicates, stale claims, failure and restart matter; eventual delivery,
 exactly-once processing, real-time bounds, memory erasure and live URL acceptance
-are not established by finite exploration. See docs/release.md:8–17 and :33–43.
+are not established by finite exploration. See docs/release.md:10–19 and :35–47.
 
 Bridge admission tracks sixteen occupied slots, one distinguished provider
 operation and interchangeable other requests. Object and relay schedules use
@@ -112,12 +112,12 @@ documented cloud delivery contract, not to specify application business policy.
 | boundary-fixture-create | providers/bridge/testdata/emulator/objects.go:38 | Fixture puts require if_absent and competing creates publish at most one complete value per address, with conflict rather than overwrite for later writers. |
 | boundary-fixture-cleanup | providers/bridge/testdata/emulator/objects.go:33 | A failed stage or close cannot publish partial fixture data, and every opened temporary file is removed on normal, conflicting or failed return. |
 | boundary-bridge-capacity | providers/bridge/proxy/proxy.go:190 | At most 16 calls may occupy slots; reject excess requests without dispatch and release every acquired slot on all exits. |
-| boundary-bridge-body | providers/bridge/proxy/proxy.go:198 | Before dispatch decode one non-null request with no unknown fields or trailing values, bounded by 6 MiB for put, 352 KiB for publish and 128 KiB otherwise. |
+| boundary-bridge-body | providers/bridge/proxy/proxy.go:198 | Before dispatch decode one non-null request with no unknown fields or trailing values, bounded by 6 MiB for object uploads, 352 KiB for publish and 128 KiB otherwise. |
 | boundary-bridge-input | providers/bridge/proxy/proxy.go:110 | Even direct bridge calls must satisfy key or prefix rules, cursor and token limits of 16 KiB, list limits of 0–1000 and nonempty settlement tokens. |
-| boundary-bridge-data | providers/bridge/proxy/proxy.go:131 | Only put and publish admit data, requiring strict standard base64 without line breaks and at most 4 MiB for put or 1 to 262144 bytes for publish. |
+| boundary-bridge-data | providers/bridge/proxy/proxy.go:131 | Only object uploads and publish admit data, requiring strict standard base64 without line breaks and at most 4 MiB for uploads or 1 to 262144 bytes for publish. |
 | boundary-bridge-sign-input | providers/bridge/proxy/proxy.go:103 | A signing request contains only a valid key and lifetime of 1–604800 seconds, and non-signing actions reject nonzero lifetimes. |
 | boundary-bridge-deadline | providers/bridge/proxy/proxy.go:224 | Provider calls inherit cancellation with an eight-second maximum context deadline and the context is canceled on return. |
-| boundary-bridge-response | providers/bridge/proxy/proxy.go:227 | Return non-cacheable JSON with a non-null items array on success or status alone on failure, mapping invalid, forbidden, missing, exists and other errors to 400, 403, 404, 409 and 503. |
+| boundary-bridge-response | providers/bridge/proxy/proxy.go:227 | Return non-cacheable JSON with a non-null items array on success or status alone on failure, mapping invalid, forbidden, missing, exists, precondition failure and other errors to 400, 403, 404, 409, 412 and 503. |
 | boundary-bridge-drain | providers/bridge/cmd/bridge/main.go:72 | On interrupt or termination stop accepting work and request a bounded twelve-second shutdown, propagating failure rather than reporting a clean drain. |
 | boundary-provider-egress | providers/bridge/awsprovider/provider.go:58 | Use standard provider API endpoints without redirects or arbitrary endpoint overrides, limiting AWS non-HTTPS exceptions to the listed metadata addresses. |
 | boundary-provider-resources | providers/bridge/gcpprovider/provider.go:116 | Reject malformed physical bucket names, noncanonical SQS queue URLs and GCP resource paths not matching the requested kind before remote dispatch. |

@@ -115,6 +115,7 @@ function listSecrets(all) {
     }
   }
   console.log(JSON.stringify(entries))
+  if (option === "--missing" && entries.length) process.exitCode = 1
 }
 
 function inputValue() {

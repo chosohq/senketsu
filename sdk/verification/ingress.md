@@ -70,6 +70,8 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-dashboard-intent | sdk/dashboard.blood:54 | Developer POSTs require the exact dashboard intent header before any inspector or replay operation. |
 | ingress-inspector-absent | sdk/dashboard.blood:9 | Disabled inspectors and unsupported replay return 404 rather than performing a management operation or falling back to a trigger. |
 | ingress-database-body | sdk/dashboard.blood:63 | Database inspection rejects bodies over 65536 bytes or invalid UTF-8 before invoking the inspector. |
+| ingress-queue-body | sdk/dashboard.blood:79 | Reject invalid UTF-8 and more than 1024 bytes before dispatching to the queue inspector. |
+| ingress-queue-control | sdk/dashboard.blood:131 | Only local dashboard intent permits a queue call. Configuring a preview host removes mutation authority even from loopback requests. |
 | ingress-sql-permission | examples/storefront/runtime.blood:35 | The reference inspector selects only the configured database and permits custom SQL or inserts only with explicit SENKETSU_SQL=1. |
 | ingress-cron-replay | sdk/dashboard.blood:69 | An execution header selects replay, never a fresh trigger, and requires an empty body and 1 to 128 printable non-space ASCII bytes. |
 | ingress-asset-admission | sdk/dashboard_assets.blood:47 | Dashboard snapshots exclude hidden or unsafe names, the top-level dev tree, non-regular entries and media outside the static allowlist, including arbitrary JSON. |

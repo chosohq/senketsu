@@ -35,7 +35,9 @@ async function refresh() {
   if (await run(view.value, message.value)) now.value = Date.now()
 }
 async function change(action: Change, id = '') {
-  if (changing.value) return
+  if (changing.value || !data.value?.can_control) return
+  if (action === 'release' && (!id || confirm.value !== id || view.value !== 'failed' || message.value
+    || !rows.value.some(row => row.id === id && row.state === 'failed'))) return
   const updated = await mutation.run(action, id)
   confirm.value = ''
   if (updated) {

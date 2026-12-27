@@ -45,8 +45,11 @@ priv fn preview_shape(text: str) -> bool {
 priv fn preview_permission(kind: str, action: str) -> Option<str> {
     match kind {
         "bucket" => match action {
-            "get" => .Some("read"), "create" | "put" => .Some("write"),
-            "list" | "delete" => .Some(action.clone()), _ => .None,
+            "get" | "attrs" | "attrs-version" | "get-range" | "get-version" => .Some("read"),
+            "create" | "put" | "create-with-attrs" | "put-with-attrs" | "put-if-match" | "replace-metadata-if-match" => .Some("write"),
+            "list" | "list-versions" => .Some("list"),
+            "delete" | "delete-version" | "delete-if-match" => .Some("delete"),
+            _ => .None,
         },
         "topic" if action == "publish" => .Some("publish"),
         "subscription" if action == "pull" || action == "ack" || action == "retry" => .Some("consume"),
@@ -194,12 +197,17 @@ priv fn preview_aws(q: PreviewRequest, id: str) -> Option<PreviewGrant> {
     match q.kind {
         "bucket" => {
             grant.action = match q.action {
-                "get" => "s3:GetObject", "put" | "create" => "s3:PutObject",
-                "list" => "s3:ListBucket", "delete" => "s3:DeleteObject", _ => return .None,
+                "get" | "attrs" | "get-range" => "s3:GetObject",
+                "attrs-version" | "get-version" => "s3:GetObjectVersion",
+                "put" | "create" | "create-with-attrs" | "put-with-attrs" | "put-if-match" | "replace-metadata-if-match" => "s3:PutObject",
+                "list" => "s3:ListBucket", "list-versions" => "s3:ListBucketVersions",
+                "delete" | "delete-if-match" => "s3:DeleteObject", "delete-version" => "s3:DeleteObjectVersion",
+                _ => return .None,
             }
             grant.resource = "arn:aws:s3:::$id"
-            if q.action != "list" { grant.resource.push("/*") }
-            if q.action == "create" { grant.condition = r#"{"Null":{"s3:if-none-match":"false"}}"# }
+            if q.action != "list" && q.action != "list-versions" { grant.resource.push("/*") }
+            if q.action == "create" || q.action == "create-with-attrs" { grant.condition = r#"{"Null":{"s3:if-none-match":"false"}}"# }
+            if q.action.ends_with("-if-match") { grant.condition = r#"{"Null":{"s3:if-match":"false"}}"# }
         },
         "subscription" => {
             let url = http.parse_url(id) ?? return .None
@@ -222,8 +230,12 @@ priv fn preview_aws(q: PreviewRequest, id: str) -> Option<PreviewGrant> {
 priv fn preview_gcp(q: PreviewRequest, id: str) -> Option<PreviewGrant> {
     let (service, permission) = match q.kind {
         "bucket" => ("storage.googleapis.com/projects/_/buckets", match q.action {
-            "get" => "storage.objects.get", "put" | "create" => "storage.objects.create",
-            "list" => "storage.objects.list", "delete" => "storage.objects.delete", _ => return .None,
+            "get" | "attrs" | "get-range" | "attrs-version" | "get-version" => "storage.objects.get",
+            "put" | "create" | "put-if-match" | "put-with-attrs" | "create-with-attrs" => "storage.objects.create",
+            "replace-metadata-if-match" => "storage.objects.update",
+            "list" | "list-versions" => "storage.objects.list",
+            "delete" | "delete-if-match" | "delete-version" => "storage.objects.delete",
+            _ => return .None,
         }),
         "secret" => ("secretmanager.googleapis.com", "secretmanager.versions.access"),
         "topic" => ("pubsub.googleapis.com", "pubsub.topics.publish"),
@@ -235,6 +247,114 @@ priv fn preview_gcp(q: PreviewRequest, id: str) -> Option<PreviewGrant> {
 
 priv fn preview_query(kind: str, action: str, worker: bool) -> PreviewRequest {
     PreviewRequest { role: if worker { "worker" } else { "api" }, kind: kind.clone(), name: "files", action: action.clone() }
+}
+
+priv fn preview_object(n: u64, worker: bool) -> PreviewRequest {
+    let operations = ["attrs", "get-range", "get-version", "attrs-version", "list-versions", "create-with-attrs",
+        "put-with-attrs", "put-if-match", "replace-metadata-if-match", "delete-if-match", "delete-version"]
+    preview_query("bucket", operations[n], worker)
+}
+
+priv fn preview_enabled(q: PreviewRequest, targets: [PreviewTarget]) -> bool {
+    let .Some(bucket) = preview_binding(targets, q) else { return false }
+    let scope = q.clone()
+    scope.kind = q.action.clone()
+    preview_binding(targets, scope) == .Some(bucket)
+}
+
+priv fn permission_object_binding(i: u64) -> Observation {
+    let n = i % 11
+    let grant = ["read", "list", "write", "delete"][i / 11 % 4]
+    let q = preview_object(n, i >= 176)
+    let other = i / 44 % 4
+    let w = preview_workload(if other == 1 { "worker" } else { "api" },
+        if other == 2 { "absent" } else { "orders" }, "bucket", if other == 3 { "other" } else { "files" }, grant)
+    let expected: Vec<u64> = [0, 0, 0, 0, 1, 2, 2, 2, 2, 3, 3]
+    let authorized = (i / 11 % 4 == expected[n]) && (i / 44 == 0 || i / 44 == 5)
+    observe(preview_authorized(w, q) == authorized, !authorized)
+}
+
+priv fn permission_object_request(i: u64) -> Observation {
+    let q = preview_object(i % 11, i >= 77)
+    let variant = i / 11 % 7
+    let targets = projection_targets(true)
+    if variant != 1 {
+        targets.push(PreviewTarget {
+            role: if variant == 2 { if q.role == "worker" { "api" } else { "worker" } } else { q.role.clone() },
+            kind: if variant == 3 { "get" } else { q.action.clone() },
+            name: if variant == 4 { "other" } else { "files" },
+            id: if variant == 5 { "shop-other" } else { "shop-files" },
+        })
+    }
+    if variant == 6 { targets = [targets[targets.len() - 1].clone()] }
+    observe(preview_enabled(q, targets) == (variant == 0), variant != 0)
+}
+
+priv fn permission_conditional_read(i: u64) -> Observation {
+    let n = i % 4
+    let aws = i >= 40
+    let q = preview_query("bucket", ["put-if-match", "replace-metadata-if-match", "delete-if-match", "create-with-attrs"][n], false)
+    let candidate = i / 4 % 10
+    let action = ["get", "attrs", "get-range", "get-version", "attrs-version", "list", "get", "get", "get", ""][candidate]
+    let other = preview_query(if candidate == 8 { "secret" } else { "bucket" }, action, candidate == 6)
+    if candidate == 7 { other.name = "other" }
+    let draft = [q.clone(), move other, preview_query("bucket", "delete", false)]
+    let permitted = candidate < 3 || n == 3 || (!aws && n != 1)
+    observe(preview_dependencies(q, draft, aws) == permitted, !permitted)
+}
+
+priv fn permission_object_replacement(i: u64) -> Observation {
+    let n = i % 5
+    let q = preview_query("bucket", ["put", "put-if-match", "put-with-attrs", "create", "create-with-attrs"][n], false)
+    let candidate = i / 5
+    let action = ["delete", "delete-if-match", "delete-version", "delete", "delete", ""][candidate]
+    let deletion = preview_query("bucket", action, candidate == 3)
+    if candidate == 4 { deletion.name = "other" }
+    let permitted = n >= 3 || candidate < 2
+    observe(preview_dependencies(q, [q.clone(), move deletion], false) == permitted, !permitted)
+}
+
+priv fn permission_object_aws(i: u64) -> Observation {
+    let n = i % 11
+    let q = preview_object(n, i >= 22)
+    let listing = i / 11 % 2 == 1
+    let verbs = ["GetObject", "GetObject", "GetObjectVersion", "GetObjectVersion", "ListBucketVersions",
+        "PutObject", "PutObject", "PutObject", "PutObject", "DeleteObject", "DeleteObjectVersion"]
+    let id = if i >= 22 { "receipts" } else { "public-files" }
+    let .Some(g) = preview_aws(q, id) else { return .Violation }
+    let arn = if n == 4 { "arn:aws:s3:::$id" } else { "arn:aws:s3:::$id/*" }
+    let condition = if n == 5 { r#"{"Null":{"s3:if-none-match":"false"}}"# }
+        else if n >= 7 && n <= 9 { r#"{"Null":{"s3:if-match":"false"}}"# } else { "" }
+    if g.action != "s3:${verbs[n]}" || g.effect != "Allow" || g.role != q.role ||
+        g.condition != condition || g.resource != arn { return .Violation }
+    if n <= 3 {
+        let output = projection_render(PreviewState { aws: true, listing, draft: [q.clone()] }) ?? return .Violation
+        let added = output.grants.any({ x => x.action == "s3:ListBucket" })
+        if output.operations.len() != 1 || added != (i == 11 || i == 12) { return .Violation }
+    }
+    observe(preview_aws(preview_query("bucket", "sign-upload", false), id).is_none(), n >= 7 && n <= 9)
+}
+
+priv fn permission_object_gcp(i: u64) -> Observation {
+    let n = i % 11
+    let q = preview_object(n, i >= 11)
+    let operations = ["get", "get", "get", "get", "list", "create", "create", "create", "update", "delete", "delete"]
+    let id = if i >= 11 { "receipt" } else { "archive" }
+    let .Some(g) = preview_gcp(q, id) else { return .Violation }
+    let other = preview_gcp(q, "unrelated") ?? return .Violation
+    observe(g.action == "storage.objects.${operations[n]}" && g.role == q.role && g.condition.is_empty() &&
+        g.resource == "//storage.googleapis.com/projects/_/buckets/$id" && g.resource != other.resource, n >= 9)
+}
+
+test "proof permissions-object-binding" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("permissions-object-binding", 352, permission_object_binding)
+        assert_inputs("permissions-object-request", 154, permission_object_request)
+        assert_inputs("permissions-conditional-read", 80, permission_conditional_read)
+        assert_inputs("permissions-object-aws", 44, permission_object_aws)
+        assert_inputs("permissions-object-gcp", 22, permission_object_gcp)
+        assert_inputs("permissions-object-replacement", 30, permission_object_replacement)
+    }
 }
 
 priv fn permission_aws_create_input(i: u64) -> Observation {
@@ -421,17 +541,37 @@ priv fn projection_insert(mut output: PreviewOutput, grant: PreviewGrant) {
     if !output.grants.contains(grant) { output.grants.push(grant.clone()) }
 }
 
+priv fn preview_has(q: PreviewRequest, draft: [PreviewRequest], actions: [str]) -> bool {
+    for p in draft {
+        if p.role != q.role || p.kind != q.kind || p.name != q.name { continue }
+        for action in actions { if p.action == action { return true } }
+    }
+    false
+}
+
+priv fn preview_dependencies(q: PreviewRequest, draft: [PreviewRequest], aws: bool) -> bool {
+    if q.kind != "bucket" { return true }
+    if q.action == "replace-metadata-if-match" || (aws && q.action.ends_with("-if-match")) {
+        return preview_has(q, draft, ["get", "attrs", "get-range"])
+    }
+    if !aws && (q.action == "put" || q.action == "put-with-attrs" || q.action == "put-if-match") {
+        return preview_has(q, draft, ["delete", "delete-if-match"])
+    }
+    true
+}
+
 priv fn projection_render(s: PreviewState) -> Option<PreviewOutput> {
     let targets = projection_targets(s.aws)
     if !preview_unambiguous(targets) { return .None }
     let result = PreviewOutput { metadata: s.metadata.clone() }
     for q in s.draft {
         let .Some(id) = preview_binding(targets, q) else { return .None }
+        if !preview_dependencies(q, s.draft, s.aws) { return .None }
         result.operations.push("${q.role}/${q.kind}/${q.name}/${q.action}/$id")
         if s.aws {
             let .Some(g) = preview_aws(q, id) else { return .None }
             projection_insert(mut result, g)
-            if q.kind == "bucket" && q.action == "get" {
+            if q.kind == "bucket" && (q.action == "get" || q.action == "attrs" || q.action == "get-range") {
                 let listing = q.clone()
                 listing.action = "list"
                 if projection_allowed(listing, s.listing) {
@@ -440,9 +580,6 @@ priv fn projection_render(s: PreviewState) -> Option<PreviewOutput> {
                 }
             }
         } else {
-            let deletion = q.clone()
-            deletion.action = "delete"
-            if q.kind == "bucket" && q.action == "put" && !s.draft.contains(deletion) { return .None }
             let .Some(g) = preview_gcp(q, id) else { return .None }
             projection_insert(mut result, g)
         }

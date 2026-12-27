@@ -1,6 +1,6 @@
 # Delivery: assumptions and limits
 
-The scope is the local PostgreSQL broker and UTC jobs in docs/release.md:12–13.
+The scope is the local PostgreSQL broker and UTC jobs in docs/release.md:14–15. The registration race starts with two equivalent bindings or a conflicting pair. The three wire formats and two acknowledgement modes give six possible binding classes. See [broker.md](broker.md) for Protobuf, expression filters, the development journal and pause behavior.
 Assume a trusted, consistent database and search path, READ COMMITTED, distinct
 sequence values even after rollback, and a database clock that does not go
 backwards. Workers normally use autocommit; an explicit transaction can hold a
@@ -45,7 +45,7 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | delivery-policy-defaults | sdk/broker/topic.blood:11 | A new subscription defaults to 100 attempts, 30-second leases, 10-second to 10-minute backoff and seven days of retention. |
 | delivery-policy-bounds | sdk/broker/topic.blood:28 | Reject attempts outside 1–100, leases outside 1–86400000 ms, retention outside 1–2678400000 ms and backoff outside 0 ≤ base ≤ cap ≤ 86400000 ms. |
 | delivery-register-isolation | sdk/broker/topic.blood:72 | Registration requires READ COMMITTED and serializes competing definitions for one topic until transaction end. |
-| delivery-register-compatibility | sdk/broker/topic.blood:81 | Registrations on a topic cannot mix JSON and raw or change its confirmed acknowledgement mode. |
+| delivery-register-compatibility | sdk/broker/topic.blood:81 | Registrations on a topic cannot mix JSON, raw and Protobuf or change its confirmed acknowledgement mode. |
 | delivery-register-update | sdk/broker/topic.blood:84 | Re-registering a name replaces its policy and filter without duplicating the subscription or rewriting queued rows, and plain registration clears the filter. |
 | delivery-confirmed-binding | sdk/broker/encoding.blood:80 | Opting into confirmations changes only the returned binding's mode, preserved along with its wire codec by subscription construction. |
 | delivery-json-wire | sdk/broker/encoding.blood:13 | JSON publishes require one valid encoded value and preserve those bytes alongside the decoded value. |
@@ -61,7 +61,7 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | delivery-publish-transaction | sdk/broker/README.md:53 | A publication and application write in one transaction become visible together on commit and neither survives rollback. |
 | delivery-publish-independence | sdk/broker/ack_tests.blood:127 | A separate failed publish cannot undo an already committed application write. |
 | delivery-publish-id | sdk/broker/README.md:138 | Independent successful publishes receive distinct IDs even for identical confirmed events, without waiting for handler success. |
-| delivery-filter | sdk/broker/README.md:66 | A subscription matches exactly when every filter entry is present and equal in attributes; zero matches still yields an ID on a registered topic. |
+| delivery-filter | sdk/broker/README.md:66 | For map filters a subscription matches exactly when every filter entry is present and equal in attributes; zero matches still yields an ID on a registered topic. |
 | delivery-fanout | sdk/broker/README.md:17 | Each matching subscription at publication gets one independent delivery with the same ID, key, bytes, context and publication time, never retroactively. |
 | delivery-publisher-order | sdk/broker/README.md:62 | Publishers for the same topic and nonempty key serialize until commit or rollback without requiring another key to wait. |
 | delivery-batch-preflight | sdk/broker/topic.blood:121 | Before any enqueue, reject a batch over 1000 items or 32 MiB encoded, or with any invalid key, metadata or payload. |

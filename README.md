@@ -118,18 +118,21 @@ bash tests/grpc-streaming.sh
 bash tests/access.sh
 bash tests/images.sh
 bash tests/sessions.sh
+bash tests/settings.sh
+bash tests/settings-watch.sh
 bash tests/namespaces.sh
 bash tests/debug.sh
 bash tests/workloads.sh
 bash tests/peers.sh
 bash tests/clickhouse.sh
+bash tests/replicas.sh
 BLOOD_CPU=generic bin/senketsu build
 docker build -t senketsu-storefront .
 docker run --rm --read-only senketsu-storefront plan
 bash tests/container.sh
 bash tests/deploy.sh
 bin/senketsu provider
-(cd providers/bridge && go mod verify && go vet ./... && go test -race ./...)
+(cd providers/bridge && go mod verify && go vet ./... ./testdata/emulator && go test -race ./... ./testdata/emulator)
 bash tests/multiworker.sh
 bash tests/roles.sh
 bash tests/permissions.sh

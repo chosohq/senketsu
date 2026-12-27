@@ -1,0 +1,997 @@
+namespace senketsu
+
+priv fn object_post(action: str, body: str, allowance: u64) -> bool needs { http.ClientStubCtrl } {
+    let sent = http.ClientStubCtrl.requests()
+    sent.len() == 1 && sent[0].method == .Post &&
+        sent[0].url == "http://127.0.0.1:9410/v1/bucket/files/$action" &&
+        boundary_json(sent[0]) == body && sent[0].max_response_bytes == 1024 + allowance
+}
+
+priv fn object_version_id(i: u64) -> Observation {
+    let ids = ["v+/=._-09AZ", "42", "v".repeat(1024), "", "v".repeat(1025), "a b", "*", "a\n"]
+    let op = i % 5
+    let version = ids[i / 5 % 8]
+    let key = if i / 40 % 2 == 0 { "p/k" } else { "../k" }
+    let missing = i >= 80
+    let files = CloudBucket { name: "files" }
+    provide { http.Client.Stub(.empty()) } {
+        let response = match op {
+            1 => CLOUD_OBJECT_INFO.replace("a/b", "p/k").replace("v1", version),
+            2 => CLOUD_OK,
+            _ => cloud_wire("AP8="),
+        }
+        http.ClientStubCtrl.on(.Post, .Any, if missing { 404 } else { 200 }, response)
+        let error = match op {
+            0 => (try files.get_version(key, version)).err(),
+            1 => (try files.attrs_version(key, version)).err(),
+            2 => (try files.delete_version(key, version)).err(),
+            3 => (try files.get_version_range(key, version, 1, 2)).err(),
+            _ => (try files.get_version_suffix(key, version, 2)).err(),
+        }
+        if i % 80 >= 15 { return observe(error == .Some(.Invalid) && http.ClientStubCtrl.request_count() == 0, true) }
+        let actions = ["get-version", "attrs-version", "delete-version", "get-version", "get-version"]
+        let budgets: Vec<u64> = [5592408, 32768, 0, 4, 4]
+        let selection = match op {
+            3 => r#","range":{"offset":1,"length":2,"suffix":false}"#,
+            4 => r#","range":{"offset":0,"length":2,"suffix":true}"#,
+            _ => "",
+        }
+        let body = "{\"key\":\"p/k\",\"version\":\"$version\"$selection}"
+        let expected: Option<CloudError> = if missing { .Some(.NotFound) } else { .None }
+        observe(error == expected && object_post(actions[op], body, budgets[op]), missing)
+    }
+}
+
+priv fn object_selection(i: u64) -> Observation {
+    let lengths: Vec<u64> = [0, 1, 3, 4194304, 4194305, std.u64.MAX]
+    let offsets: Vec<u64> = [0, 1, 9223372036854775806, 9223372036854775807, std.u64.MAX, 0]
+    let slot = i / 6 % 6
+    let length = lengths[i % 6]
+    let offset = offsets[slot]
+    let suffix = slot == 5
+    let archive = i / 36 % 2 == 1
+    let key = if i < 72 { "k?" } else { "/k" }
+    let files = CloudBucket { name: "files" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire("/w=="))
+        let result = if archive {
+            if suffix { try files.get_version_suffix(key, "42", length) }
+            else { try files.get_version_range(key, "42", offset, length) }
+        } else if suffix { try files.get_suffix(key, length) }
+        else { try files.get_range(key, offset, length) }
+        let legal = i < 72 && i % 6 >= 1 && i % 6 <= 3 && (slot < 2 || suffix || (slot == 2 && length == 1))
+        if !legal { return observe(result is .Err(.Invalid) && http.ClientStubCtrl.request_count() == 0, true) }
+        let action = if archive { "get-version" } else { "get-range" }
+        let version = if archive { r#","version":"42""# } else { "" }
+        let body = "{\"key\":\"k?\"$version,\"range\":{\"offset\":$offset,\"length\":$length,\"suffix\":$suffix}}"
+        observe(result.ok() == .Some([255]) && object_post(action, body, (length + 2) / 3 * 4), false)
+    }
+}
+
+priv fn object_read_result(i: u64) -> Observation {
+    let mode = i / 6
+    let size: u64 = if i >= 18 { 4194304 + i - 18 } else { i % 6 }
+    let bytes = Vec.filled<u8>(size, 255)
+    let bad = i < 18 && size == 5
+    let data = if bad { "???=" } else { std.enc.base64_str(bytes, .Standard) }
+    let files = CloudBucket { name: "files" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire(data))
+        let reply = match mode {
+            0 => try files.get_range("k", 1, 2),
+            1 => try files.get_version_suffix("k", "42", 2),
+            _ => try files.get_version("k", "42"),
+        }
+        if bad || (mode < 2 && size == 0) { return observe(reply is .Err(.BadResponse), true) }
+        if (mode < 2 && size > 2) || i == 19 { return observe(reply is .Err(.TooLarge), true) }
+        observe(reply.ok() == .Some(bytes), false)
+    }
+}
+
+priv fn object_attributes(i: u64) -> Observation {
+    let archived = i >= 13
+    let n = i % 13
+    let wire = std.json.decode<CloudResponse>(CLOUD_OBJECT_INFO) ?? return .Violation
+    let .Some(attrs) = wire.attrs else { return .Violation }
+    match n {
+        1 => { attrs.size = std.i64.MAX.to_u64(); attrs.modified = attrs.size },
+        2 => attrs.version = "",
+        3 => attrs.version = "v2",
+        4 => attrs.key = "other",
+        5 => attrs.size = 9223372036854775808,
+        6 => attrs.modified = 9223372036854775808,
+        7 => attrs.revision = "gcs:2",
+        8 => attrs.revision = "s3:*",
+        9 => attrs.content_type = "bad ",
+        10 => attrs.cache_control = "bad\n",
+        11 => attrs.metadata.insert("bad key", "x"),
+        _ => {},
+    }
+    let expected = std.json.encode(attrs)
+    wire.attrs = if n == 12 { .None } else { .Some(move attrs) }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, std.json.encode(wire))
+        let files = CloudBucket { name: "files" }
+        let result = if archived { try files.attrs_version("a/b", "v1") } else { try files.attrs("a/b") }
+        let valid = n < 2 || (!archived && n < 4)
+        if !valid { return observe(result is .Err(.BadResponse), true) }
+        let .Ok(found) = result else { return .Violation }
+        observe(std.json.encode(found) == expected, false)
+    }
+}
+
+priv fn object_exists(i: u64) -> Observation {
+    let codes: Vec<u16> = [200, 404, 403, 503, 412, 200]
+    let failures: Vec<CloudError> = [.Forbidden, .Unavailable, .PreconditionFailed, .BadResponse]
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, codes[i], if i == 0 { CLOUD_OBJECT_INFO } else { CLOUD_OK })
+        let result = try (CloudBucket { name: "files" }).exists("a/b")
+        let correct = if i < 2 { result.ok() == .Some(i == 0) } else { result.err() == .Some(failures[i - 2]) }
+        observe(correct && object_post("attrs", r#"{"key":"a/b"}"#, 32768), i != 0)
+    }
+}
+
+priv fn object_history_request(i: u64) -> Observation {
+    let limits: Vec<u64> = [0, 1, 1000, 1001]
+    let limit = if i == 24 { 100 } else { limits[i % 4] }
+    let cursors = ["next+/=", "a".repeat(16384), "a".repeat(16385)]
+    let cursor = cursors[i / 4 % 3]
+    let prefix = if i < 12 { "p/" } else { "p/../" }
+    let files = CloudBucket { name: "files" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, r#"{"data":"","id":"","token":"","cursor":"","items":[],"history":{"items":[],"cursor":""}}"#)
+        let page = if i == 24 { try files.list_versions() } else { try files.list_versions(prefix, cursor, limit) }
+        if i != 24 && (i >= 8 || i % 4 == 0 || i % 4 == 3) {
+            return observe(page is .Err(.Invalid) && http.ClientStubCtrl.request_count() == 0, true)
+        }
+        let body = if i == 24 { r#"{"limit":100}"# } else { "{\"prefix\":\"p/\",\"cursor\":\"$cursor\",\"limit\":$limit}" }
+        observe(page.is_ok() && object_post("list-versions", body, limit * 7296 + 98304), false)
+    }
+}
+
+priv fn object_history_result(i: u64) -> Observation {
+    let cursors = ["", "x".repeat(16384), "x".repeat(16385), "prev"]
+    let n = i % 9
+    let item = CloudVersion { key: "p/a", version: "v2+/=", size: 0, delete_marker: true }
+    match n {
+        1 => { item.delete_marker = false; item.size = std.i64.MAX.to_u64() },
+        2 => item.size = 1,
+        3 => { item.delete_marker = false; item.size = 9223372036854775808 },
+        4 => item.key = "other",
+        5 => item.key = "p/..",
+        6 => item.version = "",
+        _ => {},
+    }
+    let items: Vec<CloudVersion> = [CloudVersion { key: "p/a", version: "v1", size: 6, delete_marker: false }, item.clone()]
+    if n == 7 { items.push(item.clone()) }
+    let page = CloudVersionPage { items, cursor: cursors[i / 9].clone() }
+    let reply = std.json.decode<CloudResponse>(CLOUD_OK) ?? return .Violation
+    if n != 8 { reply.history = .Some(page.clone()) }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, std.json.encode(reply))
+        let result = try (CloudBucket { name: "files" }).list_versions("p/", "prev", 2)
+        if n >= 2 || i >= 18 { return observe(result is .Err(.BadResponse), true) }
+        let .Ok(found) = result else { return .Violation }
+        observe(std.json.encode(found) == std.json.encode(page), false)
+    }
+}
+
+test "proof objects-version-id" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("objects-version-id", 95, object_version_id)
+        assert_inputs("objects-selection", 144, object_selection)
+        assert_inputs("objects-read-result", 20, object_read_result)
+        assert_inputs("objects-attributes", 26, object_attributes)
+        assert_inputs("objects-exists", 6, object_exists)
+        assert_inputs("objects-history-request", 25, object_history_request)
+        assert_inputs("objects-history-result", 36, object_history_result)
+    }
+}
+
+priv fn object_revision(i: u64) -> Observation {
+    let tokens = ["s3:abc", "s3:${"a".repeat(128)}", "gcs:1", "gcs:9223372036854775807", "s3:${"a".repeat(129)}",
+        "s3:", "s3:*", "s3:a,b", "s3:a\n", "gcs:0", "gcs:-1", "gcs:01", "gcs:9223372036854775808", "abc", ""]
+    let revision = tokens[i / 3 % 15]
+    let files = CloudBucket { name: "files" }
+    provide { http.Client.Stub(.empty()) } {
+        let response = std.json.decode<CloudResponse>(CLOUD_OK) ?? return .Violation
+        let version = if revision.starts_with("gcs:") { revision[4..revision.len()].clone() } else { "v2" }
+        response.written = .Some(.{ revision: revision.clone(), version })
+        http.ClientStubCtrl.on(.Post, .Any, if i >= 45 { 412 } else { 200 }, std.json.encode(response))
+        let error = match i % 3 {
+            0 => (try files.put_if_match("k", b"", revision)).err(),
+            1 => (try files.delete_if_match("k", revision)).err(),
+            _ => (try files.replace_metadata_if_match("k", Map.new(), revision)).err(),
+        }
+        if i >= 12 && i < 45 { return observe(error == .Some(.Invalid) && http.ClientStubCtrl.request_count() == 0, true) }
+        let actions = ["put-if-match", "delete-if-match", "replace-metadata-if-match"]
+        let before = if i % 3 == 0 { r#","data":"","if_absent":false"# } else { "" }
+        let after = match i % 3 {
+            0 => r#","headers":{"content_type":"application/octet-stream","cache_control":"","metadata":{}}"#,
+            1 => "",
+            _ => r#","headers":{"content_type":"","cache_control":"","metadata":{}}"#,
+        }
+        let body = "{\"key\":\"k\"$before,\"if_match\":\"$revision\"$after}"
+        let expected: Option<CloudError> = if i >= 45 { .Some(.PreconditionFailed) } else { .None }
+        observe(error == expected && object_post(actions[i % 3], body, if i % 3 == 1 { 0 } else { 2048 }), i >= 45)
+    }
+}
+
+priv fn object_headers(i: u64) -> Observation {
+    let values = ["", "text/plain; charset=utf-8", "~".repeat(512), "a".repeat(513), " x", "x ", "x\r\n", "\u{7f}", "é"]
+    let value = values[i / 3]
+    let headers = CloudHeaders {}
+    match i % 3 {
+        0 => headers.content_type = value.clone(),
+        1 => headers.cache_control = value.clone(),
+        _ => headers.metadata.insert("owner", value.clone()),
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, CLOUD_OBJECT_REPLY)
+        let result = try (CloudBucket { name: "files" }).put_with_attrs("k", b"", headers)
+        if i == 0 || i >= 9 { return observe(result is .Err(.Invalid) && http.ClientStubCtrl.request_count() == 0, true) }
+        let body = "{\"key\":\"k\",\"data\":\"\",\"if_absent\":false,\"headers\":${std.json.encode(headers)}}"
+        observe(result.is_ok() && object_post("put-with-attrs", body, 2048), false)
+    }
+}
+
+priv fn object_metadata(i: u64) -> Observation {
+    let n = i / 2
+    let headers = CloudHeaders {}
+    if n <= 1 {
+        for j in 0..(32 + n) { headers.metadata.insert("k$j", "") }
+    } else if n <= 3 {
+        for k in ["a", "b", "c"] { headers.metadata.insert(k.clone(), "x".repeat(511)) }
+        headers.metadata.insert("d", "x".repeat(509 + n))
+    } else {
+        let keys = ["a-b9", "z".repeat(63), "z".repeat(64), "A", "k_", "a-", "0k", "a.b", "k", "k"]
+        let value = if n == 12 { "x\n" } else if n == 13 { "x".repeat(513) } else { "v" }
+        headers.metadata.insert(keys[n - 4].clone(), value)
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, CLOUD_OBJECT_REPLY)
+        let files = CloudBucket { name: "files" }
+        let result = if i % 2 == 0 { try files.put_with_attrs("k", b"", headers, true) }
+            else { try files.replace_metadata_if_match("k", headers.metadata, "s3:abc") }
+        let valid = n == 0 || n == 2 || n == 4 || n == 5
+        if !valid { return observe(result is .Err(.Invalid) && http.ClientStubCtrl.request_count() == 0, true) }
+        let sent = http.ClientStubCtrl.requests()
+        if !result.is_ok() || sent.len() != 1 { return .Violation }
+        let request = std.json.decode<CloudRequest>(boundary_json(sent[0])) ?? return .Violation
+        let .Some(fields) = request.headers else { return .Violation }
+        if fields.metadata.len() != headers.metadata.len() { return .Violation }
+        for (key, value) in headers.metadata.entries() {
+            if fields.metadata.lookup(key) != .Some(value.clone()) { return .Violation }
+        }
+        observe(i % 2 == 0 || (fields.content_type.is_empty() && fields.cache_control.is_empty() && request.data.is_none()), false)
+    }
+}
+
+priv fn object_upload(i: u64) -> Observation {
+    let sizes: Vec<u64> = [0, 2, 4194304, 4194305]
+    let data = Vec.filled<u8>(sizes[i / 3 % 4], 255)
+    let headers = CloudHeaders { content_type: "text/plain", cache_control: "private" }
+    headers.metadata.insert("owner", "team")
+    let key = if i >= 12 { "../k" } else { "k" }
+    let op = i % 3
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, CLOUD_OBJECT_REPLY)
+        let files = CloudBucket { name: "files" }
+        let result = if op == 2 { try files.put_if_match(key, data, "s3:old", headers) }
+            else { try files.put_with_attrs(key, data, headers, op == 0) }
+        if i >= 9 {
+            let error = if i >= 12 { CloudError.Invalid } else { CloudError.TooLarge }
+            return observe(result.err() == .Some(error) && http.ClientStubCtrl.request_count() == 0, true)
+        }
+        let actions = ["create-with-attrs", "put-with-attrs", "put-if-match"]
+        let condition = if op == 2 { r#","if_match":"s3:old""# } else { "" }
+        let encoded = std.enc.base64_str(data, .Standard)
+        let body = "{\"key\":\"k\",\"data\":\"$encoded\",\"if_absent\":${op == 0}$condition,\"headers\":${std.json.encode(headers)}}"
+        observe(result.is_ok() && object_post(actions[op], body, 2048), false)
+    }
+}
+
+priv fn object_mutation_result(i: u64) -> Observation {
+    let n = i % 9
+    let revisions = ["s3:abc", "s3:abc", "gcs:42", "s3:new", "s3:abc", "gcs:42", "s3:*", "gcs:0", ""]
+    let versions = ["", "v2", "42", "v3", "bad id", "43", "v2", "0", ""]
+    let receipt = CloudRevision { revision: revisions[n].clone(), version: versions[n].clone() }
+    let response = std.json.decode<CloudResponse>(CLOUD_OK) ?? return .Violation
+    if n != 8 { response.written = .Some(receipt.clone()) }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, std.json.encode(response))
+        let files = CloudBucket { name: "files" }
+        let result = if i < 9 { try files.put_with_attrs("k", b"x", CloudHeaders {}) }
+            else { try files.replace_metadata_if_match("k", Map.new(), if i < 18 { "s3:abc" } else { "gcs:42" }) }
+        if http.ClientStubCtrl.request_count() != 1 { return .Violation }
+        let valid = i < 4 || i == 9 || i == 10 || i == 20
+        if !valid { return observe(result is .Err(.BadResponse), true) }
+        let .Ok(written) = result else { return .Violation }
+        observe(written.revision == receipt.revision && written.version == receipt.version, false)
+    }
+}
+
+priv fn object_stream_admission(i: u64) -> Observation {
+    let sizes: Vec<u64> = [0, 4194304, 4194305, std.u64.MAX]
+    let size = sizes[i % 4]
+    let files = CloudBucket { name: if i >= 8 { "bad." } else { "files" } }
+    let key = if i / 4 % 2 == 1 { "../k" } else { "k" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, CLOUD_OK)
+        let calls: u64 = 0
+        let result = try files.put_stream(key, size, false) {
+            calls += 1
+            if calls == 1 && size == 4194304 { .Some(Vec.filled<u8>(size, 0)) } else { .None }
+        }
+        if i < 2 { return observe(result.is_ok() && calls == i + 1 && http.ClientStubCtrl.request_count() == 1, false) }
+        let error = if i >= 8 { CloudError.InvalidName } else if i >= 4 { CloudError.Invalid } else { CloudError.TooLarge }
+        observe(result.err() == .Some(error) && calls == 0 && http.ClientStubCtrl.request_count() == 0, true)
+    }
+}
+
+priv fn object_stream_completion(i: u64) -> Observation {
+    let n = i % 7
+    let create = i / 7 % 2 == 1
+    let unavailable = i >= 14
+    let files = CloudBucket { name: "files" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, if unavailable { 503 } else { 200 }, CLOUD_OK)
+        let calls: u64 = 0
+        let early = false
+        let correct = try {
+            files.put_stream("k", 3, create) {
+                calls += 1
+                if http.ClientStubCtrl.request_count() != 0 { early = true }
+                if calls == 1 { .Some([0]) }
+                else if calls == 2 {
+                    match n {
+                        1 => .None,
+                        2 => .Some([]),
+                        3 => .Some([1, 255, 0]),
+                        4 => fail CloudInputInterrupted {},
+                        _ => .Some([1, 255]),
+                    }
+                } else if calls == 3 && n == 5 { .Some([0]) }
+                else if calls == 3 && n == 6 { fail CloudInputInterrupted {} }
+                else { .None }
+            }?
+            n == 0 && !unavailable
+        } catch {
+            CloudInputInterrupted {} => n == 4 || n == 6,
+            CloudError.Invalid => n == 1 || n == 2 || n == 3 || n == 5,
+            CloudError.Unavailable => n == 0 && unavailable,
+            CloudError.InvalidName | CloudError.TooLarge | CloudError.Forbidden | CloudError.NotFound |
+                CloudError.Exists | CloudError.PreconditionFailed | CloudError.BadResponse | CloudError.InvalidEncoding => false,
+        }
+        if early || !correct || calls != (if n == 0 || n >= 5 { 3 } else { 2 }) { return .Violation }
+        if n != 0 { return observe(http.ClientStubCtrl.request_count() == 0, true) }
+        observe(object_post("put", "{\"key\":\"k\",\"data\":\"AAH/\",\"if_absent\":$create}", 0), unavailable)
+    }
+}
+
+test "proof objects-revision" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("objects-revision", 57, object_revision)
+        assert_inputs("objects-headers", 27, object_headers)
+        assert_inputs("objects-metadata", 28, object_metadata)
+        assert_inputs("objects-upload", 15, object_upload)
+        assert_inputs("objects-mutation-result", 27, object_mutation_result)
+        assert_inputs("objects-stream-admission", 16, object_stream_admission)
+        assert_inputs("objects-stream-completion", 28, object_stream_completion)
+    }
+}
+
+priv fn object_action(i: u64) -> str {
+    let actions = ["attrs", "attrs-version", "get-range", "get-version", "list-versions", "delete-version",
+        "create-with-attrs", "put-with-attrs", "put-if-match", "delete-if-match", "replace-metadata-if-match",
+        "get", "put", "list", "delete", "sign-upload", "sign-download"]
+    actions[i].clone()
+}
+
+priv fn object_scope_target(kind: str, action: str, bucket: str, scopes: Map<str, str>) -> str {
+    if kind != "bucket" { return "" }
+    match action {
+        "get" | "put" | "delete" | "list" => bucket.clone(),
+        "attrs" | "attrs-version" | "get-range" | "get-version" | "list-versions" | "delete-version" |
+        "create-with-attrs" | "put-with-attrs" | "put-if-match" | "delete-if-match" | "replace-metadata-if-match" |
+        "sign-upload" | "sign-download" => {
+            if scopes.lookup("$action/files") == .Some(bucket.clone()) { bucket.clone() } else { "" }
+        },
+        _ => "",
+    }
+}
+
+priv fn object_bindings(i: u64) -> Observation {
+    let action = object_action(i % 11)
+    let variant = i / 11 % 5
+    let grant = i >= 55
+    let targets = Map.new<str, str>()
+    if variant != 3 { targets.insert("files", "store") }
+    let scopes = Map.new<str, str>()
+    if variant != 1 {
+        let name = if variant == 4 { "elsewhere" } else { "files" }
+        scopes.insert("$action/$name", if variant == 2 { "other" } else { "store" })
+    }
+    let loaded = true
+    for (key, target) in scopes.entries() {
+        if targets.lookup(key.split("/")[1]) != .Some(target.clone()) { loaded = false }
+    }
+    let bucket = targets.lookup("files") ?? ""
+    let ready = loaded && (!grant || !object_scope_target("bucket", action, bucket, scopes).is_empty())
+    let expected = variant == 0 || (variant == 1 && !grant)
+    observe(ready == expected, !expected)
+}
+
+priv fn object_grants(i: u64) -> Observation {
+    let op = i % 11
+    let action = object_action(op)
+    let other = object_action((op + 1) % 11)
+    let binding = i / 11 % 4
+    let role = i / 44 % 5
+    let scopes = Map.new<str, str>()
+    if binding != 0 {
+        let group = if binding == 2 { other.clone() } else { action.clone() }
+        scopes.insert("$group/files", if binding == 3 { "wrong" } else { "store" })
+    }
+    let grants = Set.new<str>()
+    match role {
+        1 => { grants.insert("bucket/files/$action") },
+        2 => { grants.insert("bucket/files/$other") },
+        3 => { for legacy in ["get", "put", "list", "delete", "create"] { grants.insert("bucket/files/$legacy") } },
+        4 => { grants.insert("bucket/other/$action") },
+        _ => {},
+    }
+    let kind = if i < 220 { "bucket" } else { "topic" }
+    let target = object_scope_target(kind, action, "store", scopes)
+    let dispatch = if role == 0 || grants.contains("$kind/files/$action") { target } else { "" }
+    let expected = i < 220 && binding == 1 && role <= 1
+    observe(dispatch == (if expected { "store" } else { "" }), !expected)
+}
+
+priv fn object_fields(value: std.json.Value, depth: u64) -> bool {
+    let .Object { keys, values } = value else { return false }
+    if depth > 2 || keys.len() > 32 { return false }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key.is_empty() || key.len() > 63 || !letter(key.byte(0)) { return false }
+        for c in key.chars() {
+            if !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57) && c != 95 && c != 45 { return false }
+        }
+        if values[i].is_null() || values[i] is .List { .. } { return false }
+        if values[i].is_object() && !object_fields(values[i], depth + 1) { return false }
+    }
+    true
+}
+
+priv fn object_document(i: u64) -> Observation {
+    let fields: Vec<str> = []
+    for j in 0..32 { fields.push("\"k$j\":\"v\"") }
+    let full = std.text.join(fields, ",")
+    let cases = [r#"{"key":"k","if_absent":true}"#, r#"{"headers":{"metadata":{"key":"v"}},"key":"k"}"#,
+        "{\"${"x".repeat(63)}\":0}", "{\"headers\":{\"metadata\":{$full}}}",
+        r#"{"key":"a","\u006bey":"b"}"#, r#"{"headers":{"metadata":{"k":1,"k":2}}}"#,
+        r#"{"IF_ABSENT":true}"#, r#"{"a":{"b":{"c":{}}}}"#, r#"{"key":null}"#, r#"{"key":[]}"#,
+        "{\"${"x".repeat(64)}\":0}", r#"{"a.b":1}"#, "[]", "{}{}", r#"{"a":1"#,
+        r#"{"key":"k"}"#, "{\"headers\":{\"metadata\":{$full,\"extra\":\"v\"}}}"]
+    let raw = std.bytes.of_str(cases[i])
+    if i == 15 { raw[8] = 255 }
+    let accepted = if (try std.bytes.validate_utf8(raw)).is_err() { false }
+        else if (try std.json.Value.parse_bytes(raw)) is .Ok(value) { bridge_unique(value) && object_fields(value, 0) }
+        else { false }
+    let valid = i < 4
+    observe(accepted == valid, !valid)
+}
+
+priv fn object_options_allowed(action: str, version: bool, range: bool, matched: bool, headers: bool,
+    create: bool, metadata_only: bool) -> bool {
+    if version && action != "attrs-version" && action != "get-version" && action != "delete-version" { return false }
+    if range && action != "get-range" && action != "get-version" { return false }
+    if matched != action.ends_with("-if-match") { return false }
+    if action == "put" || action == "get" || action == "list" || action == "delete" { return !headers }
+    if create != (action == "create-with-attrs") { return false }
+    match action {
+        "attrs-version" | "get-version" | "delete-version" => version && !headers,
+        "get-range" => range && !headers,
+        "create-with-attrs" | "put-with-attrs" | "put-if-match" => headers && !metadata_only,
+        "replace-metadata-if-match" => headers && metadata_only,
+        _ => !headers,
+    }
+}
+
+priv fn object_options(i: u64) -> Observation {
+    let op = i % 17
+    let action = object_action(op)
+    let flags = i / 17
+    let headers = flags & 8 != 0
+    let accepted = object_options_allowed(action, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0,
+        headers, flags & 16 != 0, flags & 32 != 0)
+    let required: Vec<u64> = [0, 1, 2, 1, 0, 1, 24, 8, 12, 4, 44, 0, 0, 0, 0, 0, 0]
+    let shape = if headers { flags } else { flags & 31 }
+    let expected = shape == required[op] || (op == 3 && shape == 3) || (op >= 11 && op <= 14 && shape == 16)
+    observe(accepted == expected, !expected)
+}
+
+priv fn object_bridge_upload(i: u64) -> Observation {
+    let op = i % 11
+    let action = object_action(op)
+    let upload = action == "create-with-attrs" || action == "put-with-attrs" || action == "put-if-match"
+    let n = i / 11 % 8
+    let data = ["", "", "YQ==", "YR==", "YQ==\n", "YQ", "AA==", "AA=="]
+    let decoded: Vec<u64> = [0, 0, 1, 1, 1, 1, 4194304, 4194305]
+    let wire: Vec<u64> = [131072, 131073, 6291456, 6291457]
+    let size = if n >= 6 { std.enc.base64_encoded_len(decoded[n], .Standard) + 512 } else { wire[i / 88] }
+    let allowed = if upload {
+        n != 0 && size <= 6 << 20 && !data[n].contains("\n") && (try cloud_decode(data[n], 4 << 20)).is_ok() && decoded[n] <= 4 << 20
+    } else { size <= 128 << 10 && data[n].is_empty() }
+    let expected = if op >= 6 && op <= 8 { (i < 264 && (n == 1 || n == 2)) || n == 6 } else { i < 22 }
+    observe(allowed == expected, !expected)
+}
+
+test "proof objects-bindings" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("objects-bindings", 110, object_bindings)
+        assert_inputs("objects-grants", 440, object_grants)
+        assert_inputs("objects-document", 17, object_document)
+        assert_inputs("objects-options", 1088, object_options)
+        assert_inputs("objects-bridge-upload", 352, object_bridge_upload)
+    }
+}
+
+priv fn object_range_header(i: u64) -> Observation {
+    let offsets: Vec<i64> = [0, 1, 4, 0, std.i64.MAX - 1, -1, 0, 0, 0, std.i64.MAX]
+    let lengths: Vec<i64> = [3, 3, 10, 4194304, 1, 1, -1, 0, 4194305, 1]
+    let offset = offsets[i % 10]
+    let length = lengths[i % 10]
+    let suffix = i >= 10
+    let header = ""
+    if length > 0 && length <= 4 << 20 && offset >= 0 && offset <= std.i64.MAX - length {
+        if !suffix { header = "bytes=$offset-${offset + length - 1}" }
+        else if offset == 0 { header = "bytes=-$length" }
+    }
+    let expected = match i {
+        0 => "bytes=0-2", 1 => "bytes=1-3", 2 => "bytes=4-13", 3 => "bytes=0-4194303",
+        4 => "bytes=9223372036854775806-9223372036854775806", 10 => "bytes=-3", 13 => "bytes=-4194304",
+        _ => "",
+    }
+    observe(header == expected, expected.is_empty())
+}
+
+priv fn object_read_status(selection: Option<CloudByteRange>, status: u16, content: str,
+    length: Option<u64>, received: u64, failed: bool) -> u16 {
+    if selection is .Some(part) {
+        let pieces = content.split("/")
+        if status != 206 || pieces.len() != 2 { return 503 }
+        let total = std.num.parse_u64(pieces[1]) ?? return 503
+        if total > std.i64.MAX.to_u64() || total <= part.offset { return 503 }
+        let start = if part.suffix && total > part.length { total - part.length } else { part.offset }
+        let count = if part.length > total - start { total - start } else { part.length }
+        if content != "bytes $start-${start + count - 1}/$total" || received != count { return 503 }
+    } else {
+        if status != 200 || !content.is_empty() { return 503 }
+        if (length ?? 0) > 4 << 20 || received > 4 << 20 { return 400 }
+    }
+    if failed || (length ?? received) != received { return 503 }
+    200
+}
+
+priv fn object_range_integrity(i: u64) -> Observation {
+    let op = i % 6
+    let offsets: Vec<u64> = [0, 1, 4, 0, 0, 6]
+    let lengths: Vec<u64> = [0, 3, 10, 3, 10, 1]
+    let selection: Option<CloudByteRange> = if op == 0 { .None }
+        else { .Some(.{ offset: offsets[op], length: lengths[op], suffix: op == 3 || op == 4 }) }
+    let ranges = ["", "bytes 1-3/6", "bytes 4-5/6", "bytes 3-5/6", "bytes 0-5/6", "bytes 6-6/6"]
+    let counts: Vec<u64> = [6, 3, 2, 3, 6, 1]
+    let n = i / 6 % 12
+    let content = match n {
+        1 => "bytes 0-2/6", 2 => "bytes 1-3/*", 3 => "bytes 1-3/3",
+        4 => "bytes 1-3/9223372036854775808", 5 => "bytes 1-3/06",
+        _ => ranges[op].clone(),
+    }
+    let ignored_selection = n == 6
+    let status: u16 = if (op != 0) != ignored_selection { 206 } else { 200 }
+    let count = counts[op]
+    let received = match n { 8 => count - 1, 9 => count + 1, 10 => 4194305, _ => count }
+    let length: Option<u64> = if i >= 72 { .None } else { .Some(if n == 7 { count + 1 } else { count }) }
+    let result = object_read_status(selection, status, content, length, received, n == 11)
+    let good = op != 5 && (n == 0 || (n == 7 && i >= 72) || (op == 0 && i >= 72 && (n == 8 || n == 9)))
+    let expected: u16 = if good { 200 } else if op == 0 && n == 10 { 400 } else { 503 }
+    observe(result == expected, !good)
+}
+
+priv fn object_generation(text: str) -> bool {
+    let number = std.num.parse_i64(text) ?? return false
+    number > 0 && "$number" == text
+}
+
+priv fn object_provider_version(i: u64) -> Observation {
+    let versions = ["42", "9223372036854775807", "v+/=", "01", "0", "-1", "9223372036854775808", "*", ""]
+    let version = versions[i % 9]
+    let gcs = i >= 81
+    let op = i / 9 % 3
+    let files = CloudBucket { name: "files" }
+    let action = provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 404, "")
+        let error = match op {
+            0 => (try files.get_version("k", version)).err(),
+            1 => (try files.attrs_version("k", version)).err(),
+            _ => (try files.delete_version("k", version)).err(),
+        }
+        let sent = http.ClientStubCtrl.requests()
+        if i % 9 >= 7 { return observe(sent.is_empty() && error == .Some(.Invalid), true) }
+        if sent.len() != 1 || error != .Some(.NotFound) { return .Violation }
+        let request = std.json.decode<CloudRequest>(boundary_json(sent[0])) ?? return .Violation
+        if request.version != version || !request.if_match.is_empty() { return .Violation }
+        let path = sent[0].url.split("/")
+        if path.len() != 7 { return .Violation }
+        path[6].clone()
+    }
+    let operation = match action {
+        "get-version" => if gcs { "GET media gzip" } else { "GET" },
+        "attrs-version" => if gcs { "GET json" } else { "HEAD" },
+        "delete-version" => "DELETE",
+        _ => return .Violation,
+    }
+    let echo = i / 27 % 3
+    let returned = if echo == 0 { version.clone() } else if echo == 1 { "43" } else { "" }
+    let selector = ""
+    if cloud_version_valid(version) {
+        if !gcs { selector = "versionId=$version" }
+        else if object_generation(version) { selector = "generation=$version" }
+    }
+    let status: u16 = if selector.is_empty() { 400 } else if operation != "DELETE" && returned != version { 503 } else { 200 }
+    let invalid = gcs && i % 9 >= 2
+    let expected: u16 = if invalid { 400 } else if op == 2 || echo == 0 { 200 } else { 503 }
+    let field = if gcs { "generation" } else { "versionId" }
+    let methods = ["GET", "HEAD", "DELETE", "GET media gzip", "GET json", "DELETE"]
+    observe(status == expected && selector == (if invalid { "" } else { "$field=$version" }) &&
+        (invalid || operation == methods[i / 81 * 3 + op]), expected != 200)
+}
+
+priv fn object_provider_page(i: u64) -> Observation {
+    let gcs = i >= 48
+    let history = i / 24 % 2 != 0
+    let n = i % 12
+    let raw = match n { 1 => "q/a", 2 => "p/..", _ => if gcs { "p/a b" } else { "p/a%20b" } }
+    let key = if gcs { raw.clone() } else { raw.replace("%20", " ") }
+    let versions = if i / 12 % 2 == 0 { 1u64 } else { 2 }
+    let markers: u64 = if !gcs && history { 1 } else { 0 }
+    let version = match n { 3 => "", 4 => "0", 5 => "*", _ => if gcs { "42" } else { "v+/=" } }
+    let size: u64 = if n == 6 { 9223372036854775808 } else if n == 11 { 9223372036854775807 } else { 6 }
+    let marker = if n == 7 { "bad id" } else { "v2" }
+    let marker_key = if n == 8 { "p/" } else { "p/a" }
+    let limit: u64 = if n == 9 { 1 } else { 2 }
+    let page: Vec<CloudVersion> = []
+    let missing_item_or_size = n == 10
+    let valid = versions + markers <= limit && cloud_key_valid(key, false) && key.starts_with("p/") &&
+        size <= std.i64.MAX.to_u64() && !missing_item_or_size &&
+        (!history || (if gcs { object_generation(version) } else { cloud_version_valid(version) }))
+    if valid {
+        for _ in 0..versions {
+            page.push(CloudVersion { key: key.clone(), size, version: if history { version.clone() } else { "" }, delete_marker: false })
+        }
+        if markers != 0 {
+            valid = cloud_version_valid(marker) && cloud_key_valid(marker_key, false) && marker_key.starts_with("p/")
+            if valid { page.push(CloudVersion { key: marker_key, size: 0, version: marker, delete_marker: true }) }
+        }
+    }
+    if !valid { page.clear() }
+    let bad_id = history && (n == 3 || n == 5 || (gcs && n == 4))
+    let bad_marker = history && !gcs && (n == 7 || n == 8 || versions == 2 || n == 9)
+    let rejected = n == 1 || n == 2 || n == 6 || n == 10 || (n == 9 && versions == 2) || bad_id || bad_marker
+    if rejected { return observe(page.is_empty(), true) }
+    if page.len() != versions + markers { return .Violation }
+    observe(page[0].key == "p/a b" && page[0].size == size && !page[0].delete_marker &&
+        page[0].version == (if history { version.clone() } else { "" }) &&
+        (markers == 0 || (page[versions].delete_marker && page[versions].version == "v2" && page[versions].size == 0)), false)
+}
+
+priv fn object_marker(token: str) -> Option<(str, str)> {
+    let decoded = std.enc.base64_decode_vec(token, .UrlNoPad) ?? return .None
+    let pieces = (std.bytes.to_str(decoded) ?? return .None).split("\0")
+    if pieces.len() != 2 || !cloud_key_valid(pieces[0], false) || !pieces[0].starts_with("p/") ||
+        (!pieces[1].is_empty() && !cloud_version_valid(pieces[1])) { return .None }
+    .Some((pieces[0].clone(), pieces[1].clone()))
+}
+
+priv fn object_provider_cursor(i: u64) -> Observation {
+    let tokens = ["cC9hIGIAdisvPQ", "cC9hIGIA", "cC9hIGIAdjI", "cC9hIGI", "cC8uLgB2Mg", "cS9hAHYy", "cC9hACo", "cC9hAHYxAHYy", "?"]
+    if i < 9 {
+        let marker = object_marker(tokens[i])
+        if i >= 3 { return observe(marker.is_none(), true) }
+        let versions = ["v+/=", "", "v2"]
+        return observe(marker == .Some(("p/a b", versions[i].clone())), false)
+    }
+    let gcs = i >= 15
+    let n = (i - 9) % 6
+    let previous = if gcs { "next+/=" } else { tokens[0].clone() }
+    let keys = ["p/a b", "p/a b", "p/a b", "", "q/a", "p/a b"]
+    let versions = ["v2", "", "v+/=", "", "v2", "*"]
+    let opaque = ["last+/=", "", "next+/=", "x".repeat(16384), "x".repeat(16385), "part"]
+    let next = if gcs { opaque[n].clone() } else { std.enc.base64_str("${keys[n]}\0${versions[n]}", .UrlNoPad) }
+    let accepted = next != previous && (if gcs { next.len() <= 16 << 10 } else { object_marker(next).is_some() })
+    let expected = if gcs { n != 2 && n != 4 } else { n < 2 }
+    if !expected { return observe(!accepted, true) }
+    if !accepted { return .Violation }
+    let files = CloudBucket { name: "files" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 503, "")
+        let _ = try files.list_versions("p/", next, 2)
+        let sent = http.ClientStubCtrl.requests()
+        if sent.len() != 1 { return .Violation }
+        let request = std.json.decode<CloudRequest>(boundary_json(sent[0])) ?? return .Violation
+        let cursor = if gcs { opaque[n].clone() } else if n == 0 { "cC9hIGIAdjI" } else { "cC9hIGIA" }
+        observe(request.prefix == "p/" && request.cursor == cursor, false)
+    }
+}
+
+test "proof objects-range-header" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("objects-range-header", 20, object_range_header)
+        assert_inputs("objects-range-integrity", 144, object_range_integrity)
+        assert_inputs("objects-provider-version", 162, object_provider_version)
+        assert_inputs("objects-provider-page", 96, object_provider_page)
+        assert_inputs("objects-provider-cursor", 21, object_provider_cursor)
+    }
+}
+
+priv fn object_native_condition(gcs: bool, request: CloudRequest) -> Option<str> {
+    if !request.version.is_empty() { return .None }
+    if request.if_absent == .Some(true) {
+        return .Some(if gcs { "ifGenerationMatch=0" } else { "If-None-Match: *" })
+    }
+    let revision = request.if_match
+    if revision.is_empty() { return .Some("") }
+    if !cloud_revision_valid(revision) { return .None }
+    if gcs && revision.starts_with("gcs:") { return .Some("ifGenerationMatch=${revision[4..revision.len()]}") }
+    if !gcs && revision.starts_with("s3:") { return .Some("If-Match: \"${revision[3..revision.len()]}\"") }
+    .None
+}
+
+priv fn object_provider_condition(i: u64) -> Observation {
+    let op = i % 5
+    let gcs = i / 5 % 2 == 1
+    let revision = if i / 10 % 2 == 1 { "gcs:42" } else { "s3:abc" }
+    let live = i / 20
+    let files = CloudBucket { name: "files" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 503, "")
+        match op {
+            0 | 1 => { let _ = try files.put_with_attrs("k", b"x", CloudHeaders {}, op == 0) },
+            2 => { let _ = try files.put_if_match("k", b"x", revision) },
+            3 => { let _ = try files.delete_if_match("k", revision) },
+            _ => { let _ = try files.replace_metadata_if_match("k", Map.new(), revision) },
+        }
+        let log = http.ClientStubCtrl.requests()
+        if log.len() != 1 || !log[0].url.ends_with("/${object_action(op + 6)}") { return .Violation }
+        let request = std.json.decode<CloudRequest>(boundary_json(log[0])) ?? return .Violation
+        let wrong_provider = op >= 2 && gcs != (i / 10 % 2 == 1)
+        let .Some(guard) = object_native_condition(gcs, request) else { return observe(wrong_provider, true) }
+        let current = ["", "abc", "new"]
+        let generation: Vec<u64> = [0, 42, 43]
+        let applied = guard.is_empty() || (if gcs { guard == "ifGenerationMatch=${generation[live]}" }
+            else if live == 0 { guard == "If-None-Match: *" } else { guard == "If-Match: \"${current[live]}\"" })
+        let expected = match op { 0 => live == 0, 1 => true, _ => live == 1 }
+        observe(!wrong_provider && applied == expected, !expected)
+    }
+}
+
+priv fn object_provider_receipt(i: u64) -> Observation {
+    let gcs = i >= 24
+    let attrs = i / 12 % 2 == 1
+    let n = i % 12
+    let tag = match n { 1 => "abc", 2 => "\"*\"", 3 => "\"\"", 4 => "\"a,b\"", _ => "\"abc\"" }
+    let s3_version = match n { 5 => "", 6 => "bad id", _ => "v1" }
+    let generation = match n { 1 => 0i64, 2 => -1, _ => 42 }
+    let key = if n == 3 { "wrong" } else { "k" }
+    let missing_object = n == 4
+    let missing_metadata = n == 11
+    let written: Option<CloudRevision> = .None
+    if gcs {
+        if generation > 0 && key == "k" && !missing_object {
+            written = .Some(.{ revision: "gcs:$generation", version: "$generation" })
+        }
+    } else if tag.len() >= 3 && tag.starts_with("\"") && tag.ends_with("\"") {
+        let revision = "s3:${tag[1..tag.len() - 1]}"
+        if cloud_revision_valid(revision) && (s3_version.is_empty() || cloud_version_valid(s3_version)) {
+            written = .Some(.{ revision, version: s3_version })
+        }
+    }
+    if attrs {
+        let bytes: u64 = if n == 7 { 9223372036854775808 } else { 6 }
+        let modified: i64 = if n == 8 { -1 } else { 42 }
+        let header = if n == 9 { "bad\n" } else { "private" }
+        let metadata = Map.new<str, str>()
+        if n == 10 { metadata.insert("Bad", "v") }
+        if bytes > std.i64.MAX.to_u64() || modified < 0 || !cloud_header_valid(header) ||
+            !cloud_metadata_valid(metadata) || (!gcs && missing_metadata) { written = .None }
+    }
+    let bad = (n > 0 && n <= 4) || (!gcs && n == 6) || (attrs && n >= 7 && (n < 11 || !gcs))
+    if bad { return observe(written.is_none(), true) }
+    let .Some(found) = written else { return .Violation }
+    observe(found.revision == (if gcs { "gcs:42" } else { "s3:abc" }) &&
+        found.version == (if gcs { "42" } else if n == 5 { "" } else { "v1" }), false)
+}
+
+priv fn object_provider_errors(i: u64) -> Observation {
+    let aws = i < 21 || i >= 42
+    let op = if i >= 42 { 2 } else { i / 7 % 3 }
+    let outcome = match i { 42 => 1, 43 => 6, _ => i % 7 }
+    let statuses: Vec<u16> = [200, 404, 403, 409, 503, 0, if op == 2 { 416 } else { 412 }]
+    let status = statuses[outcome]
+    let code = match i { 42 => "NoSuchVersion", 43 => "InvalidRange", _ => "" }
+    let mapped: RemoteClass = match code {
+        "NoSuchVersion" => .Missing,
+        "InvalidRange" => .Invalid,
+        _ => if status == 416 { .Invalid } else { remote_error(status, aws, op == 0) },
+    }
+    let precondition = op == 1 && (if aws { mapped is .Missing | .Exists } else { status == 404 || status == 412 })
+    let bridge: u16 = if precondition { 412 } else { remote_status(mapped) }
+    let errors: Vec<CloudError> = [.BadResponse, if op == 1 { .PreconditionFailed } else { .NotFound }, .Forbidden,
+        .Unavailable, .Unavailable, .Unavailable, match op { 0 => .Exists, 1 => .PreconditionFailed, _ => .Invalid }]
+    let files = CloudBucket { name: "files" }
+    provide { http.Client.Stub(.empty()) } {
+        let body = if op == 2 { cloud_wire("YQ==") } else { CLOUD_OBJECT_REPLY }
+        http.ClientStubCtrl.on(.Post, .Any, bridge, if bridge == 200 { body } else { "private" })
+        let error = match op {
+            0 => (try files.put_with_attrs("k", b"x", CloudHeaders {}, true)).err(),
+            1 => (try files.delete_if_match("k", if aws { "s3:abc" } else { "gcs:42" })).err(),
+            _ => (try files.get_version_range("k", "42", 0, 1)).err(),
+        }
+        if http.ClientStubCtrl.request_count() != 1 { return .Violation }
+        if status == 200 { return observe(error.is_none(), false) }
+        let .Some(reason) = error else { return .Violation }
+        observe(reason == errors[outcome] && !std.text.show(reason).contains("private"), true)
+    }
+}
+
+priv fn object_copy_eligibility(i: u64) -> Observation {
+    let sizes: Vec<u64> = [0, 4194304, 4194305]
+    let encryption = ["", "AES256", "aws:kms"]
+    let key = if i & 1 == 0 { "s3:abc" } else { "s3:abc-2" }
+    let lock = if i & 2 == 0 { "" } else { "GOVERNANCE" }
+    let hold = i & 4 != 0
+    let cipher = encryption[i / 8 % 3]
+    let bytes = sizes[i / 24]
+    let copy = bytes <= 4 << 20 && !key.contains("-") && (cipher.is_empty() || cipher == "AES256") &&
+        lock.is_empty() && !hold
+    let expected = i == 0 || i == 8 || i == 24 || i == 32
+    observe(copy == expected, !expected)
+}
+
+test "proof objects-provider-condition" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("objects-provider-condition", 60, object_provider_condition)
+        assert_inputs("objects-provider-receipt", 48, object_provider_receipt)
+        assert_inputs("objects-provider-errors", 44, object_provider_errors)
+        assert_inputs("objects-copy-eligibility", 72, object_copy_eligibility)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CustomFields { owner: u8, editor: u8 }
+
+@derive(Copy, Eq, Hash)
+priv struct ObjectImage {
+    revision: u8 = 1, metageneration: u8 = 1, bytes: u8 = 7, content_type: u8 = 2, cache_control: u8 = 3,
+    fields: CustomFields = CustomFields { owner: 1, editor: 0 },
+}
+
+@derive(Copy, Eq, Hash)
+priv enum MetadataEvent { Inspect, Edit, Overwrite, Delete, Fail, Apply, LoseReply, WrongReceipt }
+
+@derive(Copy, Eq, Hash)
+priv struct MetadataSchedule {
+    gcs: bool, desired: CustomFields, live: ObjectImage = ObjectImage {}, prior: ObjectImage = ObjectImage {},
+    changed: bool = false, inspected: bool = false, observed: ObjectImage = ObjectImage {},
+    source: u8 = 0, destination: u8 = 0, fence: u8 = 0, applied: bool = false,
+    last: MetadataEvent = .Inspect, status: u16 = 0,
+}
+
+@derive(Copy)
+priv enum MetadataProof { CopyMatch, PatchMatch, ReplaceMap }
+
+priv fn object_patch_value(existing: u8, observed: u8, desired: u8) -> u8 {
+    if desired != 0 { desired } else if observed != 0 { 0 } else { existing }
+}
+
+impl SafetyRule<MetadataSchedule, MetadataEvent> for MetadataProof {
+    fn init(m: Self, mut out: Vec<MetadataSchedule>) {
+        for gcs in [false, true] {
+            if (gcs && m is .CopyMatch) || (!gcs && m is .PatchMatch) { continue }
+            for i in 0..4 {
+                let desired = CustomFields { owner: if i & 1 == 0 { 0 } else { 2 }, editor: if i & 2 == 0 { 0 } else { 4 } }
+                out.push(MetadataSchedule { gcs, desired })
+                if gcs { out.push(MetadataSchedule { gcs, desired, live: ObjectImage { metageneration: 0 } }) }
+            }
+        }
+    }
+    fn actions(_m: Self, s: MetadataSchedule, mut out: Vec<MetadataEvent>) {
+        if s.status != 0 { return }
+        if !s.changed { out.push(.Edit); out.push(.Overwrite); out.push(.Delete) }
+        out.push(.Fail)
+        if s.inspected { out.push(.Apply); out.push(.LoseReply); out.push(.WrongReceipt) }
+        else { out.push(.Inspect) }
+    }
+    fn step(_m: Self, s: MetadataSchedule, a: MetadataEvent) -> Option<MetadataSchedule> {
+        let n = s
+        n.last = a
+        n.prior = s.live
+        match a {
+            .Edit | .Overwrite | .Delete => {
+                n.changed = true
+                if a is .Delete { n.live.revision = 0 }
+                else if a is .Overwrite { n.live = ObjectImage { revision: 2, bytes: 9 } }
+                else {
+                    n.live.fields = CustomFields { owner: 0, editor: 3 }
+                    if s.gcs { n.live.metageneration += 1 }
+                }
+            },
+            .Inspect => {
+                if s.live.revision != 1 { n.status = 412 }
+                else if s.gcs && s.live.metageneration == 0 { n.status = 503 }
+                else { n.observed = s.live; n.inspected = true }
+            },
+            .Fail => n.status = 503,
+            .Apply | .LoseReply | .WrongReceipt => {
+                n.destination = 1
+                if s.gcs { n.fence = s.observed.metageneration }
+                else { n.source = s.observed.revision }
+                if n.destination != s.live.revision || (!s.gcs && n.source != s.live.revision) ||
+                    (s.gcs && n.fence != s.live.metageneration) {
+                    n.status = 412
+                } else {
+                    n.applied = true
+                    if s.gcs {
+                        let old = s.observed.fields
+                        n.live.fields.owner = object_patch_value(s.live.fields.owner, old.owner, s.desired.owner)
+                        n.live.fields.editor = object_patch_value(s.live.fields.editor, old.editor, s.desired.editor)
+                        n.live.metageneration += 1
+                    } else {
+                        n.live = s.observed
+                        n.live.fields = s.desired
+                    }
+                    let receipt: u8 = if a is .WrongReceipt { 2 } else { n.live.revision }
+                    n.status = if a is .LoseReply || receipt != n.destination { 503 } else { 200 }
+                }
+            },
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: MetadataSchedule) -> Observation {
+        if s.status == 0 {
+            if s.inspected && (s.observed.revision != 1 || (s.gcs && s.observed.metageneration == 0)) { return .Violation }
+            return .Pending
+        }
+        if s.last is .Fail | .Inspect {
+            let expected: u16 = if s.last is .Fail { 503 } else if s.prior.revision != 1 { 412 }
+                else if s.gcs && s.prior.metageneration == 0 { 503 } else { 0 }
+            return observe(!s.applied && s.live == s.prior && s.status == expected, true)
+        }
+        let content_changed = s.prior.revision != 1
+        let metadata_changed = s.prior.metageneration != s.observed.metageneration
+        let conflict = content_changed || (s.gcs && metadata_changed)
+        let expected: u16 = if conflict { 412 } else if s.last is .Apply { 200 } else { 503 }
+        if !s.inspected || s.status != expected || s.applied == conflict || (!s.applied && s.live != s.prior) { return .Violation }
+        match m {
+            .CopyMatch => observe(s.source == 1 && s.destination == 1 && s.fence == 0, conflict),
+            .PatchMatch => observe(s.destination == 1 && s.fence > 0 && s.fence == s.observed.metageneration, metadata_changed),
+            .ReplaceMap => {
+                let image = s.prior
+                if s.applied {
+                    image.fields = s.desired
+                    if s.gcs { image.metageneration += 1 }
+                }
+                observe(s.live == image, s.status != 200)
+            },
+        }
+    }
+}
+
+test "proof objects-copy-match" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<MetadataProof, MetadataSchedule, MetadataEvent>("objects-copy-match", MetadataProof.CopyMatch)
+        assert_rule<MetadataProof, MetadataSchedule, MetadataEvent>("objects-patch-match", MetadataProof.PatchMatch)
+        assert_rule<MetadataProof, MetadataSchedule, MetadataEvent>("objects-map-replacement", MetadataProof.ReplaceMap)
+    }
+}

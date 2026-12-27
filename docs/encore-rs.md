@@ -1,5 +1,7 @@
 # Encore.rs behavior reference for Senketsu
 
+[Runtime comparison and evidence](runtime-comparison.md) follows the relevant Rust methods through their upstream tests to the current Senketsu behavior. It distinguishes local matches, deliberate safety differences and remaining gaps.
+
 **Research snapshot: 2026-12-27.** This is a target specification for a Blood implementation, not an inventory of implemented Senketsu features. Identifiers and commands below belong to Encore. The proposed tests are specifications, not test results.
 
 The important contract is that **the same source-derived application model drives local infrastructure, test isolation, access grants, routing, generated clients and deployment**. An ordinary HTTP application can use that model without handing its router to Encore. A library of database and queue wrappers alone would miss that contract; conversely, an annotation-driven HTTP framework is not required for Rust parity.

@@ -1,0 +1,894 @@
+namespace senketsu
+
+priv fn broker_proto_wire(i: u64) -> Observation {
+    let base = Topic.protobuf<BrokerProtoRecord>("books")
+    let sub = if i < 3 { base.subscription("a") } else { base.exactly_once().subscription("a") }
+    let t = sub.topic
+    if t.wire != "protobuf" || t.wire == Topic.raw("books").wire || t.wire == Topic.new<str>("books").wire ||
+        t.confirmed != (i >= 3) || base.confirmed { return .Violation }
+    let vectors: Vec<Vec<u8>> = [[], [10, 3, 195, 137, 0, 16, 150, 1, 26, 0, 26, 1, 98], [80, 1, 16, 150, 1]]
+    let decode = t.decode
+    let (value, bytes) = decode(vectors[i % 3].clone())
+    let .Some(record) = value else { return .Violation }
+    let encoded = broker_payload(t, record) ?? return .Violation
+    let ok = match i % 3 {
+        0 => record.title == "" && record.id == 0 && encoded.is_empty(),
+        1 => record.title == "É\0" && record.id == 150 && record.tags == ["", "b"] && encoded == vectors[1],
+        _ => record.id == 150 && encoded == [16, 150, 1, 80, 1],
+    }
+    observe(ok && bytes == vectors[i % 3], i % 3 == 2)
+}
+
+@derive(Copy)
+priv struct BrokerFirstField { extra: bool }
+
+impl Protobuf for BrokerFirstField {
+    fn write_proto(value: BrokerFirstField, mut writer: proto.Writer) {
+        writer.uint64(1, 1)
+        if value.extra { writer.uint64(2, 2) }
+    }
+    fn read_proto(mut reader: proto.Reader, data: [u8]) -> BrokerFirstField fails { proto.Error } {
+        let _ = reader.next(data)?
+        BrokerFirstField { extra: false }
+    }
+}
+
+priv fn broker_proto_consumption(i: u64) -> Observation {
+    if i < 2 {
+        let topic = Topic.protobuf<BrokerFirstField>("books")
+        let result = try broker_payload(topic, BrokerFirstField { extra: i == 1 })
+        let bytes: Vec<u8> = if i == 0 { [8, 1] } else { [8, 1, 16, 2] }
+        let decoded = broker_decode_proto<BrokerFirstField>(bytes)
+        return observe(decoded.is_some() == (i == 0) && (if i == 0 { result is .Ok(b) && b == bytes }
+            else { result is .Err(.Codec(_)) }), i == 1)
+    }
+    let data: Vec<Vec<u8>> = [[16, 1], [0], [10, 1, 255], [16, 128], [16, 1, 10, 3, 1]]
+    let record = BrokerProtoRecord {}
+    record.unknown.push_raw(data[i - 2])
+    let result = try broker_payload(Topic.protobuf<BrokerProtoRecord>("books"), record)
+    observe(broker_decode_proto<BrokerProtoRecord>(data[i - 2]).is_some() == (i == 2) &&
+        (if i == 2 { result.is_ok() } else { result is .Err(.Codec(_)) }), i != 2)
+}
+
+priv fn broker_proto_limits(i: u64) -> Observation {
+    let over = i % 2
+    let bytes = match i / 2 {
+        0 | 1 => {
+            let writer = proto.Writer.new()
+            let value = Vec.filled<u8>(8_388_608 - 5 + over, 65)
+            if i < 2 { writer.bytes(1, value) } else { writer.bytes(10, value) }
+            writer.finish()
+        },
+        2 => {
+            let group = Vec.filled<u8>(100 + over, 11)
+            group.push_bytes(Vec.filled<u8>(100 + over, 12))
+            group
+        },
+        _ => std.bytes.of_str("\x10\x01".repeat(1_048_576 + over)),
+    }
+    let decoded = broker_decode_proto<BrokerProtoRecord>(bytes)
+    if i < 4 && bytes.len() != 8_388_608 + over { return .Violation }
+    if i == 2 && !(decoded is .Some(r) && r.unknown.len() == 8_388_608) { return .Violation }
+    observe(decoded.is_some() == (over == 0), over == 1)
+}
+
+priv fn broker_proto_preflight(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let reply: Vec<u8> = []
+        let items: Vec<Publication<BrokerProtoRecord>> = []
+        for j in 0..2 {
+            let data = BrokerProtoRecord { id: j + 1 }
+            if i & (1u64 << j) != 0 { data.unknown.push_raw([16, 128]) }
+            items.push(Publication { data, ordering_key: if j == 1 { .Some("ordered") } else { .None } })
+            sql_rows(mut reply, "id", pg.INT8, .Some("${j + 7}"), 1, 'I')
+        }
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = sql_sent(server) ?? return .Violation
+        let topic = Topic.protobuf<BrokerProtoRecord>("books")
+        let result = try topic.publish_batch(mut conn, items)
+        let wire = sql_sent(server) ?? return .Violation
+        if i != 0 { return observe(result is .Err(.Codec(_)) && wire.is_empty(), true) }
+        let .Ok(ids) = result else { return .Violation }
+        observe(ids.len() == 2 && ids[0] is .Ok(7) && ids[1] is .Ok(8) &&
+            wire.contains("protobuf") && wire.contains("ordered") && wire.contains("\x10\x01") && wire.contains("\x10\x02") &&
+            wire.contains(r"THEN $3::bytea END AS raw_payload") && wire.contains("OR matches IS NULL") &&
+            wire.contains(r"wire <> $5 OR confirmed <> $6::boolean") && wire.contains("jsonb_array_length(filter_by) = 3") &&
+            wire.contains("filter_by ->> 0 = 'attrs-v1'") &&
+            wire.contains(r"jsonb_path_match($4::jsonb -> 'attributes'") && wire.contains("WHERE s.matches"), false)
+    }
+}
+
+priv fn broker_claim_row(mut reply: Vec<u8>, columns: [str]) {
+    sql_frame(mut reply, '1', [])
+    sql_frame(mut reply, '2', [])
+    let desc: Vec<u8> = [0, 8]
+    let row: Vec<u8> = [0, 8]
+    for value in columns {
+        desc.push_str("field\0")
+        desc.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 255, 255, 255, 255, 255, 255, 0, 0])
+        row.push_u32_be(value.len().to_u32())
+        row.push_str(value)
+    }
+    sql_frame(mut reply, 'T', desc)
+    sql_frame(mut reply, 'D', row)
+    sql_done(mut reply, "SELECT 1", 'I')
+}
+
+priv fn broker_proto_claim(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let attempt = 1 + i % 2
+        let raw = [r"\x50011001", r"\x1080", r"\x0a01ff", r"\xzz"][i / 2]
+        let reply: Vec<u8> = []
+        broker_claim_row(mut reply, ["31", "9876", "$attempt", "key", "null", std.json.encode(MessageContext {}), "7", raw.clone()])
+        sql_exec_reply(mut reply, "UPDATE 1")
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let sub = Topic.protobuf<BrokerProtoRecord>("books").subscription("local")
+        sub.policy.max_attempts = 2
+        let result = try sub.claim(mut conn)
+        let wire = sql_sent(server) ?? return .Violation
+        if !wire.contains("FROM binding WHERE NOT paused") || !wire.contains("protobuf") { return .Violation }
+        if i < 2 {
+            return observe(result is .Ok(.Some(d)) && d.data.id == 1 && d.raw_data == [80, 1, 16, 1] &&
+                d.attempt == attempt.to_i64() && !wire.contains("invalid-payload"), false)
+        }
+        observe(result is .Err(.Codec(_)) && wire.contains("invalid-payload") && wire.contains("9876") &&
+            wire.contains("dead_at = CASE WHEN dead_at IS NOT NULL THEN clock_timestamp() END"), true)
+    }
+}
+
+test "proof broker-proto-wire" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("broker-proto-wire", 6, broker_proto_wire)
+        assert_inputs("broker-proto-consumption", 7, broker_proto_consumption)
+        assert_inputs("broker-proto-limits", 8, broker_proto_limits)
+        assert_inputs("broker-proto-preflight", 4, broker_proto_preflight)
+        assert_inputs("broker-proto-claim", 8, broker_proto_claim)
+    }
+}
+
+priv fn broker_filter_registration(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let sources = ["attrs.k == 'private'", "has(attrs.k)", "", "true", "body.k == 'private'", "fields.k == 'x'",
+            "traceparent == 'x'", "attrs.k == 5", "attrs.k == attrs.b", "attrs.k = 'x'", "attrs.k.endsWith('x')",
+            "attrs.k in []", "attrs.k in ['x',]", "attrs.k in [1]", "attrs.k + 'x'", "has(attrs.k", "has(attrs.k))",
+            "attrs.k == 'private' ||", "has(attrs.k) ignored", "'x'inattrs", "attrs.k == 'private"]
+        let reply: Vec<u8> = []
+        sql_done(mut reply, "BEGIN", 'T')
+        sql_rows(mut reply, "lock", pg.TEXT, .Some(""), 1, 'T')
+        sql_exec_reply(mut reply, "INSERT 0 1")
+        sql_done(mut reply, "COMMIT", 'I')
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = sql_sent(server) ?? return .Violation
+        let sub = Topic.protobuf<BrokerProtoRecord>("books").subscription("local")
+        let result = try sub.register_expression(mut conn, sources[i])
+        let wire = sql_sent(server) ?? return .Violation
+        if i >= 2 { return observe(result is .Err(.Config(reason)) && !reason.contains("private") && wire.is_empty(), true) }
+        let path = if i == 0 { r#"($."k" == $v0)"# } else { r#"exists($."k")"# }
+        observe(result.is_ok() && wire.contains(path) && wire.contains("private") == (i == 0) &&
+            wire.contains("jsonb_build_array('attrs-v1'") && wire.contains("protobuf") && wire.contains("COMMIT"), false)
+    }
+}
+
+priv fn broker_filter_keys(i: u64) -> Observation {
+    let k = i / 3
+    let key = ["a", "k1", "a".repeat(63), "x-2", "a--b", "", "a".repeat(64), "1k", "a-", "a.b", "A", "é", "senketsu-id"][k]
+    let source = ["has(attrs.$key)", "has(attrs['$key'])", "'$key' in attrs"][i % 3]
+    let valid = k < 3 || (k < 5 && i % 3 != 0)
+    let result = try broker_filter(source)
+    if !valid { return observe(result is .Err(.Config(_)), true) }
+    let .Ok((path, vars)) = result else { return .Violation }
+    observe(path == "exists($$.\"$key\")" && vars.is_empty(), false)
+}
+
+priv fn broker_filter_literals(i: u64) -> Observation {
+    let value = ["x", "é".repeat(512), r"é' || $v2", "", "${"é".repeat(512)}b", "a\"b", "a\\b", "\0", "\n", "\u{007f}", "\u{009f}"][i / 2]
+    let quote = if i % 2 == 0 { "'" } else { "\"" }
+    let result = try broker_filter("attrs.k == $quote$value$quote")
+    if i >= 6 || i == 4 { return observe(result is .Err(.Config(_)), true) }
+    let .Ok((path, vars)) = result else { return .Violation }
+    observe(path == r#"($."k" == $v0)"# && vars.len() == 1 && vars.lookup("v0") == .Some(value.clone()), false)
+}
+
+priv fn broker_filter_budgets(i: u64) -> Observation {
+    let over = i % 2
+    let atom = "has(attrs.k)"
+    let source = match i / 2 {
+        0 => "${" ".repeat(4096 - atom.len() + over)}$atom",
+        1 => "${"!".repeat(16 + over)}$atom",
+        2 => "${"!(".repeat(8)}${"!".repeat(over)}$atom${")".repeat(8)}",
+        3 => "${"has(attrs.k) || ".repeat(63 + over)}$atom",
+        _ => "attrs.k == 'x' && attrs.a in [${"'x',".repeat(62 + over)}'z']",
+    }
+    let result = try broker_filter(source)
+    if over == 1 { return observe(result is .Err(.Config(_)), true) }
+    let .Ok((_, vars)) = result else { return .Violation }
+    observe(i != 8 || (vars.len() == 64 && vars.lookup("v63") == .Some("z")), false)
+}
+
+priv fn broker_filter_predicates(i: u64) -> Observation {
+    let expr = i / 6
+    let n = i % 6
+    let source = ["attrs.k == 'a'", "'a' == attrs.k", "attrs.k != 'a'", "'a' != attrs.k", "has(attrs.k)",
+        "'k' in attrs", "attrs.k in ['a','a%_b']", "attrs.k.startsWith('a%_')", "has(attrs.k) && attrs.k != 'a'"][expr]
+    let (path, vars) = broker_filter(source) ?? return .Violation
+    let meta = MessageContext {}
+    meta.fields.insert("k", "a")
+    if n != 0 { meta.attributes.insert("k", ["", "", "a", "A", "a%_b", "abc"][n].clone()) }
+    let value = meta.attributes.lookup("k")
+    let v = vars.lookup("v0")
+    let matched = match path {
+        r#"($."k" == $v0)"# => value == v,
+        r#"!($."k" == $v0)"# => value != v,
+        r#"exists($."k")"# => value.is_some(),
+        r#"(($."k" == $v0) || ($."k" == $v1))"# => value == v || value == vars.lookup("v1"),
+        r#"($."k" starts with $v0)"# => (value ?? "").starts_with(v ?? return .Violation),
+        r#"exists($."k") && !($."k" == $v0)"# => value.is_some() && value != v,
+        _ => return .Violation,
+    }
+    let expected = ["001000", "001000", "110111", "110111", "011111", "011111", "001010", "000010", "010111"][expr].byte(n) == '1'
+    observe(matched == expected, !expected)
+}
+
+priv fn broker_filter_precedence(i: u64) -> Observation {
+    if i >= 4 {
+        let condition = ["attrs.a == 'x'", "'x' != attrs.a", "attrs.a in ['x']", "'a' in attrs"][(i - 4) % 4]
+        let source = if i >= 8 { "!($condition)" } else { "!$condition" }
+        let result = try broker_filter(source)
+        if i < 8 { return observe(result is .Err(.Config(_)), true) }
+        let .Ok((path, _)) = result else { return .Violation }
+        return observe(path.starts_with("!("), false)
+    }
+    let a = r#"attrs["x-env"] == "é' || $v2""#
+    let b = "has(attrs.tag)"
+    let c = "attrs.tag.startsWith('a%_')"
+    let source = ["$a || !$b && $c", "($a || !$b) && $c", "!($a || $b && $c)", "\t$a\n||\r! $b && $c "][i]
+    let (path, vars) = broker_filter(source) ?? return .Violation
+    let expected = [
+        r#"($."x-env" == $v0) || !(exists($."tag")) && ($."tag" starts with $v1)"#,
+        r#"(($."x-env" == $v0) || !(exists($."tag"))) && ($."tag" starts with $v1)"#,
+        r#"!((($."x-env" == $v0) || exists($."tag") && ($."tag" starts with $v1)))"#,
+    ]
+    observe(path == expected[i % 3] && vars.len() == 2 && vars.lookup("v0") == .Some(r"é' || $v2") &&
+        vars.lookup("v1") == .Some("a%_"), i == 1 || i == 2)
+}
+
+test "proof broker-filter-registration" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("broker-filter-registration", 21, broker_filter_registration)
+        assert_inputs("broker-filter-keys", 39, broker_filter_keys)
+        assert_inputs("broker-filter-literals", 22, broker_filter_literals)
+        assert_inputs("broker-filter-budgets", 10, broker_filter_budgets)
+        assert_inputs("broker-filter-predicates", 54, broker_filter_predicates)
+        assert_inputs("broker-filter-precedence", 12, broker_filter_precedence)
+    }
+}
+
+priv fn broker_filter_format(i: u64) -> Observation {
+    let shape = i % 7
+    let evaluation = i / 7 % 3
+    let binding = i / 21
+    let raw = ["{}", r#"["attrs-v1","path",{}]"#, "false", r#"["attrs-v1","path"]"#,
+        r#"["future","path",{}]"#, r#"["attrs-v1",7,{}]"#, r#"["attrs-v1","path",[]]"#][shape]
+    let filter = std.json.Value.parse_bytes(raw) ?? return .Violation
+    let matched: Option<bool> = match filter {
+        .Object { .. } => .Some(true),
+        .List { items } if items.len() == 3 && items[0] is .Str { value } && value == "attrs-v1" &&
+            items[1] is .Str { .. } && items[2].is_object() && evaluation != 2 => .Some(evaluation == 1),
+        _ => .None,
+    }
+    let topic = Topic.protobuf<BrokerProtoRecord>("books").exactly_once()
+    let wire = match binding { 1 => Topic.raw("books").wire, 2 => Topic.new<str>("books").wire, _ => topic.wire.clone() }
+    let mode = binding != 3
+    let policy = binding != 4
+    let copies: Vec<u64> = []
+    if policy && mode == topic.confirmed && wire == topic.wire && matched is .Some(include) {
+        copies.push(1)
+        if include { copies.push(2) }
+    }
+    if binding != 0 || shape > 1 || (shape == 1 && evaluation == 2) { return observe(copies.is_empty(), true) }
+    observe(copies == (if shape == 1 && evaluation == 0 { [1] } else { [1, 2] }), false)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum BrokerTxn { Open, Staged, Committed, RolledBack }
+@derive(Copy, Eq, Hash)
+priv enum BrokerFilterKind { Plain, Map, Expression }
+@derive(Copy, Eq, Hash)
+priv struct BrokerCopies { first: u64 = 0, second: u64 = 0 }
+@derive(Eq, Hash)
+priv struct BrokerPublishState {
+    attr: u64,
+    old: BrokerFilterKind,
+    change: BrokerFilterKind,
+    stored: BrokerFilterKind,
+    registration: BrokerTxn = .Open,
+    publication: BrokerTxn = .Open,
+    after_change: bool = false,
+    id: u64 = 0,
+    staged: BrokerCopies = BrokerCopies {},
+    rows: BrokerCopies = BrokerCopies {},
+    history: BrokerCopies = BrokerCopies {},
+    app: bool = false,
+}
+@derive(Copy)
+priv enum BrokerPublishAction { Register, Install(bool), Publish, Finish(bool) }
+@derive(Copy)
+priv enum BrokerPublishProof { Replace, Match, Atomic }
+
+impl SafetyRule<BrokerPublishState, BrokerPublishAction> for BrokerPublishProof {
+    fn init(_m: Self, mut out: Vec<BrokerPublishState>) {
+        for attr in 0..4 {
+            for old in [BrokerFilterKind.Map, .Expression] {
+                for change in [BrokerFilterKind.Plain, .Map, .Expression] {
+                    out.push(BrokerPublishState { attr, old, stored: old, change })
+                }
+            }
+        }
+    }
+    fn actions(_m: Self, s: BrokerPublishState, mut out: Vec<BrokerPublishAction>) {
+        if s.registration is .Open { out.push(.Register) }
+        if s.registration is .Staged { out.push(.Install(true)); out.push(.Install(false)) }
+        if s.publication is .Open { out.push(.Publish) }
+        if s.publication is .Staged { out.push(.Finish(true)); out.push(.Finish(false)) }
+    }
+    fn step(_m: Self, s: BrokerPublishState, a: BrokerPublishAction) -> Option<BrokerPublishState> {
+        let n = s.clone()
+        match a {
+            .Register => n.registration = .Staged,
+            .Install(commit) => {
+                n.registration = if commit { .Committed } else { .RolledBack }
+                if commit { n.stored = s.change }
+            },
+            .Publish => {
+                n.after_change = s.registration is .Committed
+                n.publication = .Staged
+                n.id = 41
+                let attrs = Map.new<str, str>()
+                if s.attr != 0 { attrs.insert("k", ["", "", "yes", "no"][s.attr].clone()) }
+                let k = attrs.lookup("k")
+                let first = match s.stored {
+                    .Plain => true, .Map => k == .Some("yes"), .Expression => k != .Some("no"),
+                }
+                if first { n.staged.first = n.id }
+                if attrs.contains("k") && k != .Some("no") { n.staged.second = n.id }
+            },
+            .Finish(commit) => {
+                n.publication = if commit { .Committed } else { .RolledBack }
+                if commit { n.app = true; n.rows = s.staged; n.history = s.staged }
+                n.staged = BrokerCopies {}
+            },
+        }
+        .Some(move n)
+    }
+    fn audit(m: Self, s: BrokerPublishState) -> Observation {
+        let filter = if s.after_change { s.change } else { s.old }
+        let first: Vec<u64> = match filter {
+            .Map => [0, 0, 41, 0],
+            .Expression => [41, 41, 41, 0],
+            .Plain => [41, 41, 41, 41],
+        }
+        let copies = BrokerCopies { first: first[s.attr], second: if s.attr == 1 || s.attr == 2 { 41 } else { 0 } }
+        let empty = BrokerCopies {}
+        match m {
+            .Replace => {
+                let installed = if s.registration is .Committed { s.change } else { s.old }
+                if s.stored != installed { return .Violation }
+                if s.change == s.old || !(s.publication is .Committed) || s.registration is .Open { return .Pending }
+                observe(s.rows == copies, s.registration is .RolledBack || !s.after_change)
+            },
+            .Match => {
+                if s.publication is .Open { return .Pending }
+                observe(s.id == 41 && s.staged == (if s.publication is .Staged { copies } else { empty }) &&
+                    s.rows == (if s.publication is .Committed { copies } else { empty }), copies == empty)
+            },
+            .Atomic => {
+                let committed = s.publication is .Committed
+                if s.app != committed || s.history != s.rows || s.rows != (if committed { copies } else { empty }) { return .Violation }
+                if copies.first == 0 || copies.second == 0 || !(committed || s.publication is .RolledBack) { return .Pending }
+                observe(s.staged == empty, !committed)
+            },
+        }
+    }
+}
+
+test "proof broker-filter-format" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("broker-filter-format", 105, broker_filter_format)
+        assert_rule<BrokerPublishProof, BrokerPublishState, BrokerPublishAction>("broker-filter-change", BrokerPublishProof.Replace)
+        assert_rule<BrokerPublishProof, BrokerPublishState, BrokerPublishAction>("broker-filter-fanout", BrokerPublishProof.Match)
+        assert_rule<BrokerPublishProof, BrokerPublishState, BrokerPublishAction>("broker-publish-atomic", BrokerPublishProof.Atomic)
+    }
+}
+
+priv fn broker_pause_binding(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let reply: Vec<u8> = []
+        let count = i / 2
+        let pause = i % 2 == 1
+        sql_exec_reply(mut reply, "UPDATE $count")
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let sub = Topic.protobuf<BrokerProtoRecord>("books").exactly_once().subscription("archive")
+        let result = try sub.set_paused(mut conn, pause)
+        let wire = sql_sent(server) ?? return .Violation
+        let value = if pause { "\x04true" } else { "\x05false" }
+        let scoped = wire.contains(r"SET paused=$3::boolean") &&
+            wire.contains(r"WHERE topic=$1 AND name=$2 AND wire=$4 AND confirmed=$5::boolean AND policy=$6::jsonb") &&
+            wire.contains("books\0\0\0\x07archive\0\0\0$value\0\0\0\x08protobuf\0\0\0\x04true") &&
+            wire.contains(std.json.encode(sub.policy))
+        observe(scoped && (if count == 1 { result.is_ok() } else { result is .Err(.Config(_)) }), count != 1)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum BrokerWork { Empty, Waiting, Reserved, Leased, Expired }
+@derive(Copy, Eq, Hash)
+priv struct BrokerPauseRow {
+    paused: bool = false,
+    pending: Option<bool> = .None,
+    work: BrokerWork = .Empty,
+    peer_waiting: bool = true,
+}
+@derive(Copy, Eq, Hash)
+priv enum BrokerPauseAction { Start, Set(bool), Commit, Abort, Restart, Register, Publish, Poll, Peer, Take, Ack, Retry, Timeout }
+@derive(Copy, Eq, Hash)
+priv struct BrokerPauseStep {
+    prior: BrokerPauseRow = BrokerPauseRow {},
+    row: BrokerPauseRow = BrokerPauseRow {},
+    action: BrokerPauseAction = .Start,
+    accepted: bool = false,
+}
+@derive(Copy)
+priv enum BrokerPauseProof { Durable, Claims, Leases, Retention }
+
+impl SafetyRule<BrokerPauseStep, BrokerPauseAction> for BrokerPauseProof {
+    fn init(_m: Self, mut out: Vec<BrokerPauseStep>) { out.push(BrokerPauseStep {}) }
+    fn actions(_m: Self, s: BrokerPauseStep, mut out: Vec<BrokerPauseAction>) {
+        if s.row.pending.is_none() { out.push(.Set(true)); out.push(.Set(false)); out.push(.Register) }
+        else { out.push(.Commit); out.push(.Abort) }
+        out.push(.Restart)
+        out.push(.Poll)
+        if s.row.peer_waiting { out.push(.Peer) }
+        if s.row.work is .Empty { out.push(.Publish) }
+        if s.row.work is .Reserved { out.push(.Take) }
+        if s.row.work is .Waiting || s.row.work is .Leased { out.push(.Timeout) }
+        out.push(.Ack)
+        out.push(.Retry)
+    }
+    fn step(_m: Self, s: BrokerPauseStep, a: BrokerPauseAction) -> Option<BrokerPauseStep> {
+        let n = BrokerPauseStep { prior: s.row, row: s.row, action: a }
+        match a {
+            .Set(value) => n.row.pending = .Some(value),
+            .Commit => { n.row.paused = s.row.pending ?? s.row.paused; n.row.pending = .None },
+            .Abort | .Restart => n.row.pending = .None,
+            .Start | .Register => {},
+            .Publish => n.row.work = .Waiting,
+            .Poll => {
+                if s.row.work is .Expired { n.row.work = .Empty }
+                if !s.row.paused && s.row.work is .Waiting { n.row.work = .Reserved }
+            },
+            .Peer => n.row.peer_waiting = false,
+            .Take => n.row.work = .Leased,
+            .Ack | .Retry => {
+                if s.row.work is .Leased {
+                    n.accepted = true
+                    n.row.work = if a is .Ack { .Empty } else { .Waiting }
+                }
+            },
+            .Timeout => n.row.work = if s.row.work is .Leased { .Waiting } else { .Expired },
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: BrokerPauseStep) -> Observation {
+        let before = s.prior
+        let after = s.row
+        if s.action is .Start { return if after.paused { .Violation } else { .Pending } }
+        match m {
+            .Durable => {
+                let expected = if s.action is .Commit { before.pending ?? return .Violation } else { before.paused }
+                if after.paused != expected { return .Violation }
+                if s.action is .Set(flag) && after.pending != .Some(flag) { return .Violation }
+                if !(s.action is .Commit || s.action is .Abort || s.action is .Restart || s.action is .Register) { return .Pending }
+                observe(after.pending.is_none() && before.work == after.work, before.paused && after.paused)
+            },
+            .Claims => match s.action {
+                .Poll if before.work is .Waiting => observe(after.work == (if before.paused { .Waiting } else { .Reserved }), before.paused),
+                .Take => observe(after.work is .Leased, before.paused),
+                .Peer => observe(!after.peer_waiting && before.work == after.work, before.paused),
+                _ => .Pending,
+            },
+            .Leases => {
+                if !before.paused { return .Pending }
+                if s.action is .Timeout && before.work is .Leased { return observe(after.work is .Waiting, true) }
+                if !(s.action is .Ack || s.action is .Retry) { return .Pending }
+                if !(before.work is .Leased) { return observe(!s.accepted && after.work == before.work, true) }
+                observe(s.accepted && after.work == (if s.action is .Ack { .Empty } else { .Waiting }), false)
+            },
+            .Retention => {
+                if !before.paused { return .Pending }
+                match s.action {
+                    .Publish => observe(after.work is .Waiting, false),
+                    .Timeout if before.work is .Waiting => observe(after.work is .Expired, true),
+                    .Poll if before.work is .Expired => observe(after.work is .Empty, true),
+                    _ => .Pending,
+                }
+            },
+        }
+    }
+}
+
+test "proof broker-pause-binding" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("broker-pause-binding", 6, broker_pause_binding)
+        assert_rule<BrokerPauseProof, BrokerPauseStep, BrokerPauseAction>("broker-pause-durable", BrokerPauseProof.Durable)
+        assert_rule<BrokerPauseProof, BrokerPauseStep, BrokerPauseAction>("broker-pause-claims", BrokerPauseProof.Claims)
+        assert_rule<BrokerPauseProof, BrokerPauseStep, BrokerPauseAction>("broker-pause-leases", BrokerPauseProof.Leases)
+        assert_rule<BrokerPauseProof, BrokerPauseStep, BrokerPauseAction>("broker-pause-retention", BrokerPauseProof.Retention)
+    }
+}
+
+priv const BROKER_TRACE_PATTERN: str = r"^00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$"
+
+priv fn broker_journal_local(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let reply: Vec<u8> = []
+        for _ in 0..2 { sql_done(mut reply, "CREATE TRIGGER", 'I') }
+        let q = QueueSnapshot { topic: "books", subscription: "archive", paused: false, can_control: true,
+            waiting: 0, active: 0, failed: 0, entries: [] }
+        sql_rows(mut reply, "snapshot", pg.TEXT, .Some(std.json.encode(q)), 1, 'I')
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = sql_sent(server) ?? return .Violation
+        if i > 0 { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", ["", "local", "external", "invalid"][i]) }
+        for _ in 0..2 {
+            let installed = try broker_inspection_schema(mut conn)
+            let sql = sql_sent(server) ?? return .Violation
+            if i < 2 {
+                if installed.is_err() || !sql.contains("CREATE TABLE IF NOT EXISTS senketsu_delivery_history") ||
+                    !sql.contains("DROP TRIGGER IF EXISTS") || !sql.contains("CREATE TRIGGER senketsu_record_delivery") ||
+                    !sql.contains("topic,subscription,message_id,state,attempt,bytes,trace_id") || !sql.contains(BROKER_TRACE_PATTERN) ||
+                    !sql.contains("event_id <= serial - 1000") || !sql.contains("FOR UPDATE SKIP LOCKED") { return .Violation }
+            } else if !(installed is .Err(.Config(_))) || !sql.is_empty() { return .Violation }
+        }
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let sub = Topic.raw("books").subscription("archive")
+        let response = sub.inspect(mut conn, r#"{"action":"queue"}"#, true)
+        let wire = sql_sent(server) ?? return .Violation
+        observe(if i < 2 { response.status == 200 && wire.contains("WITH live AS") }
+            else { response.status == 404 && wire.is_empty() }, i >= 2)
+    }
+}
+
+@derive(Copy)
+priv struct BrokerImage { attempt: u64, lease: u64 = 0, dead: bool = false }
+
+priv fn broker_event(old: Option<BrokerImage>, next: Option<BrokerImage>, now: u64) -> str {
+    let .Some(before) = old else { return "published" }
+    let .Some(after) = next else { return if before.lease > now { "acknowledged" } else { "expired" } }
+    if after.attempt == 0 && before.attempt > 0 { return "released" }
+    if after.attempt > before.attempt { return "claimed" }
+    if after.lease == 0 && after.dead { return "failed" }
+    if after.lease == 0 && before.lease != 0 { return "retried" }
+    ""
+}
+
+priv fn broker_journal_events(i: u64) -> Observation {
+    let waiting = BrokerImage { attempt: 0 }
+    let active = BrokerImage { attempt: 1, lease: 5 }
+    let last = BrokerImage { attempt: 2, lease: 6, dead: true }
+    let failed = BrokerImage { attempt: 2, dead: true }
+    let before: Vec<Option<BrokerImage>> = [.None, .Some(waiting), .Some(active), .Some(active), .Some(last), .Some(failed),
+        .Some(active), .Some(active), .Some(waiting), .Some(active), .Some(last), .Some(last)]
+    let after: Vec<Option<BrokerImage>> = [.Some(waiting), .Some(active), .Some(last), .Some(BrokerImage { attempt: 1 }),
+        .Some(failed), .Some(waiting), .None, .None, .None, .Some(BrokerImage { attempt: 1, lease: 8 }),
+        .Some(BrokerImage { attempt: 2, lease: 8, dead: true }), .Some(last)]
+    let expected = ["published", "claimed", "claimed", "retried", "failed", "released", "acknowledged", "expired", "expired", "", "", ""]
+    let now: u64 = if i == 7 { 5 } else if i == 11 { 6 } else { 4 }
+    observe(broker_event(before[i], after[i], now) == expected[i], i >= 7)
+}
+
+priv fn broker_journal_pruning(i: u64) -> Observation {
+    let ids: Vec<u64> = [1, 2, 3, 1000]
+    for seq in 1001..=1002 {
+        let staged: Vec<u64> = []
+        for id in ids {
+            let locked = seq == 1001 && id == 1 && i & 1 != 0
+            if locked || id > seq - 1000 { staged.push(id) }
+        }
+        staged.push(seq)
+        let rollback = if seq == 1001 { i & 2 != 0 } else { i & 4 != 0 }
+        if !rollback { ids = move staged }
+        if seq == 1001 && (ids.contains(1) != (i % 4 != 0) || !ids.contains(2)) { return .Violation }
+    }
+    let expected: Vec<Vec<u64>> = [[3, 1000, 1001, 1002], [3, 1000, 1001, 1002], [3, 1000, 1002], [3, 1000, 1002],
+        [2, 3, 1000, 1001], [1, 2, 3, 1000, 1001], [1, 2, 3, 1000], [1, 2, 3, 1000]]
+    observe(ids == expected[i], i != 0)
+}
+
+@derive(Copy)
+priv enum BrokerReply { Success, NoChange, WriteError, ReadError, Missing, Corrupt, Empty }
+priv struct BrokerInspection { status: u16, body: str, wire: str }
+
+priv fn broker_probe(body: str, control: bool, outcome: BrokerReply, entry: str = "") -> Option<BrokerInspection> {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let reply: Vec<u8> = []
+        if body.contains("pause") || body.contains("resume") || body.contains("release") {
+            if outcome is .WriteError { sql_fail(mut reply, "22012", 'I') }
+            else { sql_exec_reply(mut reply, if outcome is .NoChange { "UPDATE 0" } else { "UPDATE 1" }) }
+        }
+        let item = if outcome is .Empty { "" } else if !entry.is_empty() { entry.clone() } else {
+            r#"{"id":"7","state":"waiting","attempt":0,"at_ms":3,"bytes":4,"trace_id":""}"#
+        }
+        let snapshot = if outcome is .Corrupt { "{" } else {
+            "{\"topic\":\"books\",\"subscription\":\"archive\",\"paused\":false,\"can_control\":$control,\"waiting\":1,\"active\":0,\"failed\":0,\"entries\":[$item]}"
+        }
+        if outcome is .ReadError { sql_fail(mut reply, "22012", 'I') }
+        else { sql_rows(mut reply, "snapshot", pg.TEXT, .Some(snapshot), if outcome is .Missing { 0 } else { 1 }, 'I') }
+        let (conn, server) = sql_connect(reply) ?? return .None
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = sql_sent(server) ?? return .None
+        std.sys.Net.shutdown_write(server) ?? return .None
+        let sub = Topic.raw("books").subscription("archive")
+        let response = sub.inspect(mut conn, body, control)
+        .Some(BrokerInspection { status: response.status, body: std.bytes.to_str(response.body.as_bytes()) ?? return .None,
+            wire: sql_sent(server) ?? return .None })
+    }
+}
+
+priv fn broker_journal_metadata(i: u64) -> Observation {
+    let n = i / 2
+    let parent = [DELIVERY_PARENT, "", DELIVERY_PARENT.replace("f", "F"), "$DELIVERY_PARENT-01", DELIVERY_PARENT.replace("00-", "01-")][n]
+    let parts = parent.split("-")
+    let trace = ""
+    if parts.len() == 4 && parts[0] == "00" && parts[1].len() == 32 && parts[2].len() == 16 && parts[3].len() == 2 &&
+        std.enc.is_lower_hex(parts[1]) && std.enc.is_lower_hex(parts[2]) && std.enc.is_lower_hex(parts[3]) {
+        trace = parts[1].clone()
+    }
+    let raw: Option<Vec<u8>> = if i % 2 == 0 { .Some([0, 255]) } else { .None }
+    let bytes = if raw is .Some(data) { data.len() } else { std.json.encode("é").len() }
+    let entry = "{\"id\":\"9223372036854775807\",\"state\":\"failed\",\"attempt\":3,\"at_ms\":17,\"bytes\":$bytes,\"trace_id\":\"$trace\",\"reason\":\"private\",\"body\":\"private\",\"attributes\":{},\"fields\":{},\"ordering_key\":\"private\"}"
+    let body = if i % 2 == 0 { r#"{"action":"history"}"# } else { r#"{"action":"failed"}"# }
+    let r = broker_probe(body, false, .Success, entry) ?? return .Violation
+    let q = std.json.decode<QueueSnapshot>(r.body) ?? return .Violation
+    if q.entries.len() != 1 || r.status != 200 || r.body.contains("private") || !r.wire.contains(BROKER_TRACE_PATTERN) ||
+        !r.wire.contains("coalesce(octet_length(raw_payload),octet_length(payload::text))") { return .Violation }
+    let e = q.entries[0]
+    let .Object { keys, .. } = std.json.Value.parse_bytes(std.json.encode(e)) ?? return .Violation else { return .Violation }
+    if keys.len() != 6 { return .Violation }
+    let expected = QueueEntry { id: "9223372036854775807", state: "failed", attempt: 3, at_ms: 17,
+        bytes: if i % 2 == 0 { 2 } else { 4 }, trace_id: if n == 0 { "123456789abcdef0123456789abcdef0" } else { "" } }
+    observe(std.json.encode(e) == std.json.encode(expected) && !r.body.contains("attributes") && !r.body.contains("fields"), n != 0)
+}
+
+test "proof broker-journal-local" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("broker-journal-local", 4, broker_journal_local)
+        assert_inputs("broker-journal-events", 12, broker_journal_events)
+        assert_inputs("broker-journal-metadata", 10, broker_journal_metadata)
+        assert_inputs("broker-journal-pruning", 8, broker_journal_pruning)
+    }
+}
+
+priv fn broker_queue_request(i: u64) -> Observation {
+    let body = [r#"{"action":"queue"}"#, r#"{"action":"queue","limit":1}"#, r#"{"action":"queue","limit":200}"#,
+        r#"{"action":"queue","limit":0}"#, r#"{"action":"queue","limit":201}"#, r#"{"action":"queue","limit":-1}"#,
+        r#"{"action":"queue","limit":"1"}"#, r#"{"action":"queue","sql":true}"#, r#"{"action":"other"}"#,
+        r#"{"action":"show","id":7}"#, "{}", "{"][i]
+    let r = broker_probe(body, true, .Success) ?? return .Violation
+    if i >= 3 { return observe(r.status == 400 && r.wire.is_empty(), true) }
+    observe(r.status == 200 && r.wire.contains(["\x0250\0", "\x011\0", "\x03200\0"][i]) && r.wire.contains(r"LIMIT $5"), false)
+}
+
+priv fn broker_queue_id(i: u64) -> Observation {
+    let op = i / 10
+    let action = ["show", "release", "pause", "resume", "queue", "failed", "history"][op]
+    let id = ["", "1", "9223372036854775807", "9223372036854775808", "0", "01", "-1", "+1", " 1", "1.0"][i % 10]
+    let body = std.json.encode(QueueRequest { action: action.clone(), id: id.clone() })
+    let r = broker_probe(body, true, .Success) ?? return .Violation
+    let valid = if op < 2 { i % 10 == 1 || i % 10 == 2 } else { i % 10 == 0 }
+    if !valid { return observe(r.status == 400 && r.wire.is_empty(), true) }
+    observe(r.status == 200 && (op >= 2 || r.wire.contains(id)), false)
+}
+
+priv fn broker_queue_controls(i: u64) -> Observation {
+    let op = i / 2
+    let control = i % 2 == 1
+    let action = ["queue", "history", "failed", "show", "pause", "resume", "release"][op]
+    let body = std.json.encode(QueueRequest { action: action.clone(), id: if op == 3 || op == 6 { "7" } else { "" } })
+    let r = broker_probe(body, control, .Success) ?? return .Violation
+    if !control && op >= 4 { return observe(r.status == 403 && r.wire.is_empty(), true) }
+    let q = std.json.decode<QueueSnapshot>(r.body) ?? return .Violation
+    if op == 4 && !r.wire.contains("archive\0\0\0\x04true") { return .Violation }
+    if op == 5 && !r.wire.contains("archive\0\0\0\x05false") { return .Violation }
+    if op == 6 && (!r.wire.contains("dead_at <= statement_timestamp()") || !r.wire.contains("attempt = 0, lease_token = NULL")) {
+        return .Violation
+    }
+    observe(r.status == 200 && q.can_control == control && q.subscription == "archive" && q.topic == "books" &&
+        r.wire.contains("UPDATE senketsu_subscriptions") == (op == 4 || op == 5) &&
+        r.wire.contains("UPDATE senketsu_deliveries") == (op == 6) && r.wire.contains("WITH live AS") &&
+        r.wire.contains(r"WHERE topic=$1 AND subscription=$2") && r.wire.contains(action), false)
+}
+
+priv fn broker_queue_errors(i: u64) -> Observation {
+    let action = ["show", "queue", "release", "pause", "resume"][i / 7]
+    let body = std.json.encode(QueueRequest { action: action.clone(), id: if i / 7 == 0 || i / 7 == 2 { "7" } else { "" } })
+    let result = [BrokerReply.Success, .NoChange, .WriteError, .ReadError, .Missing, .Corrupt, .Empty][i % 7]
+    let r = broker_probe(body, true, result) ?? return .Violation
+    let codes: Vec<Vec<u16>> = [[200, 200, 200, 503, 503, 503, 404], [200, 200, 200, 503, 503, 503, 200],
+        [200, 409, 503, 503, 503, 503, 200], [200, 503, 503, 503, 503, 503, 200]]
+    let code = codes[std.num.min(i / 7, 3)][i % 7]
+    observe(r.status == code && r.wire.contains("WITH live AS") == (i / 7 < 2 || !(i % 7 == 1 || i % 7 == 2)), code != 200)
+}
+
+priv fn broker_queue_counts(i: u64) -> Observation {
+    let times: Vec<u64> = [0, 4, 5, 6]
+    let dead = times[i % 4]
+    let lease = times[i / 4 % 4]
+    let expires = times[i / 16 % 4]
+    let available = times[i / 64]
+    let state = if dead != 0 && dead <= 5 { "failed" } else if lease > 5 { "active" }
+        else if expires != 0 && expires <= 5 { "expired" } else if available > 5 { "delayed" } else { "waiting" }
+    let waiting = state == "waiting" || state == "delayed"
+    let failed = i % 4 == 1 || i % 4 == 2
+    let active = !failed && i % 16 >= 12
+    let expired = !failed && !active && i % 64 >= 16 && i % 64 < 48
+    observe((state == "failed") == failed && (state == "active") == active && (state == "expired") == expired &&
+        waiting == (!failed && !active && !expired) && (state == "delayed") == (waiting && i >= 192), failed || expired)
+}
+
+@derive(Copy)
+priv struct BrokerRank { id: u64, rank: i64 }
+
+priv fn broker_queue_pages(i: u64) -> Observation {
+    let op = i / 4
+    let limit = [1u64, 2, 3, 200][i % 4]
+    let action = ["queue", "failed", "history", "show", "show", "show", "show"][op]
+    let target = [0u64, 0, 0, 3, 6, 8, 9][op]
+    let entries: Vec<BrokerRank> = []
+    let positions: Vec<i64> = [6, 1, 4, 3, 2, 5, 0, 0]
+    let deaths: Vec<i64> = [0, 4, 0, 8, 0, 0, 0, 0]
+    let states = ["active", "failed", "delayed", "failed", "waiting", "expired", "waiting", "waiting"]
+    let topics = ["books", "books", "books", "books", "books", "books", "other", "books", "books"]
+    let subs = ["a", "a", "a", "a", "a", "a", "a", "b", "a"]
+    for id in 1..=8 {
+        if topics[id - 1] != "books" || subs[id - 1] != "a" { continue }
+        let state = states[id - 1]
+        if action == "show" && id == target { entries.push(BrokerRank { id, rank: std.i64.MIN }) }
+        if action == "failed" && state == "failed" { entries.push(BrokerRank { id, rank: -deaths[id - 1] }) }
+        if action == "queue" && state != "failed" && state != "expired" { entries.push(BrokerRank { id, rank: positions[id - 1] }) }
+    }
+    if action == "history" || action == "show" {
+        for event in 1..=6 {
+            let id = [3u64, 2, 3, 7, 8, 9][event - 1]
+            if topics[id - 1] != "books" || subs[id - 1] != "a" || (target != 0 && target != id) { continue }
+            entries.push(BrokerRank { id: 100 + event, rank: -event.to_i64() })
+        }
+    }
+    entries.sort_by { a, b => a.rank.cmp(b.rank) }
+    let expected: Vec<Vec<u64>> = [[5, 3, 1], [4, 2], [106, 103, 102, 101], [3, 103, 101], [6], [], [106]]
+    let page: Vec<u64> = []
+    for row in entries { if page.len() < limit { page.push(row.id) } }
+    let size = std.num.min(limit, expected[op].len())
+    if size != page.len() { return .Violation }
+    for n in 0..size { if page[n] != expected[op][n] { return .Violation } }
+    observe(page.len() <= limit, size == 0 || limit < expected[op].len())
+}
+
+test "proof broker-queue-request" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("broker-queue-request", 12, broker_queue_request)
+        assert_inputs("broker-queue-id", 70, broker_queue_id)
+        assert_inputs("broker-queue-controls", 14, broker_queue_controls)
+        assert_inputs("broker-queue-errors", 35, broker_queue_errors)
+        assert_inputs("broker-queue-counts", 256, broker_queue_counts)
+        assert_inputs("broker-queue-pages", 28, broker_queue_pages)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct BrokerLetter {
+    id: u64 = 41,
+    position: u64 = 41,
+    attempt: u64 = 3,
+    dead: u64 = 8,
+    expires: u64 = 9,
+    lease: u64 = 8,
+    published: u64 = 1,
+    key: u64 = 2,
+}
+@derive(Eq, Hash)
+priv struct BrokerReleaseState {
+    paused: bool,
+    original_pause: bool,
+    matches: bool,
+    visible: BrokerLetter = BrokerLetter {},
+    staged: Option<BrokerLetter> = .None,
+    staged_event: bool = false,
+    owner: u64 = 0,
+    events: u64 = 0,
+    winner: u64 = 0,
+    rolled_back: bool = false,
+    rejected: bool = false,
+}
+@derive(Copy)
+priv enum BrokerRelease { Request(u64), Commit, Abort }
+@derive(Copy)
+priv enum BrokerReleaseProof { Atomic, Paused }
+
+impl SafetyRule<BrokerReleaseState, BrokerRelease> for BrokerReleaseProof {
+    fn init(_m: Self, mut out: Vec<BrokerReleaseState>) {
+        for paused in [true, false] {
+            for matches in [true, false] { out.push(BrokerReleaseState { paused, original_pause: paused, matches }) }
+        }
+    }
+    fn actions(_m: Self, s: BrokerReleaseState, mut out: Vec<BrokerRelease>) {
+        for actor in 1..=2 { if actor != s.owner { out.push(.Request(actor)) } }
+        if s.owner != 0 { out.push(.Commit); out.push(.Abort) }
+    }
+    fn step(_m: Self, s: BrokerReleaseState, a: BrokerRelease) -> Option<BrokerReleaseState> {
+        let n = s.clone()
+        match a {
+            .Request(actor) => {
+                if s.owner == 0 && s.visible.dead != 0 && s.visible.dead <= 10 {
+                    n.owner = actor
+                    let row = s.visible
+                    row.position = if s.rolled_back { 54 } else { 53 }
+                    row.expires = 10 + 30
+                    row.attempt = 0
+                    row.dead = 0
+                    row.lease = 0
+                    n.staged = .Some(row)
+                    let old = BrokerImage { attempt: s.visible.attempt, lease: s.visible.lease, dead: true }
+                    n.staged_event = broker_event(.Some(old), .Some(BrokerImage { attempt: row.attempt }), 10) == "released"
+                } else if s.owner == 0 { n.rejected = true }
+            },
+            .Commit | .Abort => {
+                if a is .Commit {
+                    n.visible = s.staged ?? s.visible
+                    if s.staged_event { n.events += 1 }
+                    n.winner = s.owner
+                } else { n.rolled_back = true }
+                n.owner = 0
+                n.staged = .None
+                n.staged_event = false
+            },
+        }
+        .Some(move n)
+    }
+    fn audit(m: Self, s: BrokerReleaseState) -> Observation {
+        if s.paused != s.original_pause || s.staged.is_some() != (s.owner != 0) || s.staged_event != (s.owner != 0) {
+            return .Violation
+        }
+        if s.winner == 0 {
+            if s.visible != (BrokerLetter {}) || s.events != 0 || s.rejected { return .Violation }
+            if m is .Atomic && s.rolled_back && s.owner == 0 { return .Adverse }
+            return .Pending
+        }
+        match m {
+            .Atomic => observe(s.owner == 0 && s.events == 1 && s.visible.dead == 0, s.rejected),
+            .Paused => {
+                let row = s.visible
+                observe(row.position > 52 && row.id == 41 && row.key == 2 && row.published == 1 && row.expires == 40 &&
+                    row.attempt == 0 && row.lease == 0 && row.dead == 0, s.paused && !s.matches)
+            },
+        }
+    }
+}
+
+test "proof broker-release-atomic" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<BrokerReleaseProof, BrokerReleaseState, BrokerRelease>("broker-release-atomic", BrokerReleaseProof.Atomic)
+        assert_rule<BrokerReleaseProof, BrokerReleaseState, BrokerRelease>("broker-release-paused", BrokerReleaseProof.Paused)
+    }
+}

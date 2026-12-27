@@ -1,0 +1,798 @@
+namespace senketsu
+
+priv fn env_run(command: str, args: [str], inherited: str) -> Option<str> {
+    if command != "run" { return .Some("") }
+    let root = inherited.clone()
+    if args.len() > 0 && args[0] == "--settings" {
+        if args.len() < 2 || args[1].is_empty() || args[1].starts_with("-") { return .None }
+        root = args[1].clone()
+    }
+    if args.any({ arg => arg == "--detach" }) { return env_run("run", ["--watch"], root) }
+    .Some(move root)
+}
+
+priv fn env_opt_in(i: u64) -> Observation {
+    let args: Vec<Vec<str>> = [[], ["--watch"], ["--detach"], ["--settings", "app"],
+        ["--settings", "app", "--detach"], ["--settings"], ["--settings", ""], ["--settings", "--watch"]]
+    let root = if i < 8 { "" } else { "session" }
+    let command = if i < 16 { "run" } else if i == 16 { "plan" } else { "test" }
+    let actual = env_run(command, args[if i < 16 { i % 8 } else { 0 }], root)
+    let expected: Option<str> = match i {
+        0 | 1 | 2 | 16 | 17 => .Some(""), 3 | 4 | 11 | 12 => .Some("app"), 8 | 9 | 10 => .Some("session"), _ => .None,
+    }
+    observe(actual == expected, expected.is_none() || i >= 16)
+}
+
+priv fn env_preflight(i: u64) -> Observation {
+    let command = ["run", "list", "set"][i / 5]
+    let fault = ["none", "build", "plan", "discovery", "settings"][i % 5]
+    let events: Vec<str> = []
+    let stdin = if command == "run" { "input" } else { "null" }
+    for stage in ["build", "plan", "discovery", "settings", "provision", "launch"] {
+        if stage == fault { break }
+        if stage == "settings" && command != "run" {
+            stdin = "input"
+            events.push(if command == "set" { "set:$stdin" } else { "list" })
+            break
+        }
+        if command != "run" && stdin != "null" { return .Violation }
+        events.push(stage.clone())
+    }
+    let expected = ["build,plan,discovery,settings,provision,launch", "build,plan,discovery,list", "build,plan,discovery,set:input"]
+    let stopped = ["", "", "build", "build,plan", "build,plan,discovery"]
+    let trace = if i % 5 == 0 { expected[i / 5].clone() } else { stopped[i % 5].clone() }
+    observe(std.text.join(events, ",") == trace, i % 5 != 0)
+}
+
+priv fn env_local(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let fields = ["SECURITY_PROFILE", "TARGET", "DATA_MODE", "BIND_ALL", "RUNTIME", "PREVIEW_HOST"]
+        let denied = ["external", "aws", "managed", "1", "", ""]
+        for j in 0..6 {
+            if i & (1u64 << j) != 0 { std.sys.Env.Test.set("SENKETSU_${fields[j]}", denied[j]) }
+        }
+        let command = ["run", "list", "set", "test"][i / 64]
+        let allowed = (command == "run" || command == "list" || command == "set")
+            && !external_security() && (try validate_security()).is_ok()
+            && (std.sys.Env.var("SENKETSU_BIND_ALL") ?? "0") == "0"
+            && std.sys.Env.var("SENKETSU_RUNTIME").is_none() && std.sys.Env.var("SENKETSU_PREVIEW_HOST").is_none()
+        let expected = i == 0 || i == 64 || i == 128
+        observe(allowed == expected, !expected)
+    }
+}
+
+priv fn env_root(i: u64) -> Observation {
+    let paths = ["/repo", "/repo/apps/shop", "/repo/x/../app", "/repo-copy", "/repo/../app"]
+    let root = std.path.normalize(paths[i % 5])
+    let real = if i / 5 == 1 { "/repo/target" } else { root.clone() }
+    let directory = i / 5 != 2
+    let accepted = (root == "/repo" || root.starts_with("/repo/")) && real == root && directory
+    observe(accepted == (i < 3), i >= 3)
+}
+
+priv fn env_plan() -> Catalog {
+    Catalog { app: "shop", services: [Service { name: "sales", folder: "metadata" }, Service { name: "sales-west" }],
+        resources: [Resource { service: "sales", kind: "secret", name: "Token" },
+            Resource { service: "sales-west", kind: "secret", name: "Token" },
+            Resource { service: "sales", kind: "secret", name: "Local" }] }
+}
+
+priv fn env_catalog(i: u64) -> Observation {
+    let plan = env_plan()
+    match i {
+        0 => {}, 1 => plan.app = "shop--east", 2 => { plan.services = []; plan.resources = [] },
+        3 | 4 | 5 | 6 => {
+            plan.services[1].name = ["sales", "all", "shared", "sales--west"][i - 3].clone()
+            plan.resources = []
+        },
+        7 => plan.resources[1].service = "other",
+        _ => plan.resources[1].name = ["2key", "bad.name", "k".repeat(64)][i - 8].clone(),
+    }
+    let valid = valid_name(plan.app, "service") && (try plan.validate()).is_ok()
+    observe(valid == (i == 0), i != 0)
+}
+
+priv fn env_folder(folder: str, other: str) -> bool {
+    for part in folder.split("/") {
+        if part.is_empty() { return false }
+        for j in 0..part.len() {
+            let b = part.byte(j)
+            if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '_' && b != '-' { return false }
+        }
+    }
+    folder != other && !folder.starts_with("$other/") && !other.starts_with("$folder/")
+}
+
+priv fn env_mapping(i: u64) -> Observation {
+    let plan = env_plan()
+    let j = i % 13
+    let manifest = j != 0
+    let folders = ["ignored", "api/main", "api/western", "api", "api/west", "api/west/nested",
+        "/abs", "../escape", "bad//path", "api/main", "api/main", "api/main", "api/main"]
+    let name = if j == 9 { "other" } else if j == 10 { "sales-west" } else { "sales" }
+    let app = if j == 11 { "other" } else { "shop" }
+    let dir = if manifest { folders[j].clone() } else { plan.services[0].name.clone() }
+    let assigned = Set.new<str>()
+    assigned.insert("sales-west")
+    let mapped = !manifest || (app == plan.app && plan.services.any({ s => s.name == name })
+        && (j == 12 || (assigned.insert(name.clone()) && env_folder(dir, "api/west"))) && assigned.len() == plan.services.len())
+    let kind = ["directory", "missing", "link", "file"][i / 13]
+    let available = kind == "directory" || (kind == "missing" && !manifest)
+    let expected = i < 3 || i == 13
+    observe((mapped && available) == expected && (manifest || dir == "sales"), !expected)
+}
+
+priv fn env_text(raw: [u8]) -> Option<str> {
+    if raw.any({ b => b == 0 }) { return .None }
+    (try std.bytes.to_str(raw)).ok()
+}
+
+priv fn env_file(i: u64) -> Observation {
+    let catalog = i >= 11
+    let j = i % 11
+    let max: u64 = if catalog { 4194304 } else { 65536 }
+    let size: u64 = match j { 1 => 65536, 2 => 65537, 3 => 4194304, 4 => 4194305, _ => 1 }
+    let read = if j == 8 { size + 1 } else { size }
+    let raw: Vec<u8> = match j { 9 => [0], 10 => [255], _ => [65] }
+    let kind = match j { 0 => "missing", 5 => "denied", 6 => "link", 7 => "fifo", _ => "file" }
+    let accepted = if kind == "missing" { !catalog }
+        else { kind == "file" && size <= max && size == read && env_text(raw).is_some() }
+    let expected = i == 0 || i == 1 || i == 12 || i == 13 || i == 14
+    observe(accepted == expected, !expected)
+}
+
+priv fn env_private(i: u64) -> Observation {
+    let modes: Vec<u64> = [0o400, 0o600, 0o640, 0o604, 0o620, 0o601]
+    let uid: u64 = if i / 6 % 2 == 0 { 1000 } else { 1001 }
+    let links: u64 = if i < 12 { 1 } else { 2 }
+    let safe = uid == 1000 && links == 1 && modes[i % 6] & 0o077 == 0
+    observe(safe == (i < 2), i >= 2)
+}
+
+test "proof environment-opt-in" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("environment-opt-in", 18, env_opt_in)
+        assert_inputs("environment-local", 256, env_local)
+        assert_inputs("environment-preflight", 15, env_preflight)
+        assert_inputs("environment-root", 15, env_root)
+        assert_inputs("environment-catalog", 11, env_catalog)
+        assert_inputs("environment-mapping", 52, env_mapping)
+        assert_inputs("environment-file", 22, env_file)
+        assert_inputs("environment-private", 24, env_private)
+    }
+}
+
+priv fn env_assign(lines: [str]) -> bool {
+    let seen = Set.new<str>()
+    for line in lines {
+        let text = line.trim()
+        if text.is_empty() || text.starts_with("#") { continue }
+        let eq = text.find("=") ?? return false
+        let key = text[0..eq].trim()
+        if !key.starts_with("APP_") || key.len() < 5 || key.len() > 63 || !std.text.is_ascii_upper(key.byte(4))
+            || line.len() > 8192 || !seen.insert(key.clone()) { return false }
+        for j in 5..key.len() {
+            let b = key.byte(j)
+            if !std.text.is_ascii_upper(b) && !std.text.is_ascii_digit(b) && b != '_' { return false }
+        }
+    }
+    true
+}
+
+priv fn env_assignment(i: u64) -> Observation {
+    let lines = ["", " # note", "APP_A=", " APP_A_1 = x=y", "APP_${"A".repeat(59)}=ok",
+        "APP_B=${"x".repeat(8186)}", "APP_B=${"x".repeat(8187)}", "APP_A", "APP_1=x", "APP_a=x", "APP_=x",
+        "APP_${"A".repeat(60)}=x", "APP_A[0]=x", "SENKETSU_DEV=1", "PORT=1", "APP_KEY = duplicate"]
+    let accepted = env_assign(["APP_KEY=base", lines[i].clone()])
+    observe(accepted == (i < 6), i >= 6)
+}
+
+priv fn env_expand(raw: str, earlier: Map<str, str>, secrets: Map<str, str>) -> Option<str> {
+    let text = raw.clone()
+    if raw.starts_with("'") || raw.starts_with("\"") {
+        let end = (raw[1..].find(raw[0..1]) ?? return .None) + 1
+        let tail = raw[end + 1..].trim()
+        if !tail.is_empty() && !tail.starts_with("#") { return .None }
+        text = raw[1..end].clone()
+        if raw.starts_with("'") { return .Some(move text) }
+    } else {
+        text = raw.split(" #")[0].clone()
+        if text.contains("'") || text.contains("\"") { return .None }
+    }
+    if text.contains("`") { return .None }
+    let out = ""
+    let pos = 0u64
+    while pos < text.len() {
+        let at = pos + (text[pos..].find(r"$") ?? (text.len() - pos))
+        out.push(text[pos..at])
+        if at == text.len() { break }
+        pos = at + 1
+        let braced = text[pos..].starts_with("{")
+        if braced { pos += 1 }
+        let start = pos
+        if braced { pos += text[pos..].find("}") ?? return .None }
+        else {
+            while pos < text.len() {
+                let b = text.byte(pos)
+                if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '_' { break }
+                pos += 1
+            }
+        }
+        let key = text[start..pos]
+        let value = if key.starts_with("secret:") { secrets.lookup(key[7..]) } else { earlier.lookup(key) }
+        out.push(value ?? return .None)
+        if braced { pos += 1 }
+    }
+    .Some(move out)
+}
+
+priv fn env_interpolation(i: u64) -> Observation {
+    let earlier = Map.new<str, str>()
+    earlier.insert("APP_BASE", "base")
+    earlier.insert("APP_LITERAL", r"$APP_BASE")
+    let raw = [r"$APP_BASE # comment", r#""${APP_BASE}/$APP_LITERAL" # note"#, r"'$APP_HOST `cmd`'", "plain",
+        r"$APP_FUTURE", r"${APP_HOST}", r"${APP_BASE:-fallback}", r"$(cmd)", "`cmd`", "'open", "'x' extra", r"${APP_BASE"]
+    let actual = env_expand(raw[i], earlier, Map.new())
+    let values = ["base", r"base/$APP_BASE", r"$APP_HOST `cmd`", "plain"]
+    if i >= 4 { return observe(actual.is_none(), true) }
+    observe(actual == .Some(values[i].clone()), false)
+}
+
+priv fn env_secret_reference(i: u64) -> Observation {
+    let available = Map.new<str, str>()
+    let service = ["app", "sales", "sales-west"][i % 3]
+    let values = ["first", "second"]
+    for j in 0..2 {
+        if i / 3 & (1u64 << j) != 0 && env_plan().services[j].name == service {
+            available.insert("Token", values[j].clone())
+        }
+    }
+    let expr = if i < 12 { r"key:${secret:Token}" } else { r"${secret:HostOnly}" }
+    let actual = env_expand(expr, Map.new(), available)
+    let expected: Option<str> = match i { 4 | 10 => .Some("key:first"), 8 | 11 => .Some("key:second"), _ => .None }
+    observe(actual == expected, expected.is_none())
+}
+
+priv fn env_limits(i: u64) -> Observation {
+    let value = "é".repeat(32767)
+    let extra = ["", "xx", "xxx"][i % 3]
+    let entry = "APP_KEY=$value\0"
+    let prior: Vec<u64> = [196600, 196601, 196602]
+    let inherited = i >= 9
+    let total = prior[i / 3 % 3] + (if inherited { 0 } else { entry.len() })
+    let accepted = value.len() + extra.len() <= 65536 && total <= 262144
+    let expected = i % 3 != 2 && (i < 6 || inherited)
+    observe(accepted == expected, !expected)
+}
+
+priv fn env_project(mask: u64) needs { std.sys.Env, std.sys.Env.TestControl } {
+    let host = std.sys.Env.var("APP_KEY")
+    let values = ["base", "local", "west", "west-local", "sales", "sales-local"]
+    let app: Option<str> = .None
+    for j in 0..2 {
+        if mask & (1u64 << j) != 0 { app = .Some(values[j].clone()) }
+    }
+    if app is .Some(value) && host.is_none() { std.sys.Env.Test.set("APP_KEY", value) }
+    for j in 0..2 {
+        let tag = std.text.ascii_upper_str(["sales-west", "sales"][j]).replace("-", "_")
+        let key = "SENKETSU_ENV_SERVICE_${tag}__APP_KEY"
+        let scoped = app.clone()
+        for k in (2 + j * 2)..(4 + j * 2) {
+            if mask & (1u64 << k) != 0 { scoped = .Some(values[k].clone()) }
+        }
+        if scoped is .Some(value) && std.sys.Env.var(key).is_none() {
+            std.sys.Env.Test.set(key, host ?? value.clone())
+        }
+    }
+}
+
+priv fn env_layers(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        env_project(i)
+        let app: Option<str> = match i % 4 { 0 => .None, 1 => .Some("base"), _ => .Some("local") }
+        let west: Option<str> = match i / 4 % 4 { 0 => app.clone(), 1 => .Some("west"), _ => .Some("west-local") }
+        let sales: Option<str> = match i / 16 { 0 => app.clone(), 1 => .Some("sales"), _ => .Some("sales-local") }
+        observe(std.sys.Env.var("APP_KEY") == app && std.sys.Env.var("SENKETSU_ENV_SERVICE_SALES_WEST__APP_KEY") == west
+            && std.sys.Env.var("SENKETSU_ENV_SERVICE_SALES__APP_KEY") == sales, app.is_none() && west != sales)
+    }
+}
+
+priv fn env_shell(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let key = "SENKETSU_ENV_SERVICE_SALES_WEST__APP_KEY"
+        if !boundary_setting("APP_KEY", i % 3, ["", "app-host"]) || !boundary_setting(key, i / 3 % 3, ["", "scoped-host"]) {
+            return .Violation
+        }
+        let files = i / 9
+        env_project(files * 5)
+        let actual = service_env("sales-west", "APP_KEY") ?? return .Violation
+        let sibling = service_env("sales", "APP_KEY") ?? return .Violation
+        if files == 0 && i % 3 == 0 {
+            if sibling.is_some() { return .Violation }
+        } else if !(sibling is .Some(other) && other.eq_str(["base", "", "app-host"][i % 3])) { return .Violation }
+        let expected = ["west", "", "app-host", "", "", "", "scoped-host", "scoped-host", "scoped-host"]
+        if files == 0 && i < 3 && std.sys.Env.var(key).is_some() { return .Violation }
+        if i == 0 { return observe(actual.is_none(), true) }
+        observe(actual is .Some(value) && value.eq_str(expected[i % 9]), i % 9 != 0)
+    }
+}
+
+test "proof environment-assignment" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("environment-assignment", 16, env_assignment)
+        assert_inputs("environment-interpolation", 12, env_interpolation)
+        assert_inputs("environment-secret-reference", 24, env_secret_reference)
+        assert_inputs("environment-limits", 18, env_limits)
+        assert_inputs("environment-layers", 64, env_layers)
+        assert_inputs("environment-shell", 18, env_shell)
+    }
+}
+
+priv fn env_service_name(i: u64) -> Observation {
+    let services = ["a", "sales-2", "x".repeat(63), "", "x".repeat(64), "Sales", "a--b", "a-", "a_b", "1st"]
+    let names = ["APP_A", "APP_A1_", "APP_${"A".repeat(59)}", "APP_${"A".repeat(60)}", "APP_",
+        "APP_5", "APP__A", "APP_a", "APP_X=", "PORT", "APP_É"]
+    provide { std.sys.Env.Test } {
+        let result = try service_env(services[i / 11], names[i % 11])
+        if i / 11 >= 3 { return observe(result is .Err(.InvalidService), true) }
+        if i % 11 >= 3 { return observe(result is .Err(.InvalidName), true) }
+        observe(result is .Ok(.None), false)
+    }
+}
+
+priv fn env_service_lookup(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let key = "SENKETSU_ENV_SERVICE_SALES_WEST__APP_A"
+        std.sys.Env.Test.set("SENKETSU_ENV_SERVICE_SALES__APP_A", "sibling")
+        std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_SALES_WEST__APP_A", "wrong-kind")
+        if !boundary_setting(key, i % 4, ["", "local"]) || !boundary_setting("APP_A", i / 4, ["", "app"]) {
+            return .Violation
+        }
+        let result = try service_env("sales-west", "APP_A")
+        match i {
+            0 => observe(result is .Ok(.None), true),
+            3 | 7 | 11 | 15 => observe(result is .Err(.InvalidEncoding { variable }) && variable == key, true),
+            12 => observe(result is .Err(.InvalidEncoding { variable }) && variable == "APP_A", true),
+            _ => {
+                let value = if i == 8 { "app" } else if i % 4 == 2 { "local" } else { "" }
+                observe(result is .Ok(.Some(token)) && token.eq_str(value), false)
+            },
+        }
+    }
+}
+
+priv fn env_service_redaction(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let value = ["", "plain", "canary\n\"private\""][i % 3]
+        std.sys.Env.Test.set(if i < 3 { "APP_A" } else { "SENKETSU_ENV_SERVICE_SALES__APP_A" }, value)
+        let .Some(token) = service_env("sales", "APP_A") ?? return .Violation else { return .Violation }
+        observe(token.eq_str(value) && "label=$token" == "label=<REDACTED>", i % 3 == 2)
+    }
+}
+
+priv fn env_tables(text: str) -> bool {
+    let plan = env_plan()
+    let tables = std.json.decode<Map<str, Map<str, str>>>(text) ?? return false
+    for service in tables.keys_view() {
+        if !plan.services.any({ s => s.name == service }) { return false }
+        let table = tables.get(service) ?? return false
+        for key in table.keys_view() {
+            let value = table.get(key) ?? return false
+            if !plan.has(service, "secret", key) || value.contains("\0") { return false }
+        }
+    }
+    true
+}
+
+priv fn env_secret_table(i: u64) -> Observation {
+    let docs = ["{}", r#"{"sales":{"Token":"","Local":"one"},"sales-west":{"Token":"two"}}"#,
+        r#"{"shared":{}}"#, r#"{"sales-west":{"Local":"other"}}"#, r#"{"sales":{"token":"lower"}}"#,
+        r#"{"sales":{"Token":1}}"#, r#"{"sales":[]}"#, r#"{"sales":{"Token":"a\u0000"}}"#, "invalid"]
+    observe(env_tables(docs[i]) == (i < 2), i >= 2)
+}
+
+priv fn env_secret_key(service: str, name: str) -> str {
+    let tag = std.text.ascii_upper_str(service).replace("-", "_")
+    "SENKETSU_SECRET_SERVICE_${tag}__$name"
+}
+
+priv fn env_secret_binding(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let other = "SENKETSU_SECRET_SERVICE_SALES__Token"
+        std.sys.Env.Test.set(other, "other")
+        std.sys.Env.Test.set("SENKETSU_SECRET_SHARED__Token", "shared")
+        if !boundary_setting("SENKETSU_SECRET_SERVICE_SALES_WEST__Token", i % 3, ["", "host"]) { return .Violation }
+        let key = env_secret_key("sales-west", "Token")
+        if i >= 3 && std.sys.Env.var(key).is_none() { std.sys.Env.Test.set(key, if i < 6 { "" } else { "file" }) }
+        let actual = (Secret { service: "sales-west", name: "Token" }).optional() ?? return .Violation
+        if std.sys.Env.var(other) != .Some("other") { return .Violation }
+        if i == 0 { return observe(actual.is_none(), true) }
+        let expected = if i % 3 == 2 { "host" } else if i == 6 { "file" } else { "" }
+        observe(actual is .Some(token) && token.eq_str(expected), expected.is_empty())
+    }
+}
+
+priv fn env_secret_cli(i: u64) -> Observation {
+    let cases = ["list --settings app", "list --settings app --missing", "set sales-west.Token --settings app",
+        "list", "list --settings ", "list --settings app extra", "list --missing --settings app",
+        "set sales.Token --settings app value", "set sales.Token --settings", "set sales.Token --settings ",
+        "set Token --settings app", "set sales.bad.key --settings app", "set sales.2key --settings app", "get --settings app"]
+    let args = cases[i].split(" ")
+    let valid = match args[0] {
+        "list" => (args.len() == 3 || (args.len() == 4 && args[3] == "--missing")) && args[1] == "--settings" && !args[2].is_empty(),
+        "set" if args.len() == 4 => {
+            let target = args[1].split(".")
+            args[2] == "--settings" && !args[3].is_empty() && target.len() == 2
+                && valid_name(target[0], "service") && valid_name(target[1], "secret")
+        },
+        _ => false,
+    }
+    observe(valid == (i < 3), i >= 3)
+}
+
+priv struct EnvListing { rows: Vec<str>, status: u8 }
+
+priv fn env_listing(i: u64) -> EnvListing {
+    let plan = env_plan()
+    let missing_only = i & 4 != 0
+    let files = Map.new<str, str>()
+    let host = Map.new<str, str>()
+    let key = env_secret_key("sales", "Token")
+    if i & 1 != 0 { files.insert(key.clone(), "file-canary") }
+    if i & 2 != 0 { host.insert(key.clone(), "") }
+    if i & 8 != 0 { host.insert(env_secret_key("sales", "Local"), "host-canary") }
+    if i & 16 != 0 { files.insert(env_secret_key("sales-west", "Token"), "") }
+    let rows: Vec<str> = []
+    for service in plan.services {
+        for item in plan.resources {
+            if item.service != service.name || item.kind != "secret" { continue }
+            let name = env_secret_key(item.service, item.name)
+            let source = if host.contains(name) { "environment" } else if files.contains(name) { "file" } else { "missing" }
+            if !missing_only || source == "missing" { rows.push("${item.service}.${item.name}:$source") }
+        }
+    }
+    let status: u8 = if missing_only && !rows.is_empty() { 1 } else { 0 }
+    EnvListing { rows, status }
+}
+
+priv fn env_list(i: u64) -> Observation {
+    let result = env_listing(i)
+    let names = ["sales.Token", "sales.Local", "sales-west.Token"]
+    let sources = [["missing", "file", "environment", "environment"][i % 4].clone(),
+        if i & 8 == 0 { "missing" } else { "environment" }, if i < 16 { "missing" } else { "file" }]
+    let expected: Vec<str> = []
+    for j in 0..3 {
+        if i % 8 < 4 || sources[j] == "missing" { expected.push("${names[j]}:${sources[j]}") }
+    }
+    observe(result.rows == expected, i % 8 >= 4)
+}
+
+priv fn env_missing(i: u64) -> Observation {
+    let result = env_listing(i)
+    let complete = i >= 24 && i % 4 != 0
+    let failed = i % 8 >= 4 && !complete
+    if failed { return observe(result.status == 1 && !result.rows.is_empty(), true) }
+    observe(result.status == 0 && result.rows.len() == (if i % 8 < 4 { 3 } else { 0 }), false)
+}
+
+test "proof environment-service-name" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("environment-service-name", 110, env_service_name)
+        assert_inputs("environment-service-lookup", 16, env_service_lookup)
+        assert_inputs("environment-service-redaction", 6, env_service_redaction)
+        assert_inputs("environment-secret-table", 9, env_secret_table)
+        assert_inputs("environment-secret-binding", 9, env_secret_binding)
+        assert_inputs("environment-secret-cli", 14, env_secret_cli)
+        assert_inputs("environment-list", 32, env_list)
+        assert_inputs("environment-missing", 32, env_missing)
+    }
+}
+
+priv fn env_set(i: u64) -> Observation {
+    let tty = i & 1 != 0
+    let checkout = i & 2 != 0
+    let ignored = i & 4 != 0
+    let tracked = i & 8 != 0
+    let services = ["sales", "sales-west", "other"]
+    let keys = ["Token", "Local", "token"]
+    let declared = env_plan().has(services[i / 16 % 3], "secret", keys[i / 48])
+    let write = !tty && (!checkout || (ignored && !tracked)) && declared
+    let expected = (i / 16 == 0 || i / 16 == 1 || i / 16 == 3) && (i % 4 == 0 || i % 16 == 6)
+    observe(write == expected, !expected)
+}
+
+priv fn env_input(raw: [u8]) -> Option<str> {
+    if raw.len() > 65536 { return .None }
+    let text = env_text(raw) ?? return .None
+    if text.ends_with("\r\n") { return .Some(text[0..text.len() - 2].clone()) }
+    if text.ends_with("\n") { return .Some(text[0..text.len() - 1].clone()) }
+    .Some(move text)
+}
+
+priv fn env_stdin(i: u64) -> Observation {
+    let full = "é".repeat(32768)
+    let raw = ["", "\n", "x\n", "x\r\n", "x\r", "x\n\n", "a\nb", full.clone(), "$full\n", "a\0b", ""]
+    let expected = ["", "", "x", "x", "x\r", "x\n", "a\nb", full.clone()]
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(raw[i])
+    if i == 10 { bytes.push_byte(255) }
+    let value = env_input(bytes.view_of())
+    if i >= 8 { return observe(value.is_none(), true) }
+    observe(value == .Some(expected[i].clone()), false)
+}
+
+priv fn env_update(lines: [str], value: str, literal: str) -> Option<str> {
+    let table = ""
+    let result: Vec<str> = []
+    let insert: Option<u64> = .None
+    let replaced = false
+    for line in lines {
+        if line.starts_with("[") && line.ends_with("]") {
+            table = line[1..line.len() - 1].clone()
+            if table == "sales" { insert = .Some(result.len() + 1) }
+        } else if !line.starts_with("#") && !line.is_empty() {
+            let eq = line.find("=") ?? return .None
+            let key = line[0..eq].trim()
+            let suffix = line.find(" #") ?? line.len()
+            let raw = line[eq + 1..suffix].trim()
+            let quoted = (raw.starts_with("\"") && raw.ends_with("\"")) || (raw.starts_with("'") && raw.ends_with("'"))
+            if table.is_empty() || !valid_name(key, "secret") || !quoted { return .None }
+            if table == "sales" && key == "Token" {
+                result.push("${line[0..eq + 1]} $literal${line[suffix..]}")
+                replaced = true
+                continue
+            }
+        }
+        result.push(line.clone())
+    }
+    if !replaced {
+        let assignment = "Token = $literal"
+        if insert is .Some(pos) { result[pos - 1].push("\n$assignment") }
+        else { result.push("[sales]\n$assignment\n") }
+    }
+    let edited = std.text.join(result, "\n")
+    if edited.len() > 65536 || (std.json.decode<str>(literal) ?? return .None) != value { return .None }
+    .Some(move edited)
+}
+
+priv fn env_edit(i: u64) -> Observation {
+    let src: Vec<str> = ["[sales-west]", "Token = \"other\"", "# note"]
+    if i % 4 == 3 { src.push("sales.Token = \"unsupported\"") }
+    else if i % 4 > 0 {
+        src.push("[sales]")
+        src.push("Local = \"keep\"")
+        if i % 4 == 2 { src.push("Token = 'old' # keep") }
+    }
+    let value = ["new", "line\n\"quoted\"", "x".repeat(65536), "mismatch"][i / 4]
+    let literal = if i >= 12 { "\"different\"" } else { std.json.encode(value) }
+    let result = env_update(src, value, literal)
+    if i % 4 == 3 || i >= 8 { return observe(result.is_none(), true) }
+    let prefix = "[sales-west]\nToken = \"other\"\n# note\n[sales]\n"
+    let suffix = ["Token = $literal\n", "Token = $literal\nLocal = \"keep\"", "Local = \"keep\"\nToken = $literal # keep"]
+    observe(result == .Some("$prefix${suffix[i % 4]}"), false)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum EnvWritePhase { Idle, Read, Created, Written, Synced }
+
+@derive(Copy, Eq, Hash)
+priv struct EnvWrite {
+    phase: EnvWritePhase = .Idle,
+    owner: u8 = 0, attempted: u8 = 0, committed: u8 = 0, aborted: u8 = 0,
+    file: u8 = 4, original: u8 = 0, staged: u8 = 0, synced: u8 = 0, mode: u16 = 0,
+    waited: bool = false, changed: bool = false,
+}
+
+@derive(Copy)
+priv struct EnvWriter { lock: bool }
+
+impl SafetyRule<EnvWrite, u8> for EnvWriter {
+    fn init(_m: Self, mut out: Vec<EnvWrite>) { out.push(EnvWrite {}) }
+    fn actions(_m: Self, _s: EnvWrite, mut out: Vec<u8>) {
+        for a in 1..5 { out.push(a.to_u8()) }
+    }
+    fn step(_m: Self, s: EnvWrite, a: u8) -> Option<EnvWrite> {
+        let n = s
+        if a == 4 {
+            if s.owner == 0 || s.changed { return .None }
+            n.file = s.file | 8
+            n.changed = true
+            return .Some(n)
+        }
+        if a != 3 {
+            if s.owner != a && s.attempted & a != 0 { return .None }
+            if s.owner != 0 && s.owner != a { n.waited = true; return .Some(n) }
+            match s.phase {
+                .Idle => {
+                    n.owner = a
+                    n.attempted = s.attempted | a
+                    n.original = s.file
+                    n.phase = .Read
+                    return .Some(n)
+                },
+                .Read => { n.mode = 0o600; n.phase = .Created; return .Some(n) },
+                .Created => { n.staged = s.original | a; n.phase = .Written; return .Some(n) },
+                .Written => { n.synced = s.synced | a; n.phase = .Synced; return .Some(n) },
+                .Synced => {
+                    if s.original == s.file { n.file = s.staged; n.committed = s.committed | a }
+                    else { n.aborted = s.aborted | a }
+                },
+            }
+        } else {
+            if s.owner == 0 { return .None }
+            n.aborted = s.aborted | s.owner
+        }
+        n.phase = .Idle
+        n.owner = 0
+        n.staged = 0
+        n.mode = 0
+        .Some(n)
+    }
+    fn audit(m: Self, s: EnvWrite) -> Observation {
+        if m.lock {
+            if s.attempted != (s.owner | s.aborted | s.committed) || (s.owner & (s.aborted | s.committed)) != 0 { return .Violation }
+            if s.committed == 3 { return observe(s.file & 7 == 7 && s.owner == 0, s.waited) }
+            return .Pending
+        }
+        let expected = s.committed | (if s.changed { 12 } else { 4 })
+        if s.file != expected || s.committed & ~s.synced != 0 || s.file & s.aborted != 0 { return .Violation }
+        if s.phase is .Created | .Written | .Synced && s.mode != 384 { return .Violation }
+        if s.phase is .Idle && s.attempted != 0 {
+            return observe(s.staged == 0 && s.mode == 0 && s.owner == 0, s.aborted != 0)
+        }
+        .Pending
+    }
+}
+
+test "proof environment-set" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("environment-set", 144, env_set)
+        assert_inputs("environment-stdin", 11, env_stdin)
+        assert_inputs("environment-edit", 16, env_edit)
+        assert_rule<EnvWriter, EnvWrite, u8>("environment-lock", EnvWriter { lock: true })
+        assert_rule<EnvWriter, EnvWrite, u8>("environment-atomic", EnvWriter { lock: false })
+    }
+}
+
+priv fn env_export(i: u64) -> Observation {
+    let receiver = ["app", "runner", "compiler", "dashboard", "provision"][i / 8]
+    let wire = "APP_LABEL=one=two\nthree\0SENKETSU_SECRET_SERVICE_SALES__Token=\0"
+    let read_ok = i & 1 == 0
+    let loader_ok = i & 2 == 0
+    let export_ok = i & 4 == 0
+    let candidate = (if read_ok { wire } else { "APP_LABEL=partial\0" }).split("\0")
+    provide { std.sys.Env.Test } {
+        if receiver == "app" && read_ok && loader_ok && export_ok {
+            for entry in candidate {
+                if entry.is_empty() { continue }
+                let eq = entry.find("=") ?? return .Violation
+                std.sys.Env.Test.set(entry[0..eq], entry[eq + 1..])
+            }
+        }
+        let label = service_env("sales", "APP_LABEL") ?? return .Violation
+        let token = (Secret { service: "sales", name: "Token" }).optional() ?? return .Violation
+        if i != 0 { return observe(label.is_none() && token.is_none(), true) }
+        observe(label is .Some(value) && value.eq_str("one=two\nthree") && token is .Some(empty) && empty.eq_str(""), false)
+    }
+}
+
+priv fn env_diagnostic(kind: str, detail: str) -> str {
+    let (recognized, message) = match kind {
+        "assignment" => (true, "sales/.env:2: expected a unique APP_ assignment"),
+        "toml" => (true, "secrets.user.toml: invalid TOML"),
+        "stdin" => (true, "stdin: expected at most 64 KiB of text without NUL"),
+        _ => (false, detail.clone()),
+    }
+    let safe = if recognized { message.clone() } else { "invalid settings file, directory or catalog" }
+    "senketsu settings: $safe"
+}
+
+priv fn env_stamp(root: str, path: str, inode: u64, changed: u64) -> str {
+    if root.is_empty() || path.is_empty() { return "" }
+    let parts = path.split("/")
+    for part in parts {
+        if part == ".git" || part == ".senketsu" || part == "node_modules" || part == ".output" || part == ".nuxt" { return "" }
+    }
+    match parts[parts.len() - 1] {
+        ".env" | ".env.local" | "secrets.user.toml" => "$root/$path $inode $changed",
+        _ => "",
+    }
+}
+
+priv fn env_watch_inputs(i: u64) -> Observation {
+    let paths = [".env", "sales/.env.local", "secrets.user.toml", ".env.dev", "secrets.tmp.toml",
+        ".git/.env", "sales/.senketsu/.env", "node_modules/lib/.env", ".output/.env.local", ".nuxt/.env"]
+    let root = if i < 50 { "app" } else { "" }
+    let path = paths[i % 10]
+    let before = env_stamp(root, path, 1, 2)
+    let after = match i / 10 % 5 {
+        0 => env_stamp(root, path, 1, 2), 1 => env_stamp(root, path, 3, 2), 2 => env_stamp(root, path, 1, 4),
+        3 => env_stamp(root, "moved/$path", 1, 2), _ => env_stamp(root, "", 0, 0),
+    }
+    let changed = i >= 10 && i < 50 && i % 10 < 3
+    observe((before != after) == changed, !changed)
+}
+
+priv fn env_errors(i: u64) -> Observation {
+    let kind = ["assignment", "toml", "stdin", "exception"][i % 4]
+    let input = ["canary", "new\nline", "unexpected: \"token\""][i / 4]
+    let actual = env_diagnostic(kind, "parse failed near $input")
+    let expected = ["sales/.env:2:", "secrets.user.toml:", "stdin:", "invalid settings file, directory or catalog"]
+    observe(actual.starts_with("senketsu settings: ${expected[i % 4]}") && actual == env_diagnostic(kind, "different")
+        && !actual.contains(input), kind == "exception")
+}
+
+@derive(Copy, Eq, Hash)
+priv enum EnvFiles { Override, Base, Empty, Invalid }
+
+@derive(Copy, Eq, Hash)
+priv struct EnvWatch {
+    files: EnvFiles = .Override,
+    scanned: bool = true, rebuild: bool = false,
+    binary: bool = false, process: bool = false,
+    label: u8 = 2, secret: bool = true,
+    result: Observation = .Pending,
+}
+
+@derive(Copy)
+priv enum EnvEdit { Same, ScanFailure, BuildFailure, PlanFailure, Source, Reject, RejectBoth, Rotate, Remove, Delete }
+
+@derive(Copy)
+priv struct EnvWatcher { reload: bool }
+
+impl SafetyRule<EnvWatch, EnvEdit> for EnvWatcher {
+    fn init(_m: Self, mut out: Vec<EnvWatch>) { out.push(EnvWatch {}) }
+    fn actions(_m: Self, _s: EnvWatch, mut out: Vec<EnvEdit>) {
+        for a in [EnvEdit.Same, .ScanFailure, .BuildFailure, .PlanFailure, .Source, .Reject, .RejectBoth, .Rotate, .Remove, .Delete] {
+            out.push(a)
+        }
+    }
+    fn step(m: Self, s: EnvWatch, a: EnvEdit) -> Option<EnvWatch> {
+        let n = s
+        n.files = match a {
+            .Reject | .RejectBoth => .Invalid, .Rotate => .Override, .Remove => .Base, .Delete => .Empty, _ => s.files,
+        }
+        let source = a is .BuildFailure | .PlanFailure | .Source | .RejectBoth
+        let failed = a is .BuildFailure | .PlanFailure
+        let built = false
+        n.scanned = !(a is .ScanFailure)
+        if n.scanned && (!s.scanned || !(a is .Same)) {
+            if source { n.rebuild = true }
+            if n.rebuild { built = true }
+            if !(built && failed) && n.files != .Invalid {
+                n.label = 0
+                n.secret = false
+                if n.files != .Empty { n.label = 1 }
+                if n.files == .Override { n.label = 2; n.secret = true }
+                if built { n.binary = !s.binary; n.rebuild = false }
+                n.process = !s.process
+            }
+        }
+        let trigger = match a { .ScanFailure => false, .Same => !s.scanned, _ => true }
+        let replace = trigger && !failed && n.files != .Invalid
+        if m.reload {
+            let preserved = n.process == s.process && n.label == s.label && n.secret == s.secret
+            let fresh = match n.files {
+                .Override => n.label == 2 && n.secret, .Base => n.label == 1 && !n.secret,
+                .Empty => n.label == 0 && !n.secret, .Invalid => false,
+            }
+            n.result = observe(if replace { n.process != s.process && fresh } else { preserved }, trigger && !replace)
+        } else {
+            let dirty = s.rebuild || source
+            n.result = observe(built == (trigger && dirty) && n.rebuild == (dirty && !replace)
+                && (n.binary != s.binary) == (dirty && replace), s.rebuild && replace && !source)
+        }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: EnvWatch) -> Observation { s.result }
+}
+
+test "proof environment-export" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("environment-export", 40, env_export)
+        assert_inputs("environment-errors", 12, env_errors)
+        assert_inputs("environment-watch-inputs", 100, env_watch_inputs)
+        assert_rule<EnvWatcher, EnvWatch, EnvEdit>("environment-watch", EnvWatcher { reload: false })
+        assert_rule<EnvWatcher, EnvWatch, EnvEdit>("environment-reload", EnvWatcher { reload: true })
+    }
+}

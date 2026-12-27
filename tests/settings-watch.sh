@@ -73,7 +73,8 @@ update() {
 printf 'APP_LABEL=base\n' >examples/hello/.env
 git init -q
 list=(list --settings examples/hello)
-secret "${list[@]}" --missing | jq -e '.==[{service:"greeter",name:"Key",source:"missing"}]' >/dev/null
+if secret "${list[@]}" --missing >missing; then exit 1; else [[ $? == 1 ]]; fi
+jq -e '.==[{service:"greeter",name:"Key",source:"missing"}]' missing >/dev/null
 if printf 'fixture-private' | secret set greeter.Key --settings examples/hello >>log; then exit 1; fi
 grep -q 'ignored by Git' log
 printf 'secrets*.toml\n' >.gitignore

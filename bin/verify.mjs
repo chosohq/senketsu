@@ -19,8 +19,8 @@ export function inventory(read = path => readFileSync(path, 'utf8')) {
   const rules = new Map()
   const models = new Map()
   const tests = new Map()
-  const areas = new Set(['boundary', 'cache', 'declaration', 'delivery', 'ingress', 'lifecycle',
-    'permissions', 'release', 'settings', 'sql', 'storage', 'telemetry', 'tools', 'workloads'])
+  const areas = new Set(['boundary', 'broker', 'cache', 'declaration', 'delivery', 'environment', 'ingress', 'lifecycle',
+    'objects', 'permissions', 'release', 'replicas', 'settings', 'sql', 'storage', 'telemetry', 'tools', 'workloads'])
   for (const file of readdirSync(directory)) {
     if (file.endsWith('.md')) areas.add(file.slice(0, -3))
     if (file.endsWith('_tests.blood') && file !== 'proof_tests.blood') areas.add(file.slice(0, -12))

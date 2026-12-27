@@ -109,7 +109,7 @@ DELETE, HEAD and OPTIONS.
 | declaration-source-migrations | bin/discover.mjs:201 | A supplied migrations path must identify an existing canonical directory within the selected app root. |
 | declaration-source-private-secret | bin/discover.mjs:194 | A secret binding must name its enclosing service. |
 | declaration-source-job | bin/discover.mjs:196 | A discovered job requires a slash-prefixed path and nonempty schedule preserved as its cron detail. |
-| declaration-source-topic | bin/discover.mjs:171 | Topic detail must preserve JSON versus raw encoding and standard versus confirmed delivery. |
+| declaration-source-topic | bin/discover.mjs:171 | Topic detail must distinguish JSON, raw and Protobuf encoding and standard versus confirmed delivery. |
 | declaration-source-subscription | bin/discover.mjs:257 | A subscription must resolve a topic binding and carry that topic's logical name. |
 | declaration-source-identity | bin/discover.mjs:245 | Distinct declarations across packages with the same normalized resource key must fail with both declaration sites, including underscore and hyphen aliases. |
 | declaration-source-named | bin/discover.mjs:253 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
@@ -118,6 +118,7 @@ DELETE, HEAD and OPTIONS.
 | declaration-source-symbols | bin/discover.mjs:278 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
 | declaration-source-direct-use | bin/discover.mjs:286 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
 | declaration-source-operation | bin/discover.mjs:6 | A tracked method grants exactly its mapped actions at the caller, distinguishing database reader from writer, cache dual access and all four bucket operations. |
+| declaration-source-consumer | bin/discover.mjs:17 | Subscription filter registration, inspection and pause are consume uses only in the owning service; other resource kinds do not inherit them. |
 | declaration-source-scoped-use | bin/discover.mjs:289 | Secret, subscription and cron operations must remain in the owning service. |
 | declaration-source-sites | bin/discover.mjs:293 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |
 | declaration-source-calls | bin/discover.mjs:307 | Every service lookup in a function must be a literal resolve call with the enclosing caller and a declared target; indirect references fail. |
