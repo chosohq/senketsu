@@ -1,6 +1,6 @@
 # Check declared resource access
 
-`bin/senketsu policy check` is a **local CI check**, not runtime authorization. It reads a compiled Blood catalog and a JSON policy. It never deploys, changes IAM, deletes data or starts services. `run` does not read the policy. Managed grants, workload isolation and deletion approval remain unverified.
+`bin/senketsu policy check` is a **local CI check**, not runtime authorization. It reads a compiled Blood catalog and a JSON policy. It never deploys, changes IAM, deletes data or starts services. `run` does not read the policy. For the storefront Compose release gate, [protect the deployment project](../deploy/changes.md). A successful check or `--confirm-remove` here is not a deployment approval.
 
 ```sh
 bin/senketsu policy check POLICY [--catalog FILE] [--baseline REPORT] [--confirm-remove ID]...

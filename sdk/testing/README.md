@@ -79,6 +79,100 @@ See [service tests](events_tests.blood).
 
 ## System tests
 
+### Application sessions
+
+Use a `SystemSession` when tests run alongside each other and background
+work. The session has **one** request registry and local broker, even with
+isolated test data. Use `std.sys.Host` and `std.tasks.PoolTasks`, real
+disposable services and trusted loopback listeners only.
+
+```blood
+let hub = TestScope.create(shop)?
+defer hub.close()?
+let first = TestScope.create(shop)?
+defer first.close()?
+let session = hub.system(plan)?
+let current = session.begin(.Some(first.data()?))?
+let background = session.background()
+```
+
+* Load any per-owner fixtures before creating the session or reading data.
+  `begin` requires a different private owner for each isolated test. For a
+  shared suite use `hub.system(plan, .Shared)?` and `session.begin()?`
+  without a private owner. Tests still have distinct IDs. The worker loop,
+  untagged calls and tests in shared mode use the hub's SQL, cache and bucket
+  data. Prepare the full active set **before** passing the session to tasks.
+* Register each subscription on `hub.data()?.open()?` before publishing.
+  Provide `SystemTestApp(session, .Gateway("edge"))` on the test gateway
+  listener (public catalog routes) and
+  `SystemTestApp(session, .Service("billing"))` on a service listener
+  (that service's routes). These test adapters register the request before
+  dispatch, including method and path without query parameters, and remove
+  it on exit. They do **not** authenticate callers or replace a production
+  `Gateway`.
+* Send `current.call<str, str>(peer, "POST", "/cart", item)?` through a
+  loopback `plan.system_peer(...)` client. The listener supplies the ID to
+  `Application.handle` in `ctx`; use `session.current(ctx)?` to select the
+  test and `.data()` to open stores. Forward the same `ctx` to downstream
+  peer calls. If a service drops that context, the downstream call uses
+  shared data, outside isolated waits. Malformed, unknown or duplicate
+  IDs fail rather than selecting another store.
+* `current.publish(topic, item, ctx.message())?` binds the ID and publishes
+  to the session broker. Use `background.publish(...)` for work not
+  associated with any test. Run each declared subscriber in a task:
+
+```blood
+session.worker(sub, stop, { => start_billing(background.data()) }) { current, msg =>
+    charge(current.data(), msg.data, msg.attempt)
+}?
+```
+
+`start_billing` is the service's startup function returning
+`Result<(), ServiceStartError>`; give failures a short, non-sensitive
+`summary`. A successful start enables automatic delivery. The example
+handler returns `true` after persisting an idempotent effect, `false` to
+retry. The broker tracks the active delivery; don't also count it as a
+request. Restart the worker after correcting startup or configuration
+failures. Starts supersede prior problems; a late failure from an old
+generation cannot replace a newer result.
+
+`current.settled()?` waits up to 30 seconds. Change the deadline with
+`current.settled_with(SettleOptions.new().timeout(std.time.seconds(5)))?`.
+The [SDK conversion](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_sdk_core/src/system_test/mod.rs#L216-L233)
+truncates to whole milliseconds, at least one even for zero. A raw session
+zero instead means the default. The outer reply timer allows ten extra
+seconds for transport; it never extends the polling deadline. A failed
+database read or absent reply is a `pg.Error`, never an empty snapshot.
+
+Each snapshot combines in-flight service and gateway requests with queued,
+active and retrying deliveries. An isolated test waits for its ID only;
+shared tests wait for **all** session activity, including untagged work.
+The [daemon rules](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_cli/src/daemon/test/system.rs#L1659-L1851)
+require 60 ms of observed quiet, polling every 10 ms. Pause excludes the
+whole subscription, including leases; resume restores outstanding work.
+Terminal and expired work is excluded unless a live lease still holds an
+otherwise expired delivery.
+
+`NotSettled` reports `requests`, `deliveries`, `pending` lines and a reason:
+
+* `Deadline`: the latest work, or insufficient quiet even with both counts zero.
+* `Stuck`: for two continuous seconds **only** deliveries to services with
+  a current startup failure were outstanding. A starting or running
+  subscriber, an active lease on that channel (even another test's), or
+  any selected request prevents that diagnosis. Ordinary backlog or a
+  stopped worker without a startup problem is not stuck.
+* `Closed`: `session.shutdown()` ended the session before settlement.
+
+A completed quiet window wins on the same poll as expiry. A timeout does
+not cancel requests or drain deliveries. After recovery, wait again and
+assert persisted effects. Untracked tasks after a response, work entirely
+between polls and tasks that bypass the session adapters are not observed.
+Signal stop or shut down, stop the listeners, join tasks and close connections
+before closing owners. See [session tests](session_tests.blood) and
+[concurrent HTTP, Redis and broker tests](session_http_tests.blood).
+
+### Single-database compatibility API
+
 Provide `SystemTestPeer(move plan, active)` instead of `Gateway` on an isolated test listener. The public gateway rejects internal context headers by design. This fixture router accepts only a test ID from the active scopes and joins the peer's trace. It does not authenticate workloads. Never run it on public traffic; use [authenticated peers](../peers/README.md) for actual services.
 
 1. Start a loopback test peer. `plan.system_peer(caller, target, port)?`
@@ -116,13 +210,12 @@ propagate as `pg.Error`, not as empty snapshots.
 The [Rust API](https://encore.dev/docs/rs/runtime/testing-system#settled)
 describes the wait. The [timing](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_cli/src/daemon/test/system.rs#L45-L59)
 and [poll order](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_cli/src/daemon/test/system.rs#L1816-L1851)
-come from Encore v2.0.6. Unlike this local zero-deadline probe, the
-[Rust SDK](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_sdk_core/src/system_test/mod.rs#L216-L224)
-sends at least 1 ms. Senketsu does not detect failed service starts or
-aggregate work across an app-wide shared suite.
+come from Encore v2.0.6. The legacy `TestData` probe keeps its single-sample
+zero deadline; use the application session for SDK-style duration conversion,
+startup diagnostics and app-wide settlement.
 
-There is no automatic application instrumentation, process discovery or
-implicit task context. Only explicitly tracked calls and the selected
+There is no process discovery or implicit task context. In this
+compatibility API, only explicitly tracked calls and the selected
 database's local broker are observed. Detached work and activity entirely
 between samples may go unseen. See
 [parallel data tests](scope_tests.blood) and the [loopback HTTP, worker
