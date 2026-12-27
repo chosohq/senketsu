@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+unset "${!SENKETSU_@}"
+tmp=$(mktemp -d)
+pg='' redis='' app=''
+stop_app() {
+    if [[ -n $app ]]; then
+        kill "$app" 2>/dev/null || true
+        wait "$app" 2>/dev/null || true
+        app=''
+    fi
+}
+cleanup() {
+    stop_app
+    if [[ -n $redis ]]; then docker rm -fv "$redis" >/dev/null || true; fi
+    if [[ -n $pg ]]; then docker rm -fv "$pg" >/dev/null || true; fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+
+POSTGRES_PASSWORD=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+export POSTGRES_PASSWORD
+pg=$(docker run -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD -e POSTGRES_DB=orders postgres:17-alpine)
+redis=$(docker run -d -p 127.0.0.1::6379 redis:7-alpine)
+deadline=$((SECONDS + 45))
+until docker exec "$pg" pg_isready -qh 127.0.0.1 -U postgres && docker exec "$redis" redis-cli -e ping >/dev/null; do
+    (( SECONDS < deadline )) || exit 1
+    sleep .2
+done
+SENKETSU_DB_ORDERS="postgres://postgres:$POSTGRES_PASSWORD@$(docker port "$pg" 5432/tcp)/orders?sslmode=disable"
+SENKETSU_CACHE_SESSIONS="redis://$(docker port "$redis" 6379/tcp)/0"
+export SENKETSU_DB_ORDERS SENKETSU_CACHE_SESSIONS SENKETSU_STORAGE=$tmp/storage
+unset POSTGRES_PASSWORD
+export PATH="${XDG_DATA_HOME:-"$HOME/.local/share"}/senketsu/blood-0.0.25:$PATH"
+export XDG_DATA_HOME=$tmp/data
+while :; do
+    PORT=$((20000 + RANDOM % 10000))
+    ( : >/dev/tcp/127.0.0.1/"$PORT" ) 2>/dev/null || break
+done
+export PORT
+
+api() {
+    curl -q --noproxy '*' --max-time 5 -fsS "http://127.0.0.1:$PORT$1" "${@:2}"
+}
+start_app() {
+    SENKETSU_SQL=$1 bin/senketsu run >"$tmp/app.log" 2>&1 &
+    app=$!
+    local deadline=$((SECONDS + 180))
+    until api /readyz >/dev/null 2>&1; do
+        if ! kill -0 "$app" || (( SECONDS >= deadline )); then
+            printf 'Local app did not start\n' >&2
+            exit 1
+        fi
+        sleep .2
+    done
+    kill -0 "$app"
+    api /dev/catalog | jq -e '.app == "storefront"' >/dev/null
+}
+reject() {
+    if bin/senketsu "$@" >"$tmp/out" 2>"$tmp/err"; then
+        printf 'Unexpected success: %s %s\n' "$1" "$2" >&2
+        exit 1
+    fi
+    [[ ! -s $tmp/out && -s $tmp/err && $(<"$tmp/err") != *debug-private* ]]
+}
+
+start_app 0
+bin/senketsu trace list | jq -e '. == []' >/dev/null
+bin/senketsu postgres tables orders | jq -e '.rows | any(.[0] == "orders")' >/dev/null
+bin/senketsu postgres schema orders orders | jq -e '.rows | any(.[0] == "id" and .[4] == "PRIMARY KEY")' >/dev/null
+bin/senketsu postgres rows orders orders | jq -e '.rows == [] and .total == 0' >/dev/null
+reject postgres query orders 'SELECT 1'
+grep -q 'SENKETSU_SQL=1' "$tmp/err"
+stop_app
+
+start_app 1
+for total in 3100 7900; do
+    api /orders --json "{\"shopper\":\"debug-private\",\"total\":$total,\"currency\":\"IDR\"}" \
+        -D "$tmp/headers" | jq -e '.status == "placed"' >/dev/null
+done
+trace=$(grep -i '^X-Trace-Id:' "$tmp/headers" | cut -d' ' -f2 | tr -d '\r')
+deadline=$((SECONDS + 10))
+until bin/senketsu bucket list invoices | jq -e 'length == 2' >/dev/null; do
+    (( SECONDS < deadline )) || exit 1
+    sleep .1
+done
+bin/senketsu bucket list invoices --prefix 2 --limit 1 | jq -e '
+    length == 1 and .[0].key == "2.json" and .[0].size > 0 and (.[0] | has("metadata") | not)
+' >/dev/null
+bin/senketsu bucket list invoices --offset 2 | jq -e '. == []' >/dev/null
+bin/senketsu trace list --limit 1 --status 201 --service orders | jq -e --arg id "$trace" '
+    length == 1 and .[0].id == $id and all(.[0].segments[]; has("spans") | not)
+' >/dev/null
+bin/senketsu trace get "$trace" | jq -e --arg id "$trace" '
+    .id == $id and .segment_count == 2 and any(.segments[].spans[]; .kind == "pubsub") and
+    (.segments[1].spans[0].parent == (.segments[0].spans[] | select(.kind == "pubsub") | .id)) and
+    (tostring | contains("debug-private") | not)
+' >/dev/null
+bin/senketsu metrics list | jq -e 'any(.[]; .name == "senketsu_requests_total" and .value >= 2)' >/dev/null
+http_proxy=http://127.0.0.1:1 no_proxy='' NO_PROXY='' bin/senketsu metrics get senketsu_errors_total |
+    jq -e '.value == 0' >/dev/null
+bin/senketsu postgres rows orders orders --limit 1 --offset 1 | jq -e '.total == 2 and .rows[0][0] == "2"' >/dev/null
+bin/senketsu postgres query orders 'SELECT id FROM orders ORDER BY id' --offset 1 --limit 1 |
+    jq -e '.total == 2 and .rows == [["2"]]' >/dev/null
+reject postgres insert orders orders
+reject postgres query orders 'DELETE FROM orders'
+reject postgres query orders 'SELECT 1; DELETE FROM orders'
+reject postgres query orders 'SELECT 1 -- comment'
+reject postgres query orders 'SELECT id FROM orders FOR UPDATE'
+printf 'SELECT 1%8192s' '' | reject postgres query orders -
+reject postgres query orders "SELECT 'debug-private'::int"
+printf "SELECT current_setting('transaction_read_only'), sum(total), NULL FROM orders;\n" |
+    bin/senketsu postgres query orders - | jq -e '.rows == [["on","11000",null]]' >/dev/null
+
+reject postgres query orders 'SELECT 1' --offset 1000001
+reject postgres tables missing
+reject postgres schema orders 'orders; DELETE'
+reject bucket list '../traces'
+reject bucket list invoices --limit 0
+reject trace list --limit 201
+reject trace list --limit 1 --limit 2
+reject trace list --status 099
+reject trace get 00000000000000000000000000000000
+reject trace get 11111111111111111111111111111111
+reject metrics get absent
+PORT='9400@debug-private' reject metrics list
+SENKETSU_TARGET=aws reject trace list
+SENKETSU_SECURITY_PROFILE=external reject bucket list invoices
+SENKETSU_DATA_MODE=managed reject trace list
+SENKETSU_BIND_ALL=1 reject postgres tables orders
+SENKETSU_DEV=0 reject metrics list
+
+api /dev/traces | jq -c --arg id "$trace" '
+    first(.[] | select(.id == $id and .status == 201)) as $request
+    | first(.[] | select(.method == "SUB")) as $delivery
+    | first(.[] | select(.id != $id and .status == 201)) as $other
+    | [($delivery | .id = $id | .started_ms = ($request.started_ms + 1)
+         | .spans[0].parent = $request.spans[0].id | .spans[0].detail = "debug-private"),
+       $other, $request]
+' >"$tmp/journal"
+stop_app
+(
+    cat >"$tmp/curl" <<'EOF'
+#!/usr/bin/env bash
+cat "$journal"
+printf '%s' "${response_code:-200}"
+EOF
+    chmod +x "$tmp/curl"
+    export PATH=$tmp:$PATH journal=$tmp/journal
+    bin/senketsu trace list --service orders --limit 1 | jq -e --arg id "$trace" '
+        length == 1 and .[0].id == $id and .[0].segment_count == 2
+    ' >/dev/null
+    bin/senketsu trace list --service orders --status 200 | jq -e '. == []' >/dev/null
+    bin/senketsu trace get "$trace" | jq -e '
+        [.segments[].method] == ["POST", "SUB"] and
+        .segments[1].spans[0].parent == .segments[0].spans[0].id and
+        (tostring | contains("debug-private") | not)
+    ' >/dev/null
+    response_code=302 reject trace list
+    printf '[]\000' >"$journal"
+    reject trace list
+    printf '[]%4194303s' '' >"$journal"
+    reject trace list
+    printf '{"error":"debug-private"}' >"$journal"
+    reject trace list
+    reject metrics list
+    reject postgres tables orders
+    reject bucket list invoices
+)
+printf 'Local inspection: trace groups, metrics, PostgreSQL reads, buckets and rejection paths passed\n'

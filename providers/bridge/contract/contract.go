@@ -2,7 +2,10 @@ package contract
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"strings"
+	"time"
 )
 
 var (
@@ -21,6 +24,21 @@ type Request struct {
 	Cursor   string `json:"cursor"`
 	Limit    int    `json:"limit"`
 	IfAbsent bool   `json:"if_absent"`
+	TTL      int    `json:"ttl_seconds"`
+}
+
+func (r Request) Lifetime() (time.Duration, error) {
+	if r.TTL < 1 || r.TTL > 7*24*60*60 {
+		return 0, ErrInvalid
+	}
+	return time.Duration(r.TTL) * time.Second, nil
+}
+
+func SignedURL(url, expectedHost string) (Response, error) {
+	if !strings.HasPrefix(url, "https://"+expectedHost+"/") || len(url) > 16384 {
+		return Response{}, ErrUnavailable
+	}
+	return Response{Data: base64.StdEncoding.EncodeToString([]byte(url))}, nil
 }
 
 type Object struct {

@@ -135,3 +135,35 @@ func TestBackpressure(t *testing.T) {
 		t.Fatal("expected list response")
 	}
 }
+
+func TestSigningRequiresSeparateReadAndWriteOptIn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bindings.json")
+	const base = `{"bucket":{"files":"physical"},"sign-download":{"files":"`
+	if err := os.WriteFile(path, []byte(base+`other"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("inconsistent bucket accepted")
+	}
+	if err := os.WriteFile(path, []byte(base+`physical"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	h := New(b, stub(func(_ context.Context, kind, target, action string, req contract.Request) (contract.Response, error) {
+		calls++
+		if kind != "bucket" || target != "physical" || action != "sign-download" || req.TTL != 3600 || req.Key != "x" {
+			t.Fatal("unexpected signing inputs")
+		}
+		return contract.Response{}, nil
+	}))
+	const body = `{"key":"x","ttl_seconds":3600}`
+	const download = "/v1/bucket/files/sign-download"
+	if call(h, "/v1/bucket/files/sign-upload", body, nil).Code != 403 || call(h, download, `{"key":"x"}`, nil).Code != 400 ||
+		call(h, download, `{"key":"x","ttl_seconds":604801}`, nil).Code != 400 || call(h, download, body, nil).Code != 200 || calls != 1 {
+		t.Fatal("signing policy mismatch")
+	}
+}

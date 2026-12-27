@@ -1,0 +1,135 @@
+# Workload packaging
+
+`bin/senketsu package plan` turns an explicit, validated Senketsu catalog and
+placement file into one JSON document. It doesn't run the app, contact a cloud,
+or read credentials. `build` demonstrates that contract with a small, native
+Blood library service. This is a **local synthetic-data example**, not a new
+deployment mode for the monolithic storefront.
+
+## Run it
+
+From the repo root with Blood 0.0.25, Bash, jq 1.6+, Linux Docker and Compose:
+
+```sh
+bin/senketsu setup
+b=deploy/workloads
+bin/senketsu package plan "$b/library.json" "$b/split.json" development
+bin/senketsu package plan "$b/library.json" "$b/grouped.json" preview
+bash tests/workloads.sh
+```
+
+The test builds three local images, starts two disposable Compose projects and
+cleans up. It verifies the actual container files, database permissions, remote
+call and outage, hidden private route, grouped call and preview page size. It
+also checks malformed manifests and filters synthetic AWS and GCP identifiers
+offline. It never pushes images or applies infrastructure changes.
+
+To inspect a **split** run yourself in Bash:
+
+```sh
+b=deploy/workloads
+tmp=$(mktemp -d)
+out=$tmp/library
+bin/senketsu package build "$b/library.json" "$b/split.json" development "$out"
+export LIBRARY_ADMIN_PASSWORD=$(openssl rand -hex 24)
+export LIBRARY_DB_PASSWORD=$(openssl rand -hex 24)
+stack() { docker compose --env-file /dev/null -p "library-$$" -f "$out/compose.json" "$@"; }
+stack up -d --wait postgres
+stack run --rm migrate
+stack up -d
+base=http://$(stack port web 9400)
+curl --retry 8 --retry-connrefused -fsS "$base/readyz"
+curl -fsS "$base/books"
+stack run --rm schedule
+stack run --rm index
+curl -fsS "$base/books"
+stack --profile tasks down --volumes
+xargs -r docker image rm < "$out/images"
+unset LIBRARY_DB_PASSWORD LIBRARY_ADMIN_PASSWORD
+rm -rf -- "$tmp"
+```
+
+The first count is zero. `schedule` enqueues three IDs; the one-shot
+`catalog.index` worker moves them into `books`. The split reader returns three,
+`discovery: remote` and the development origin. To try the **grouped** run,
+use `grouped.json` and `preview` and change `stack port web` to `stack port
+library`. Expect one result (`PageSize: 1`), `discovery: colocated`, environment
+`pr-42` and `http://preview.localhost`. These origins are metadata, not DNS
+records, generated certificates or a Host-header authentication mechanism.
+
+`build` only accepts the library catalog, its worker and edge. It compiles a
+single executable against the checkout's SDK and lockfile in a temporary
+workspace. Each nonroot image contains its own `runtime.json`; only the catalog
+image carries migration SQL. Build contexts contain no checkout or environment
+files. `OUTPUT` must be new. `plan.json` and `*.runtime.json` are deterministic;
+the local Docker tags recorded in `images` are unique per build. Compose
+substitutes temporary hexadecimal passwords at launch, not at build time.
+Treat Docker access and rendered Compose config as privileged. Only the
+reader's HTTP listener is published, on an OS-selected loopback port. The
+private peer and SQL networks have no external routes. PostgreSQL binds no
+host port. The reader receives neither the SQL network nor the database URL
+when split. Grouped services and their named worker **share** runtime access.
+
+The privileged migration must run before first boot. Runtime processes cannot
+create application tables. The operator supplies the schedule and worker
+invocations separately: the demo has no autonomous scheduler, supervisor or
+distributed lease. It uses local-profile HTTP and PostgreSQL on Docker networks,
+not authenticated service transport. Don't put these containers on a public or
+shared network.
+
+## Plan other catalogs
+
+```sh
+tmp=$(mktemp -d)
+bin/senketsu plan > "$tmp/storefront.json"
+printf '%s\n' '{"groups":{"web":["orders","reports"],"back":["pricing","receipts"]}}' > "$tmp/groups.json"
+bin/senketsu package plan "$tmp/storefront.json" "$tmp/groups.json" development
+rm -rf -- "$tmp"
+```
+
+Inputs are single JSON documents of at most 1 MiB each, without duplicate keys.
+Start with the app's compiled catalog. The packager checks placement, references,
+discovery and grants; it isn't a replacement for the app's SDK route, schedule
+or source validation. `groups` assigns every service to exactly one nonempty
+workload. `workers` maps services to lists of worker names, always placed with
+that service. `service_discovery` includes only declared calls to other groups,
+using `http://<workload>:9400` and the corresponding `SENKETSU_SERVICE_*` key.
+`colocated` lists direct targets hosted in the same workload instead.
+
+`gateways` maps each gateway to a hosting `service` and an ordered `origins`
+array. Use lowercase HTTP(S) origins with no path, userinfo or query. The first
+is canonical; `*` may occur only once globally and never first. There is no
+implicit gateway. `config` maps service → config name → nonnegative 32-bit
+signed integer. The optional `preview` overlay has a distinct `name`, optional
+replacement origin lists by gateway and optional config overrides by service.
+Selecting preview requires that overlay and emits environment type `ephemeral`.
+It doesn't create or destroy a hosted preview.
+
+Optional top-level `uses` in the catalog is an array of
+`{"service":"reader","kind":"bucket","name":"covers","action":"read"}` entries.
+**No use, no grant**, including for owners. Secret and config names resolve
+within the using service. Subscriptions and cron jobs require their owner.
+The emitted `service_grants` preserve service intent, `workload_grants` are
+their union and `runtime_env` lists variable names, not values.
+
+| Kind | Explicit actions |
+| --- | --- |
+| database, cache | `read`, `write` |
+| bucket | `read`, `write`, `list`, `delete` |
+| topic | `publish` |
+| subscription | `consume` |
+| secret | `read` |
+| config | `read` |
+| cron | `run` |
+
+Append `aws BINDINGS` or `gcp BINDINGS` to **plan** to filter an existing
+Terraform `bindings` JSON document. Supply only identifiers, never credentials,
+DSNs, access tokens or secret values. The resulting
+`.workloads.<group>.provider_bindings` is a [bridge](../../providers/bridge/README.md)
+map restricted to explicitly used buckets, topics, subscriptions and secret
+IDs. Don't run a bridge for an empty map. Ambiguous service-local secret names
+are refused for cloud maps. No API calls are made, and no IAM policy is
+installed. The bridge limits resource names, **not actions per caller**.
+Actual action-level enforcement requires separately reviewed provider identities,
+SQL roles, ACLs and network controls. The generated maps do not verify O8 or
+grant cloud access.

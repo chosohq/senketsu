@@ -56,8 +56,9 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 
 | Guide | Focus |
 | --- | --- |
-| [CLI](bin/README.md) · [Runtime](docs/runtime.md) | Version pin, watch, planning, inter-service calls, request context and shutdown |
-| [Gateway](sdk/routing/README.md) · [Service calls](sdk/peers/README.md) · [OpenAPI](codegen/README.md) | Explicit path rules, rewrites, hooks, browser write protection, authenticated private calls and typed clients |
+| [CLI](bin/README.md) · [Sessions](docs/sessions.md) · [Inspection](docs/inspect.md) · [Runtime](docs/runtime.md) | Watch, detach, reattach, planning, trace lookup, request context and shutdown |
+| [Gateway](sdk/routing/README.md) · [Private calls](sdk/peers/README.md) | Explicit path rules, rewrites, hooks, browser write protection and authenticated private calls |
+| [OpenAPI](codegen/README.md) · [GraphQL](codegen/graphql/README.md) | Generate typed Blood clients from service contracts |
 | [PostgreSQL](sdk/database/README.md) · [Readers](sdk/database/READERS.md) · [ClickHouse](sdk/clickhouse/README.md) | Pools, migrations, typed cardinality checks, read-only roles and dirty migration recovery |
 | [Messages](sdk/broker/README.md) | Attribute filters, trace propagation, ordered keys, batches, retry and replay |
 | [Objects](sdk/storage/README.md) · [Conditions](sdk/storage/CONDITIONS.md) · [Settings](sdk/storage/CONFIG.md) | Streaming writes, ETags, revisions, retention, scoped secrets and validated configuration reloads |
@@ -67,6 +68,7 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | [External security profile](deploy/secure/README.md) | Mutual TLS, separate database identities and OpenSSL-backed operations |
 | [Managed connections](deploy/managed/README.md) · [Recovery drills](deploy/operations/README.md) | Opt-in SCRAM and Redis authentication over TLS, backup, restore and rollback |
 | [Cloud SDK](sdk/cloud/README.md) · [Deployment](deploy/targets.md) | AWS, Google Cloud and self-hosted runtimes, workload identity, automatic HTTPS |
+| [Workload packaging](deploy/workloads/README.md) | Plan grouped permissions and service discovery, run split and grouped local images |
 | [Infrastructure](deploy/README.md) · [Release checks](docs/release.md) | Terraform plans, container checks, measurements and known gaps |
 
 ## Preview a deployment
@@ -89,6 +91,10 @@ bin/senketsu test
 SENKETSU_ENTRY=hello.main bin/senketsu test
 bash tests/policy.sh
 bash tests/codegen.sh
+bash tests/graphql.sh
+bash tests/sessions.sh
+bash tests/debug.sh
+bash tests/workloads.sh
 bash tests/peers.sh
 bash tests/clickhouse.sh
 BLOOD_CPU=generic bin/senketsu build

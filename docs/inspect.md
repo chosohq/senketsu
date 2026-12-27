@@ -1,0 +1,47 @@
+# Inspect a running development app
+
+Start the [storefront](../bin/README.md#local-development) with `bin/senketsu run` using **disposable local resources and synthetic data only**. In another terminal, use the same `PORT` (default `9400`). These commands read snapshots from the live dashboard. They never start an app, provision resources or open a database connection themselves.
+
+```sh
+curl -q --noproxy '*' -fsS "http://127.0.0.1:${PORT:-9400}/orders" >/dev/null
+bin/senketsu trace list --service orders --status 200 --limit 5
+id=$(bin/senketsu trace list --service orders --limit 1 | jq -er '.[0].id')
+bin/senketsu trace get "$id" | jq '.segments[].spans[] | {service, kind, duration_us}'
+bin/senketsu metrics list
+bin/senketsu metrics get senketsu_requests_total
+bin/senketsu postgres tables orders
+bin/senketsu postgres schema orders orders
+bin/senketsu postgres rows orders orders --limit 10 --offset 0
+bin/senketsu bucket list invoices --prefix 1 --limit 10
+```
+
+Each successful inspection prints one JSON value. Missing IDs, metrics or resources, rejected queries, invalid arguments and failed requests exit nonzero with a diagnostic on stderr. An empty list is successful. `--limit` accepts 1–200 (default 50); `--offset` accepts 0–1,000,000 (default 0). Use `bin/senketsu trace --help` for all forms.
+
+## Trace groups and metrics
+
+- `trace list` returns `[{id, segment_count, segments}]`, newest completed group first. `--service` and `--status` (100–599) must match the **same** segment. Matching keeps the whole group; the limit counts groups, not segments.
+- `trace get ID` takes a nonzero 32-digit hexadecimal ID, e.g. the `X-Trace-Id` response header. It returns one group with per-segment spans, including span and parent IDs. Segments are ordered by start time. Span times are relative to their own segment, not one shared clock.
+- The local journal retains up to 200 completed segments and 2 MiB, drops individual records over 256 KiB, and resets on restart. Grouping only joins matching IDs in that journal. It cannot recover evicted spans, fetch a peer's history or infer missing links from timestamps.
+- `metrics list` returns an array of `{name, value}` for the dashboard's unlabelled integer samples. `metrics get NAME` returns one sample. The local request and error counters include background work; `senketsu_trace_bytes` measures retained journal bytes.
+
+## PostgreSQL and objects
+
+`postgres tables DATABASE` lists up to 1,000 public tables. `schema DATABASE TABLE` describes columns and keys; `rows DATABASE TABLE` reads a page in the explorer's physical order. Use simple table identifiers (letters, digits and underscores, not starting with a digit, up to 63 bytes). Results contain `columns`, `rows` (text cells or JSON `null`) and `total`.
+
+For a custom read, explicitly enable SQL **when starting the app**: `SENKETSU_SQL=1 bin/senketsu run`. This also enables the dashboard's insert controls. The CLI exposes no insert command. Use `-` to read from stdin instead of putting SQL in the argument list. Keep secrets out of statements: PostgreSQL can log query text independently.
+
+```sh
+bin/senketsu postgres query orders 'SELECT id, total FROM orders ORDER BY id' --limit 25
+printf '%s\n' 'SELECT currency, sum(total) FROM orders GROUP BY currency' |
+  bin/senketsu postgres query orders -
+```
+
+The CLI accepts a single `SELECT` up to 8,192 bytes, with no comment delimiters or internal semicolons, even inside strings. The [explorer](../sdk/database/explorer.blood) runs a cursor in a read-only transaction with a five-second statement timeout and rolls back the query savepoint. This is not a sandbox for untrusted SQL or side-effecting functions. Counting `total` may scan beyond the requested page.
+
+`bucket list BUCKET` returns keys, sizes, content types, ETags and revisions, not object bodies or user metadata. An optional literal `--prefix` (1–1,024 bytes) is applied before `--offset` and `--limit`. Bucket and trace filters are client-side and do not reduce the dashboard response size.
+
+## Boundaries and verification
+
+The CLI only calls `http://127.0.0.1:$PORT/dev/` with proxying and redirects disabled, a 15-second request timeout and a 4 MiB response cap. It rejects nonlocal profiles, cloud targets, binding to all interfaces and explicitly disabled development mode. A loopback port does not authenticate the server or isolate other local users. Don't point the app at real data or expose its dashboard. Diagnostics omit raw response bodies and database errors. Span details (including log messages and SQL text) are omitted, but application-defined names, keys and requested database results can still be sensitive.
+
+After `bin/senketsu setup`, with Bun 1.5.0 and local Docker available, run `bash tests/debug.sh` from the checkout with the storefront stopped. It boots `bin/senketsu run` against fresh PostgreSQL and Redis containers and temporary file storage, checks SQL off and on, and exercises a multi-segment fixture built from the live journal. It does not test cloud providers.

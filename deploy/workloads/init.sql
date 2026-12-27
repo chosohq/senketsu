@@ -1,0 +1,6 @@
+\getenv password LIBRARY_DB_PASSWORD
+CREATE ROLE library_runtime LOGIN PASSWORD :'password';
+REVOKE ALL ON DATABASE books FROM PUBLIC;
+GRANT CONNECT ON DATABASE books TO library_runtime;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO library_runtime;

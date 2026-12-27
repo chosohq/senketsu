@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+root=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
+cd "$root"
+entry=${SENKETSU_ENTRY:-storefront.main}
+home=${XDG_DATA_HOME:-"$HOME/.local/share"}/senketsu
+registry=$home/sessions
+key=$(printf '%s\0' "$root" "$entry" | sha256sum)
+key=${key%% *}
+state=$registry/$key
+record=$state/session.json
+log=$state/activity.log
+
+die() { printf 'senketsu session: %s\n' "$*" >&2; exit 1; }
+usage() { die 'usage: session start [--port N] [--json] | status [--json] | list [--json] | logs [--follow] | attach | stop'; }
+
+private_dir() {
+    mkdir -p -- "$1"
+    [[ ! -L $1 && -O $1 && $(stat -c %a "$1") == 700 ]] || die 'expected a private session directory (0700)'
+}
+
+locked() {
+    local result=0
+    [[ -f $1/lock ]] || return 1
+    flock -n -E 42 "$1/lock" true || result=$?
+    case $result in
+        0) return 1 ;;
+        42) return 0 ;;
+        *) die 'cannot check session lock' ;;
+    esac
+}
+
+publish() {
+    jq -cn --arg checkout "$root" --arg entry "$entry" --arg namespace "$key" \
+        --arg id "$id" --arg state "$1" --argjson port "$port" \
+        '{checkout:$checkout, entry:$entry, namespace:$namespace, id:$id, state:$state,
+          active:($state != "stopped" and $state != "failed"), port:$port,
+          url:("http://127.0.0.1:" + ($port | tostring))}' >"$record.tmp"
+    mv -T "$record.tmp" "$record"
+}
+
+status() {
+    if [[ ! -f $record ]]; then
+        jq -cn --arg checkout "$root" --arg entry "$entry" --arg namespace "$key" \
+            '{checkout:$checkout, entry:$entry, namespace:$namespace, active:false, state:"absent"}'
+    elif locked "$state"; then
+        jq -c . "$record"
+    else
+        jq -c 'if .active then .active = false | .state = "failed" else . end' "$record"
+    fi
+}
+
+event() { TZ=UTC printf '%(%FT%TZ)T %s\n' -1 "$1" >>"$log"; }
+valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ && $1 -ge 1024 && $1 -le 65535 ]]; }
+
+reserve() {
+    local listeners
+    exec 6>>"$registry/port-$1"
+    flock -n 6 || return 1
+    listeners=$(ss -Hnlt "( src 127.0.0.1 or src 0.0.0.0/32 or src ::/128 ) and sport = :$1") ||
+        die 'cannot check local TCP listeners'
+    [[ -z $listeners ]] || return 1
+    port=$1
+}
+
+choose_port() {
+    local previous preferred=${PORT:-9400} i
+    if [[ -n $1 ]]; then
+        valid_port "$1" || die '--port must be 1024..65535'
+        reserve "$1" || die 'requested port is in use'
+        return
+    fi
+    valid_port "$preferred" || die 'PORT must be 1024..65535'
+    if [[ -f $record ]]; then
+        previous=$(jq -r .port "$record")
+        if valid_port "$previous" && reserve "$previous"; then return; fi
+    fi
+    for ((i=0; i<128; i++)); do
+        if reserve "$((1024 + (preferred - 1024 + i) % 64512))"; then return; fi
+    done
+    die 'no free session port'
+}
+
+local_only() {
+    [[ ${SENKETSU_SECURITY_PROFILE-local} == local && ${SENKETSU_TARGET-self-hosted} == self-hosted &&
+       ${SENKETSU_DATA_MODE-mtls} == mtls && ${SENKETSU_BIND_ALL-0} == 0 &&
+       ! -v SENKETSU_PREVIEW_HOST ]] || die 'sessions require local loopback development'
+    [[ ! -v SENKETSU_STORAGE && -z ${!SENKETSU_DB_@} && -z ${!SENKETSU_CACHE_@} && -z ${!SENKETSU_SERVICE_@} ]] ||
+        die 'sessions require checkout-managed resources'
+    [[ ${DOCKER_CONTEXT-default} == default && ${DOCKER_HOST-unix:///var/run/docker.sock} == unix:///* ]] ||
+        die 'sessions require a local Docker socket'
+    unset DOCKER_CONTEXT
+    export DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}
+}
+
+start() {
+    local requested='' deadline phase
+    while (( $# )); do
+        case $1 in
+            --port) [[ -z $requested && -n ${2:-} ]] || usage; requested=$2; shift ;;
+            --json) ;;
+            *) usage ;;
+        esac
+        shift
+    done
+    local_only
+    private_dir "$state"
+    mkdir -p .senketsu
+    exec 5>>".senketsu/session-$key.lock"
+    flock -n 5 || die 'session already active in this checkout; use attach or stop'
+    exec 7>>"$state/lock"
+    flock -n 7 || die 'session already active; use attach or stop'
+    choose_port "$requested"
+    id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    : >"$log.tmp"
+    mv -T "$log.tmp" "$log"
+    event "starting watch on 127.0.0.1:$port"
+    publish starting
+    (trap '' HUP; exec setsid -f bash bin/session _watch "$id" "$port") </dev/null >/dev/null 2>&1
+    exec 5>&- 6>&- 7>&-
+    deadline=$((SECONDS + 190))
+    while locked "$state"; do
+        phase=$(jq -r --arg id "$id" 'select(.id == $id) | .state' "$record")
+        case $phase in
+            running) status; return ;;
+            starting) ;;
+            *) break ;;
+        esac
+        (( SECONDS < deadline )) || die 'startup timeout; check session status'
+        sleep .25
+    done
+    die 'watch failed to start; see session logs or run --watch in the foreground'
+}
+
+ready_child() {
+    local socket children
+    socket=$(ss -Hnltp "src 127.0.0.1 and sport = :$port") || return 1
+    [[ $socket != *$'\n'* && $socket == *" 127.0.0.1:$port "* && $socket =~ ,pid=([1-9][0-9]*), ]] || return 1
+    local candidate=${BASH_REMATCH[1]}
+    children=$(<"/proc/$runner/task/$runner/children") || return 1
+    [[ " $children " == *" $candidate "* ]] || return 1
+    [[ $(curl -q --noproxy '*' -fs --max-time 1 "http://127.0.0.1:$port/readyz") == ready ]] || return 1
+    app=$candidate
+}
+
+end_watch() {
+    trap '' TERM INT
+    if [[ -n $runner ]]; then
+        kill -TERM %+ 2>/dev/null || true
+        wait "$runner" || true
+    fi
+    if [[ -d $state/stop-$id ]]; then
+        rmdir "$state/stop-$id"
+        event 'stopped'
+        publish stopped
+    else
+        event 'watch failed; use foreground run --watch for diagnostics'
+        publish failed
+    fi
+}
+
+watch() {
+    [[ $# == 2 && $1 =~ ^[0-9a-f]{32}$ ]] || usage
+    valid_port "$2" || usage
+    id=$1 port=$2
+    [[ /proc/self/fd/5 -ef .senketsu/session-$key.lock && /proc/self/fd/6 -ef $registry/port-$port &&
+       /proc/self/fd/7 -ef $state/lock ]] || usage
+    flock -n 5 || usage
+    flock -n 6 || usage
+    flock -n 7 || usage
+    jq -e --arg id "$id" '.id == $id and .state == "starting"' "$record" >/dev/null || usage
+    local_only
+    local deadline=$((SECONDS + 180)) app='' children
+    runner=''
+    trap end_watch EXIT
+    trap 'exit 1' TERM INT
+    PORT=$port setpriv --pdeathsig TERM bash bin/senketsu run --watch &
+    runner=$!
+    while kill -0 "$runner" 2>/dev/null; do
+        if [[ -d $state/stop-$id ]]; then publish stopping; return; fi
+        children=$(<"/proc/$runner/task/$runner/children") || break
+        if [[ -z $app || " $children " != *" $app "* ]]; then
+            if ready_child; then
+                event "watch ready on 127.0.0.1:$port"
+                publish running
+            elif [[ -n $app ]]; then
+                event 'watch restarting'
+                publish starting
+                deadline=$((SECONDS + 180))
+                app=''
+            elif (( SECONDS >= deadline )); then
+                event 'readiness timeout'
+                return 1
+            fi
+        fi
+        sleep .5
+    done
+    wait "$runner" || true
+    runner=''
+}
+
+stop() {
+    local current deadline=$((SECONDS + 45))
+    [[ -f $record ]] || die 'no active session'
+    current=$(jq -er 'select(.active) | .id | select(test("\\A[0-9a-f]{32}\\z"))' "$record") || die 'no active session'
+    locked "$state" || die 'no active session'
+    mkdir "$state/stop-$current" 2>/dev/null || [[ -d $state/stop-$current ]] || die 'cannot request stop'
+    while ! flock -w .5 "$state/lock" true; do
+        [[ $(jq -r .id "$record") == "$current" ]] || return 0
+        (( SECONDS < deadline )) || die 'stop requested; watch is still draining'
+    done
+}
+
+attach() {
+    locked "$state" || die 'no active session'
+    exec 4<"$log"
+    tail -n 50 <&4
+    while [[ /proc/self/fd/4 -ef $log ]] && ! flock -w .5 "$state/lock" true; do
+        cat <&4
+    done
+    cat <&4
+}
+
+[[ $home == /* && ! -L $home ]] || die 'expected an absolute local data directory'
+[[ $entry =~ ^[a-zA-Z_][a-zA-Z_0-9]*(\.[a-zA-Z_][a-zA-Z_0-9]*)+$ ]] || die 'expected a qualified Blood entry'
+private_dir "$registry"
+action=${1:-}
+shift || true
+case $action in
+    start) start "$@" ;;
+    _watch) watch "$@" ;;
+    status|list)
+        [[ $# == 0 || ( $# == 1 && $1 == --json ) ]] || usage
+        if [[ $action == status ]]; then status; exit; fi
+        for dir in "$registry"/*; do
+            if [[ -d $dir && ! -L $dir && -f $dir/session.json ]] && locked "$dir"; then
+                jq -c 'select(.active)' "$dir/session.json"
+            fi
+        done | jq -s 'sort_by(.checkout, .entry)' ;;
+    stop|attach) [[ $# == 0 ]] || usage; "$action" ;;
+    logs)
+        if [[ $# == 1 && $1 == --follow ]]; then attach; exit; fi
+        [[ $# == 0 ]] || usage
+        [[ -f $log ]] || die 'no session logs'
+        tail -n 50 "$log" ;;
+    *) usage ;;
+esac
