@@ -206,7 +206,7 @@ docker exec "$pg" psql -X -v ON_ERROR_STOP=1 -U postgres -d orders -qc "
 bin/senketsu pubsub failed issue-receipt | jq -e --arg id "$delivery" '
     .failed==1 and .entries[0].id==$id and .entries[0].state=="failed" and (tostring|contains("debug-private")|not)
 ' >/dev/null
-bin/senketsu pubsub release issue-receipt "$delivery" | jq -e '.paused and .waiting==1 and .failed==0' >/dev/null
+bin/senketsu pubsub release issue-receipt "$delivery" | jq -e '.paused and .waiting==1 and .failed==0 and .release=="requeued"' >/dev/null
 reject pubsub release issue-receipt "$delivery"
 bin/senketsu pubsub show issue-receipt "$delivery" | jq -e '
     [.entries[].state]==["waiting","released","failed","claimed","published"] and (tostring|contains("debug-private")|not)
@@ -218,6 +218,49 @@ until api "/receipts/$(jq -er .id "$tmp/paused")" >"$tmp/replayed" 2>/dev/null; 
     sleep .1
 done
 cmp "$tmp/paused" "$tmp/replayed"
+bin/senketsu pubsub pause issue-receipt | jq -e '.paused' >/dev/null
+for slot in retry dead waiting excluded; do
+    api /orders --json '{"shopper":"debug-private","total":3000,"currency":"IDR"}' >"$tmp/$slot"
+done
+read -r retry dead waiting excluded < <(bin/senketsu pubsub queue issue-receipt | jq -er '
+    select(.waiting==4 and .paused) | [.entries[].id] | @tsv')
+docker exec "$pg" psql -X -v ON_ERROR_STOP=1 -U postgres -d orders -qc "
+    UPDATE senketsu_deliveries SET ordering_key='a', context='{\"attributes\":{\"region\":\"eu\"}}';
+    UPDATE senketsu_deliveries SET attempt=2, available_at=now()+interval '1 hour' WHERE message_id=$retry;
+    UPDATE senketsu_deliveries SET attempt=1, dead_at=now() WHERE message_id IN ($dead,$excluded);
+    UPDATE senketsu_deliveries SET context='{\"attributes\":{\"region\":\"us\"}}' WHERE message_id=$excluded;
+    UPDATE senketsu_subscriptions SET filter_by='{\"region\":\"eu\"}';"
+queue_status 403 --json "{\"action\":\"release\",\"id\":\"$retry\"}"
+queue_status 409 --json "{\"action\":\"release\",\"id\":\"$waiting\"}" -H "$header"
+bin/senketsu pubsub release issue-receipt "$retry" | jq -e '.release=="woken" and .paused and .entries[0].attempt==0' >/dev/null
+reject pubsub release issue-receipt "$retry"
+bin/senketsu pubsub release issue-receipt "$excluded" | jq -e '.release=="discarded" and .failed==1 and .waiting==2' >/dev/null
+reject pubsub release issue-receipt "$excluded"
+bin/senketsu pubsub release issue-receipt "$dead" | jq -e '.release=="requeued" and .failed==0 and .waiting==3' >/dev/null
+stop_app
+docker restart "$pg" >/dev/null
+deadline=$((SECONDS + 45))
+until docker exec "$pg" pg_isready -qh 127.0.0.1 -U postgres; do
+    (( SECONDS < deadline )) || exit 1
+    sleep .2
+done
+SENKETSU_DB_ORDERS="${SENKETSU_DB_ORDERS%@*}@$(docker port "$pg" 5432/tcp)/orders?sslmode=disable"
+start_app 0
+bin/senketsu pubsub queue issue-receipt | jq -e --arg ids "$retry $waiting $dead" '
+    .paused and ([.entries[].id] | join(" "))==$ids and all(.entries[]; .attempt==0 and .state=="waiting")
+' >/dev/null
+bin/senketsu pubsub resume issue-receipt | jq -e '.paused|not' >/dev/null
+deadline=$((SECONDS + 10))
+until bin/senketsu pubsub queue issue-receipt | jq -e '.entries==[]' >/dev/null; do
+    (( SECONDS < deadline )) || exit 1
+    sleep .1
+done
+bin/senketsu pubsub history issue-receipt | jq -e --arg ids "$retry $waiting $dead" '
+    [.entries[] | select(.state=="acknowledged")][:3] | (reverse | map(.id) | join(" "))==$ids and all(.[]; .attempt==1)
+' >/dev/null
+bin/senketsu pubsub show issue-receipt "$excluded" | jq -e '.entries[0].state=="discarded"' >/dev/null
+[[ $(curl -q --noproxy '*' --max-time 5 -sS -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:$PORT/receipts/$(jq -er .id "$tmp/excluded")") == 404 ]]
 stop_app
 SENKETSU_PREVIEW_HOST=dashboard.example.invalid start_app 0
 bin/senketsu pubsub queue issue-receipt | jq -e '(.can_control|not) and .entries==[]' >/dev/null
@@ -274,5 +317,7 @@ EOF
     reject postgres tables orders
     reject bucket list invoices
     reject pubsub queue issue-receipt
+    printf '%s\n' '{"topic":"orders","subscription":"issue-receipt","paused":true,"can_control":true,"waiting":0,"active":0,"failed":0,"entries":[],"release":"debug-private"}' >"$journal"
+    reject pubsub release issue-receipt 1
 )
 printf 'Local inspection: native MCP stdio, trace groups, metrics, PostgreSQL reads, buckets, queue controls and rejection paths passed\n'

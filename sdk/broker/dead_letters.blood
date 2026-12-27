@@ -40,29 +40,74 @@ pub fn Subscription.dead_letters<T>(
 
 pub fn Subscription.replay<T>(sub: Subscription<T>, mut db: pg.Conn, id: i64) -> bool
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    sub.release_held(mut db, id, false)? is .Requeued
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReleaseOutcome { Ineligible, Woken, Requeued, Discarded }
+
+pub fn Subscription.release<T>(sub: Subscription<T>, mut db: pg.Conn, id: i64) -> ReleaseOutcome
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    sub.release_held(mut db, id, true)?
+}
+
+priv fn Subscription.release_held<T>(sub: Subscription<T>, mut db: pg.Conn, id: i64, retries: bool) -> ReleaseOutcome
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     broker_validate(sub)?
-    db.exec(r"
-        WITH gate AS MATERIALIZED (
-            SELECT message_id, CASE WHEN ordering_key <> '' THEN
-                pg_advisory_xact_lock(hashtextextended(topic, hashtextextended(ordering_key, 0))) END
-            FROM senketsu_deliveries
-            WHERE topic = $1 AND subscription = $2 AND message_id = $3
-              AND dead_at <= statement_timestamp()
-              AND EXISTS (
-                  SELECT FROM senketsu_subscriptions WHERE topic = $1 AND name = $2
-                  AND wire = $4 AND confirmed = $5::boolean AND policy = $6::jsonb
-              )
-            FOR UPDATE
+    let result = db.query(r#"
+        WITH binding AS MATERIALIZED (
+            SELECT filter_by FROM senketsu_subscriptions
+            WHERE topic = $1 AND name = $2 AND wire = $4 AND confirmed = $5::boolean AND policy = $6::jsonb
+            FOR SHARE
+        ), held AS MATERIALIZED (
+            SELECT d.message_id, d.ordering_key, d.dead_at IS NOT NULL AS dead, b.filter_by,
+                CASE WHEN d.context IS NULL OR json_typeof(d.context) = 'object'
+                     THEN coalesce(d.context::jsonb -> 'attributes', '{}'::jsonb) END AS attrs
+            FROM binding b CROSS JOIN senketsu_deliveries d
+            WHERE d.topic = $1 AND d.subscription = $2 AND d.message_id = $3
+              AND (d.lease_until IS NULL OR d.lease_until <= statement_timestamp())
+              AND (d.dead_at <= statement_timestamp() OR
+                   ($8::boolean AND d.dead_at IS NULL AND d.attempt > 0 AND d.available_at > statement_timestamp()
+                    AND (d.expires_at IS NULL OR d.expires_at > statement_timestamp())))
+            FOR UPDATE OF d
+        ), decision AS MATERIALIZED (
+            SELECT message_id, ordering_key, dead,
+                   CASE WHEN jsonb_typeof(attrs) = 'object'
+                        AND NOT jsonb_path_exists(attrs, '$.* ? (@.type() != "string")')
+                        THEN FILTER_MATCH END AS matches
+            FROM held
+        ), gate AS MATERIALIZED (
+            SELECT message_id, dead, CASE WHEN dead AND ordering_key <> '' THEN
+                pg_advisory_xact_lock(hashtextextended($1, hashtextextended(ordering_key, 0))) END
+            FROM decision WHERE matches
+        ), released AS (
+            UPDATE senketsu_deliveries d SET
+                position = CASE WHEN g.dead THEN nextval('senketsu_broker_seq') ELSE d.position END,
+                expires_at = CASE WHEN g.dead THEN clock_timestamp() + $7::bigint * interval '1 millisecond'
+                                  ELSE d.expires_at END,
+                available_at = clock_timestamp(), attempt = 0, lease_token = NULL, lease_until = NULL,
+                renew_until = NULL, dead_at = NULL, reason = ''
+            FROM gate g WHERE d.topic = $1 AND d.subscription = $2 AND d.message_id = g.message_id
+            RETURNING CASE WHEN g.dead THEN 'requeued' ELSE 'woken' END AS outcome
+        ), discarded AS (
+            DELETE FROM senketsu_deliveries d USING decision x
+            WHERE d.topic = $1 AND d.subscription = $2 AND d.message_id = x.message_id AND NOT x.matches
+            RETURNING 'discarded' AS outcome
         )
-        UPDATE senketsu_deliveries d SET
-            position = nextval('senketsu_broker_seq'), available_at = clock_timestamp(),
-            expires_at = clock_timestamp() + $7::bigint * interval '1 millisecond',
-            attempt = 0, lease_token = NULL, lease_until = NULL, renew_until = NULL, dead_at = NULL, reason = ''
-        FROM gate g WHERE d.topic = $1 AND d.subscription = $2 AND d.message_id = g.message_id",
+        SELECT outcome FROM released UNION ALL SELECT outcome FROM discarded
+        UNION ALL SELECT 'invalid' FROM decision WHERE matches IS NULL"#.replace("FILTER_MATCH", broker_filter_sql("attrs")),
         [
             pg.Param.text(sub.topic.name), pg.Param.text(sub.name), pg.Param.text("$id"),
             pg.Param.text(sub.topic.wire), pg.Param.text("${sub.topic.confirmed}"),
-            pg.Param.text(std.json.encode(sub.policy)), pg.Param.text("${sub.policy.retention_ms}")
+            pg.Param.text(std.json.encode(sub.policy)), pg.Param.text("${sub.policy.retention_ms}"),
+            pg.Param.text("$retries")
         ], 0, .None
-    )? == 1
+    )?
+    if result.rows.is_empty() { return .Ineligible }
+    match broker_column(result.rows[0], 0)? {
+        "requeued" => .Requeued,
+        "woken" => .Woken,
+        "discarded" => .Discarded,
+        _ => fail .Config("invalid stored broker filter or attributes")
+    }
 }

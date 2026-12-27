@@ -75,8 +75,9 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-debug-bucket | bin/debug.jq:75 | Filter object keys by literal prefix before paging and return only key, size, content type, ETag and revision. |
 | tools-queue-input | bin/debug:68 | Queue commands require a valid subscription, a canonical positive signed 64-bit ID only for show and release, and bounded limits only on list operations. |
 | tools-queue-projection | bin/debug.jq:82 | Preserve exact decimal ID strings and only structural fields; reject a mismatched subscription, invalid state or oversized page rather than printing raw diagnostics. |
-| tools-queue-selection | dashboard/app/components/PubSubQueue.vue:29 | A stale view response or superseded lookup must not display one message's rows for a different selection. |
-| tools-queue-mutation | dashboard/app/components/PubSubQueue.vue:38 | The UI dispatches a release only after confirming that ID under local control and never issues a second mutation while the first is pending. |
+| tools-queue-selection | dashboard/app/components/PubSubQueue.vue:30 | A stale view response or superseded lookup must not display one message's rows for a different selection. |
+| tools-queue-mutation | dashboard/app/components/PubSubQueue.vue:50 | The UI dispatches a release only after confirming the selected dead letter or delayed retry under local control and never issues a second mutation while the first is pending. |
+| tools-queue-release | bin/debug.jq:85 | Project only a known disposition on release, never one on reads or other controls. Distinguish a discard from both returns to the queue. |
 | tools-mcp-local | bin/senketsu:210 | The stdio observer requires local loopback development without preview hosts and a nonprivileged port. |
 | tools-mcp-tools | cli/mcp/observer/main.blood:82 | Only catalog, counters and trace reads may issue fixed loopback GETs; accept no arguments except a nonzero lower-hex trace ID for trace_get. |
 | tools-mcp-projection | cli/mcp/README.md:9 | Project only catalog structure, built-in integer counters, at most 20 recent summaries or matching structural trace links, never payloads or resource values. |
