@@ -97,8 +97,8 @@ bad_operation "query Bad(\$id: Boolean!) { user(id: \$id) { name } }" 'expecting
 bad_operation 'query Bad { ...Missing }' 'Unknown fragment'
 bad_operation 'query Bad { ...A } fragment A on Reads { ...A }' 'within itself'
 bad_operation 'query Bad { ready } query Bad { ready }' 'only one operation'
-bad_operation 'query Bad { ready @skip(if: true) }' 'Unsupported operation directive'
-bad_operation 'query Bad { __typename }' 'Introspection'
+bad_operation 'query Bad { ready @skip(if: 1) }' 'Boolean'
+bad_operation 'query Bad { __schema { queryType { name } } }' 'Introspection'
 bad_operation 'query Bad { fieldId: ready field_id: ready }' 'Conflicting Blood name'
 bad_operation 'query Bad { ready } type Extra { x: Int }' 'not executable'
 bad_operation '{ ready }' 'named query'
@@ -106,13 +106,28 @@ bad_operation 'mutation Bad { change(input: {displayName: "Ada", visibleTo: UNKN
 truncate -s 65537 "$operations"
 reject '65536 bytes'
 printf '\ntype Subscription { alerts: String } extend schema { subscription: Subscription }\n' >>"$schema"
-bad_operation 'subscription Changes { alerts }' 'named query'
+bad_operation 'subscription { alerts }' 'named query'
+bad_operation 'subscription Changes { unknown }' 'Cannot query field'
+printf '\ndirective @unsupported on FIELD\n' >>"$schema"
+bad_operation 'subscription Changes { alerts @unsupported }' 'Unsupported operation directive'
 printf '\ninterface Entity { id: ID! } extend type Reads { entity: Entity }\n' >>"$schema"
-bad_operation 'query Lookup { entity { id } }' 'Unsupported GraphQL type'
+bad_operation 'query Lookup { entity { name } }' 'Cannot query field'
 printf '\nscalar Time extend type Reads { clock: Time }\n' >>"$schema"
-bad_operation 'query Clock { clock }' 'Unsupported GraphQL type'
+bad_operation 'query Clock { clock { id } }' 'selection'
 printf '\ninput Filter { next: Filter } extend type Reads { filtered(filter: Filter): Boolean }\n' >>"$schema"
-bad_operation "query Find(\$f: Filter) { filtered(filter: \$f) }" 'Recursive'
+cat >"$operations" <<'GQL'
+query Skip { ready @skip(if: true) }
+query Tag { __typename }
+subscription Changes { alerts }
+query Lookup { entity { id } }
+query Clock { clock }
+query Find($f: Filter) { filtered(filter: $f) }
+GQL
+generate
+for symbol in call_skip call_tag call_changes call_lookup call_clock call_find GraphqlBox; do
+    grep -Fq "$symbol" "$client"
+done
+cp "$scratch/expected" "$client"
 
 cat >"$app/main.blood" <<'BLOOD'
 namespace hello
@@ -197,3 +212,7 @@ cd "$scratch"
 "$blood" --frozen build hello.main -o "$scratch/caller"
 "$scratch/caller"
 printf 'GraphQL client generation and typed Blood calls passed\n'
+cd - >/dev/null
+bash tests/graphql-sources.sh
+bash tests/graphql-types.sh
+bash tests/graphql-wire.sh
