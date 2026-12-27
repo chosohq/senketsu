@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -13,11 +14,19 @@ import (
 )
 
 type fixture struct {
-	mu      sync.Mutex
-	secret  string
-	pending string
-	token   string
-	objects map[string]string
+	mu        sync.Mutex
+	secret    string
+	queue     []event
+	inflight  map[string]event
+	objects   map[string]string
+	published int
+	leases    int
+	failFirst bool
+}
+
+type event struct {
+	id, data  string
+	delivered bool
 }
 
 func (f *fixture) Do(_ context.Context, kind, target, action string, req contract.Request) (contract.Response, error) {
@@ -45,25 +54,33 @@ func (f *fixture) Do(_ context.Context, kind, target, action string, req contrac
 		}
 		response.Data = value
 	case "topic/publish":
-		if f.pending != "" {
+		if f.failFirst {
+			f.failFirst = false
+			println("rejected first publish")
 			return response, contract.ErrUnavailable
 		}
-		f.pending = req.Data
-		f.token = "first"
-		response.ID = "event"
+		f.published++
+		response.ID = strconv.Itoa(f.published)
+		f.queue = append(f.queue, event{id: response.ID, data: req.Data})
 	case "subscription/pull":
-		if f.pending == "" {
+		if len(f.queue) == 0 {
 			return response, contract.ErrNotFound
 		}
-		response.ID, response.Token, response.Data = "event", f.token, f.pending
-	case "subscription/ack":
-		if req.Token != f.token || f.pending == "" {
+		msg := f.queue[0]
+		f.queue = f.queue[1:]
+		f.leases++
+		response.ID, response.Token, response.Data = msg.id, strconv.Itoa(f.leases), msg.data
+		f.inflight[response.Token] = msg
+	case "subscription/ack", "subscription/retry":
+		msg, found := f.inflight[req.Token]
+		if !found {
 			return response, contract.ErrInvalid
 		}
-		if f.token == "first" {
-			f.token = "redelivery"
+		delete(f.inflight, req.Token)
+		if action == "retry" || !msg.delivered {
+			msg.delivered = true
+			f.queue = append(f.queue, msg)
 		} else {
-			f.pending = ""
 			println("redelivery acknowledged")
 		}
 	default:
@@ -88,7 +105,10 @@ func main() {
 	if err != nil || len(key) == 0 {
 		os.Exit(1)
 	}
-	driver := &fixture{objects: make(map[string]string), secret: base64.StdEncoding.EncodeToString(key)}
+	driver := &fixture{
+		objects: make(map[string]string), inflight: make(map[string]event),
+		secret: base64.StdEncoding.EncodeToString(key), failFirst: os.Getenv("FIXTURE_FAIL_FIRST") == "1",
+	}
 	server := http.Server{Addr: proxy.Address, Handler: proxy.New(bindings, driver), ReadHeaderTimeout: 3 * time.Second}
 	if server.ListenAndServe() != nil {
 		os.Exit(1)

@@ -105,6 +105,17 @@ for target in aws gcp self-hosted; do
         ' "$file.json" >/dev/null
     done
 done
+for target in aws gcp; do
+    file="$tmp/$target-replicated.yaml"
+    helm template shop "$chart" -f "$chart/values-$target.yaml" --kube-version "$version" --set replicas=3 >"$file"
+    yq -o=json -I=0 "$file" | jq -se '
+        map({key:.kind,value:.}) | from_entries |
+        .Deployment.spec as $app | .PodDisruptionBudget.spec as $budget |
+        $app.replicas == 3 and $app.strategy.rollingUpdate == {maxUnavailable:0,maxSurge:1} and
+        $app.template.spec.terminationGracePeriodSeconds >= 45 and
+        $app.template.spec.topologySpreadConstraints[0].labelSelector == $app.selector and
+        $budget.maxUnavailable == 1 and $budget.selector == $app.selector' >/dev/null
+done
 kubeconform -strict -summary -cache "$tmp/cache" -kubernetes-version "$version" \
     -schema-location "$tmp/{{.ResourceKind}}.json" \
     -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
@@ -118,6 +129,9 @@ reject() {
 }
 reject --kube-version 1.32.0
 reject --set target=aws
+reject --set replicas=2
+reject -f "$chart/values-aws.yaml" --set replicas=0
+reject -f "$chart/values-gcp.yaml" --set replicas=17
 reject --set postgres.ownerSecret=senketsu-runtime
 reject --set 'redis.host=redis.internal verify none'
 reject --set tls.secretName=senketsu-edge

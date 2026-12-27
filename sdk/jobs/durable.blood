@@ -1,0 +1,121 @@
+namespace senketsu
+
+pub struct DurableJob {
+    priv job: Job,
+    priv timing: JobTiming,
+}
+
+pub struct CronLease {
+    pub run: JobRun,
+    pub attempt: i64,
+    priv token: i64,
+    priv due_ns: i64,
+    priv next_ns: i64,
+}
+
+pub fn Job.durable(job: Job, local: bool) -> Option<DurableJob> fails { JobError } {
+    let timing = job_timing(job)?
+    if job.name.len() > 63 { fail .InvalidName }
+    if local && !job.run_in_local { return .None }
+    .Some(DurableJob { job: job.clone(), timing })
+}
+
+pub fn cron_schema(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = db.simple_query(r"
+        SELECT pg_advisory_xact_lock(1838572808, 2);
+        CREATE SEQUENCE IF NOT EXISTS senketsu_cron_seq;
+        CREATE TABLE IF NOT EXISTS senketsu_cron (
+            name text PRIMARY KEY,
+            schedule text NOT NULL,
+            due_ns bigint NOT NULL CHECK (due_ns % 60000000000 = 0),
+            attempt integer NOT NULL DEFAULT 0 CHECK (attempt BETWEEN 0 AND 3),
+            lease_token bigint,
+            available_at timestamptz NOT NULL DEFAULT '-infinity',
+            failures bigint NOT NULL DEFAULT 0,
+            last_failed_ns bigint
+        );
+    ")?
+}
+
+priv fn cron_number(row: Vec<Option<Vec<u8>>>, index: u64) -> i64 fails { pg.Error } {
+    if index >= row.len() { fail .Codec("missing cron column") }
+    let .Some(bytes) = row[index] else { fail .Codec("null cron column") }
+    pg.decode_i64(std.bytes.to_str(bytes) ?? fail pg.Error.Codec("invalid cron column"))?
+}
+
+priv fn DurableJob.next(j: DurableJob, after_ns: i64) -> i64 fails { pg.Error } {
+    next_job_due(j.timing, after_ns) ?? fail pg.Error.Config("cron schedule outside supported time range")
+}
+
+pub fn DurableJob.register(j: DurableJob, mut db: pg.Conn)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let now = db.query("SELECT floor(extract(epoch FROM statement_timestamp()))::bigint * 1000000000", [], 0, .None)?
+    if now.rows.len() != 1 { fail .Codec("missing database clock") }
+    let due = j.next(cron_number(now.rows[0], 0)?)?
+    let inserted = db.exec(r"
+        INSERT INTO senketsu_cron(name, schedule, due_ns) VALUES ($1, $2, $3)
+        ON CONFLICT (name) DO NOTHING",
+        [pg.Param.text(j.job.name), pg.Param.text(j.job.schedule), pg.Param.text("$due")], 0, .None)?
+    if inserted == 0 {
+        let result = db.query(r"SELECT 1 FROM senketsu_cron WHERE name = $1 AND schedule = $2",
+            [pg.Param.text(j.job.name), pg.Param.text(j.job.schedule)], 0, .None)?
+        if result.rows.is_empty() { fail .Config("cron schedule changed; migrate the cursor explicitly") }
+    }
+}
+
+pub fn DurableJob.claim(j: DurableJob, mut db: pg.Conn) -> Option<CronLease>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let result = db.query(r"
+        WITH due AS (
+            SELECT name, attempt FROM senketsu_cron
+            WHERE name = $1 AND schedule = $2 AND available_at <= statement_timestamp()
+              AND due_ns <= floor(extract(epoch FROM statement_timestamp()))::bigint * 1000000000
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE senketsu_cron c SET
+            attempt = least(d.attempt + 1, 3),
+            lease_token = nextval('senketsu_cron_seq'),
+            available_at = clock_timestamp() + interval '90 seconds'
+        FROM due d WHERE c.name = d.name
+        RETURNING c.due_ns, c.lease_token, c.attempt, d.attempt",
+        [pg.Param.text(j.job.name), pg.Param.text(j.job.schedule)], 0, .None)?
+    if result.rows.is_empty() { return .None }
+    let row = result.rows[0]
+    let due_ns = cron_number(row, 0)?
+    let lease = CronLease {
+        run: scheduled_run(j.job, due_ns),
+        token: cron_number(row, 1)?,
+        attempt: cron_number(row, 2)?,
+        due_ns,
+        next_ns: j.next(due_ns)?,
+    }
+    if cron_number(row, 3)? == 3 {
+        let _ = lease.finish(mut db, false)?
+        return .None
+    }
+    .Some(move lease)
+}
+
+pub fn CronLease.finish(lease: CronLease, mut db: pg.Conn, success: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    db.exec(r"
+        WITH owned AS (
+            SELECT name, NOT $4::boolean AND attempt < 3 AS retry
+            FROM senketsu_cron
+            WHERE name = $1 AND due_ns = $2 AND lease_token = $3 AND available_at > clock_timestamp()
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE senketsu_cron c SET
+            due_ns = CASE WHEN o.retry THEN c.due_ns ELSE $5::bigint END,
+            attempt = CASE WHEN o.retry THEN c.attempt ELSE 0 END,
+            lease_token = NULL,
+            available_at = CASE WHEN o.retry THEN clock_timestamp() + c.attempt * interval '5 seconds'
+                                ELSE '-infinity' END,
+            failures = c.failures + CASE WHEN o.retry OR $4 THEN 0 ELSE 1 END,
+            last_failed_ns = CASE WHEN o.retry OR $4 THEN c.last_failed_ns ELSE c.due_ns END
+        FROM owned o WHERE c.name = o.name",
+        [
+            pg.Param.text(lease.run.name), pg.Param.text("${lease.due_ns}"), pg.Param.text("${lease.token}"),
+            pg.Param.text("$success"), pg.Param.text("${lease.next_ns}"),
+        ], 0, .None)? == 1
+}

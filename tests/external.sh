@@ -118,7 +118,8 @@ docker run --rm --network "$SENKETSU_NETWORK" \
     -v "$SENKETSU_PKI/server.crt:/ca.crt:ro" -v "$SENKETSU_PKI/cache.crt:/client.crt:ro" \
     -v "$SENKETSU_PKI/cache.key:/client.key:ro" redis:7-alpine \
     redis-cli --tls -h redis.internal --cacert /ca.crt --cert /client.crt --key /client.key \
-    -e --raw GET orders:1 | jq -e '.total == 4100' >/dev/null
+    -e --json MGET senketsu:sessions:orders:1 orders:1 |
+    jq -e 'length == 2 and .[1] == null and (.[0] | fromjson | .total == 4100)' >/dev/null
 for _ in {1..50}; do
     if api /receipts/1 -f >/dev/null 2>&1; then break; fi
     sleep .1

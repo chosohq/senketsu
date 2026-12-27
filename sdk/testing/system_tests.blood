@@ -1,0 +1,205 @@
+namespace senketsu
+
+priv fn test_cart_subscription() -> Subscription<TestEnvelope> {
+    let sub = Topic.new<TestEnvelope>("cart.changed").subscription("receipts")
+    sub.policy = .{ retry_ms: 25, max_attempts: 2 }
+    sub
+}
+
+priv fn pending_work(data: TestData, timeout_ms: u64 = 0) -> (i64, i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, TestError } {
+    data.settled_with(timeout_ms) catch {
+        TestError.Timeout { requests, deliveries } => return (requests, deliveries),
+        _ => ?,
+    }
+    (0, 0)
+}
+
+test "settled tracks in-flight requests, queued, leased and retrying events but excludes unrelated work" {
+    provide { std.sys.Host } {
+        if !test_services_available() { return }
+        let owner = TestScope.create(Database { name: "shop" })?
+        defer owner.close()?
+        let data = owner.data()?
+        assert (try owner.load { _ => () }) is .Err(.LateFixture)
+        let background = TestScope.create(Database { name: "shop" })?
+        defer background.close()?
+        let unrelated = background.data()?
+        let db = data.open()?
+        defer db.close()
+        let sub = test_cart_subscription()
+        sub.policy.retry_ms = 600_000
+        sub.register(mut db)?
+        let event = data.envelope("item")
+        let wrong = try {
+            let _ = event.decode<str>(unrelated)?
+            false
+        } catch {
+            TestError.WrongScope => true,
+            _ => ?,
+        }
+        assert wrong
+        let during = data.track() { pending_work(data)? }?
+        assert during == (1, 0)
+        assert pending_work(data)? == (0, 0)
+        let _ = sub.topic.publish(mut db, event)?
+        assert pending_work(data)? == (0, 1)
+        let .Some(active) = sub.claim(mut db)? else { assert false; return }
+        assert pending_work(data)? == (0, 1)
+        assert active.retry(mut db, "busy")?
+        let start = std.sys.Clock.now()
+        let retrying = data.track() { pending_work(data, 25)? }?
+        assert retrying == (1, 1)
+        assert std.sys.Clock.now() - start >= 25_000_000
+        unrelated.settled_with(0)?
+        let _ = db.simple_query("UPDATE senketsu_deliveries SET available_at = now()")?
+        let .Some(last) = sub.claim(mut db)? else { assert false; return }
+        assert last.attempt == 2
+        assert pending_work(data)? == (0, 1)
+        assert last.retry(mut db, "done")?
+        data.settled()?
+    }
+}
+
+priv layer IsolatedCart(active: Vec<TestData>): Application
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        if service != "orders" { return http.Response.status(404) }
+        let data = TestData.from_peer(active, req) ?? return http.Response.status(403)
+        let item = req.json<str>() ?? return http.Response.status(400)
+        let db = data.open() ?? return http.Response.status(503)
+        defer db.close()
+        let topic = test_cart_subscription().topic
+        let _ = topic.publish(mut db, data.envelope(item)) ?? return http.Response.status(503)
+        http.Response.json(200, "accepted:$item")
+    }
+}
+
+priv fn run_cart_peer(listener: std.os.Fd, active: Vec<TestData>, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError, http.RouteConflict } {
+    provide { IsolatedCart(active), Telemetry.Local, Gateway(test_shop_plan()) } {
+        http.serve_on(listener, tick_ms: .Some(5), drain_ms: 100) { _ =>
+            if stop.load(.Acquire) { .Stop } else { .Continue }
+        }?
+    }
+}
+
+priv fn run_cart_worker(data: TestData, stop: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    data.worker<str>(test_cart_subscription(), stop) { mut tx, move item, attempt =>
+        attempt == 2 && (tx.exec("UPDATE cart SET item = $1", [pg.Param.text(item)], 0, .None) ?? 0) == 1
+    } ?? return false
+    true
+}
+
+priv fn submit_cart(data: TestData, port: u16, item: str) -> bool
+    needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { CallError, FieldError, std.os.Errno, pg.Error, TestError } {
+    let ctx = Context.start(RequestInfo { method: "POST", service: "frontend", pattern: "/cart" })?
+    let peer = test_shop_plan().system_peer("frontend", "orders", port)?
+    if !((try peer.call<str, str>(mut ctx, "POST", "/cart", item)) is .Err(.Status(403))) { return false }
+    scope_field().set(mut ctx, "unknown")?
+    if !((try peer.call<str, str>(mut ctx, "POST", "/cart", item)) is .Err(.Status(403))) { return false }
+    data.attach(mut ctx)?
+    let response = data.track() { peer.call<str, str>(mut ctx, "POST", "/cart", item)? }?
+    if response != "accepted:$item" { return false }
+    data.settled_with(5000)?
+    let db = data.open()?
+    defer db.close()
+    let result = db.query("SELECT item FROM cart", [], 0, .None)?
+    result.rows.len() == 1 && broker_column(result.rows[0], 0)? == item
+}
+
+priv fn setup_cart_worker(data: TestData)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, CacheError, BucketError } {
+    load_cart(data)?
+    let db = data.open()?
+    defer db.close()
+    test_cart_subscription().register(mut db)?
+}
+
+test "parallel system tests propagate scope IDs over real HTTP and settle automatic broker retries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if !test_services_available() { return }
+        let first = TestScope.create(Database { name: "shop" })?
+        defer first.close()?
+        let second = TestScope.create(Database { name: "shop" })?
+        defer second.close()?
+        first.load(setup_cart_worker)?
+        second.load(setup_cart_worker)?
+        let a = first.data()?
+        let b = second.data()?
+        let active: Vec<TestData> = [a.clone(), b.clone()]
+        let listener = http.listen(0)?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let ok = scope {
+            let server = fork {
+                let result: Option<()> = try run_cart_peer(listener, active, stop)
+                result.is_some()
+            }
+            let one = fork { run_cart_worker(a, stop) }
+            let two = fork { run_cart_worker(b, stop) }
+            let other = fork { submit_cart(b, port, "blue") ?? false }
+            let direct = submit_cart(a, port, "red") ?? false
+            let concurrent = other.join_ok()
+            stop.store(true, .Release)
+            let served = server.join_ok()
+            let first_worker = one.join_ok()
+            let second_worker = two.join_ok()
+            served && direct && concurrent && first_worker && second_worker
+        }
+        assert ok
+    }
+}
+
+priv fn background_write(data: TestData, entered: std.sync.Latch, release: std.sync.Latch) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    data.track() {
+        let db = data.open()?
+        defer db.close()
+        entered.count_down()
+        release.wait_timeout(std.time.millis(5000)) &&
+            db.exec("UPDATE cart SET item = 'worker'", [], 0, .None)? == 1
+    }?
+}
+
+test "a background worker on shared data cannot delay or mutate a separate test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !test_services_available() { return }
+        let isolated = TestScope.create(Database { name: "shop" })?
+        defer isolated.close()?
+        let shared = TestScope.create(Database { name: "shop" })?
+        defer shared.close()?
+        isolated.load(load_cart)?
+        shared.load(load_cart)?
+        let current = isolated.data()?
+        let background = shared.data()?
+        let entered = std.sync.Latch.new(1)
+        let release = std.sync.Latch.new(1)
+        let independent = scope {
+            let worker = fork { background_write(background, entered, release) ?? false }
+            let seen = entered.wait_timeout(std.time.millis(5000))
+            let idle = (pending_work(current) ?? (-1, -1)) == (0, 0)
+            let busy = (pending_work(background) ?? (-1, -1)) == (1, 0)
+            release.count_down()
+            let updated = worker.join_ok()
+            seen && idle && busy && updated
+        }
+        assert independent
+        let reader = shared.data()?
+        reader.settled_with(0)?
+        let db = reader.open()?
+        defer db.close()
+        let other = current.open()?
+        defer other.close()
+        assert db.query("SELECT 1 FROM cart WHERE item = 'worker'", [], 0, .None)?.rows.len() == 1
+        assert other.query("SELECT 1 FROM cart WHERE item = 'seed'", [], 0, .None)?.rows.len() == 1
+    }
+}

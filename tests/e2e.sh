@@ -59,6 +59,13 @@ db rows | jq -e '.total == 1 and .rows[0][2] == "probe-buyer"' >/dev/null
 db query 'SELECT sum(total) FROM orders' | jq -e '.rows == [["3100"]]' >/dev/null
 db query 'DELETE FROM orders' | jq -e '.error != ""' >/dev/null
 api /dev/cron/daily-summary -X POST -H 'X-Senketsu: dashboard' | jq -e '.trigger == "manual"' >/dev/null
+for _ in 1 2; do
+    bin/senketsu cron trigger daily-summary --execution-id acceptance-42 |
+        jq -e '.trigger == "manual" and .execution_id == "acceptance-42"' >/dev/null
+done
+db query "SELECT count(*) FROM reports WHERE execution_id='acceptance-42'" | jq -e '.rows == [["1"]]' >/dev/null
+expect 400 /dev/cron/daily-summary -H 'X-Senketsu: dashboard' -H 'X-Senketsu-Cron-Execution: replay' --data '{}'
+expect 403 /dev/cron/daily-summary -H 'X-Senketsu-Cron-Execution: replay' --data ''
 if [[ -n ${SENKETSU_SECRET_SERVICE_REPORTS__ReportsKey:-} ]]; then
     expect 401 /reports
     printf 'Authorization: Bearer %s\n' "$SENKETSU_SECRET_SERVICE_REPORTS__ReportsKey" |
@@ -70,6 +77,8 @@ jq -e '.[0].totals.IDR == 1' "$tmp/reports" >/dev/null
 api /dev/traces >"$tmp/traces"
 jq -e --arg trace "$trace" '
     any(.[]; .id == $trace and .status == 201 and any(.spans[]; .kind == "pubsub")) and
+    ([.[] | select(.id == $trace and .method == "POST") | .spans[] | select(.kind == "pubsub") | .id] as $publish |
+      any(.[]; .id == $trace and .method == "SUB" and .spans[0].parent == $publish[0])) and
     any(.[]; .method == "SUB" and .status == 200) and
     any(.[]; .path == "/orders/{id}" and .status == 200 and (.spans | length == 2) and .spans[1].kind == "cache") and
     any(.[]; any(.spans[]; .detail | contains("WHERE id = $1"))) and

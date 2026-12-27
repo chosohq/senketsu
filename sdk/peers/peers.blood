@@ -1,0 +1,108 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct PeerIdentity {
+    pub service: str,
+    pub sha256: str,
+}
+
+pub service PeerApplication {
+    fn handle(caller: str, req: http.Request, mut ctx: Context) -> http.Response from {}
+}
+
+priv struct PeerRoutes {
+    service: str,
+    routes: Vec<Route>,
+    base: u64,
+    allowed: Map<str, str>,
+}
+
+priv fn peer_routes(c: Catalog, target: str, identities: Vec<PeerIdentity>) -> PeerRoutes fails { InvalidPlan } {
+    c.validate()?
+    let services: Map<str, u64> = Map.new()
+    for i in 0..c.services.len() {
+        services.insert(c.services[i].name.clone(), i)
+    }
+    let index = services.get(target) ?? fail InvalidPlan { reason: "Unknown peer destination: $target" }
+    let seen: Set<str> = Set.new()
+    let allowed: Map<str, str> = Map.new()
+    for identity in identities {
+        let caller = services.get(identity.service) ?? fail InvalidPlan { reason: "Unknown peer: ${identity.service}" }
+        if identity.sha256.len() != 64 || !std.enc.is_lower_hex(identity.sha256) || !seen.insert(identity.sha256.clone()) {
+            fail InvalidPlan { reason: "Invalid or ambiguous client certificate fingerprint for ${identity.service}" }
+        }
+        if c.services[caller].calls.contains(target) {
+            allowed.insert(identity.sha256.clone(), identity.service.clone())
+        }
+    }
+    PeerRoutes { service: target.clone(), routes: c.services[index].routes.clone(), base: index * 65536, allowed }
+}
+
+priv fn peer_fingerprint(req: http.Request) -> Option<str> {
+    let name = "X-Senketsu-Peer-SHA256"
+    let rx = req.rx.view_of()
+    let value = http.header(rx, req.head, name) ?? return .None
+    if value.len != 64 { return .None }
+    let start = value.off + value.len
+    let rest = std.bytes.Span { off: start, len: req.head.headers.off + req.head.headers.len - start }
+    if (try http.header_in(rx, rest, name)) is .Ok { return .None }
+    let fingerprint = http.text(rx, value.off.to_u64(), start.to_u64()) ?? return .None
+    if !std.enc.is_lower_hex(fingerprint) { return .None }
+    .Some(move fingerprint)
+}
+
+priv layer PeerRouter(move peer: PeerRoutes): http.App
+    needs { PeerApplication, Telemetry, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..peer.routes.len() {
+            let route = peer.routes[i]
+            if routing_method(route.method) is .Some(method) {
+                b.add(method, route.path, (peer.base + i).to_u32())?
+            }
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let .Some(fingerprint) = peer_fingerprint(req) else { return http.Response.status(401) }
+        let .Some(caller) = peer.allowed.lookup(fingerprint) else { return http.Response.status(403) }
+        if http.unmatched_response(req) is .Some(r) { return r }
+        let ctx = Context.start(RequestInfo {
+            service: peer.service.clone(), method: http.method_name(req.method()), pattern: req.pattern.clone(),
+            parent: req.header("traceparent") ?? "",
+        }) ?? return http.Response.status(503)
+        let response = PeerApplication.handle(caller, req, mut ctx)
+        let answer = response.with_header("X-Trace-Id", ctx.id())
+        Telemetry.record(ctx.finish(answer.status))
+        answer
+    }
+}
+
+pub fn Catalog.serve_peer(c: Catalog, target: str, identities: Vec<PeerIdentity>, socket: str)
+    needs { PeerApplication, Telemetry, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock,
+        std.sys.Signals, std.sys.Random }
+    fails { InvalidPlan, std.sys.IoError, http.RouteConflict } {
+    validate_security()?
+    if !external_security() { fail InvalidPlan { reason: "Peer listeners require the external security profile" } }
+    let peer = peer_routes(c, target, identities)?
+    if !socket.starts_with("/") { fail InvalidPlan { reason: "Expected an absolute peer socket path" } }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = std.sys.Unix.listen_with_mode(socket, 128, 0o600)?
+    defer std.sys.Fs.remove(socket) ?? ()
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    let config = http.ServerConfig {
+        config: http.Config { max_body: 65536, idle_ms: 15000, read_progress_ms: 5000, write_ms: 10000 },
+        max_conns: 512, drain_ms: 5000,
+    }
+    let (server, handle) = http.BoundServer.from_listener(move listener, .Unix { path: socket.clone() }, move config)
+    defer handle.release()
+    provide { PeerRouter(move peer), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None,
+        http.PipeLane.None, http.WorkerLane.None } {
+        server.run_unix_on_signals(signals)?
+    }
+}

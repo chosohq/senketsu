@@ -20,11 +20,17 @@ pub enum CacheError {
     WrongType,
     Server,
     TransactionAborted,
+    Aborted,
 }
 
 pub linear struct CacheConnection {
-    priv client: redis.Client,
+    priv reader: CacheRead,
     priv poisoned: bool = false,
+}
+
+pub linear struct CacheRead {
+    priv client: redis.Client,
+    priv prefix: str,
 }
 
 priv fn cache_server_error(error: redis.ServerError) -> CacheError {
@@ -52,6 +58,10 @@ pub fn Cache.env_key(cache: Cache) -> str {
     "SENKETSU_CACHE_${std.text.ascii_upper_str(cache.name).replace("-", "_")}"
 }
 
+priv fn cache_prefix(cache: Cache) -> str {
+    "senketsu:${cache.name}:"
+}
+
 priv fn cache_config(cache: Cache) -> redis.Config needs { std.sys.Env } fails { CacheError } {
     validate_security() ?? fail .InvalidConfig
     if !valid_job_resource_name(cache.name) { fail .InvalidName }
@@ -71,31 +81,38 @@ pub fn Cache.connect(cache: Cache) -> CacheConnection
     needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { CacheError }
 {
-    open_cache_connection(cache_config(cache)?)?
+    open_cache_connection(cache_config(cache)?, cache_prefix(cache))?
 }
 
-priv fn open_cache_connection(config: redis.Config) -> CacheConnection
+priv fn open_cache_connection(config: redis.Config, prefix: str) -> CacheConnection
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { CacheError }
 {
     let client = redis.Client.connect(config) catch { e => fail cache_error(e) }
-    CacheConnection { client: move client }
+    CacheConnection { reader: CacheRead { client: move client, prefix: prefix.clone() } }
 }
 
 pub fn CacheConnection.close(move conn: CacheConnection) needs { std.sys.Net, std.sys.Poll } {
-    let CacheConnection { client, .. } = move conn
+    let CacheConnection { reader, .. } = move conn
+    let CacheRead { client, .. } = move reader
     client.close()
 }
 
 pub fn CacheConnection.is_closed(conn: CacheConnection) -> bool {
-    conn.poisoned || conn.client.is_closed()
+    conn.poisoned || conn.reader.client.is_closed()
+}
+
+pub fn CacheRead.get(mut reader: CacheRead, key: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
+{
+    reader.client.get_str("${reader.prefix}$key") catch { e => fail cache_error(e) }
 }
 
 pub fn CacheConnection.get(mut conn: CacheConnection, key: str) -> Option<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
 {
     if conn.is_closed() { fail .Closed }
-    conn.client.get_str(key) catch { e => fail cache_error(e) }
+    conn.reader.get(key)?
 }
 
 priv fn CacheConnection.write(mut conn: CacheConnection, key: str, value: str, ttl_seconds: u64, options: redis.SetOptions) -> bool
@@ -104,7 +121,7 @@ priv fn CacheConnection.write(mut conn: CacheConnection, key: str, value: str, t
     if conn.is_closed() { fail .Closed }
     let opts = options
     if ttl_seconds > 0 { opts.ex_seconds = .Some(ttl_seconds) }
-    let reply = conn.client.set_with(key, value, opts) catch { e => fail cache_error(e) }
+    let reply = conn.reader.client.set_with("${conn.reader.prefix}$key", value, opts) catch { e => fail cache_error(e) }
     !reply.is_null()
 }
 
@@ -129,7 +146,14 @@ pub fn CacheConnection.set_xx(mut conn: CacheConnection, key: str, value: str, t
 pub fn CacheConnection.get_json<T: std.Json>(mut conn: CacheConnection, key: str) -> Option<T>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
 {
-    let .Some(value) = conn.get(key)? else { return .None }
+    if conn.is_closed() { fail .Closed }
+    conn.reader.get_json<T>(key)?
+}
+
+pub fn CacheRead.get_json<T: std.Json>(mut reader: CacheRead, key: str) -> Option<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
+{
+    let .Some(value) = reader.get(key)? else { return .None }
     let decoded = std.json.decode<T>(value) catch { std.json.Bad { .. } => fail .InvalidJson }
     .Some(move decoded)
 }
@@ -144,91 +168,33 @@ pub fn CacheConnection.incr(mut conn: CacheConnection, key: str, delta: i64) -> 
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
 {
     if conn.is_closed() { fail .Closed }
-    conn.client.incr_by(key, delta) catch { e => fail cache_error(e) }
+    conn.reader.client.incr_by("${conn.reader.prefix}$key", delta) catch { e => fail cache_error(e) }
 }
 
 pub fn CacheConnection.ttl(mut conn: CacheConnection, key: str) -> i64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
 {
     if conn.is_closed() { fail .Closed }
-    conn.client.ttl(key) catch { e => fail cache_error(e) }
+    conn.reader.ttl(key)?
+}
+
+pub fn CacheRead.ttl(mut reader: CacheRead, key: str) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
+{
+    reader.client.ttl("${reader.prefix}$key") catch { e => fail cache_error(e) }
 }
 
 pub fn CacheConnection.expire(mut conn: CacheConnection, key: str, seconds: i64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
 {
     if conn.is_closed() { fail .Closed }
-    conn.client.expire(key, seconds) catch { e => fail cache_error(e) }
+    conn.reader.client.expire("${conn.reader.prefix}$key", seconds) catch { e => fail cache_error(e) }
 }
 
 pub fn CacheConnection.del(mut conn: CacheConnection, key: str) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
 {
     if conn.is_closed() { fail .Closed }
-    let count = conn.client.del(key) catch { e => fail cache_error(e) }
+    let count = conn.reader.client.del("${conn.reader.prefix}$key") catch { e => fail cache_error(e) }
     count > 0
-}
-
-priv fn check_cache_command(args: [str]) fails { CacheError } {
-    if args.len() == 0 || args[0].is_empty() { fail .InvalidCommand }
-    match std.text.ascii_upper_str(args[0]) {
-        "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH" | "SELECT" | "AUTH" | "HELLO" |
-        "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" |
-        "MONITOR" | "RESET" | "QUIT" | "ASKING" | "READONLY" | "READWRITE" => fail .InvalidCommand,
-        "CLIENT" if args.len() != 2 || !args[1].eq_ignore_ascii_case("ID") => fail .InvalidCommand,
-        _ => (),
-    }
-}
-
-pub fn CacheConnection.command(mut conn: CacheConnection, args: [str]) -> redis.Value
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
-{
-    if conn.is_closed() { fail .Closed }
-    check_cache_command(args)?
-    conn.client.cmd_strs(args) catch { e => fail cache_error(e) }
-}
-
-pub fn CacheConnection.pipeline(mut conn: CacheConnection, commands: Vec<Vec<str>>) -> Vec<Result<redis.Value, CacheError>>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
-{
-    if conn.is_closed() { fail .Closed }
-    for args in commands { check_cache_command(args)? }
-    let pipe = redis.Pipeline.new()
-    for args in commands { pipe.cmd_strs(args) }
-    let replies = conn.client.exec_pipeline(move pipe) catch { e => fail cache_error(e) }
-    let results: Vec<Result<redis.Value, CacheError>> = Vec.with_capacity(replies.len())
-    for reply in move replies {
-        match move reply {
-            .Ok(value) => results.push(.Ok(move value)),
-            .Err(e) => results.push(.Err(cache_server_error(e))),
-        }
-    }
-    results
-}
-
-priv fn CacheConnection.abort(mut conn: CacheConnection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    conn.poisoned = (try conn.client.discard_tx()).is_err()
-}
-
-pub fn CacheConnection.transaction(mut conn: CacheConnection, commands: Vec<Vec<str>>) -> Vec<Result<redis.Value, CacheError>>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
-{
-    if conn.is_closed() { fail .Closed }
-    conn.client.multi() catch { e => fail cache_error(e) }
-    errdefer conn.abort()
-    let queued = conn.pipeline(commands)?
-    for reply in queued {
-        if reply is .Err(e) { fail e }
-        if !(reply is .Ok(.SimpleString("QUEUED"))) { fail .TransactionAborted }
-    }
-    let response = conn.client.exec() catch { e => fail cache_error(e) }
-    let .Some(replies) = response else { fail .TransactionAborted }
-    let results: Vec<Result<redis.Value, CacheError>> = Vec.with_capacity(replies.len())
-    for reply in move replies {
-        match move reply {
-            .SimpleError(e) | .BulkError(e) => results.push(.Err(cache_server_error(e))),
-            value => results.push(.Ok(move value)),
-        }
-    }
-    results
 }

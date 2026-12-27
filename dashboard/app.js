@@ -141,7 +141,7 @@ async function api(path, body, signal = scope.signal) {
     ...(body && {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Senketsu": "dashboard" },
-      body: JSON.stringify(body),
+      body: path.startsWith("cron/") ? "" : JSON.stringify(body),
     }),
   });
   const text = await response.text();
@@ -762,13 +762,35 @@ function ago(ms) {
 const statusTag = status => `<span class="status${status >= 400 ? " bad" : ""}">${esc(status)}</span>`;
 const time = ms => new Date(ms).toTimeString().slice(0, 8) + "." + String(ms % 1000).padStart(3, "0");
 
+function stitchTraces(entries) {
+  const groups = new Map();
+  for (const entry of entries) {
+    if (!groups.has(entry.id)) groups.set(entry.id, []);
+    groups.get(entry.id).push(entry);
+  }
+  return Array.from(groups.values(), group => {
+    if (group.length === 1) return group[0];
+    group.sort((a, b) => a.started_ms - b.started_ms);
+    const root = group.find(entry => !entry.spans[0]?.parent) || group[0];
+    const start = group[0].started_ms;
+    const spans = group.flatMap(entry => entry.spans.map(span => ({
+      ...span, start_us: (entry.started_ms - start) * 1000 + span.start_us,
+    })));
+    const end = spans.reduce((max, span) => Math.max(max, span.start_us + span.duration_us), root.duration_us);
+    return {
+      ...root, spans, started_ms: start, duration_us: end, request_us: root.duration_us,
+      segment_errors: group.filter(entry => entry !== root && entry.status >= 400).length,
+    };
+  });
+}
+
 function traceTable(items) {
   if (!items.length) return empty("No traces to show.");
   return `<div class="scroll-x"><div class="trace-grid">
     <div class="trace-line labels"><span>Request</span><span>Service</span><span>Status</span><span>Duration</span><span>Spans</span><span>Started</span></div>
     ${items.map(trace => `<a class="trace-line" href="${hash("traces", trace.id)}">
       <code class="truncate">${esc(routeLabel(trace))}</code><span class="truncate">${esc(trace.service)}</span>
-      <span>${statusTag(trace.status)}</span><span>${duration(trace.duration_us)}</span><span>${trace.spans.length}</span>
+      <span>${statusTag(trace.status)}${trace.segment_errors ? ` <span class="status bad" title="Downstream errors">!</span>` : ""}</span><span>${duration(trace.duration_us)}</span><span>${trace.spans.length}</span>
       <span class="muted" title="${time(trace.started_ms)}">${ago(trace.started_ms)}</span>
     </a>`).join("")}
   </div></div>`;
@@ -787,7 +809,7 @@ function liveTraces(update) {
       const table = $("#trace-table");
       const selected = table.contains(document.activeElement) && document.activeElement.href;
       const left = $(".scroll-x", table)?.scrollLeft;
-      update(traces);
+      update(stitchTraces(traces));
       if (selected) $$("a", table).find(link => link.href === selected)?.focus({ preventScroll: true });
       if (left && $(".scroll-x", table)) $(".scroll-x", table).scrollLeft = left;
     } catch (error) {
@@ -814,7 +836,7 @@ async function traces(id) {
     try {
       const entries = await api("traces");
       if (signal.aborted) return;
-      const trace = entries.find(item => item.id === id);
+      const trace = stitchTraces(entries.filter(item => item.id === id))[0];
       if (!trace) main.innerHTML = header("Trace unavailable", "This trace is no longer in the local history.", pageLink("#traces", "All traces"));
       else traceDetail(trace);
     } catch (error) {
@@ -837,8 +859,9 @@ async function traces(id) {
     const status = $("#status").value;
     const query = $("#trace-search").value;
     $("#trace-table").innerHTML = traceTable(items.filter(trace =>
-      (!service || service === trace.service) && (!status || (status === "error") === (trace.status >= 400)) &&
-      matches(query, routeLabel(trace), trace.id, trace.service, trace.status)));
+      (!service || service === trace.service || trace.spans.some(span => span.service === service)) &&
+      (!status || (status === "error") === (trace.status >= 400 || !!trace.segment_errors)) &&
+      matches(query, routeLabel(trace), trace.id, trace.service, trace.status, ...trace.spans.map(span => span.name))));
   }
   for (const input of $$(".toolbar input, .toolbar select", main)) input.addEventListener("input", filter);
   liveTraces(entries => { items = entries; filter(); });
@@ -847,6 +870,7 @@ async function traces(id) {
 function spanIcon(span) {
   let type = sectionFor(span.kind)?.[2] || "dot";
   if (/sql|postgres|database|^db/i.test(span.kind)) type = "database";
+  else if (/pubsub|consumer|producer/i.test(span.kind)) type = "radio";
   else if (/http|rpc|request|route|server|api/i.test(span.kind)) type = "globe";
   return type;
 }
@@ -860,7 +884,9 @@ function traceDetail(trace) {
     <div>
       <div class="crumb row"><a href="#traces">Traces</a>${icon("right")}<code>${esc(trace.id.slice(0, 8))}…</code>${copy(trace.id)}</div>
       <div class="trace-title"><h1 class="mono">${esc(routeLabel(trace))}</h1><code>${esc(trace.status)}</code>
-        <code>${duration(trace.duration_us)}</code><span>${time(trace.started_ms)}</span>
+        ${trace.request_us === undefined ? `<code>${duration(trace.duration_us)}</code>` :
+          `<span>Response <code>${duration(trace.request_us)}</code></span><span>End to end <code>${duration(trace.duration_us)}</code></span>`}
+        <span>${time(trace.started_ms)}</span>
         <span>${ago(trace.started_ms)}</span><span>${count(spans.length, "span")}</span>
       </div>
     </div>
@@ -909,8 +935,8 @@ function traceDetail(trace) {
       hiddenBelow = closed ? depth : Infinity;
       visible.push(index);
       const symbol = spanIcon(span);
-      const offset = span.start_us / clock * 100;
-      const length = span.duration_us / clock * 100;
+      const length = Math.max(span.duration_us / clock * 100, 2);
+      const offset = Math.min(span.start_us / clock * 100, 100 - length);
       const toggle = children.has(span.id)
         ? `<button class="plain branch" aria-label="${closed ? "Expand" : "Collapse"} ${esc(span.name)}" aria-expanded="${!closed}">${icon(closed ? "right" : "down")}</button>`
         : '<span class="spacer"></span>';
@@ -920,7 +946,7 @@ function traceDetail(trace) {
         </div>
         <span class="truncate" title="${esc(span.service)}">${esc(span.service)}</span>
         <span>${duration(span.duration_us)}</span><span class="muted">${span.start_us ? "+" : ""}${duration(span.start_us)}</span>
-        <div class="bars"><svg aria-hidden="true" width="100%" height="8"><rect x="${offset}%" rx="4" width="${Math.max(length, .8)}%" height="8"/></svg></div>
+        <div class="bars"><svg aria-hidden="true" width="100%" height="8"><rect x="${offset}%" rx="4" width="${length}%" height="8"/></svg></div>
       </div>`;
     }).join("");
     if (!visible.includes(current)) current = 0;

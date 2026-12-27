@@ -29,6 +29,22 @@ let id = db.tx { mut tx =>
 
 Use `orders.publish(mut db, event)?` for unordered delivery. A nonempty ordering key (up to 512 bytes) serializes publishers for that topic and key until commit. Each subscription processes its key in order, even during retries, while other keys can progress.
 
+### Filters and context
+
+`sub.register_filtered(mut db, filter)?` sets a `Map<str, str>` equality filter. A message must contain **all** the filter entries. Other attributes are allowed; an empty filter matches everything. `register` clears the filter. Changes affect new publishes only. A topic with subscribers but no matches still returns a message ID. Run `broker_schema` before upgrading the runtime; this adds nullable context to old deliveries, which read as empty context.
+
+```blood
+let meta = ctx.message()
+meta.attributes.insert("currency", "GBP")
+let id = orders.publish(mut db, event, meta)?
+```
+
+`ctx.message()` captures the current W3C trace parent and only fields declared with `pubsub: true`. It does not include the fields in traces. On receipt, pass `msg.meta.traceparent` to `RequestInfo.parent` and call `field.from_message(mut ctx, msg.meta)?` only for explicitly accepted fields. Treat these as data, not authorization. Attributes and field maps are separately capped at 64 entries, 1,024 bytes per value and 8,192 value bytes total. Attribute names use the SDK field-name rules. Metadata lives in the database and on the message, so never put secrets there.
+
+### Batch outcomes
+
+`orders.publish_batch(mut db, items)?` accepts up to 1,000 `Publication<T>` values, each with `data`, optional `ordering_key` and optional `meta`. All ordering keys and contexts are checked before the first publish. An explicitly empty key is invalid. Results preserve input order, one `Result<i64, pg.Error>` per publish. This convenience method executes sequentially; it is neither a single round trip nor an implicit transaction. For atomicity, use `db.tx` and propagate any item failure. Otherwise inspect each result before retrying; an earlier success may already be durable.
+
 ## Worker loop
 
 Poll on a worker connection in autocommit mode. `save_order` and `issue_invoice` are application functions. Make handlers idempotent: a crash after the effect but before acknowledgement can redeliver the same `msg.id`.

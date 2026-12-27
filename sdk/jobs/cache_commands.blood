@@ -1,0 +1,91 @@
+namespace senketsu
+
+@derive(Copy)
+priv enum CacheKeys { None, First, FirstTwo, All, Pairs }
+
+priv fn check_cache_command(args: [str]) -> CacheKeys fails { CacheError } {
+    if args.len() == 0 { fail .InvalidCommand }
+    let keys: CacheKeys = match std.text.ascii_upper_str(args[0]) {
+        "PING" | "ECHO" => .None,
+        "CLIENT" if args.len() == 2 && args[1].eq_ignore_ascii_case("ID") => .None,
+        "MGET" | "DEL" | "UNLINK" | "EXISTS" | "TOUCH" |
+        "SDIFF" | "SINTER" | "SUNION" | "SDIFFSTORE" | "SINTERSTORE" | "SUNIONSTORE" |
+        "PFCOUNT" | "PFMERGE" => .All,
+        "MSET" | "MSETNX" => .Pairs,
+        "RENAME" | "RENAMENX" | "SMOVE" | "LMOVE" | "RPOPLPUSH" => .FirstTwo,
+        "GET" | "GETDEL" | "GETEX" | "GETSET" | "GETRANGE" | "SET" | "SETEX" | "SETNX" |
+        "PSETEX" | "SETRANGE" | "APPEND" | "STRLEN" | "DECR" | "DECRBY" | "INCR" | "INCRBY" |
+        "INCRBYFLOAT" | "EXPIRE" | "EXPIREAT" | "PEXPIRE" | "PEXPIREAT" | "PERSIST" | "PTTL" |
+        "TTL" | "TYPE" | "GETBIT" | "SETBIT" | "BITCOUNT" | "BITPOS" | "PFADD" |
+        "HDEL" | "HEXISTS" | "HGET" | "HGETALL" | "HINCRBY" | "HINCRBYFLOAT" | "HKEYS" |
+        "HLEN" | "HMGET" | "HMSET" | "HSET" | "HSETNX" | "HSTRLEN" | "HVALS" |
+        "LINDEX" | "LINSERT" | "LLEN" | "LPOP" | "LPUSH" | "LPUSHX" | "LRANGE" | "LREM" |
+        "LSET" | "LTRIM" | "RPOP" | "RPUSH" | "RPUSHX" | "SADD" | "SCARD" | "SISMEMBER" |
+        "SMEMBERS" | "SMISMEMBER" | "SPOP" | "SRANDMEMBER" | "SREM" |
+        "ZADD" | "ZCARD" | "ZCOUNT" | "ZINCRBY" | "ZMSCORE" | "ZPOPMAX" | "ZPOPMIN" |
+        "ZRANGE" | "ZRANK" | "ZREM" | "ZREVRANGE" | "ZREVRANK" | "ZSCORE" => .First,
+        _ => fail .InvalidCommand,
+    }
+    if !(keys is .None) && args.len() < 2 { fail .InvalidCommand }
+    if keys is .FirstTwo && args.len() < 3 { fail .InvalidCommand }
+    if keys is .Pairs && args.len() % 2 == 0 { fail .InvalidCommand }
+    keys
+}
+
+priv fn cache_command(prefix: str, args: [str]) -> Vec<str> fails { CacheError } {
+    let keys = check_cache_command(args)?
+    let command: Vec<str> = Vec.with_capacity(args.len())
+    command.push(args[0].clone())
+    for i in 1..args.len() {
+        let is_key = match keys {
+            .None => false,
+            .First => i == 1,
+            .FirstTwo => i <= 2,
+            .All => true,
+            .Pairs => i % 2 == 1,
+        }
+        command.push(if is_key { "$prefix${args[i]}" } else { args[i].clone() })
+    }
+    command
+}
+
+pub fn CacheConnection.command(mut conn: CacheConnection, args: [str]) -> redis.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
+{
+    if conn.is_closed() { fail .Closed }
+    let command = cache_command(conn.reader.prefix, args)?
+    conn.reader.client.cmd_strs(command) catch { e => fail cache_error(e) }
+}
+
+pub fn CacheConnection.pipeline(mut conn: CacheConnection, commands: Vec<Vec<str>>) -> Vec<Result<redis.Value, CacheError>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
+{
+    if conn.is_closed() { fail .Closed }
+    let pipe = redis.Pipeline.new()
+    let rejected: Vec<u64> = []
+    for i in 0..commands.len() {
+        match move (try cache_command(conn.reader.prefix, commands[i])) {
+            .Ok(command) => pipe.cmd_strs(command),
+            .Err(.InvalidCommand) => rejected.push(i),
+            .Err(e) => { pipe.discard(); fail e },
+        }
+    }
+    let replies = conn.reader.client.exec_pipeline(move pipe) catch { e => fail cache_error(e) }
+    let results: Vec<Result<redis.Value, CacheError>> = Vec.with_capacity(commands.len())
+    let skipped: u64 = 0
+    for reply in move replies {
+        while skipped < rejected.len() && rejected[skipped] == results.len() {
+            results.push(.Err(.InvalidCommand))
+            skipped += 1
+        }
+        match move reply {
+            .Ok(value) => results.push(.Ok(move value)),
+            .Err(e) => results.push(.Err(cache_server_error(e))),
+        }
+    }
+    while skipped < rejected.len() {
+        results.push(.Err(.InvalidCommand))
+        skipped += 1
+    }
+    results
+}

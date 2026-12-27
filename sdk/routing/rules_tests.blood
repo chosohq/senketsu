@@ -1,0 +1,139 @@
+namespace senketsu
+
+priv fn books_catalog() -> Catalog {
+    Catalog {
+        app: "library",
+        services: [
+            Service { name: "catalog", routes: [Route { method: "GET", path: "/books/{id}" }] },
+            Service { name: "covers", routes: [Route { method: "POST", path: "/books/{slug}" }] },
+            Service { name: "reports", calls: ["catalog"] },
+        ],
+    }
+}
+
+priv layer Library: Application needs { std.sys.Clock } {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        ctx.log(service, "target invoked")
+        let target = http.target(req.rx.view_of(), req.head)
+        let body = std.bytes.to_str(req.body_bytes()) ?? "?"
+        http.Response.ok("$service ${http.method_name(req.method())} $target")
+            .with_header("X-Pattern", req.pattern)
+            .with_header("X-Param-0", req.param(0) ?? "absent")
+            .with_header("X-Param-1", req.param(1) ?? "absent")
+            .with_header("X-Body", body)
+    }
+}
+
+priv fn content(r: http.Response) -> str { std.bytes.to_str(r.body.as_bytes()) ?? "" }
+
+priv layer DirectBooks: http.App needs { Application, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/books/{id}", 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return reply }
+        let ctx = Context.start(RequestInfo { method: "GET", service: "catalog", pattern: req.pattern.clone() })
+            ?? return http.Response.status(503)
+        Application.handle("catalog", req, mut ctx)
+    }
+}
+
+test "explicit gateways opt in by path independently from HTTP specifications" {
+    let catalog = books_catalog()
+    let rules: Vec<GatewayRule> = []
+    provide { std.sys.Host, Library, Telemetry.Local, DirectBooks } {
+        assert content(http.call(.Get, "/books/7")) == "catalog GET /books/7"
+        provide { Gateway.Explicit(catalog.gateway(rules)?) } {
+            assert http.call(.Get, "/books/7").status == 404
+            assert http.call(.Post, "/books/7").status == 404
+            assert Telemetry.recent() == "[]"
+        }
+        assert content(http.call(.Get, "/books/7")) == "catalog GET /books/7"
+        rules.push(GatewayRule { path: "/books/{*tail}", service: "catalog" })
+        provide { Gateway.Explicit(catalog.gateway(rules)?) } {
+            assert http.call(.Get, "/books").status == 404
+            assert http.call(.Get, "/books/").status == 200
+            assert content(http.call(.Post, "/books/7")) == "catalog POST /books/7"
+            assert (http.call(.Put, "/books/7/covers").header("X-Param-0") ?? "") == "7/covers"
+            assert http.call(.Get, "/Books/7").status == 404
+        }
+        assert content(http.call(.Get, "/books/7")) == "catalog GET /books/7"
+        rules.push(GatewayRule { path: "/books", service: "catalog" })
+        provide { Gateway.Explicit(catalog.gateway(rules)?) } {
+            for path in ["/books", "/books/", "/books/7"] {
+                assert http.call(.Get, path).status == 200
+                assert http.call(.Delete, path).status == 200
+            }
+        }
+        assert content(http.call(.Get, "/books/7")) == "catalog GET /books/7"
+    }
+}
+
+test "literal beats parameter beats catch-all with fallback, empty tails and repeated rules" {
+    let rules: Vec<GatewayRule> = [
+        GatewayRule { path: "/{*all}", service: "reports" },
+        GatewayRule { path: "/books/{*tail}", service: "reports" },
+        GatewayRule { path: "/books/{id}", service: "catalog" },
+        GatewayRule { path: "/books/latest", service: "covers" },
+        GatewayRule { path: "/books/{id}", service: "catalog" },
+        GatewayRule { path: "/books/{slug}/summary", service: "covers" },
+        GatewayRule { path: "/books/%40me", service: "covers" },
+    ]
+    let plan = books_catalog().gateway(rules)?
+    assert plan.routes.len() == 6
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(move plan) } {
+        assert content(http.call(.Get, "/")) == "reports GET /"
+        assert http.call(.Get, "/dev/catalog").status == 404
+        assert http.call(.Delete, "/healthz").status == 404
+        assert content(http.call(.Get, "/books/latest")) == "covers GET /books/latest"
+        assert content(http.call(.Get, "/books/@me")) == "covers GET /books/@me"
+        assert content(http.call(.Get, "/books/7/summary")) == "covers GET /books/7/summary"
+        assert content(http.call(.Post, "/books/7")) == "catalog POST /books/7"
+        assert content(http.call(.Get, "/books/7/binding")) == "reports GET /books/7/binding"
+        assert (http.call(.Get, "/books/").header("X-Pattern") ?? "") == "/books/{*tail}"
+    }
+}
+
+test "rewrite preserves encoded captures, order, raw query, body and the public trace pattern" {
+    let plan = books_catalog().gateway([
+        GatewayRule { path: "/v2/{id}", rewrite: "/books/{id}", service: "catalog" },
+        GatewayRule { path: "/old/{lang}/{id}", rewrite: "/books/{id}/{lang}", service: "catalog" },
+        GatewayRule { path: "/files/{*rest}", rewrite: "/covers/{*rest}", service: "covers" },
+    ])?
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(move plan) } {
+        let request = "/v2/a%3fb%40c?keep=1+2&keep=%2f&empty=&bare"
+        let reply = http.call(.Patch, request, "", "content")
+        assert reply.status == 200
+        assert content(reply) == "catalog PATCH /books/a%3fb%40c?keep=1+2&keep=%2f&empty=&bare"
+        assert (reply.header("X-Param-0") ?? "") == "a%3fb%40c"
+        assert (reply.header("X-Pattern") ?? "") == "/books/{id}"
+        assert (reply.header("X-Body") ?? "") == "content"
+        let trace = Telemetry.recent()
+        assert !trace.contains("a%3fb") && !trace.contains("keep")
+        assert trace.contains("/v2/{id}")
+        let moved = http.call(.Get, "/old/en/%E2%9C%93?")
+        assert content(moved) == "catalog GET /books/%E2%9C%93/en?"
+        assert (moved.header("X-Param-0") ?? "") == "%E2%9C%93"
+        assert (moved.header("X-Param-1") ?? "") == "en"
+        assert content(http.call(.Get, "/files/")) == "covers GET /covers/"
+        let wire = http.call_req(http.TestReq.get("/files/a/b%20c?q=2"))
+        assert wire.status == 200
+        assert std.bytes.to_str(wire.body)? == "covers GET /covers/a/b%20c?q=2"
+    }
+}
+
+test "invalid, indistinguishable, unbound and unknown gateway rules fail before requests" {
+    let catalog = books_catalog()
+    let by_id = GatewayRule { path: "/books/{id}", service: "catalog" }
+    assert (try catalog.gateway([by_id.clone(), GatewayRule { path: "/books/{slug}", service: "covers" }])) is .Err
+    assert (try catalog.gateway([by_id.clone(), GatewayRule { path: "/books/{id}", service: "covers" }])) is .Err
+    assert (try catalog.gateway([GatewayRule { path: "/books", service: "missing" }])) is .Err
+    assert (try catalog.gateway([GatewayRule { path: "/f/{*tail}", service: "covers", rewrite: "/c/{tail}" }])) is .Err
+    for path in ["", "books", "/{*x}/more", "/{x}/{x}", "/{}", "/{*}", "/{a}x", "/{1}", "/{a-b}", "/{%2F}",
+        "/a//b", "/dev/catalog", "/healthz", "/a?", "/a#", "/a%2f", "/v/..", "/v/.", "/v/%FF"] {
+        assert (try catalog.gateway([GatewayRule { path: path.clone(), service: "catalog" }])) is .Err
+    }
+    for dst in ["/books/{id}", "/{slug}", "/{*missing}", "/books/{id}?query", "/{*id}/end", "https://other"] {
+        assert (try catalog.gateway([GatewayRule { path: "/books/{id}", service: "catalog", rewrite: dst.clone() }])) is .Err
+    }
+}

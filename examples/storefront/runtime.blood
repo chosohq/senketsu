@@ -1,10 +1,10 @@
 namespace storefront
 
-layer Shop(pool: sql.pg.Pool, cache: senketsu.CachePool, key: Option<std.Redacted<str>>, move runner: senketsu.JobRunner, cloud: bool):
-    senketsu.Application, senketsu.Inspector, senketsu.Lifecycle
+layer Shop(pool: sql.pg.Pool, cache: senketsu.CachePool, key: Option<std.Redacted<str>>, move job: Option<senketsu.DurableJob>, cloud: bool):
+    senketsu.Application, senketsu.Inspector, senketsu.Lifecycle, senketsu.CronReplay
     needs { Pricing, http.Client, senketsu.Telemetry, senketsu.OpenSsl, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns,
         std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
-    let jobs: std.sync.Mutex<senketsu.JobRunner> = std.sync.Mutex.new(move runner)
+    let last_poll: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
 
     fn handle(service: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {
         match service {
@@ -44,20 +44,31 @@ layer Shop(pool: sql.pg.Pool, cache: senketsu.CachePool, key: Option<std.Redacte
         http.Response.json(200, run)
     }
 
+    fn replay(name: str, execution_id: str) -> http.Response {
+        if name != daily().name { return http.Response.status_json(404) }
+        if execution_id.starts_with("${daily().name}:") { return http.Response.status_json(400) }
+        let run = daily().manual(execution_id) ?? return http.Response.status_json(400)
+        if !run_report(pool, run) { return http.Response.status_json(503) }
+        http.Response.json(200, run)
+    }
+
     fn ready() -> bool {
         let lease = pool.acquire() ?? return false
         defer pool.release(move lease)
         let db = try lease.conn.query("SELECT 1", [], 0, .None)
         if !db.is_ok() { return false }
-        let client = cache.acquire() ?? return false
-        defer client.release()
-        (try client.conn.command(["PING"])).is_ok()
+        cache.probe("orders:ready")
     }
 
     fn tick() {
-        let due = jobs.with { mut schedule => schedule.take_due(std.time.wall_ns()) }
-        for run in due {
-            if !run_report(pool, run) { std.sys.Stdio.eprintln("Daily summary failed") }
+        if job is .Some(schedule) {
+            let now = std.sys.Clock.now()
+            let poll = last_poll.with { mut last =>
+                if last != 0 && now >= last && now - last < 5_000_000_000 { return false }
+                last = now
+                true
+            }
+            if poll && !scheduled_report(pool, schedule) { std.sys.Stdio.eprintln("Daily summary failed") }
         }
         if cloud { return }
         let lease = pool.acquire() ?? return
@@ -85,9 +96,14 @@ fn prepare_database(db: senketsu.Database)
     defer conn.close()
     senketsu.broker_schema(mut conn)?
     receipts().register(mut conn)?
+    let job = daily().durable(enabled("SENKETSU_DEV")) ?? fail pg.Error.Config("Invalid cron schedule")
+    if job is .Some(schedule) {
+        senketsu.cron_schema(mut conn)?
+        schedule.register(mut conn)?
+    }
 }
 
-fn runtime_access(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+fn runtime_access(mut conn: pg.Conn) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Poll } {
     senketsu.verify_database_provider(mut conn) ?? return false
     let result = conn.query(r"
         SELECT 1 FROM senketsu_subscriptions
@@ -100,8 +116,18 @@ fn runtime_access(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll }
           AND has_table_privilege('senketsu_deliveries', 'INSERT')
           AND has_table_privilege('senketsu_deliveries', 'UPDATE')
           AND has_table_privilege('senketsu_deliveries', 'DELETE')
-          AND has_sequence_privilege('senketsu_broker_seq', 'USAGE')",
-        [pg.Param.text(placed().name), pg.Param.text(receipts().name)], 0, .None) ?? return false
+          AND has_sequence_privilege('senketsu_broker_seq', 'USAGE')
+          AND EXISTS (SELECT FROM senketsu_cron WHERE name = $3 AND schedule = $4)
+          AND has_sequence_privilege('senketsu_cron_seq', 'USAGE')
+          AND has_table_privilege('senketsu_cron', 'SELECT')
+          AND NOT has_table_privilege('senketsu_cron', 'INSERT, DELETE, TRUNCATE')
+          AND NOT has_column_privilege('senketsu_cron', 'name', 'UPDATE')
+          AND NOT has_column_privilege('senketsu_cron', 'schedule', 'UPDATE')
+          AND NOT EXISTS (
+              SELECT FROM unnest(ARRAY['due_ns','attempt','lease_token','available_at','failures','last_failed_ns']) col
+              WHERE NOT has_column_privilege('senketsu_cron', col, 'UPDATE'))",
+        [pg.Param.text(placed().name), pg.Param.text(receipts().name),
+         pg.Param.text(daily().name), pg.Param.text(daily().schedule)], 0, .None) ?? return false
     result.rows.len() == 1
 }
 
@@ -119,7 +145,7 @@ fn serve(move runtime: senketsu.Runtime) -> u8
         reports_key().optional() ?? return problem("Invalid reports secret")
     }
     if key is .Some(token) && token.expose().is_empty() { return problem("ReportsKey cannot be empty") }
-    let runner = senketsu.JobRunner.start([daily()], runtime.dev, std.time.wall_ns()) ?? return problem("Invalid cron schedule")
+    let job = daily().durable(runtime.dev) ?? return problem("Invalid cron schedule")
     let cache = sessions().pool(4) ?? return problem("Invalid SENKETSU_CACHE_SESSIONS")
     defer cache.close()
     let db = orders_db()
@@ -131,12 +157,12 @@ fn serve(move runtime: senketsu.Runtime) -> u8
         if !runtime_access(mut lease.conn) { return problem("Check migrations and runtime database permissions") }
         let client = cache.acquire() ?? return problem("Cannot connect to cache provider")
         defer client.release()
-        let _ = client.conn.command(["PING"]) ?? return problem("Cache provider not ready")
+        let _ = client.conn.get("orders:ready") ?? return problem("Cache provider not ready")
     } else {
         prepare_database(db) ?? return problem("Cannot prepare orders database")
     }
-    provide { Policy(policy), Shop(pool, cache, key, move runner, cloud) } {
-        runtime.run() ?? return problem("HTTP server failed")
+    provide { Policy(policy), Shop(pool, cache, key, move job, cloud) } {
+        runtime.run_with_replay() ?? return problem("HTTP server failed")
     }
     0
 }

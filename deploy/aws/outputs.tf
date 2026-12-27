@@ -1,18 +1,23 @@
 locals {
-  statements = { for service in module.catalog.services : service => concat(
-    flatten([for name, bucket in aws_s3_bucket.bucket : [
-      { Effect = "Allow", Action = ["s3:ListBucket"], Resource = bucket.arn },
-      { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], Resource = "${bucket.arn}/*" }
-    ] if local.resources.bucket[name].service == service]),
-    [for name, topic in aws_sns_topic.topic :
-      { Effect = "Allow", Action = ["sns:Publish"], Resource = topic.arn }
-    if local.resources.topic[name].service == service],
-    [for name, queue in aws_sqs_queue.subscription :
-      { Effect = "Allow", Action = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility"], Resource = queue.arn }
-    if local.resources.subscription[name].service == service],
-    [for name, secret in aws_secretsmanager_secret.secret :
-      { Effect = "Allow", Action = ["secretsmanager:GetSecretValue"], Resource = secret.arn }
-    if local.resources.secret[name].service == service]
+  object_actions = { read = "s3:GetObject", write = "s3:PutObject", delete = "s3:DeleteObject" }
+  statements = { for service, grants in module.catalog.permissions : service => concat(
+    [for name, actions in grants.bucket :
+      { Effect = "Allow", Action = ["s3:ListBucket"], Resource = aws_s3_bucket.bucket[name].arn }
+    if contains(actions, "list")],
+    [for name, actions in grants.bucket : {
+      Effect   = "Allow"
+      Action   = sort([for action in actions : local.object_actions[action] if action != "list"])
+      Resource = "${aws_s3_bucket.bucket[name].arn}/*"
+    } if length(setsubtract(actions, ["list"])) > 0],
+    [for name in keys(grants.topic) :
+      { Effect = "Allow", Action = ["sns:Publish"], Resource = aws_sns_topic.topic[name].arn }
+    ],
+    [for name in keys(grants.subscription) :
+      { Effect = "Allow", Action = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility"], Resource = aws_sqs_queue.subscription[name].arn }
+    ],
+    [for name in keys(grants.secret) :
+      { Effect = "Allow", Action = ["secretsmanager:GetSecretValue"], Resource = aws_secretsmanager_secret.secret[name].arn }
+    ]
   ) }
 }
 

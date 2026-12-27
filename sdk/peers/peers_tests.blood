@@ -1,0 +1,132 @@
+namespace senketsu
+
+priv fn peer_plan() -> Catalog {
+    Catalog { app: "library", services: [
+        Service { name: "reports", calls: ["catalog"], routes: [
+            Route { method: "GET", path: "/reports", public: true },
+        ] },
+        Service { name: "catalog", routes: [
+            Route { method: "GET", path: "/books/{id}" },
+            Route { method: "POST", path: "/books", public: true },
+        ] },
+        Service { name: "indexer", calls: ["reports"] },
+    ] }
+}
+
+priv fn peer_pins() -> Vec<PeerIdentity> {
+    [
+        PeerIdentity { service: "reports", sha256: "aa".repeat(32) },
+        PeerIdentity { service: "indexer", sha256: "bb".repeat(32) },
+        PeerIdentity { service: "reports", sha256: "cc".repeat(32) },
+    ]
+}
+
+priv layer Lookup: PeerApplication {
+    fn handle(caller: str, req: http.Request, mut ctx: Context) -> http.Response {
+        let field: RequestField<str> = RequestField { name: "tenant" }
+        field.from_peer(mut ctx, req) ?? return http.Response.status(400)
+        let tenant = field.get(ctx) ?? return http.Response.status(400)
+        http.Response.ok("$caller:${req.param(0) ?? ""}:${tenant ?? ""}")
+    }
+}
+
+test "peer policy rejects unknown services and ambiguous or malformed certificate pins" {
+    let plan = peer_plan()
+    let pins = peer_pins()
+    assert (try peer_routes(plan, "missing", pins)) is .Err
+    pins[2].service = "missing"
+    assert (try peer_routes(plan, "catalog", pins)) is .Err
+    pins[2].service = "reports"
+    for value in ["", "0", "AB".repeat(32), "gg".repeat(32), pins[1].sha256.clone()] {
+        pins[2].sha256 = value.clone()
+        assert (try peer_routes(plan, "catalog", pins)) is .Err
+    }
+    plan.services[0].calls.push("missing")
+    assert (try peer_routes(plan, "catalog", peer_pins())) is .Err
+}
+
+test "missing, unknown and disallowed callers do not invoke a peer or reveal its routes" {
+    let policy = peer_routes(peer_plan(), "catalog", peer_pins())?
+    let forged = "X-Senketsu-Caller: reports\r\nX-Senketsu-Meta-Ctx-Caller: InJlcG9ydHMi\r\n"
+    let header = "x-senketsu-peer-sha256"
+    let valid = "aa".repeat(32)
+    provide { std.sys.Host, Lookup, Telemetry.Local, PeerRouter(move policy) } {
+        for path in ["/books/1", "/absent"] {
+            for extra in ["", "$header: invalid", "$header: $valid\r\nX-SENKETSU-PEER-SHA256: $valid"] {
+                assert http.call(.Get, path, "$forged$extra").status == 401
+            }
+            for pin in ["bb".repeat(32), "ff".repeat(32)] {
+                assert http.call(.Get, path, "$forged$header: $pin").status == 403
+            }
+        }
+        assert Telemetry.recent() == "[]"
+    }
+}
+
+test "peer calls map certificates to a single destination and join the remote trace" {
+    let policy = peer_routes(peer_plan(), "catalog", peer_pins())?
+    let id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let parent = "00f067aa0ba902b7"
+    let trace = "traceparent: 00-$id-$parent-00\r\n"
+    let field = "X-Senketsu-Meta-Ctx-Tenant: ${std.enc.base64_str(std.json.encode("north"), .UrlNoPad)}"
+    provide { std.sys.Host, Lookup, Telemetry.Local, PeerRouter(move policy) } {
+        for pin in ["aa".repeat(32), "cc".repeat(32)] {
+            let identity = "X-Senketsu-Peer-Sha256: $pin\r\n"
+            let response = http.call(.Get, "/books/7", "$identity$trace$field")
+            assert response.status == 200
+            assert std.bytes.to_str(response.body.as_bytes())? == "reports:7:north"
+            assert (response.header("X-Trace-Id") ?? "") == id
+            assert http.call(.Get, "/reports", identity).status == 404
+            assert http.call(.Delete, "/books/7", identity).status == 405
+            assert http.call(.Post, "/books", identity).status == 200
+            assert http.call(.Get, "/books/7", "${identity}X-Senketsu-Meta-Ctx-Tenant: !").status == 400
+            let unrelated = http.call(.Get, "/books/8", identity)
+            assert std.bytes.to_str(unrelated.body.as_bytes())? == "reports:8:"
+            assert (unrelated.header("X-Trace-Id") ?? "") != id
+        }
+        let traces = std.json.decode<Vec<Trace>>(Telemetry.recent())?
+        assert traces.len() == 8
+        let first = traces[7]
+        assert first.id == id && !first.sampled
+        assert first.spans[0].parent == parent
+        assert first.service == "catalog" && first.path == "/books/{id}"
+        assert !Telemetry.recent().contains("north")
+    }
+}
+
+test "peer clients keep a checked path prefix and send fields only to a configured loopback provider" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()) } {
+        let plan = peer_plan()
+        std.sys.Env.Test.set("SENKETSU_SERVICE_CATALOG", "http://127.0.0.1:9510")
+        assert (try plan.resolve_peer("reports", "catalog")) is .Err(.Configuration)
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        assert (try plan.resolve_peer("indexer", "catalog")) is .Err(.Forbidden)
+        std.sys.Env.Test.set("SENKETSU_SERVICE_CATALOG", "http://outside:9510")
+        assert (try plan.resolve_peer("reports", "catalog")) is .Err(.Configuration)
+        std.sys.Env.Test.set("SENKETSU_SERVICE_CATALOG", "http://127.0.0.1:9510")
+        for prefix in ["/", "/internal/", "//other", "https://outside", "/a/../b", "/a?b"] {
+            assert (try plan.resolve_peer("reports", "catalog", prefix)) is .Err(.Configuration)
+        }
+        let peer = plan.resolve_peer("reports", "catalog", "/internal")?
+        let ctx = Context.start(RequestInfo { method: "GET", service: "reports", pattern: "/reports" })?
+        let field: RequestField<str> = RequestField { name: "tenant" }
+        field.set(mut ctx, "north")?
+        for invalid in ["//other", "http://outside/", "../private", "a/./b", "%2e%2e/b", "a\\b", "a#b"] {
+            assert (try peer.call<str, u64>(mut ctx, "GET", invalid, "")) is .Err(.Configuration)
+        }
+        http.ClientStubCtrl.on_get("/internal/books", 200, "42")
+        for path in ["/books", "books"] {
+            assert peer.call<str, u64>(mut ctx, "GET", path, "")? == 42
+        }
+        let sent = http.ClientStubCtrl.requests()
+        let trace = ctx.finish(200)
+        assert sent.len() == 2 && trace.spans.len() == 3
+        for i in 0..sent.len() {
+            let req = sent[i]
+            assert req.url == "http://127.0.0.1:9510/internal/books"
+            assert (req.headers.get("traceparent") ?? "") == "00-${trace.id}-${trace.spans[i + 1].id}-01"
+            assert field.decode(req.headers.get("x-senketsu-meta-ctx-tenant") ?? "")? == "north"
+            assert req.headers.get("x-senketsu-peer-sha256").is_none()
+        }
+    }
+}

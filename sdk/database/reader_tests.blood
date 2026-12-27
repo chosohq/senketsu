@@ -1,0 +1,222 @@
+namespace senketsu
+
+@derive(sql.Row)
+priv struct ReaderBook {
+    id: i64,
+    title: str,
+    note: Option<str>,
+}
+
+test "postgres reader bindings are explicit, disjoint and never fall back to the writer" {
+    provide { std.sys.Env.Test } {
+        let db = Database { name: "books" }
+        let read = db.read()
+        let primary = db.read_primary()
+        assert read.env_key()? == "SENKETSU_DB__READ_BOOKS"
+        assert primary.env_key()? == "SENKETSU_DB__PRIMARY_BOOKS"
+        assert read.env_key()? != Database { name: "read_books" }.env_key()?
+        assert (try Database { name: "Bad" }.read().env_key()).is_err()
+        let writer = "postgres://app@localhost:5432/books"
+        std.sys.Env.Test.set(db.env_key()?, writer)
+        assert (try reader_binding(read)).is_err()
+        let key = read.env_key()?
+        for url in [
+            writer, "postgres://app@another-host:5432/books", "postgres://reader@localhost:5432/other",
+            "postgres://reader@localhost/books?options=-c%20default_transaction_read_only%3Don",
+        ] {
+            std.sys.Env.Test.set(key, url)
+            assert (try reader_binding(read)).is_err()
+        }
+        std.sys.Env.Test.set(key, "postgres://reader@localhost/books")
+        let (cfg, _) = reader_binding(read)?
+        assert cfg.user == "reader"
+        assert (try reader_binding(primary)).is_err()
+    }
+}
+
+test "postgres reader external profile requires a passwordless loopback provider" {
+    provide { std.sys.Env.Test } {
+        let reader = Database { name: "books" }.read_primary()
+        let key = reader.env_key()?
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        for url in [
+            "postgres://reader@db.internal:6432/books?sslmode=disable",
+            "postgres://reader@127.0.0.1:6432/books",
+            "postgres://reader@127.0.0.1:6432/books?sslmode=require",
+            "postgres://reader:fixture@127.0.0.1:6432/books?sslmode=disable",
+            "postgres://reader@127.0.0.1:6432/other?sslmode=disable",
+            "postgres://reader@127.0.0.1:6432/books?sslmode=disable&application_name=test",
+        ] {
+            std.sys.Env.Test.set(key, url)
+            assert (try reader_binding(reader)).is_err()
+        }
+        std.sys.Env.Test.set(key, "postgres://reader@127.0.0.1:6432/books?sslmode=disable")
+        let (cfg, _) = reader_binding(reader)?
+        assert cfg.port == 6432
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "exernal")
+        assert (try reader_binding(reader)).is_err()
+    }
+}
+
+priv fn reader_check_out(p: ReaderPool) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, sql.Error } {
+    let lease = p.acquire() catch { pg.Error.Config(_) => return false, _ => ? }
+    p.release(move lease)
+    true
+}
+
+priv fn check_read_only(mut conn: pg.Conn, table: str)
+    needs { std.sys.Net, std.sys.Poll, std.r#test.Asserts } fails { pg.Error } {
+    let rows = conn.query("SELECT id FROM $table", [], 0, .None)?
+    assert rows.rows.len() == 1
+    let write = try conn.exec("INSERT INTO $table VALUES (2, 'not allowed')", [], 0, .None)
+    assert write is .Err(.Server(e)) && e.code == "25006"
+}
+
+priv fn reader_test_url() -> Option<str> needs { std.sys.Env, std.r#test.Asserts } {
+    let url = std.sys.Env.var("SENKETSU_DB_SDK_TEST")
+    if url.is_none() { std.r#test.skip("set SENKETSU_DB_SDK_TEST to a disposable PostgreSQL database") }
+    url
+}
+
+test "postgres reader validates server grants on open, URL export and every pooled checkout" {
+    provide { std.sys.Host } {
+        let url = reader_test_url() ?? return
+        let config = pg.Config.from_url(url)?
+        let owner = pg.connect(config)?
+        defer owner.close()
+        let token = std.enc.hex_str(std.sys.Random.bytes(24)?)
+        let login = "senketsu_reader_${owner.backend_pid()}"
+        let table = "public.reader_books_${owner.backend_pid()}"
+        let _ = owner.simple_query("CREATE ROLE $login LOGIN PASSWORD '$token'")?
+        defer { let _ = owner.simple_query("DROP ROLE $login")? }
+        let _ = owner.simple_query("CREATE TABLE $table (id int PRIMARY KEY, title text)")?
+        defer { let _ = owner.simple_query("DROP TABLE $table")? }
+        let _ = owner.simple_query("INSERT INTO $table VALUES (1,'Book'); GRANT SELECT ON $table TO $login")?
+        let db = Database { name: "sdk_test" }
+        let reader = db.read()
+        let primary = db.read_primary()
+        let read_url = "postgres://$login:$token@${config.host}:${config.port}/${config.database}?sslmode=disable"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(db.env_key()?, url)
+            std.sys.Env.Test.set(reader.env_key()?, read_url)
+            std.sys.Env.Test.set(primary.env_key()?, read_url)
+            assert (try reader.connection_string()) is .Err(.Config(_))
+            let _ = owner.simple_query("ALTER ROLE $login SET default_transaction_read_only = on")?
+            let pool = reader.pool(1)?
+            defer pool.close()
+            let _ = owner.simple_query("GRANT INSERT ON $table TO $login")?
+            assert (try reader.connection_string()) is .Err(.Config(_))
+            assert !reader_check_out(pool)?
+            let _ = owner.simple_query("REVOKE INSERT ON $table FROM $login")?
+            let exported = reader.connection_string()?
+            assert !"$exported".contains(token)
+            let raw = pg.connect(pg.Config.from_url(exported.expose())?)?
+            defer raw.close()
+            check_read_only(mut raw, table)?
+            let identity = reader_identity(reader, pg.Config.from_url(read_url)?)
+            std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+            assert !reader_check_out(pool)?
+            assert (try verify_reader(mut raw, identity)) is .Err(.Config(_))
+            std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "local")
+            let _ = raw.simple_query("SET default_transaction_read_only = off")?
+            let denied = try raw.exec("INSERT INTO $table VALUES (2, 'denied')", [], 0, .None)
+            assert denied is .Err(.Server(e)) && e.code == "42501"
+            let conn = primary.open()?
+            defer conn.close()
+            check_read_only(mut conn, table)?
+            let first = {
+                let lease = pool.acquire()?
+                defer pool.release(move lease)
+                check_read_only(mut lease.conn, table)?
+                let book = query_one<ReaderBook>(mut lease.conn, "SELECT id, title, NULL::text AS note FROM $table", [])?
+                assert book.title == "Book" && book.note.is_none()
+                lease.conn.backend_pid()
+            }
+            {
+                let lease = pool.acquire()?
+                defer pool.release(move lease)
+                assert lease.conn.backend_pid() == first
+                let _ = lease.conn.simple_query("SET default_transaction_read_only = off")?
+            }
+            assert !reader_check_out(pool)?
+            assert reader_check_out(pool)?
+            let _ = owner.simple_query("GRANT UPDATE(title) ON $table TO $login")?
+            assert !reader_check_out(pool)?
+            let _ = owner.simple_query("REVOKE UPDATE(title) ON $table FROM $login")?
+            assert pool.stats().invalidated == 3 && pool.stats().in_use == 0
+            let newer = owner.query("SELECT 1 WHERE current_setting('server_version_num')::int >= 170000", [], 0, .None)?
+            if !newer.rows.is_empty() {
+                let _ = owner.simple_query("GRANT MAINTAIN ON $table TO $login")?
+                assert !reader_check_out(pool)?
+                let _ = owner.simple_query("REVOKE MAINTAIN ON $table FROM $login")?
+            }
+            assert reader_check_out(pool)?
+        }
+    }
+}
+
+test "postgres reader typed queries distinguish missing, extra and malformed rows" {
+    provide { std.sys.Host } {
+        if reader_test_url().is_none() { return }
+        let conn = Database { name: "sdk_test" }.open()?
+        defer conn.close()
+        let statement = r"SELECT $1::text AS title, id, NULL::text AS note FROM generate_series(1,$2::int) AS id"
+        let title = "D'Angelo 👋"
+        let zero = [pg.Param.text(title), pg.Param.text("0")]
+        let one = [pg.Param.text(title), pg.Param.text("1")]
+        let two = [pg.Param.text(title), pg.Param.text("2")]
+        assert (try query_one<ReaderBook>(mut conn, statement, zero)) is .Err(.NoRows)
+        assert query_opt<ReaderBook>(mut conn, statement, zero)?.is_none()
+        let book = query_one<ReaderBook>(mut conn, statement, one)?
+        assert book.id == 1 && book.title == title && book.note.is_none()
+        assert query_opt<ReaderBook>(mut conn, statement, one)? is .Some(match_book) && match_book.id == 1
+        assert (try query_one<ReaderBook>(mut conn, statement, two)) is .Err(.TooManyRows)
+        assert (try query_opt<ReaderBook>(mut conn, statement, two)) is .Err(.TooManyRows)
+        let third_invalid = "SELECT 10 / (3 - id) AS id FROM (VALUES (1), (2), (3)) AS books(id)"
+        assert (try query_opt<ReaderBook>(mut conn, third_invalid, [])) is .Err(.TooManyRows)
+        let wrong = "SELECT 'bad'::text AS id, 42 AS title, NULL::text AS note"
+        assert (try query_opt<ReaderBook>(mut conn, wrong, [])) is .Err(.Decode)
+        assert (try query_opt<ReaderBook>(mut conn, "SELECT 1/0", [])) is .Err(.Postgres(.Server(e))) && e.code == "22012"
+    }
+}
+
+test "postgres reader sees no abandoned transaction after closing a connection or returning its lease" {
+    provide { std.sys.Host } {
+        if reader_test_url().is_none() { return }
+        let db = Database { name: "sdk_test" }
+        let observer = db.open()?
+        defer observer.close()
+        let table = "public.abandoned_books_${observer.backend_pid()}"
+        let _ = observer.simple_query("CREATE TABLE $table (id int PRIMARY KEY)")?
+        defer { let _ = observer.simple_query("DROP TABLE $table")? }
+        let _ = observer.simple_query("SET lock_timeout = '2s'")?
+        {
+            let conn = db.open()?
+            defer conn.close()
+            let _ = conn.simple_query("BEGIN; INSERT INTO $table VALUES (1)")?
+            assert conn.tx_status() is .InTx
+        }
+        let pool = db.pool(1)?
+        defer pool.close()
+        let pid = {
+            let lease = pool.acquire()?
+            defer pool.release(move lease)
+            let _ = lease.conn.simple_query("BEGIN; INSERT INTO $table VALUES (2)")?
+            assert lease.conn.tx_status() is .InTx
+            lease.conn.backend_pid()
+        }
+        let clean = pool.acquire()?
+        defer pool.release(move clean)
+        assert clean.conn.backend_pid() != pid && clean.conn.tx_status() is .Idle
+        let aborted = try clean.conn.tx { mut tx =>
+            let _ = tx.exec("INSERT INTO $table VALUES (3)", [], 0, .None)?
+            tx.exec("INSERT INTO $table VALUES (3)", [], 0, .None)?
+        }
+        assert aborted is .Err(.Server(e)) && e.code == "23505"
+        assert clean.conn.tx_status() is .Idle
+        assert observer.query("SELECT id FROM $table", [], 0, .None)?.rows.is_empty()
+        assert observer.exec("INSERT INTO $table VALUES (1),(2),(3)", [], 0, .None)? == 3
+    }
+}

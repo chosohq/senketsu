@@ -1,0 +1,77 @@
+namespace senketsu
+
+test "broker routes attributes, preserves a common id and propagates only opted-in fields" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.new<BrokerEvent>("orders.placed")
+            let all = topic.subscription("all")
+            let matches = topic.subscription("billing")
+            let missed = topic.subscription("other")
+            all.register(mut db)?
+            let filter: Map<str, str> = Map.new()
+            filter.insert("currency", "EUR")
+            missed.register_filtered(mut db, filter)?
+            filter.insert("currency", "GBP")
+            matches.register_filtered(mut db, filter)?
+            let request = Context.start(RequestInfo { service: "orders", method: "POST", pattern: "/orders" })?
+            let tenant = RequestField<str> { name: "tenant", pubsub: true }
+            let sensitive = RequestField<str> { name: "internal" }
+            tenant.set(mut request, "tenant-a")?
+            sensitive.set(mut request, "private-field")?
+            let meta = request.message()
+            meta.attributes.insert("currency", "GBP")
+            meta.attributes.insert("mode", "live")
+            let event = BrokerEvent { customer: "Ada", number: 7 }
+            let id = topic.publish(mut db, event, meta)?
+            let a = broker_expect(all, mut peer)?
+            let b = broker_expect(matches, mut db)?
+            assert a.id == id && b.id == id
+            assert missed.claim(mut peer)?.is_none()
+            assert b.meta.attributes.get("mode")? == "live"
+            assert b.meta.traceparent == request.traceparent()
+            assert b.meta.fields.len() == 1
+            let consumer = Context.start(RequestInfo {
+                service: "billing", method: "SUB", pattern: "billing", parent: b.meta.traceparent.clone(),
+            })?
+            tenant.from_message(mut consumer, b.meta)?
+            assert tenant.get(consumer)? == .Some("tenant-a")
+            assert (try sensitive.from_message(mut consumer, b.meta)).is_err()
+            assert sensitive.get(consumer)?.is_none()
+            assert request.id() == consumer.id()
+            assert a.ack(mut peer)? && b.ack(mut db)?
+            all.register_filtered(mut db, filter)?
+            let _ = topic.publish(mut db, event)?
+            assert all.claim(mut peer)?.is_none()
+        }?
+    }
+}
+
+test "broker validates all batch entries before publishing and preserves result order" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.new<BrokerEvent>("orders")
+            let sub = topic.subscription("receipts")
+            sub.register(mut db)?
+            let items: Vec<Publication<BrokerEvent>> = []
+            items.push(Publication { data: BrokerEvent { customer: "Ana", number: 1 } })
+            items.push(Publication { data: BrokerEvent { customer: "Bo", number: 2 }, ordering_key: .Some("") })
+            assert (try topic.publish_batch(mut db, items)).is_err()
+            assert sub.claim(mut peer)?.is_none()
+            items[1].ordering_key = .Some("a")
+            let results = topic.publish_batch(mut db, items)?
+            assert results.len() == 2
+            let first = broker_expect(sub, mut peer)?
+            let second = broker_expect(sub, mut db)?
+            let .Ok(first_id) = results[0] else { fail pg.Error.Config("first message not published") }
+            let .Ok(second_id) = results[1] else { fail pg.Error.Config("second message not published") }
+            assert first_id == first.id && second_id == second.id
+            assert first.data.number == 1 && second.data.number == 2
+            assert first.ack(mut peer)? && second.ack(mut db)?
+            for _ in 0..999 {
+                items.push(Publication { data: BrokerEvent { customer: "Ana", number: 3 } })
+            }
+            assert (try topic.publish_batch(mut db, items)).is_err()
+            assert sub.claim(mut peer)?.is_none()
+        }?
+    }
+}

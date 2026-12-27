@@ -1,0 +1,222 @@
+namespace senketsu
+
+@derive(std.Json, Eq)
+pub struct GatewayRule {
+    pub service: str,
+    pub path: str,
+    pub rewrite: str = "",
+}
+
+pub struct GatewayPlan {
+    priv router: http.Router,
+    priv routes: Vec<GatewayRoute>,
+    pub policy: GatewayPolicy = GatewayPolicy {},
+    pub hooks: Vec<GatewayHook> = [],
+}
+
+priv struct GatewayRoute {
+    rule: GatewayRule,
+    captures: Vec<Capture>,
+    destination: Rewrite,
+}
+
+priv struct Capture {
+    name: str,
+    segment: u64,
+    tail: bool,
+}
+
+priv struct Rewrite {
+    pattern: str = "",
+    parts: Vec<RewritePart> = [],
+}
+
+priv enum RewritePart {
+    Literal(str),
+    Param(u64),
+}
+
+priv fn capture_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(letter(b) || (b >= 'A' && b <= 'Z') || b == '_' || (i > 0 && b >= '0' && b <= '9')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_template(path: str, mut captures: Vec<Capture>) -> str fails { InvalidPlan } {
+    if !valid_path(path) || path.len() > 8192 {
+        fail InvalidPlan { reason: "Invalid gateway path: $path" }
+    }
+    let parts = path[1..].clone().split("/")
+    let key: str = ""
+    for i in 0..parts.len() {
+        key.push("/")
+        let part = parts[i]
+        if part.starts_with("{") && part.ends_with("}") {
+            let tail = part.starts_with("{*")
+            let start: u64 = if tail { 2 } else { 1 }
+            let name = part[start..part.len() - 1]
+            if !capture_name(name) || (tail && i + 1 != parts.len()) || captures.len() >= 16
+                || captures.any({ c => c.name == name }) {
+                fail InvalidPlan { reason: "Invalid or repeated capture in $path" }
+            }
+            let n = captures.len()
+            if tail { key.push("*p$n") } else { key.push("{p$n}") }
+            captures.push(Capture { name: name.clone(), segment: i, tail })
+        } else {
+            if part.contains("{") || part.contains("}") || part.contains("*") {
+                fail InvalidPlan { reason: "Expected a whole-segment capture in $path" }
+            }
+            if part.contains("%") { key.push(match_key(part)) } else { key.push(part) }
+        }
+    }
+    key
+}
+
+priv fn compile_rewrite(rule: GatewayRule, source: Vec<Capture>) -> Rewrite fails { InvalidPlan } {
+    if rule.rewrite.is_empty() { return Rewrite {} }
+    if rule.path == rule.rewrite {
+        fail InvalidPlan { reason: "Identical gateway source and destination: ${rule.path}" }
+    }
+    let captures: Vec<Capture> = []
+    let _ = parse_template(rule.rewrite, mut captures)?
+    let result = Rewrite { pattern: rule.rewrite.clone() }
+    let parts = rule.rewrite[1..].clone().split("/")
+    let next: u64 = 0
+    for i in 0..parts.len() {
+        if next < captures.len() && captures[next].segment == i {
+            let field = captures[next]
+            let slot: u64 = 0
+            while slot < source.len() && source[slot].name != field.name { slot += 1 }
+            if slot == source.len() || (source[slot].tail && !field.tail) {
+                fail InvalidPlan { reason: "Unbound or incompatible gateway capture ${field.name} in ${rule.rewrite}" }
+            }
+            result.parts.push(.Param(slot))
+            next += 1
+        } else {
+            result.parts.push(.Literal(parts[i].clone()))
+        }
+    }
+    result
+}
+
+pub fn Catalog.gateway(c: Catalog, rules: Vec<GatewayRule>) -> GatewayPlan fails { InvalidPlan } {
+    c.validate()?
+    let services: Set<str> = Set.new()
+    for service in c.services { let _ = services.insert(service.name.clone()) }
+    let builder = http.RouterBuilder.new()
+    let seen: Map<str, u64> = Map.new()
+    let routes: Vec<GatewayRoute> = []
+    for rule in rules {
+        if !services.contains(rule.service) {
+            fail InvalidPlan { reason: "Unknown gateway service: ${rule.service}" }
+        }
+        if reserved_path(rule.path) {
+            fail InvalidPlan { reason: "Reserved gateway path: ${rule.path}" }
+        }
+        let captures: Vec<Capture> = []
+        let key = parse_template(rule.path, mut captures)?
+        if seen.lookup(key) is .Some(index) {
+            let other = routes[index].rule
+            if other == rule { continue }
+            fail InvalidPlan { reason: "Conflicting gateway paths: ${other.path} and ${rule.path}" }
+        }
+        let destination = compile_rewrite(rule, captures)?
+        builder.add(.Get, key, routes.len().to_u32()) ?? fail InvalidPlan { reason: "Invalid gateway route: ${rule.path}" }
+        seen.insert(move key, routes.len())
+        routes.push(GatewayRoute { rule: rule.clone(), captures, destination })
+    }
+    let router = builder.compile() ?? fail InvalidPlan { reason: "Invalid or overly complex gateway routes" }
+    GatewayPlan { router, routes }
+}
+
+priv fn raw_captures(path: [u8], captures: Vec<Capture>, mut spans: [http.ParamSpan; 16]) {
+    let at: u64 = 1
+    let segment: u64 = 0
+    for i in 0..captures.len() {
+        while segment < captures[i].segment {
+            at = std.bytes.find_byte(path, at, path.len(), '/') + 1
+            segment += 1
+        }
+        let end = if captures[i].tail { path.len() } else { std.bytes.find_byte(path, at, path.len(), '/') }
+        spans[i] = http.ParamSpan { off: at.to_u32(), len: (end - at).to_u32() }
+    }
+}
+
+pub layer Gateway.Explicit(move plan: GatewayPlan): http.App needs { Application, Telemetry, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !valid_gateway_path(req) { return http.Response.text(400, "invalid_argument") }
+        if reserved_path(req.path()) { return http.Response.status(404) }
+        let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+        let encoded = needs_key(req.path())
+        let found = if encoded {
+            let key = match_key(req.path())
+            plan.router.match_bytes(.Get, key, mut spans)
+        } else {
+            plan.router.match_bytes(.Get, req.path(), mut spans)
+        }
+        let .Found { index, param_count } = found else { return http.Response.status(404) }
+        let route = plan.routes[index]
+        if encoded { raw_captures(req.path(), route.captures, mut spans) }
+        req.match_status = 200
+        req.route_id = index.to_u32()
+        req.param_count = param_count
+        req.pattern = route.rule.path.clone()
+        req.allow = ""
+        for i in 0..param_count.to_u64() {
+            req.params[i] = std.bytes.Span { off: req.head.target.off + spans[i].off, len: spans[i].len }
+        }
+        gateway_call(route.rule.service, mut req, route.destination, plan.policy, plan.hooks)
+    }
+}
+
+priv fn forward_gateway(service: str, mut req: http.Request, mut ctx: Context, destination: Rewrite) -> http.Response
+    needs { Application } {
+    if destination.pattern.is_empty() { return Application.handle(service, req, mut ctx) }
+    let head = req.head
+    let params = req.params
+    let count = req.param_count
+    let size = req.rx.len()
+    let target: str = ""
+    let slots: u8 = 0
+    let next = params
+    for part in destination.parts {
+        target.push("/")
+        match part {
+            .Literal(value) => target.push(value)
+            .Param(slot) => {
+                let value = req.param(slot) ?? return http.Response.status(400)
+                if size + target.len() + value.len() > std.u32.MAX.to_u64() { return http.Response.status(414) }
+                next[slots.to_u64()] = std.bytes.Span { off: (size + target.len()).to_u32(), len: value.len().to_u32() }
+                slots += 1
+                target.push(value)
+            }
+        }
+    }
+    let path_len = target.len()
+    if head.target.len > head.path_len {
+        target.push("?")
+        target.push(http.query_text(req.rx.view_of(), head))
+    }
+    if size + target.len() > std.u32.MAX.to_u64() { return http.Response.status(414) }
+    let original = std.mem.replace(mut req.pattern, destination.pattern.clone())
+    defer {
+        req.rx.truncate(size)
+        req.head = head
+        req.params = params
+        req.param_count = count
+        req.pattern = move original
+    }
+    req.rx.push_str(target)
+    req.head.target = std.bytes.Span { off: size.to_u32(), len: target.len().to_u32() }
+    req.head.path_len = path_len.to_u32()
+    req.params = next
+    req.param_count = slots
+    Application.handle(service, req, mut ctx)
+}

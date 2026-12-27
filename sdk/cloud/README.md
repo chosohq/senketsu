@@ -83,6 +83,8 @@ acknowledgment; configure provider-side redelivery and dead-letter handling.
 Expect duplicates. There is no cross-resource transaction, ordered delivery
 guarantee, or implicit retry of an ambiguous write.
 
+For trace continuity across workers, `topic.publish_with_context(event, ctx.message())?` wraps the payload in a JSON object with `senketsu_context` and `data`. The **entire envelope** must fit 256 KiB. Deploy consumers using `sub.pull(true)?` first: they accept either the new envelope or a plain legacy payload without the reserved `senketsu_context` field. Plain `publish`/`pull` do not opt in. The returned `msg.meta` has the same [field and attribute contract](../broker/README.md#filters-and-context) as the local broker. Attributes inside this envelope do not configure provider-side subscription filters.
+
 ## Failures and tests
 
 HTTP 200 must contain the bridge JSON envelope. Statuses 400, 403, 404, 409

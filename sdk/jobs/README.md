@@ -4,7 +4,7 @@ Both declarations use names matching `[a-z][a-z0-9-]*`. The snippets below run i
 
 ## Redis
 
-Set `SENKETSU_CACHE_USER_SESSIONS` to a `redis://` or `rediss://` URL for `user-sessions`. Names select configuration, not key prefixes. Use distinct databases or your own key prefixes for isolation. Blood's TLS implementation is pre-alpha and unaudited.
+Set `SENKETSU_CACHE_USER_SESSIONS` to a `redis://` or `rediss://` URL for `user-sessions`. Physical keys have the `senketsu:user-sessions:` prefix. See [namespaces and optimistic transactions](REDIS.md) before upgrading; unprefixed entries are not migrated. Blood's TLS implementation is pre-alpha and unaudited.
 
 ```blood
 let cache = senketsu.Cache { name: "user-sessions" }
@@ -27,6 +27,8 @@ Create the pool once. It opens sockets on demand, reuses healthy connections and
 To run the integration tests against a disposable Redis instance, set `SENKETSU_CACHE_TEST_REDIS` to its URL and run `BLOOD_NO_VERDICT_CACHE=1 blood test sdk/jobs` from the workspace root.
 
 ## Jobs
+
+For missed-run recovery and competing replicas, use [PostgreSQL-backed durable jobs](DURABILITY.md). The in-memory runner below does not persist its cursor across restarts.
 
 ```blood
 let job = senketsu.Job { name: "refresh", path: "/internal/refresh", schedule: "1h30m" }

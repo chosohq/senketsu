@@ -1,0 +1,172 @@
+namespace senketsu
+
+priv const CONFIG_LAYER_LIMIT: u64 = 262144
+
+pub struct ConfigLayers {
+    pub directory: str,
+    pub name: str,
+    pub environment: SettingsEnvironment,
+    pub environment_name: str = "",
+    pub deployed_override: Option<str> = .None,
+}
+
+@derive(Copy)
+priv struct ConfigChecks<T, P> {
+    invalid_layer: fn(P) -> Option<str>,
+    invalid_field: fn(T) -> Option<str>,
+}
+
+pub struct LiveConfig<T, P> {
+    priv layers: ConfigLayers,
+    priv checks: ConfigChecks<T, P>,
+    priv snapshot: T,
+}
+
+priv fn ConfigLayers.paths(layers: ConfigLayers) -> Vec<str> fails { ConfigError } {
+    if !valid_name(layers.name, "config") {
+        fail .Invalid { path: layers.directory.clone(), field: "name" }
+    }
+    if !layers.environment_name.is_empty() && !storage_slug(layers.environment_name) {
+        fail .Invalid { path: layers.directory.clone(), field: "environment_name" }
+    }
+    if layers.deployed_override.is_some() && (layers.environment is .Local | .Test) {
+        fail .Invalid { path: layers.directory.clone(), field: "deployed_override" }
+    }
+    let kind = match layers.environment {
+        .Local => "local",
+        .Test => "test",
+        .Development => "development",
+        .Preview => "preview",
+        .Production => "production",
+    }
+    let prefix = std.path.join(layers.directory, layers.name)
+    let paths = ["$prefix.config.json", "$prefix.$kind.config.json"]
+    if !layers.environment_name.is_empty() {
+        paths.push("$prefix.@${layers.environment_name}.config.json")
+    }
+    if layers.environment is .Local { paths.push("$prefix.user.config.json") }
+    paths
+}
+
+priv fn config_key(mut out: std.bytes.Bytes, start: u64, key: str) {
+    if out.len() > start { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+}
+
+priv fn config_merge(
+    mut out: std.bytes.Bytes, base: Option<std.json.DocNode>, patch: std.json.DocNode, path: str,
+) fails { ConfigError } {
+    if !patch.is_object() {
+        out.push_bytes(patch.raw_bytes())
+        return
+    }
+    if patch.len() > 1024 { fail .Invalid { path: path.clone(), field: "<object>" } }
+    let changes = Map.new<str, u64>()
+    let values = Vec.with_capacity<std.json.DocNode>(patch.len())
+    let fields = patch.fields()
+    while fields.next(patch) is .Some(f) {
+        let key = f.key_str()
+        if changes.contains(key) { fail .Invalid { path: path.clone(), field: key } }
+        changes.insert(move key, values.len())
+        values.push(f.value)
+    }
+    out.push_byte('{')
+    let start = out.len()
+    if base is .Some(previous) {
+        let old = previous.fields()
+        while old.next(previous) is .Some(f) {
+            let key = f.key_str()
+            if changes.remove(key) is .Some(index) {
+                let value = values[index]
+                if value.is_null() { continue }
+                config_key(mut out, start, key)
+                config_merge(mut out, .Some(f.value), value, path)?
+            } else {
+                config_key(mut out, start, key)
+                out.push_bytes(f.value.raw_bytes())
+            }
+        }
+    }
+    for key in changes.keys_view() {
+        let .Some(index) = changes.lookup(key) else { continue }
+        let value = values[index]
+        if value.is_null() { continue }
+        config_key(mut out, start, key)
+        config_merge(mut out, .None, value, path)?
+    }
+    out.push_byte('}')
+}
+
+priv fn config_apply<T, P: std.Json>(
+    base: [u8], path: str, text: str, checks: ConfigChecks<T, P>,
+) -> std.bytes.Bytes fails { ConfigError } {
+    if text.len() > CONFIG_LAYER_LIMIT { fail .Read { path: path.clone(), kind: .Invalid } }
+    let patch = std.json.Doc.parse_with(text, surrogates: .Reject) catch {
+        std.json.Bad { field, at, expected, .. } => fail .Decode { path: path.clone(), field, at, expected },
+    }
+    if !patch.root().is_object() { fail .Invalid { path: path.clone(), field: "<root>" } }
+    let partial = config_decode<P>(path, text)?
+    let invalid_layer = checks.invalid_layer
+    if invalid_layer(partial) is .Some(field) { fail .Invalid { path: path.clone(), field: field.clone() } }
+    let previous = std.json.Doc.parse_bytes(base) catch {
+        std.json.Bad { field, at, expected, .. } => fail .Decode { path: path.clone(), field, at, expected },
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len + text.len())
+    config_merge(mut out, .Some(previous.root()), patch.root(), path)?
+    out
+}
+
+priv fn ConfigLayers.resolve<T: std.Json, P: std.Json>(
+    layers: ConfigLayers, checks: ConfigChecks<T, P>,
+) -> T needs { std.sys.Fs } fails { ConfigError } {
+    let paths = layers.paths()?
+    let dir = std.sys.Fs.lstat(layers.directory) catch {
+        std.sys.IoError { kind, .. } => fail .Read { path: layers.directory.clone(), kind },
+    }
+    if !(dir.kind is .Dir) { fail .Read { path: layers.directory.clone(), kind: .NotDir } }
+    let merged = std.bytes.Bytes.new()
+    merged.push_str("{}")
+    for path in paths {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, CONFIG_LAYER_LIMIT) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { kind, .. } => fail .Read { path: path.clone(), kind },
+        }
+        let text = std.bytes.Bytes.into_str(move raw) catch {
+            std.Malformed { at } => fail .Encoding { path: path.clone(), at },
+        }
+        merged = config_apply(merged.view_of(), path, text, checks)?
+    }
+    if layers.deployed_override is .Some(text) {
+        merged = config_apply(merged.view_of(), "${layers.name}.deployed_override", text, checks)?
+    }
+    let merged_path = std.path.join(layers.directory, "${layers.name}.<merged>")
+    let value = config_decode<T>(merged_path, merged.view_of())?
+    let invalid_field = checks.invalid_field
+    if invalid_field(value) is .Some(field) { fail .Invalid { path: merged_path, field: field.clone() } }
+    value
+}
+
+pub fn ConfigLayers.open<T: std.Json, P: std.Json>(
+    layers: ConfigLayers, invalid_layer: fn(P) -> Option<str>, invalid_field: fn(T) -> Option<str>,
+) -> LiveConfig<T, P> needs { std.sys.Fs } fails { ConfigError } {
+    let checks = ConfigChecks { invalid_layer, invalid_field }
+    let snapshot = layers.resolve(checks)?
+    LiveConfig { layers: layers.clone(), checks, snapshot }
+}
+
+pub fn LiveConfig.get<T: std.Clone, P>(live: LiveConfig<T, P>) -> T {
+    live.snapshot.clone()
+}
+
+pub fn LiveConfig.current<T, P>(live: LiveConfig<T, P>) -> view T from { live } {
+    live.snapshot
+}
+
+pub fn LiveConfig.reload<T: std.Json + std.Eq, P: std.Json>(mut live: LiveConfig<T, P>)
+    -> bool needs { std.sys.Fs } fails { ConfigError } {
+    let candidate = live.layers.resolve(live.checks)?
+    if candidate == live.snapshot { return false }
+    live.snapshot = move candidate
+    true
+}

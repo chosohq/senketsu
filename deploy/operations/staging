@@ -1,0 +1,170 @@
+#!/usr/bin/env -S python3 -I
+from contextlib import contextmanager
+import hashlib
+import http.client
+import json
+from pathlib import Path
+import re
+import secrets
+import signal
+import ssl
+import stat
+import subprocess
+import sys
+import time
+
+
+MIN_LIFETIME = 7 * 86400
+USAGE = "Usage: deploy/operations/staging --authorize-write <self-hosted|aws|gcp> <https://host[:port]> <absolute-profile-dir>"
+
+
+def require(condition):
+    if not condition:
+        raise ValueError
+
+
+def unique_object(items):
+    result = dict(items)
+    require(len(result) == len(items))
+    return result
+
+
+def authority(origin):
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    match = re.fullmatch(rf"https://(localhost|{label}(?:\.{label})+)(?::([1-9][0-9]{{0,4}}))?", origin)
+    require(match)
+    host, port = match.groups()
+    require(len(host) <= 253 and host.rsplit(".", 1)[-1].isalpha())
+    port = int(port or 443)
+    require(port <= 65535)
+    return host, port
+
+
+def openssl(*args):
+    return subprocess.run(
+        ["openssl", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, check=True, timeout=5,
+    ).stdout
+
+
+def credentials(directory, target, origin):
+    require(directory.is_absolute())
+    profile = json.loads((directory / "approval.json").read_bytes(), object_pairs_hook=unique_object)
+    require(set(profile) == {"target", "origin", "caller_sha256"})
+    require(profile["target"] == target and profile["origin"] == origin)
+    cert, key = directory / "caller.crt", directory / "caller.key"
+    mode = key.stat().st_mode
+    require(stat.S_ISREG(mode) and not mode & 0o077)
+    leaf = openssl("x509", "-in", cert, "-outform", "DER")
+    require(hashlib.sha256(leaf).hexdigest() == profile["caller_sha256"])
+    for instant in (int(time.time()), int(time.time()) + MIN_LIFETIME):
+        openssl("verify", "-no-CApath", "-no-CAstore", "-CAfile", directory / "callers.crt",
+                "-purpose", "sslclient", "-attime", str(instant), "-untrusted", cert, cert)
+
+    def context():
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.hostname_checks_common_name = False
+        ctx.load_verify_locations(cafile=directory / "server-ca.crt")
+        return ctx
+
+    caller = context()
+    caller.load_cert_chain(cert, key, password=lambda: b"")
+    return caller, context()
+
+
+class Ingress:
+    def __init__(self, host, port, caller, anonymous):
+        self.host, self.port = host, port
+        self.caller, self.anonymous = caller, anonymous
+        self.server = None
+
+    @contextmanager
+    def connection(self, context):
+        client = http.client.HTTPSConnection(self.host, self.port, timeout=6, context=context)
+        try:
+            client.connect()
+            peer = client.sock.getpeercert()
+            require(("DNS", self.host) in peer["subjectAltName"])
+            require(ssl.cert_time_to_seconds(peer["notAfter"]) > time.time() + MIN_LIFETIME)
+            if self.server is None:
+                self.server = client.sock.getpeercert(binary_form=True)
+            require(client.sock.getpeercert(binary_form=True) == self.server)
+            yield client
+        finally:
+            client.close()
+
+    def request(self, path, payload=None):
+        with self.connection(self.caller) as client:
+            if payload is None:
+                client.request("GET", path)
+            else:
+                client.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
+            response = client.getresponse()
+            body = response.read(65537)
+            require(len(body) <= 65536 and not response.length)
+            return response.status, body
+
+    def check_access(self, target):
+        require(self.request("/readyz") == (200, b"ready\n"))
+        try:
+            with self.connection(self.anonymous) as client:
+                client.sock.recv(1)
+        except ssl.SSLError as error:
+            require(error.reason == "TLSV13_ALERT_CERTIFICATE_REQUIRED")
+        else:
+            raise ValueError
+        require(self.request("/dev/catalog")[0] == 404)
+        if target != "self-hosted":
+            require(self.request("/reports")[0] == 401)
+
+    def order(self):
+        purchase = {"shopper": "smoke-" + secrets.token_hex(16), "total": 4100, "currency": "IDR"}
+        status, body = self.request("/orders", purchase)
+        require(status == 201)
+        order = json.loads(body, object_pairs_hook=unique_object)
+        number = order["id"]
+        require(type(number) is int and 0 < number < 2**63)
+        require(type(order["total"]) is int and order == dict(purchase, id=number, status="placed"))
+        return number, body
+
+    def verify(self, number, body):
+        require(self.request(f"/orders/{number}") == (200, body))
+        deadline = time.monotonic() + 30
+        while True:
+            result = self.request(f"/receipts/{number}")
+            if result[0] != 404:
+                require(result == (200, body))
+                break
+            require(time.monotonic() < deadline)
+            time.sleep(0.5)
+        require(self.request(f"/orders/{number}") == (200, body))
+        require(self.request(f"/receipts/{number}") == (200, body))
+
+
+def main(args):
+    if args == ["--help"]:
+        print(USAGE)
+        return
+    if len(args) != 4 or args[0] != "--authorize-write" or args[1] not in ("self-hosted", "aws", "gcp"):
+        raise SystemExit(USAGE)
+    _, target, origin, directory = args
+    signal.alarm(90)
+    step = "operator approval and caller credentials"
+    try:
+        host, port = authority(origin)
+        caller, anonymous = credentials(Path(directory), target, origin)
+        ingress = Ingress(host, port, caller, anonymous)
+        step = "verified ingress, readiness and access controls"
+        ingress.check_access(target)
+        step = "synthetic order (check for a committed write before another run)"
+        number, body = ingress.order()
+        step = "order and receipt verification (order already created)"
+        ingress.verify(number, body)
+    except Exception:
+        raise SystemExit(f"Staging check failed: {step}") from None
+    print(f"Staging {target}: mTLS, access checks, synthetic order and repeated receipt reads passed")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

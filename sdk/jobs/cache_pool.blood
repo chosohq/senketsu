@@ -2,6 +2,7 @@ namespace senketsu
 
 pub linear struct CachePool {
     priv config: redis.Config,
+    priv prefix: str,
     priv inner: Shared<Mutex<pool.Pool<CacheConnection>>>,
 }
 
@@ -22,11 +23,24 @@ priv fn cache_pool_error(error: pool.Error) -> CacheError {
 pub fn Cache.pool(cache: Cache, max_size: u64) -> CachePool needs { std.sys.Env } fails { CacheError } {
     let config = cache_config(cache)?
     let slots = pool.Pool.new<CacheConnection>(pool.Config { max_size }) catch { e => fail cache_pool_error(e) }
-    CachePool { config: move config, inner: Shared.new_mutex(move slots) }
+    CachePool { config: move config, prefix: cache_prefix(cache), inner: Shared.new_mutex(move slots) }
 }
 
 pub fn CachePool.stats(p: CachePool) -> pool.Stats {
     p.inner.with_mutex() { mut slots => slots.stats() }
+}
+
+pub fn CachePool.probe(p: CachePool, key: str) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let lease = p.acquire() ?? return false
+    let result = try lease.conn.get(key)
+    let stale = result is .Err(.Connection) | .Err(.Closed)
+    if stale { lease.conn.poisoned = true }
+    lease.release()
+    if !stale { return result.is_ok() }
+    let fresh = open_cache_connection(p.config, p.prefix) ?? return false
+    defer fresh.close()
+    (try fresh.get(key)).is_ok()
 }
 
 pub fn CachePool.acquire(p: CachePool) -> CacheLease
@@ -41,7 +55,7 @@ pub fn CachePool.acquire(p: CachePool) -> CacheLease
         .Err(e) => fail cache_pool_error(e),
         .Ok(.Reused { value, ticket }) => CacheLease { conn: move value, ticket: move ticket, inner: p.inner.share() },
         .Ok(.Create { ticket }) => {
-            let conn = open_cache_connection(p.config) catch { e => {
+            let conn = open_cache_connection(p.config, p.prefix) catch { e => {
                 p.inner.with_mutex() { mut slots => slots.discard(move ticket) }
                 fail e
             } }

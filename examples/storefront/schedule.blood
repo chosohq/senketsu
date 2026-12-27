@@ -1,0 +1,103 @@
+namespace storefront
+
+fn scheduled_report(pool: sql.pg.Pool, job: senketsu.DurableJob) -> bool
+    needs { senketsu.Telemetry, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let claim = {
+        let lease = pool.acquire() ?? return false
+        defer pool.release(move lease)
+        job.claim(mut lease.conn) ?? return false
+    }
+    let .Some(work) = claim else { return true }
+    let ok = run_report(pool, work.run)
+    let lease = pool.acquire() ?? return false
+    defer pool.release(move lease)
+    let finished = work.finish(mut lease.conn, ok) ?? return false
+    finished && ok
+}
+
+@inline
+priv fn daily_fixture(run: (mut pg.Conn, sql.pg.PoolConfig) -> () from { run } fails E)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Env, std.sys.Fs, std.r#test.Asserts }
+    fails { pg.Error, std.sys.IoError, std.Malformed, E } {
+    let .Some(url) = std.sys.Env.var("SENKETSU_TEST_DATABASE_URL") else {
+        std.r#test.skip("set SENKETSU_TEST_DATABASE_URL to a disposable Postgres database")
+        return
+    }
+    let config = pg.Config.from_url(url)?
+    let db = pg.connect(config)?
+    defer db.close()
+    let schema = "daily_test_${db.backend_pid()}"
+    let _ = db.simple_query("CREATE SCHEMA $schema; SET search_path = $schema")?
+    defer { let _ = db.simple_query("DROP SCHEMA $schema CASCADE")? }
+    let _ = db.simple_query(std.sys.Fs.read_text("examples/storefront/migrations/1_orders.up.sql")?)?
+    senketsu.cron_schema(mut db)?
+    config.options = "-c search_path=$schema"
+    let settings = sql.pg.PoolConfig.from_pg(config)
+    settings.max_size = 1
+    run(mut db, settings)?
+}
+
+test "daily report survives a crash after insert and a restart with missed dates" {
+    provide { std.sys.Host, senketsu.Telemetry.Local } {
+        daily_fixture { mut db, settings =>
+            let .Some(job) = daily().durable(false)? else { fail pg.Error.Config("missing daily job") }
+            job.register(mut db)?
+            let _ = db.simple_query("UPDATE senketsu_cron SET due_ns = 0")?
+            {
+                let pool = sql.pg.Pool.open(settings)?
+                defer pool.close()
+                let .Some(first) = job.claim(mut db)? else { fail pg.Error.Config("missing first run") }
+                assert run_report(pool, first.run)
+            }
+            let _ = db.simple_query(r"
+                UPDATE senketsu_cron SET available_at = now();
+                INSERT INTO orders(shopper, total, currency) VALUES ('test', 12, 'EUR')")?
+            let .Some(restarted) = daily().durable(false)? else { fail pg.Error.Config("missing job after restart") }
+            restarted.register(mut db)?
+            let pool = sql.pg.Pool.open(settings)?
+            defer pool.close()
+            assert scheduled_report(pool, restarted)
+            assert scheduled_report(pool, restarted)
+            let result = db.query(r"
+                SELECT execution_id FROM reports WHERE trigger = 'scheduled'
+                  AND ((execution_id = 'daily-summary:0' AND totals = '{}'::jsonb)
+                    OR (execution_id = 'daily-summary:86400000000000' AND totals ->> 'EUR' = '1'))",
+                [], 0, .None)?
+            assert result.rows.len() == 2
+            assert first_cell(db.query("SELECT count(*) FROM reports", [], 0, .None)?)? == "2"
+            assert first_cell(db.query("SELECT due_ns FROM senketsu_cron", [], 0, .None)?)? == "172800000000000"
+        }?
+    }
+}
+
+test "daily report retries a failed write without advancing and deduplicates manual replays" {
+    provide { std.sys.Host, senketsu.Telemetry.Local } {
+        daily_fixture { mut db, settings =>
+            let .Some(job) = daily().durable(false)? else { fail pg.Error.Config("missing daily job") }
+            job.register(mut db)?
+            let _ = db.simple_query(r"
+                UPDATE senketsu_cron SET due_ns = 0;
+                ALTER TABLE reports ADD CONSTRAINT unavailable CHECK (false)")?
+            let pool = sql.pg.Pool.open(settings)?
+            defer pool.close()
+            assert !scheduled_report(pool, job)
+            let retry = db.query(r"
+                SELECT FROM senketsu_cron WHERE due_ns = 0 AND attempt = 1 AND lease_token IS NULL
+                AND available_at > statement_timestamp()", [], 0, .None)?
+            assert retry.rows.len() == 1
+            let _ = db.simple_query(r"
+                ALTER TABLE reports DROP CONSTRAINT unavailable;
+                UPDATE senketsu_cron SET available_at = now()")?
+            assert scheduled_report(pool, job)
+            for _ in 0..2 {
+                assert run_report(pool, daily().manual("replay-42")?)
+            }
+            let rows = db.query(r"
+                SELECT FROM reports WHERE (trigger = 'manual' AND execution_id = 'replay-42')
+                OR (trigger = 'scheduled' AND execution_id = 'daily-summary:0')", [], 0, .None)?
+            assert rows.rows.len() == 2
+            assert first_cell(db.query("SELECT due_ns FROM senketsu_cron", [], 0, .None)?)? == "86400000000000"
+        }?
+    }
+}
