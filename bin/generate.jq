@@ -9,6 +9,15 @@ def object_with($allowed; $what):
         (optional("description"; "") | type == "string") and (optional("summary"; "") | type == "string");
         "invalid or unsupported \($what)");
 
+def sensitivity($default):
+  if .["x-encore"] | has("sensitive") then .["x-encore"].sensitive else $default end;
+
+def annotations:
+  first(paths as $p | select($p[-1] == "x-encore")
+        | getpath($p)
+        | select($p[0] == "info" or type != "object" or (length > 0 and (keys != ["sensitive"] or (.sensitive | type != "boolean"))))
+        | error("invalid x-encore at #/\($p | map(tostring | gsub("~";"~0") | gsub("/";"~1")) | join("/")): expected only boolean sensitive")) // .;
+
 def identifier:
   type == "string" and test("\\A[A-Za-z][A-Za-z0-9_]{0,62}\\z")
   and (IN("namespace","priv","pub","fn","struct","enum","const","test","requires","ensures","view",
@@ -30,8 +39,9 @@ def routes:
       | .[$key] = ($route.public == true));
 
 def scalar:
-  object_with(["type","format","description"]; "scalar schema")
-  | if .type == "string" and (has("format") | not) then "str"
+  object_with(["type","format","description","x-encore","writeOnly"]; "scalar schema")
+  | check(optional("writeOnly"; false) | type == "boolean"; "invalid writeOnly")
+  | if .type == "string" and ((has("format") | not) or .format == "password") then "str"
     elif .type == "boolean" and (has("format") | not) then "bool"
     elif .type == "integer" and optional("format"; "int64") == "int64" then "i64"
     elif .type == "integer" and .format == "int32" then "i32"
@@ -41,13 +51,13 @@ def scalar:
 
 def schema($models):
   if has("$ref") then
-    check(keys == ["$ref"] and (.["$ref"] | type == "string" and startswith("#/components/schemas/"));
+    check((keys - ["x-encore"]) == ["$ref"] and (.["$ref"] | type == "string" and startswith("#/components/schemas/"));
           "expected a literal local schema reference")
     | .["$ref"] | ltrimstr("#/components/schemas/") as $name
     | check($models | has($name); "unknown local schema reference")
     | $name
   elif .type == "array" then
-    object_with(["type","items","description"]; "array schema")
+    object_with(["type","items","description","x-encore"]; "array schema")
     | "Vec<\(.items | schema($models))>"
   else scalar end;
 
@@ -55,7 +65,7 @@ def references:
   [.. | objects | select(has("$ref")) | .["$ref"] | ltrimstr("#/components/schemas/")] | unique;
 
 def model($models):
-  object_with(["type","required","properties","description"]; "object schema")
+  object_with(["type","required","properties","description","x-encore"]; "object schema")
   | check(.type == "object" and (.properties | type == "object" and length > 0 and length <= 128);
           "expected an object schema with 1..128 properties")
   | (.properties | keys) as $names
@@ -79,8 +89,9 @@ def model_order($models):
 def parameters:
   optional("parameters"; [])
   | check(type == "array" and length <= 32; "expected at most 32 parameters")
-  | map(object_with(["name","in","schema","required","description"]; "parameter")
-        | check((.name | identifier) and (.in | IN("path","query"))
+  | map(object_with(["name","in","schema","required","description","x-encore"]; "parameter")
+        | check((((.name | identifier) and (.in | IN("path","query")))
+                or ($mode == "recording" and .in == "header" and (.name | test("\\A[A-Za-z0-9_-]{1,63}\\z"))))
                 and (optional("required"; false) | type == "boolean")
                 and (.in != "path" or .required == true); "invalid path or query parameter")
         | .type = (.schema | scalar | check(IN("str","bool","i32","i64"); "unsupported parameter type")));
@@ -89,20 +100,28 @@ def json_body($models):
   .content | check(type == "object" and keys == ["application/json"]; "expected application/json content")
   | .["application/json"] | object_with(["schema"]; "JSON media type") | .schema | schema($models);
 
+def response_headers:
+  if $mode == "recording" and has("headers") then
+    .headers | check(type == "object" and length <= 32; "invalid response headers")
+    | to_entries | map(check(.key | test("\\A[A-Za-z0-9_-]{1,63}\\z"); "invalid header name")
+      | .value | object_with(["description","schema","x-encore"]; "header") | .schema | scalar)
+  else check(has("headers") | not; "unsupported response headers") end;
+
 def response($models):
   check(type == "object"; "expected responses")
   | to_entries
   | map(check(.key | test("\\A([1-5][0-9]{2}|default)\\z"); "invalid response status")
-        | .value |= (object_with(["description","content"]; "response")
+        | .value |= (object_with(["description","content","headers"]; "response")
                      | check(.description | type == "string"; "missing response description")
+                     | response_headers as $_
                      | if has("content") then json_body($models) else null end))
   | map(select(.key | startswith("2")))
   | check(length == 1 and (.[0].key | IN("200","201","202","203")) and .[0].value != null;
           "expected one JSON success response (200..203)")
   | .[0].value;
 
-def operation($models; $path; $method; $inherited):
-  object_with(["operationId","parameters","requestBody","responses","description","summary"]; "operation")
+def operation($models; $path; $method; $inherited; $sensitive):
+  object_with(["operationId","parameters","requestBody","responses","description","summary","x-encore"]; "operation")
   | check(.operationId | identifier and (IN("resolve","clone","copy") | not); "missing or invalid operationId")
   | ($inherited + parameters
      | check(length == (unique_by(.in, .name) | length); "duplicate parameter")) as $params
@@ -116,11 +135,14 @@ def operation($models; $path; $method; $inherited):
        | check(.required == true; "expected a required JSON request body") | json_body($models)
      end) as $body
   | {name: .operationId, path: $path, method: $method, body: $body, result: (.responses | response($models)),
+     sensitive: sensitivity($sensitive),
+     request: .requestBody.content["application/json"].schema,
+     responses: [.responses[] | select(has("content")) | .content["application/json"].schema] | unique,
      params: [$names[] as $name | $params[] | select(.in == "path" and .name == $name)],
      query: ([$params[] | select(.in == "query")] | sort_by(.name)),
      refs: ([.requestBody, (.responses | to_entries[] | select(.key | startswith("2")) | .value)] | references)};
 
-def operations($models; $routes):
+def operations($models; $routes; $root):
   check(type == "object"; "expected OpenAPI paths")
   | [to_entries[]
      | .key as $path
@@ -128,16 +150,44 @@ def operations($models; $routes):
              (. == "/" or (split("/")[1:] | all(test("\\A([A-Za-z0-9._~-]+|\\{[A-Za-z][A-Za-z0-9_]*\\})\\z")
                                                and (IN(".","..") | not))));
              "invalid path; parameters must be whole segments")
-     | .value | object_with(["get","post","put","patch","delete","parameters","summary","description"]; "path item or HTTP method")
+     | .value | object_with(["get","post","put","patch","delete","parameters","summary","description","x-encore"]; "path item or HTTP method")
      | parameters as $inherited
-     | del(.parameters,.summary,.description) | to_entries[]
+     | sensitivity($root) as $sensitive
+     | del(.parameters,.summary,.description,.["x-encore"]) | to_entries[]
      | (.key | ascii_upcase) as $method
      | "\($method) \($path)" as $key
      | check($routes | has($key); "undeclared catalog route: \($key)")
-     | try (.value | operation($models; $path; $method; $inherited) | .public = $routes[$key])
+     | try (.value | operation($models; $path; $method; $inherited; $sensitive) | .public = $routes[$key])
        catch error("\($key): \(.)")]
   | check(length == (unique_by(.name) | length); "duplicate operationId")
-  | map(select($mode == "internal" or .public)) | sort_by(.name);
+  | map(select($mode != "gateway" or .public)) | sort_by(.name);
+
+def shape($schemas; $path; $depth):
+  check($depth <= 16 and ($path | length <= 256); "recording path limit exceeded")
+  | if sensitivity(false) then {path: $path, kind: "mask"}
+    elif has("$ref") then
+      .["$ref"] | ltrimstr("#/components/schemas/") as $name | $schemas[$name] | shape($schemas; $path; $depth)
+    elif .type == "object" then
+      {path: $path, kind: "object"},
+      (.properties | to_entries | sort_by(.key)[] | .key as $key | .value | shape($schemas; "\($path)/\($key)"; $depth + 1))
+    elif .type == "array" then
+      {path: $path, kind: "array"}, (.items | shape($schemas; "\($path)/*"; $depth + 1))
+    else {path: $path, kind: .type} end;
+
+def projection($schemas):
+  if . == null then []
+  else [limit(257; shape($schemas; ""; 0))]
+       | check(length <= 256; "too many recording fields") end;
+
+def recording($schemas):
+  check(length <= 128; "too many recording operations")
+  | {service: $service, endpoints: map({
+      name, method, path, sensitive,
+      request: (if .sensitive then [] else .request | projection($schemas) end),
+      response: (if .sensitive or (.responses | length != 1) then [] else .responses[0] | projection($schemas) end)
+    })}
+  | tojson | check(utf8bytelength <= 131072; "recording policy exceeds 128 KiB")
+  | "namespace \($namespace)\n\npub fn policy() -> senketsu.RecordingPolicy fails { std.json.Bad } {\n    std.json.decode<senketsu.RecordingPolicy>(r#\"\(.)\"#)?\n}";
 
 def fields($derive; $name):
   (if all(.[]; .type | IN("bool","i32","i64","f32","f64")) then "Copy, " else "" end) as $copy
@@ -203,7 +253,7 @@ def method:
 check(length == 2; "expected a plan and an OpenAPI document")
 | check($namespace | split(".") | length > 0 and length <= 8 and all(identifier and test("\\A[a-z]")); "invalid Blood namespace")
 | (.[0] | routes) as $routes
-| .[1] | object_with(["openapi","info","paths","components"]; "OpenAPI document")
+| .[1] | annotations | object_with(["openapi","info","paths","components","x-encore"]; "OpenAPI document")
 | check((.openapi | type == "string" and test("\\A3\\.[01]\\.[0-9]+\\z")) and
         (.info.title | type == "string" and length > 0) and (.info.version | type == "string" and length > 0);
         "expected OpenAPI 3.0 or 3.1 and info.title/version")
@@ -211,16 +261,18 @@ check(length == 2; "expected a plan and an OpenAPI document")
    | check(type == "object" and length <= 128; "expected at most 128 component schemas")) as $schemas
 | check(all($schemas | keys[]; identifier and test("\\A[A-Z]") and
             (IN("Client","Vec","Option","String","Substring") or startswith("Query_") | not)); "invalid schema name")
-| check(all(.. | objects | select(has("$ref")); keys == ["$ref"] and
+| check(all(.. | objects | select(has("$ref")); (keys - ["x-encore"]) == ["$ref"] and
             (.["$ref"] | type == "string" and startswith("#/components/schemas/") and
              (ltrimstr("#/components/schemas/") as $name | $schemas | has($name)))); "invalid local reference")
 | ($schemas | map_values(model($schemas))) as $models
 | model_order($models) as $order
-| (.paths | operations($models; $routes)) as $ops
-| (reduce ($order | reverse[]) as $name ([$ops[].refs[]] | unique;
+| sensitivity(false) as $root
+| (.paths | operations($models; $routes; $root)) as $ops
+| if $mode == "recording" then $ops | recording($schemas) else
+  (reduce ($order | reverse[]) as $name ([$ops[].refs[]] | unique;
      if index($name) != null then . + $models[$name].refs | unique else . end)) as $used
 | ["namespace \($namespace)",
    ($used[] as $name | $models[$name].fields | fields("std.Json"; $name)),
    (if $ops != [] then client else empty end),
    (if any($ops[].params[]; .type == "str") then segment else empty end),
-   ($ops[] | method)] | join("\n\n")
+   ($ops[] | method)] | join("\n\n") end
