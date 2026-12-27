@@ -1,0 +1,139 @@
+namespace senketsu
+
+test "config durations match the Encore Rust parser corpus and unit grammar" {
+    assert config_duration("0s")? == std.Default.default<ConfigDuration>()
+    assert config_duration("30s")? == ConfigDuration.from_secs(30)
+    assert config_duration("250ms")? == ConfigDuration.from_millis(250)
+    assert config_duration("1h30m")? == ConfigDuration.from_secs(5400)
+    assert config_duration("1.5h")? == ConfigDuration.from_secs(5400)
+    assert config_duration("1.000000000000000000000000001h")? == ConfigDuration.from_secs(3600)
+    assert config_duration("10us")? == ConfigDuration.from_micros(10)
+    assert config_duration("10µs")? == ConfigDuration.from_micros(10)
+    assert config_duration("7ns")? == ConfigDuration.from_nanos(7)
+    assert config_duration("2m3.5s")? == ConfigDuration.from_millis(123_500)
+    assert config_duration("1h1m1s1ms1us1ns")? == ConfigDuration.new(3661, 1_001_001)?
+    assert config_duration("0.000000001s")? == ConfigDuration.from_nanos(1)
+    assert config_duration("5ms0001m5ms")? == ConfigDuration.from_millis(60_010)
+    for text in [
+        "", "30", "s", "-1s", "+1s", "1.s", ".5s", "1 s", "1d", "1sec", "1h 30m", "1S",
+        "99999999999999999999h", "1μs", "0", "١s", "0xffs", "1e3s", "1.2.3s", "1ms0",
+        "1m.1s", "1ms\n", "1s\0", "1s😊", "1µ", " 0s",
+    ] {
+        assert (try config_duration(text)).is_err()
+    }
+    assert (try config_duration("1µs2.xh")) is .Err(std.Malformed { at: 6 })
+}
+
+test "config durations truncate each fraction before summing and carry through full width seconds" {
+    assert config_duration("0.9ns0.9ns")? == ConfigDuration.from_secs(0)
+    assert config_duration("0.0000000000002777777777779h")? == ConfigDuration.from_nanos(0)
+    assert config_duration("0.000000000000277777777778h")? == ConfigDuration.from_nanos(1)
+    assert config_duration("0.9999999999999999999999999999h1ns")? == ConfigDuration.from_secs(3600)
+    let longest = ConfigDuration.new(std.u64.MAX, 999_999_999)?
+    assert config_duration("18446744073709551615999999999ns")? == longest
+    assert config_duration("18446744073709551615.9999999999999s")? == longest
+    assert config_duration("18446744073709551614999999us1s999ns")? == longest
+    assert config_duration("${"0".repeat(4096)}1.${"0".repeat(4096)}s")? == ConfigDuration.from_secs(1)
+    assert config_duration("1ms".repeat(10_000))? == ConfigDuration.from_secs(10)
+    for text in [
+        "18446744073709551616s", "18446744073709551616000000000ns", "18446744073709551615s1s",
+        "18446744073709551615.999999999s1ns", "340282366920938463463374607431768211455h",
+        "999999999999999999999999999999999999999999999999.5h",
+    ] {
+        assert (try config_duration(text)).is_err()
+    }
+}
+
+test "config durations have value semantics and checked native conversions at the shared schema limit" {
+    let zero = ConfigDuration.from_nanos(0)
+    let one = ConfigDuration.new(0, 1_000_000_000)?
+    let copy = one
+    assert copy == one && one == ConfigDuration.from_millis(1000)
+    let unique = Set.new<ConfigDuration>()
+    assert unique.insert(one)
+    assert !unique.insert(config_duration("1000000us")?)
+    assert zero < one && one > ConfigDuration.from_nanos(999_999_999)
+    assert one < ConfigDuration.new(1, 1)?
+    assert (try ConfigDuration.new(std.u64.MAX, 1_000_000_000)).is_err()
+    assert (try ConfigDuration.from_duration(std.time.millis(-1))).is_err()
+    for text in [
+        "2562047h47m16.854775807s", "9223372036854775807ns", "2562047.7880152155h",
+        "2562047h47m16.8547758079999s", "0.0000000000000000000000000000001s",
+    ] {
+        let d = config_duration(text)?
+        assert d.fits_schema()
+        assert ConfigDuration.from_duration(d.to_duration()?)? == d
+    }
+    assert config_duration("2562047h47m16.854775807s")?.to_duration()?.ns == std.i64.MAX
+    for text in ["2562047h47m16.854775808s", "9223372036854775808ns", "2562047.7880152156h", "2562047h2562047h"] {
+        let d = config_duration(text)?
+        assert !d.fits_schema()
+        assert (try d.to_duration()).is_err()
+    }
+}
+
+@derive(Copy, std.Json, Eq)
+priv struct DurationSettings { timeout: ConfigDuration }
+
+@derive(Copy, std.Json)
+priv struct DurationPatch { timeout: Option<ConfigDuration> }
+
+test "config duration JSON is a required string with a canonical whole microsecond round trip" {
+    assert std.json.decode<ConfigDuration>(r#""10\u00b5s""#)? == ConfigDuration.from_micros(10)
+    let values = std.json.decode<Vec<ConfigDuration>>(r#"["7ns","2m3.5s","1s1001ns","10µs"]"#)?
+    assert std.json.encode(values) == r#"["0us","123500000us","1000001us","10us"]"#
+    assert std.json.decode<DurationPatch>("{}")?.timeout.is_none()
+    for text in ["{}", r#"{"timeout":true}"#, r#"{"timeout":1}"#, r#"{"timeout":null}"#,
+        r#"{"timeout":{"secs":0,"nanos":1}}"#, r#"{"timeout":"bad"}"#] {
+        let .Err(err) = try std.json.decode<DurationSettings>(text) else { assert false; return }
+        assert err.field == .Some("timeout")
+    }
+    let largest = config_duration("18446744073709551615.999999999s")?
+    let wire = std.json.encode(DurationSettings { timeout: largest })
+    assert wire == r#"{"timeout":"18446744073709551615999999us"}"#
+    let recovered = std.json.decode<DurationSettings>(wire)?.timeout
+    assert recovered.as_secs() == std.u64.MAX
+    assert recovered.subsec_nanos() == 999_999_000
+    assert std.json.encode(recovered) == r#""18446744073709551615999999us""#
+}
+
+priv fn invalid_duration_patch(patch: DurationPatch) -> Option<str> {
+    if patch.timeout is .Some(d) && !d.fits_schema() { return .Some("timeout") }
+    .None
+}
+
+priv fn invalid_duration_settings(value: DurationSettings) -> Option<str> {
+    if value.timeout.fits_schema() { .None } else { .Some("timeout") }
+}
+
+test "duration config reload preserves nanoseconds and the last snapshot across bad files" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-duration")?
+        defer std.r#test.TempDir.close(move temp)?
+        let source = ConfigLayers { directory: temp.path(), name: "checkout", environment: .Test }
+        let base = temp.join("checkout.config.json")?
+        let overlay = temp.join("checkout.test.config.json")?
+        std.sys.Fs.write_atomic(base, r#"{"timeout":"1m30s"}"#)?
+        let live = source.open(invalid_duration_patch, invalid_duration_settings)?
+        let original = live.get()
+        assert original.timeout.as_secs() == 90
+        std.sys.Fs.write_atomic(overlay, r#"{"timeout":"90s"}"#)?
+        assert !live.reload()?
+        std.sys.Fs.write_atomic(overlay, r#"{"timeout":"90s1ns"}"#)?
+        assert live.reload()?
+        let before = live.get()
+        assert before.timeout.subsec_nanos() == 1
+        std.sys.Fs.write_atomic(base, r#"{"timeout":"9223372036854775808ns"}"#)?
+        assert (try live.reload()) is .Err(.Invalid { .. })
+        assert live.current() == before
+        std.sys.Fs.write_atomic(base, r#"{"timeout":"1µ"}"#)?
+        let .Err(.Decode { path, field, .. }) = try live.reload() else { assert false; return }
+        assert path == base && field == .Some("timeout")
+        assert live.current() == before
+        std.sys.Fs.write_atomic(base, r#"{"timeout":"250ms"}"#)?
+        std.sys.Fs.remove(overlay)?
+        assert live.reload()?
+        assert live.current().timeout.to_duration()? == std.time.millis(250)
+        assert original.timeout == ConfigDuration.from_secs(90)
+    }
+}

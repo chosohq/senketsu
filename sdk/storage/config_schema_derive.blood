@@ -1,0 +1,290 @@
+namespace senketsu
+
+priv struct ConfigLayout {
+    builder: std.meta.Builder,
+    defs: std.json.Value,
+    names: Map<str, str>,
+    used: Set<str>,
+    depth: u64 = 0,
+}
+
+priv fn cs_ref(node: std.json.Value) -> str {
+    let path = cs_text(node, "$$ref")
+    if path.starts_with("#/$$defs/") { path[8..path.len()].clone() } else { "" }
+}
+
+priv fn cs_inner(node: std.json.Value) -> std.json.Value {
+    cs_get(node, "anyOf").at(0) ?? .Null
+}
+
+priv fn cs_secret(node: std.json.Value) -> str {
+    if node.get_view("anyOf").is_some() { return cs_text(cs_inner(node), CONFIG_SECRET_KEY) }
+    cs_text(node, CONFIG_SECRET_KEY)
+}
+
+priv fn cs_type(
+    s: std.meta.Schema, mut plan: ConfigLayout, ty: std.meta.Ty, f: std.meta.Field, site: bool,
+) -> std.json.Value fails { std.meta.Refused } {
+    if plan.depth >= 64 || ty.id >= plan.builder.types.len() { fail cs_bad(f.name, "unsupported type nesting") }
+    plan.depth += 1
+    defer plan.depth -= 1
+    let node = match plan.builder.types[ty.id].clone() {
+        .Str => cs_typed("string"),
+        .Bool => cs_typed("boolean"),
+        .Scalar { kind } => cs_scalar(kind, f.name)?,
+        .SelfType => cs_object("$$ref", cs_str("#")),
+        .Named { def, args } => {
+            let path = s.defs[def.id].path
+            match path {
+                "std.Option" if args.len() == 1 => {
+                    let inner = cs_type(s, mut plan, args[0], f, site)?
+                    if inner.get_view("anyOf").is_some() { return inner }
+                    return cs_object("anyOf", cs_list([inner, cs_typed("null")]))
+                },
+                "senketsu.ConfigBox" if args.len() == 1 => return cs_type(s, mut plan, args[0], f, site)?,
+                "std.Vec" | "senketsu.ConfigSet" if args.len() == 1 => {
+                    let items = cs_type(s, mut plan, args[0], f, false)?
+                    let out = cs_typed("array")
+                    cs_set(mut out, "items", move items)
+                    if path == "senketsu.ConfigSet" { cs_set(mut out, "uniqueItems", .Bool { value: true }) }
+                    out
+                },
+                "std.Map" if args.len() == 2 => {
+                    if !(plan.builder.types[args[0].id] is .Str) { fail cs_bad(f.name, "map keys must be str") }
+                    let items = cs_type(s, mut plan, args[1], f, false)?
+                    let out = cs_typed("object")
+                    cs_set(mut out, "additionalProperties", move items)
+                    out
+                },
+                "std.json.Value" => cs_empty(),
+                "std.json.Number" => cs_typed("number"),
+                "senketsu.ConfigChar" => {
+                    let out = cs_typed("string")
+                    cs_set(mut out, "minLength", cs_num("1"))
+                    cs_set(mut out, "maxLength", cs_num("1"))
+                    cs_set(mut out, "x-blood-type", cs_str("char"))
+                    out
+                },
+                "senketsu.ConfigDuration" => {
+                    let out = cs_typed("string")
+                    cs_set(mut out, CONFIG_FORMAT_KEY, cs_str("duration"))
+                    cs_set(mut out, "pattern", cs_str(CONFIG_DURATION_PATTERN))
+                    out
+                },
+                "senketsu.ConfigSecret" | "senketsu.ConfigOptionalSecret" => {
+                    let secret = std.meta.attr_str(f.attrs, "secret", "")?
+                    if !site || !valid_name(secret, "secret") || !(f.default is .Required) {
+                        fail cs_bad(f.name, "a secret field must name a secret and cannot have a default")
+                    }
+                    let out = cs_object(CONFIG_SECRET_KEY, cs_str(secret))
+                    cs_set(mut out, "description", cs_str("Read from the secret ${secret}."))
+                    if path == "senketsu.ConfigOptionalSecret" {
+                        cs_set(mut out, CONFIG_OPTIONAL_KEY, .Bool { value: true })
+                    }
+                    out
+                },
+                _ if path.starts_with("std.") => fail cs_bad(f.name, "unsupported standard type ${path}"),
+                _ => cs_named(s, mut plan, def, args, f.name)?,
+            }
+        },
+        _ => fail cs_bad(f.name, "use an owned config value, not a tuple, array or view"),
+    }
+    if site { cs_constrain(mut node, f)? }
+    node
+}
+
+priv fn cs_field(s: std.meta.Schema, mut plan: ConfigLayout, f: std.meta.Field)
+    -> std.json.Value fails { std.meta.Refused } {
+    if f.refined.is_some() { fail cs_bad(f.name, "use ConfigType constraints rather than a refined type") }
+    let node = cs_type(s, mut plan, f.ty, f, true)?
+    let doc = std.meta.attr_str(f.attrs, "description", f.doc)?.trim()
+    if !doc.is_empty() { cs_set(mut node, "description", cs_str(doc)) }
+    node
+}
+
+priv fn cs_record(props: std.json.Value, move required: Vec<std.json.Value>) -> std.json.Value {
+    let node = cs_typed("object")
+    cs_set(mut node, "properties", props.clone())
+    if !required.is_empty() { cs_set(mut node, "required", cs_list(move required)) }
+    cs_set(mut node, "additionalProperties", .Bool { value: false })
+    node
+}
+
+priv fn cs_resolved_object(plan: ConfigLayout, node: std.json.Value, field: str) -> std.json.Value fails { std.meta.Refused } {
+    let target = if cs_ref(node).is_empty() { node.clone() } else { cs_get(plan.defs, cs_ref(node)) }
+    if target.get_view("properties").is_none() || target.get_view("x-wrap").is_some() {
+        fail cs_bad(field, "expected a non-optional record")
+    }
+    target
+}
+
+priv fn cs_fields(
+    s: std.meta.Schema, mut plan: ConfigLayout, fields: Vec<std.meta.Field>, rule: str,
+) -> std.json.Value fails { std.meta.Refused } {
+    let props = cs_empty()
+    let required: Vec<std.json.Value> = []
+    let flat: Vec<std.json.Value> = []
+    for f in fields {
+        if std.meta.attr_bool(f.attrs, "skip")? {
+            cs_keys(f.attrs, ["skip"], f.name)?
+            let optional = std.meta.instance_item(s, f.ty, "std.Option").is_some()
+            if !optional && f.default is .Required { fail cs_bad(f.name, "a skipped field needs a default") }
+            continue
+        }
+        let node = cs_field(s, mut plan, f)?
+        if std.meta.attr_bool(f.attrs, "flatten")? {
+            cs_keys(f.attrs, ["flatten"], f.name)?
+            if !(f.default is .Required) { fail cs_bad(f.name, "set defaults on the flattened fields") }
+            let child = cs_resolved_object(plan, node, f.name)?
+            flat.push(cs_str(f.name))
+            for sub in cs_strings(cs_get(child, "x-flatten")) { flat.push(cs_str("${f.name}.${sub}")) }
+            for key in cs_strings(cs_get(child, "required")) { required.push(cs_str(key)) }
+            if cs_get(child, "properties") is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    let key = keys.get(i)
+                    if props.get_view(key).is_some() { fail cs_bad(f.name, "duplicate flattened property") }
+                    let prop = values.get(i).clone()
+                    let mapped = cs_text(prop, "x-field")
+                    let actual = if mapped.is_empty() { key.clone() } else { mapped }
+                    cs_set(mut prop, "x-field", cs_str("${f.name}.${actual}"))
+                    cs_set(mut props, key, move prop)
+                }
+            }
+            continue
+        }
+        let key = std.meta.attr_str(f.attrs, "rename", cs_name(f.name, rule, false)?)?
+        if key.is_empty() || props.get_view(key).is_some() { fail cs_bad(f.name, "empty or duplicate property") }
+        if f.default is .Required && node.get_view("anyOf").is_none() && cs_secret(node).is_empty() {
+            required.push(cs_str(key))
+        }
+        if f.name != key { cs_set(mut node, "x-field", cs_str(f.name)) }
+        cs_set(mut props, key, move node)
+    }
+    let out = cs_record(props, move required)
+    if !flat.is_empty() { cs_set(mut out, "x-flatten", cs_list(move flat)) }
+    out
+}
+
+priv fn cs_enum(
+    s: std.meta.Schema, mut plan: ConfigLayout, attrs: Vec<std.meta.AttrArg>, variants: Vec<std.meta.Variant>, field: str,
+) -> std.json.Value fails { std.meta.Refused } {
+    cs_keys(attrs, ["rename_all", "rename_all_fields", "tag", "content", "description"], field)?
+    let tag = std.meta.attr_str(attrs, "tag", "")?
+    let content = std.meta.attr_str(attrs, "content", "")?
+    let rename = std.meta.attr_str(attrs, "rename_all", "")?
+    let fields = std.meta.attr_str(attrs, "rename_all_fields", "")?
+    if std.meta.has_attr(attrs, "tag")? && tag.is_empty() { fail cs_bad(field, "expected a nonempty tag") }
+    if std.meta.has_attr(attrs, "content")? && (content.is_empty() || tag.is_empty() || content == tag) {
+        fail cs_bad(field, "content and tag must be distinct nonempty keys")
+    }
+    let seen = Set.new<str>()
+    let branches: Vec<std.json.Value> = []
+    for v in variants {
+        cs_keys(v.attrs, ["rename", "rename_all", "skip", "description"], v.name)?
+        if std.meta.attr_bool(v.attrs, "skip")? { continue }
+        let key = std.meta.attr_str(v.attrs, "rename", cs_name(v.name, rename, true)?)?
+        if key.is_empty() || !seen.insert(key.clone()) { fail cs_bad(v.name, "empty or duplicate variant") }
+        let rule = std.meta.attr_str(v.attrs, "rename_all", fields)?
+        let unit = v.fields.is_empty()
+        let payload = if unit { cs_empty() }
+        else if v.positional {
+            if v.fields.len() != 1 { fail cs_bad(v.name, "tuple variants require one value") }
+            cs_field(s, mut plan, v.fields[0])?
+        } else { cs_fields(s, mut plan, v.fields, rule)? }
+        let branch = if tag.is_empty() {
+            if unit { cs_object("const", cs_str(key)) }
+            else { cs_record(cs_object(key, payload), [cs_str(key)]) }
+        } else {
+            let prop = cs_object("const", cs_str(key))
+            if unit { cs_record(cs_object(tag, prop), [cs_str(tag)]) }
+            else if !content.is_empty() {
+                let props = cs_object(tag, prop)
+                cs_set(mut props, content, move payload)
+                cs_record(props, [cs_str(tag), cs_str(content)])
+            } else {
+                let record = cs_resolved_object(plan, payload, v.name)?
+                let props = cs_get(record, "properties")
+                if props.get_view(tag).is_some() { fail cs_bad(v.name, "field conflicts with enum tag") }
+                cs_set(mut props, tag, move prop)
+                let required: Vec<std.json.Value> = [cs_str(tag)]
+                for name in cs_strings(cs_get(record, "required")) { required.push(cs_str(name)) }
+                cs_set(mut record, "properties", move props)
+                cs_set(mut record, "required", cs_list(move required))
+                record
+            }
+        }
+        cs_set(mut branch, "x-variant", cs_str(v.name))
+        cs_set(mut branch, "x-name", cs_str(key))
+        if unit { cs_set(mut branch, "x-unit", .Bool { value: true }) }
+        if v.positional { cs_set(mut branch, "x-positional", .Bool { value: true }) }
+        let doc = std.meta.attr_str(v.attrs, "description", v.doc)?.trim()
+        if !doc.is_empty() { cs_set(mut branch, "description", cs_str(doc)) }
+        branches.push(move branch)
+    }
+    if branches.is_empty() { fail cs_bad(field, "enum has no config variants") }
+    let node = cs_object("oneOf", cs_list(move branches))
+    if !tag.is_empty() { cs_set(mut node, "x-tag", cs_str(tag)) }
+    if !content.is_empty() { cs_set(mut node, "x-content", cs_str(content)) }
+    node
+}
+
+priv fn cs_definition(
+    s: std.meta.Schema, mut plan: ConfigLayout, def: std.meta.Def, args: Vec<std.meta.Ty>, field: str,
+) -> std.json.Value fails { std.meta.Refused } {
+    let attrs = std.meta.def_attrs(s, def)
+    let node = match std.meta.instantiated_shape(mut plan.builder, s, def, args) {
+        .Struct { linear: false, fields } => {
+            cs_keys(attrs, ["rename_all", "transparent", "description"], field)?
+            let rule = std.meta.attr_str(attrs, "rename_all", "")?
+            if std.meta.is_positional(fields.view_of()) || std.meta.attr_bool(attrs, "transparent")? {
+                if fields.len() != 1 { fail cs_bad(field, "a newtype requires exactly one field") }
+                let inner = cs_field(s, mut plan, fields[0])?
+                if !cs_secret(inner).is_empty() { fail cs_bad(field, "a config cannot be a bare secret") }
+                cs_set(mut inner, "x-wrap", cs_str(fields[0].name))
+                inner
+            } else { cs_fields(s, mut plan, fields, rule)? }
+        },
+        .Enum { linear: false, variants } => cs_enum(s, mut plan, attrs, variants, field)?,
+        _ => fail cs_bad(field, "expected a non-linear struct or enum"),
+    }
+    let doc = std.meta.attr_str(attrs, "description", s.defs[def.id].doc)?.trim()
+    if !doc.is_empty() { cs_set(mut node, "description", cs_str(doc)) }
+    node
+}
+
+priv fn cs_named(
+    s: std.meta.Schema, mut plan: ConfigLayout, def: std.meta.Def, args: Vec<std.meta.Ty>, field: str,
+) -> std.json.Value fails { std.meta.Refused } {
+    if def.id == s.target.id && args.is_empty() { return cs_object("$$ref", cs_str("#")) }
+    let identity = "${def.id}"
+    for arg in args { identity.push("_${arg.id}") }
+    let name = if plan.names.lookup(identity) is .Some(known) { known } else {
+        let base = s.defs[def.id].name
+        let key = base.clone()
+        while !plan.used.insert(key.clone()) { key.push("_${identity}") }
+        plan.names.insert(move identity, key.clone())
+        let node = cs_definition(s, mut plan, def, args, field)?
+        cs_set(mut plan.defs, key, move node)
+        key
+    }
+    cs_object("$$ref", cs_str("#/$$defs/${name}"))
+}
+
+priv fn cs_document(s: std.meta.Schema) -> std.json.Value fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "ConfigType")?
+    let plan = ConfigLayout { builder: std.meta.builder(s), defs: cs_empty(), names: Map.new(), used: Set.new() }
+    let root = cs_definition(s, mut plan, s.target, [], "")?
+    if root.get_view("anyOf").is_some() { fail cs_bad("", "a config root cannot be optional") }
+    cs_set(mut root, "$$schema", cs_str("https://json-schema.org/draft/2020-12/schema"))
+    if plan.defs.len() > 0 { cs_set(mut root, "$$defs", move plan.defs) }
+    root
+}
+
+@budget(max_steps: 16000000)
+pub fn derive_config_type(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let doc = cs_document(s)?
+    let _ = cs_references(doc)?
+    let b = std.meta.builder(s)
+    let body = std.meta.str_lit(mut b, doc.encode())
+    std.meta.emit(b, [std.meta.ImplFn { name: "config_document", overflow: .Default, body }])
+}

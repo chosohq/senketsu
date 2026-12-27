@@ -1,0 +1,260 @@
+namespace senketsu
+
+pub struct ConfigTypeAttrs {
+    pub secret: str = "",
+    pub min: i64 = 0,
+    pub max: i64 = 0,
+    pub min_value: str = "",
+    pub max_value: str = "",
+    pub min_len: i64 = 0,
+    pub max_len: i64 = 0,
+    pub min_items: i64 = 0,
+    pub max_items: i64 = 0,
+    pub unique: bool = false,
+    pub pattern: str = "",
+    pub rename: str = "",
+    pub rename_all: str = "",
+    pub rename_all_fields: str = "",
+    pub flatten: bool = false,
+    pub transparent: bool = false,
+    pub skip: bool = false,
+    pub tag: str = "",
+    pub content: str = "",
+    pub description: str = "",
+}
+
+@deriver(senketsu.derive_config_type, attrs: senketsu.ConfigTypeAttrs)
+pub trait ConfigType {
+    fn config_document() -> str
+}
+
+pub fn config_schema<T: ConfigType>() -> str {
+    ConfigType.config_document<T>()
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+pub struct ConfigChar {
+    pub value: str,
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+pub struct ConfigSet<T> {
+    pub items: Vec<T>,
+}
+
+pub struct ConfigBox<T> {
+    pub value: std.Box<T>,
+}
+
+impl<T: std.Json> std.Json for ConfigBox<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json<T>(x.value.view(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let item: T = std.Json.from_json_at(bytes, mut at, depth)?
+        ConfigBox { value: std.Box.new(move item) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { expected: "ConfigBox", at: 0, found: .Missing }
+    }
+}
+
+priv const CONFIG_SECRET_KEY: str = "x-encore-secret"
+priv const CONFIG_OPTIONAL_KEY: str = "x-encore-secret-optional"
+priv const CONFIG_FORMAT_KEY: str = "x-encore-format"
+priv const CONFIG_DURATION_PATTERN: str = r"^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+
+priv fn cs_get(node: std.json.Value, key: str) -> std.json.Value {
+    node.get(key) ?? .Null
+}
+
+priv fn cs_text(node: std.json.Value, key: str) -> str {
+    let .Some(v) = node.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn cs_str(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn cs_num(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+priv fn cs_list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+
+priv fn cs_object(key: str, value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push(key, value)
+    obj.finish()
+}
+
+priv fn cs_empty() -> std.json.Value {
+    let obj = std.json.object()
+    obj.finish()
+}
+
+priv fn cs_set(mut obj: std.json.Value, key: str, move item: std.json.Value) {
+    let old = std.mem.replace(mut obj, std.json.Value.Null)
+    let .Object { keys, values } = move old else { return }
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            values.set(i, move item)
+            obj = .Object { keys, values }
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(move item)
+    obj = .Object { keys, values }
+}
+
+priv fn cs_typed(kind: str) -> std.json.Value { cs_object("type", cs_str(kind)) }
+
+priv fn cs_strings(items: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if items is .List { items: values } {
+        for i in 0..values.len() {
+            if values.get(i).as_str() is .Some(v) { out.push(v) }
+        }
+    }
+    out
+}
+
+priv fn cs_less(a: std.json.Value, b: std.json.Value, integer: bool) -> bool {
+    if !integer { return (a.as_f64() ?? 0.0) < (b.as_f64() ?? 0.0) }
+    if a.as_i64() is .Some(left) {
+        if b.as_i64() is .Some(right) { return left < right }
+        return true
+    }
+    (a.as_u64() ?? 0) < (b.as_u64() ?? 0)
+}
+
+priv fn cs_number(value: std.json.Value, kind: str, lo: std.json.Value, hi: std.json.Value) -> bool {
+    let integer = kind == "integer"
+    if integer {
+        if value.as_i64().is_none() && value.as_u64().is_none() { return false }
+    } else if value.as_f64().is_none() { return false }
+    (!lo.is_number() || !cs_less(value, lo, integer)) && (!hi.is_number() || !cs_less(hi, value, integer))
+}
+
+priv fn cs_bad(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn cs_keys(attrs: Vec<std.meta.AttrArg>, allowed: Vec<str>, field: str) fails { std.meta.Refused } {
+    for a in attrs {
+        if !allowed.contains(a.key) { fail cs_bad(field, "ConfigType: ${a.key} does not apply here") }
+        let _ = std.meta.attr(attrs, a.key)?
+    }
+}
+
+priv fn cs_name(name: str, rule: str, variant: bool) -> str fails { std.meta.Refused } {
+    if rule.is_empty() { return name.clone() }
+    let upper = rule == "UPPERCASE" || rule == "SCREAMING_SNAKE_CASE" || rule == "SCREAMING-KEBAB-CASE"
+    let camel = rule == "camelCase" || rule == "PascalCase"
+    let kebab = rule == "kebab-case" || rule == "SCREAMING-KEBAB-CASE"
+    let separated = kebab || rule == "snake_case" || rule == "SCREAMING_SNAKE_CASE"
+    if !upper && !camel && !separated && rule != "lowercase" { fail cs_bad(name, "unknown rename rule") }
+    let out = std.bytes.Bytes.new()
+    let cap = rule == "PascalCase"
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if variant && separated && i > 0 && std.text.is_ascii_upper(c) {
+            out.push_byte(if kebab { '-' } else { '_' })
+        }
+        if !variant && camel && c == '_' {
+            cap = true
+            continue
+        }
+        if !variant && kebab && c == '_' { out.push_byte('-') }
+        else if upper || cap { out.push_byte(std.text.ascii_upper(c)) }
+        else if (variant && !camel) || (rule == "camelCase" && out.is_empty()) { out.push_byte(std.text.ascii_lower(c)) }
+        else { out.push_byte(c) }
+        cap = false
+    }
+    out.to_str() ?? fail cs_bad(name, "invalid field name")
+}
+
+priv fn cs_range(kind: str, lo: str, hi: str) -> std.json.Value {
+    let node = cs_typed(kind)
+    cs_set(mut node, "minimum", cs_num(lo))
+    cs_set(mut node, "maximum", cs_num(hi))
+    node
+}
+
+priv fn cs_scalar(kind: std.meta.Scalar, field: str) -> std.json.Value fails { std.meta.Refused } {
+    match kind {
+        .U8 => cs_range("integer", "0", "255"),
+        .U16 => cs_range("integer", "0", "65535"),
+        .U32 => cs_range("integer", "0", "4294967295"),
+        .U64 => cs_range("integer", "0", "18446744073709551615"),
+        .I8 => cs_range("integer", "-128", "127"),
+        .I16 => cs_range("integer", "-32768", "32767"),
+        .I32 => cs_range("integer", "-2147483648", "2147483647"),
+        .I64 => cs_range("integer", "-9223372036854775808", "9223372036854775807"),
+        .F32 => cs_range("number", "-3.4028234663852886e38", "3.4028234663852886e38"),
+        .F64 => cs_typed("number"),
+        .Bool => cs_typed("boolean"),
+        .F16 => fail cs_bad(field, "use f32 or f64"),
+    }
+}
+
+priv fn cs_constrain(mut node: std.json.Value, f: std.meta.Field) fails { std.meta.Refused } {
+    let kind = cs_text(node, "type")
+    let lo = cs_get(node, "minimum")
+    let hi = cs_get(node, "maximum")
+    for a in f.attrs {
+        match a.key {
+            "rename" | "flatten" | "skip" | "description" => continue,
+            "secret" if node.get_view(CONFIG_SECRET_KEY).is_some() => continue,
+            "min" | "max" | "min_value" | "max_value" if kind == "number" || kind == "integer" => {
+                let key = if a.key.starts_with("min") { "minimum" } else { "maximum" }
+                if a.key.ends_with("_value") && std.meta.has_attr(f.attrs, a.key[0..3])? {
+                    fail cs_bad(f.name, "duplicate numeric bound")
+                }
+                let value = match a.value {
+                    .Int { value } => std.json.Value.from_i64(value),
+                    .Str { value } => std.json.Value.parse(value) ?? fail cs_bad(f.name, "invalid decimal bound"),
+                    _ => fail cs_bad(f.name, "expected a numeric bound"),
+                }
+                if !cs_number(value, kind, lo, hi) { fail cs_bad(f.name, "bound outside field type") }
+                cs_set(mut node, key, move value)
+            },
+            "pattern" if kind == "string" && cs_text(node, CONFIG_FORMAT_KEY).is_empty() => {
+                let pattern = std.meta.attr_str(f.attrs, a.key, "")?
+                let parsed = regex.analyze_runtime(pattern) ?? fail cs_bad(f.name, "invalid regular expression")
+                if parsed.has_lookaround { fail cs_bad(f.name, "unsupported regular expression") }
+                cs_set(mut node, "pattern", cs_str(pattern))
+            },
+            "min_len" | "max_len" | "min_items" | "max_items" => {
+                let key = match a.key {
+                    "min_len" if kind == "string" && cs_text(node, CONFIG_FORMAT_KEY).is_empty() => "minLength",
+                    "max_len" if kind == "string" && cs_text(node, CONFIG_FORMAT_KEY).is_empty() => "maxLength",
+                    "min_items" if kind == "array" => "minItems",
+                    "max_items" if kind == "array" => "maxItems",
+                    _ => fail cs_bad(f.name, "length constraint does not apply"),
+                }
+                let n = std.meta.attr_int(f.attrs, a.key, 0)?
+                if n < 0 { fail cs_bad(f.name, "expected a nonnegative length") }
+                if cs_text(node, "x-blood-type") == "char" && n != 1 { fail cs_bad(f.name, "expected one character") }
+                cs_set(mut node, key, std.json.Value.from_i64(n))
+            },
+            "unique" if kind == "array" => {
+                if std.meta.attr_bool(f.attrs, "unique")? {
+                    cs_set(mut node, "uniqueItems", .Bool { value: true })
+                }
+            },
+            _ => fail cs_bad(f.name, "ConfigType: ${a.key} does not apply to this type"),
+        }
+    }
+    for pair in [("minimum", "maximum"), ("minLength", "maxLength"), ("minItems", "maxItems")] {
+        let (lower, upper) = pair
+        let a = cs_get(node, lower)
+        let b = cs_get(node, upper)
+        if a.is_number() && b.is_number() && cs_less(b, a, kind != "number") {
+            fail cs_bad(f.name, "minimum is greater than maximum")
+        }
+    }
+}

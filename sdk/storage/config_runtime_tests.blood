@@ -1,0 +1,74 @@
+namespace senketsu
+
+@derive(std.Json, ConfigType)
+priv struct RuntimeLimit {
+    @ConfigType(min: 1, max: 500)
+    count: u32 = 7,
+    enabled: bool = true,
+}
+
+priv fn runtime_key() -> TypedConfig<RuntimeLimit> {
+    TypedConfig { name: "limits", service: "sales" }
+}
+
+priv fn runtime_plan() -> Catalog {
+    Catalog {
+        app: "shop", services: [Service { name: "sales" }, Service { name: "ops" }],
+        resources: [runtime_key().resource()],
+        uses: [ResourceUse { service: "sales", kind: "config", name: "limits", action: "read" }],
+    }
+}
+
+test "typed config snapshots retain revisions independently of isolated unit overrides" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SecretSource.Environment } {
+        let plan = runtime_plan()
+        let store = plan.test_secrets()?
+        defer store.close()
+        let source = runtime_key().open(plan, store.service("sales")?)?
+        defer source.close()
+        let cell = source.reader()
+        let first = cell.get()
+        defer first.close()
+        let held = first.share()
+        defer held.close()
+        assert held.version() == 0
+        cell.set_config(RuntimeLimit { count: 42 })?
+        assert cell.read({ value => value.count }) == 42
+        assert held.read({ value => value.count }) == 7
+        assert (try cell.set_json(r#"{"count":true}"#)).is_err()
+        assert cell.read({ value => value.count }) == 42
+        cell.set_json(r#"{"count":null,"enabled":false}"#)?
+        assert cell.read({ value => value.count == 7 && !value.enabled })
+    }
+}
+
+test "typed file monitor publishes to subscribers without an explicit read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("typed-config")?
+        defer dir.close()?
+        let file = dir.join("limits.config.toml")?
+        std.sys.write_text(file, "count = 3")?
+        provide { std.sys.Env.Test, SecretSource.Environment } {
+            std.sys.Env.Test.set("SENKETSU_DEV", "1")
+            std.sys.Env.Test.set("SENKETSU_ENV_TYPE", "local")
+            std.sys.Env.Test.set("SENKETSU_CONFIG_WATCH", "1")
+            std.sys.Env.Test.set("SENKETSU_CONFIG_DIRS", "{\"sales\":${std.json.encode(dir.path())}}")
+            let plan = runtime_plan()
+            let store = plan.secrets(SecretTarget { environment: .Local })?
+            defer store.close()
+            let source = runtime_key().open(plan, store.service("sales")?)?
+            defer source.close()
+            let cell = source.reader()
+            let delivered = std.sync.Latch.new(1)
+            let ok = cell.watch() {
+                cell.on_change({ snapshot =>
+                    if snapshot.read({ v => v.count }) == 6 { delivered.count_down() }
+                }) {
+                    let written = try std.sys.write_text(file, "count = 6")
+                    written.is_ok() && delivered.wait_timeout(std.time.seconds(3))
+                }
+            }
+            assert ok
+        }
+    }
+}

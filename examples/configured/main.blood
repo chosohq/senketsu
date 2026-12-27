@@ -1,0 +1,115 @@
+namespace configured
+
+@derive(std.Json, senketsu.ConfigType)
+struct Flags { enabled: bool = false }
+
+@derive(std.Json, senketsu.ConfigType)
+struct Region { code: str = "sandbox" }
+
+fn flags() -> senketsu.TypedConfig<Flags> {
+    senketsu.TypedConfig { name: "flags", scope: .Shared }
+}
+
+fn home_region() -> senketsu.TypedConfig<Region> {
+    senketsu.TypedConfig { name: "region", scope: .Global }
+}
+
+fn catalog() -> senketsu.Catalog {
+    senketsu.Catalog {
+        app: "configured",
+        services: [
+            senketsu.Service { name: "sales", routes: [senketsu.Route { method: "GET", path: "/sales", public: true }] },
+            senketsu.Service { name: "support", routes: [senketsu.Route { method: "GET", path: "/support", public: true }] },
+        ],
+        resources: [sales().resource(), support().resource(), flags().resource(), home_region().resource(), token().resource()],
+        uses: [
+            senketsu.ResourceUse { service: "sales", kind: "config", name: "limits", action: "read" },
+            senketsu.ResourceUse { service: "support", kind: "config", name: "limits", action: "read" },
+            senketsu.ResourceUse { service: "sales", kind: "config", name: "flags", action: "read" },
+            senketsu.ResourceUse { service: "support", kind: "config", name: "flags", action: "read" },
+            senketsu.ResourceUse { service: "sales", kind: "secret", name: "Token", action: "read" },
+        ],
+    }
+}
+
+@derive(std.Json)
+struct OrderPolicy {
+    limit: u32,
+    timeout: u64,
+    labels: Vec<str>,
+    banner: Option<str>,
+    enabled: bool,
+    token_set: bool,
+    initial: u32,
+    updated: u32,
+}
+
+@derive(std.Json)
+struct TicketPolicy { tickets: u16, enabled: bool, location: str }
+
+layer Policies(
+    orders: senketsu.ConfigReader<Sales>, tickets: senketsu.ConfigReader<Support>,
+    sales_flags: senketsu.ConfigReader<Flags>, support_flags: senketsu.ConfigReader<Flags>,
+    location: senketsu.ConfigReader<Region>, secrets: senketsu.SecretReader,
+    initial: senketsu.ConfigSnapshot<Sales>, updated: Shared<std.sync.Mutex<u32>>,
+): senketsu.Application needs { senketsu.SecretSource } {
+    fn handle(service: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {
+        if service == "support" {
+            return http.Response.json(200, TicketPolicy {
+                tickets: tickets.read({ s => s.tickets }),
+                enabled: support_flags.read({ f => f.enabled }),
+                location: location.read({ r => r.code.clone() }),
+            })
+        }
+        orders.read { value =>
+            let token = value.billing.token.value(secrets) ?? return http.Response.status(503)
+            http.Response.json(200, OrderPolicy {
+                limit: value.billing.limit, timeout: value.billing.timeout.as_secs(), token_set: !token.expose().is_empty(),
+                labels: value.labels.clone(), banner: value.banner.clone(), enabled: sales_flags.read({ f => f.enabled }),
+                initial: initial.read({ s => s.billing.limit }), updated: updated.with_mutex({ n => n }),
+            })
+        }
+    }
+}
+
+pub fn main() fails { senketsu.ConfigError, senketsu.InvalidPlan, senketsu.SecretError, std.sys.IoError, std.Malformed, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, senketsu.SecretSource.Environment,
+        senketsu.Telemetry.Local, senketsu.Lifecycle.Idle, senketsu.Inspector.None } {
+        let plan = catalog()
+        let .Some(app) = senketsu.configure(plan.clone())? else { return }
+        let store = plan.secrets(senketsu.SecretTarget.current()?)?
+        defer store.close()
+        let sales_keys = store.service("sales")?
+        let support_keys = store.service("support")?
+        let a = sales_settings(plan, sales_keys)?
+        defer a.close()
+        let b = support_settings(plan, support_keys)?
+        defer b.close()
+        let c = sales_flags(plan, sales_keys)?
+        defer c.close()
+        let d = support_flags(plan, support_keys)?
+        defer d.close()
+        let e = support_region(plan, support_keys)?
+        defer e.close()
+        let initial = a.reader().get()
+        defer initial.close()
+        let updated = Shared.new_mutex<u32>(0)
+        defer updated.release_mutex()
+        let orders = a.reader()
+        let tickets = b.reader()
+        let first = c.reader()
+        let second = d.reader()
+        let location = e.reader()
+        provide { Policies(orders, tickets, first, second, location, sales_keys, initial, updated) } {
+            let result = orders.watch() { tickets.watch() { first.watch() { second.watch() { location.watch() {
+                orders.on_change({ snapshot =>
+                    updated.with_mutex { mut n => n = snapshot.read({ value => value.billing.limit }) }
+                }) {
+                    app.clone().run() ?? return false
+                    true
+                }
+            } } } } }
+            if !result { fail std.sys.io(.Invalid, "configured server stopped with an error") }
+        }
+    }
+}
