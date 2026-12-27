@@ -1,0 +1,95 @@
+namespace senketsu
+
+@derive(Copy, sql.Row)
+priv struct MigrationProbe {
+    acquired: bool,
+}
+
+priv fn try_migration_lock(mut conn: pg.Conn, per_file: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let lock = if per_file { "pg_try_advisory_lock" } else { "pg_try_advisory_xact_lock" }
+    let probe = query_one<MigrationProbe>(mut conn,
+        "SELECT $lock(hashtext('senketsu_internal'), hashtext('migrations')) AS acquired", []) catch {
+        QueryError.Postgres(e) => fail e,
+        _ => fail pg.Error.Codec("Invalid migration lock response"),
+    }
+    if !(if per_file { conn.tx_status() is .Idle } else { conn.tx_status() is .InTx }) {
+        fail pg.Error.Protocol("Unexpected transaction state after migration lock probe")
+    }
+    probe.acquired
+}
+
+@derive(sql.Row)
+priv struct MigrationLimit {
+    name: str,
+    millis: i64,
+}
+
+priv fn migration_limit(mut conn: pg.Conn) -> Option<MigrationLimit>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    query_opt<MigrationLimit>(mut conn, """
+        SELECT name, setting::bigint AS millis FROM pg_catalog.pg_settings
+        WHERE name IN ('lock_timeout', 'statement_timeout', 'transaction_timeout')
+          AND setting <> '0'
+        ORDER BY millis, name DESC LIMIT 1
+    """, []) catch {
+        QueryError.Postgres(e) => fail e,
+        _ => fail pg.Error.Codec("Invalid migration lock timeout"),
+    }
+}
+
+priv struct MigrationWait {
+    start: u64,
+    checked: bool = false,
+    limit: Option<MigrationLimit> = .None,
+}
+
+priv fn migration_busy(mut w: MigrationWait, mut conn: pg.Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
+    if !(conn.tx_status() is .Idle) { fail pg.Error.Protocol("Migration lock probe left a transaction open") }
+    if !w.checked {
+        w.limit = migration_limit(mut conn)?
+        w.checked = true
+    }
+    let pause: u64 = 10_000_000
+    if w.limit is .Some(bound) {
+        let code = match bound.name {
+            "lock_timeout" => "55P03",
+            "statement_timeout" => "57014",
+            "transaction_timeout" => "25P04",
+            _ => fail pg.Error.Codec("Unknown migration lock timeout"),
+        }
+        if bound.millis <= 0 || bound.millis > 2147483647 { fail pg.Error.Codec("Invalid migration lock timeout") }
+        let deadline = w.start.saturating_add(bound.millis.to_u64() * 1_000_000)
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(pause, left)))
+        if std.sys.Clock.now() >= deadline {
+            fail pg.Error.Server(pg.ServerError { code, severity: "ERROR", message: "Senketsu migration lock exceeded ${bound.name}" })
+        }
+    } else {
+        std.sys.Clock.sleep(std.time.nanos(pause))
+    }
+}
+
+priv fn migration_session(mut conn: pg.Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
+    let wait = MigrationWait { start: std.sys.Clock.now() }
+    while !try_migration_lock(mut conn, true)? { migration_busy(mut wait, mut conn)? }
+}
+
+priv fn migration_transaction(mut conn: pg.Conn, db: Database, files: Vec<MigrationFile>, repair: Option<DirtyMigration>)
+    -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
+    let wait = MigrationWait { start: std.sys.Clock.now() }
+    loop {
+        let attempt = conn.tx<Option<u64>>(|mut tx: pg.Conn| -> Option<u64> {
+            if !try_migration_lock(mut tx, false)? { return .None }
+            if repair is .Some(expected) {
+                repair_locked_migration(mut tx, db, files, expected)?
+                return .Some(0)
+            }
+            .Some(apply_locked_migrations(mut tx, db, files, false)?)
+        })?
+        if attempt is .Some(result) { return result }
+        migration_busy(mut wait, mut conn)?
+    }
+}

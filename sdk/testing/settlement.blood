@@ -1,0 +1,172 @@
+namespace senketsu
+
+@derive(Copy, Eq, Show)
+pub struct SettleOptions {
+    priv timeout_ns: Option<u64> = .None,
+}
+
+pub fn SettleOptions.new() -> SettleOptions { SettleOptions {} }
+
+pub fn SettleOptions.timeout(move options: SettleOptions, duration: std.time.Duration) -> SettleOptions {
+    options.timeout_ns = .Some(std.num.max<i64>(duration.ns, 0).to_u64())
+    options
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettleFailure { Deadline, Stuck, Closed }
+
+@derive(Show)
+pub struct NotSettled {
+    pub reason: SettleFailure,
+    pub requests: i64,
+    pub deliveries: i64,
+    pub pending: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct PendingChannel {
+    topic: str,
+    subscription: str,
+    waiting: i64,
+    active: i64,
+    retrying: i64,
+    channel_active: i64,
+    problem: str,
+}
+
+@derive(std.Json)
+priv struct SystemSnapshot {
+    closed: bool,
+    requests: Vec<str>,
+    channels: Vec<PendingChannel>,
+}
+
+priv fn system_filter_id(current: SystemTest) -> str fails { TestError } {
+    if current.id.is_empty() { fail .WrongScope }
+    if current.mode == .Shared { "" } else { current.id.clone() }
+}
+
+priv fn system_snapshot(mut db: pg.Conn, id: str) -> SystemSnapshot
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let result = db.query(r"
+        WITH deliveries AS (
+            SELECT d.topic, d.subscription,
+                $1 = '' OR d.context -> 'fields' ->> 'test-id' = $2 AS selected,
+                CASE WHEN d.lease_until > statement_timestamp() THEN 'active'
+                     WHEN d.attempt > 0 AND d.available_at > statement_timestamp() THEN 'retrying'
+                     ELSE 'waiting' END AS state
+            FROM senketsu_deliveries d
+            JOIN senketsu_subscriptions s ON s.topic = d.topic AND s.name = d.subscription
+            WHERE NOT s.paused
+              AND (d.dead_at IS NULL OR d.dead_at > statement_timestamp())
+              AND (d.expires_at IS NULL OR d.expires_at > statement_timestamp()
+                   OR d.lease_until > statement_timestamp())
+        ), counts AS (
+            SELECT topic, subscription,
+                count(*) FILTER (WHERE selected AND state = 'waiting') AS waiting,
+                count(*) FILTER (WHERE selected AND state = 'active') AS active,
+                count(*) FILTER (WHERE selected AND state = 'retrying') AS retrying,
+                count(*) FILTER (WHERE state = 'active') AS channel_active
+            FROM deliveries GROUP BY topic, subscription HAVING bool_or(selected)
+        ), channels AS (
+            SELECT c.*, CASE WHEN s.starting = 0 AND s.running = 0 AND s.problem <> ''
+                    THEN s.service || ' is not running: ' || s.problem ELSE '' END AS problem
+            FROM counts c
+            LEFT JOIN senketsu_test_subscribers b USING (topic, subscription)
+            LEFT JOIN senketsu_test_services s ON s.service = b.service
+        )
+        SELECT json_build_object('closed', closed,
+            'requests', COALESCE((SELECT json_agg(description ORDER BY id)
+                FROM senketsu_test_requests WHERE $1 = '' OR test_id = $1), '[]'),
+            'channels', COALESCE((SELECT json_agg(c ORDER BY topic, subscription) FROM channels c), '[]'))
+        FROM senketsu_test_session",
+        [pg.Param.text(id), pg.Param.text(system_field(id))], 0, .None)?
+    if result.rows.len() != 1 || result.rows[0].len() != 1 { fail .Codec("missing system test snapshot") }
+    std.json.decode<SystemSnapshot>(broker_column(result.rows[0], 0)?) ?? fail pg.Error.Codec("invalid system test snapshot")
+}
+
+priv fn PendingChannel.stuck(channel: PendingChannel) -> bool {
+    channel.channel_active == 0 && !channel.problem.is_empty()
+}
+
+priv fn PendingChannel.describe(channel: PendingChannel) -> str {
+    let parts: Vec<str> = []
+    if channel.waiting > 0 { parts.push("${channel.waiting} waiting") }
+    if channel.active > 0 { parts.push("${channel.active} being handled") }
+    if channel.retrying > 0 { parts.push("${channel.retrying} to be retried") }
+    let counts = std.text.join(parts, ", ")
+    let line = "subscription ${channel.subscription} of topic ${channel.topic}: $counts"
+    if channel.stuck() { line.push(" (${channel.problem})") }
+    line
+}
+
+priv fn decide_snapshot(snapshot: SystemSnapshot, mut window: SettleWindow, now_ns: u64) -> bool
+    fails { pg.Error, NotSettled } {
+    let requests = snapshot.requests.len().to_i64()
+    let deliveries: i64 = 0
+    let stuck = requests == 0 && !snapshot.channels.is_empty()
+    for channel in snapshot.channels {
+        if channel.channel_active < channel.active { fail .Codec("inconsistent active count") }
+        let before = deliveries
+        for count in [channel.waiting, channel.active, channel.retrying] {
+            if count < 0 { fail .Codec("negative delivery count") }
+            deliveries = deliveries.checked_add(count) ?? fail pg.Error.Codec("delivery count overflow")
+        }
+        if before == deliveries { fail .Codec("empty pending channel") }
+        if !channel.stuck() { stuck = false }
+    }
+    let reason: SettleFailure = match settle_decision(mut window, now_ns, requests != 0 || deliveries != 0, stuck, snapshot.closed) {
+        .Quiet => return true,
+        .Wait => return false,
+        .Stuck => .Stuck,
+        .Deadline => .Deadline,
+        .Closed => .Closed,
+    }
+    let pending = snapshot.requests.clone()
+    for channel in snapshot.channels { pending.push(channel.describe()) }
+    if pending.is_empty() { pending.push("background work started by the test just finished and has not yet settled") }
+    fail NotSettled { reason, requests, deliveries, pending }
+}
+
+priv fn session_window(start_ns: u64, timeout_ms: u64) -> SettleWindow {
+    SettleWindow { start_ns, timeout_ms: if timeout_ms == 0 { SETTLE_TIMEOUT_MS } else { timeout_ms } }
+}
+
+pub fn SystemTest.settled(current: SystemTest)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { TestError, pg.Error, NotSettled } {
+    current.settled_with(SettleOptions.new())?
+}
+
+pub fn SystemTest.settled_with(current: SystemTest, options: SettleOptions)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { TestError, pg.Error, NotSettled } {
+    let id = system_filter_id(current)?
+    let (timeout_ms, limit) = settlement_limits(options)
+    try {
+        with_timeout(limit) {
+            wait_for_session(current, id, timeout_ms)?
+        }
+    } catch {
+        std.tasks.Timeout {} => fail pg.Error.Io("system test session did not answer"),
+        _ => ?,
+    }
+}
+
+priv fn settlement_limits(options: SettleOptions) -> (u64, std.time.Duration) {
+    let ns = options.timeout_ns ?? SETTLE_TIMEOUT_MS * 1_000_000
+    (std.num.max<u64>(1, ns / 1_000_000), std.time.nanos(ns.saturating_add(10_000_000_000)))
+}
+
+priv fn wait_for_session(current: SystemTest, id: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, NotSettled } {
+    let window = session_window(std.sys.Clock.now(), timeout_ms)
+    let db = current.hub.open()?
+    defer db.close()
+    loop {
+        let snapshot = system_snapshot(mut db, id)?
+        if decide_snapshot(snapshot, mut window, std.sys.Clock.now())? { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}

@@ -16,41 +16,41 @@ The access example's startup options and strict JSON queue handler are modeled i
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| ingress-public-mount | sdk/catalog.blood:185 | The default gateway mounts only public routes and dispatches a match to its declaring service, including when another service has private routes. |
+| ingress-public-mount | sdk/catalog.blood:188 | The default gateway mounts only public routes and dispatches a match to its declaring service, including when another service has private routes. |
 | ingress-method-match | sdk/gateway.blood:15 | A default gateway miss returns 404 and a method mismatch returns 405 with the allowed methods, without invoking the application. |
 | ingress-reserved-paths | sdk/routing/paths.blood:50 | Neither public gateway forwards /healthz, /readyz, /dev or its descendants to application code, even through a wildcard. |
 | ingress-path-form | sdk/routing/paths.blood:46 | Both gateways reject non-origin-form, non-ASCII, control, space, backslash, fragment, duplicate-separator or dot-segment paths before hooks and handlers. |
 | ingress-path-escapes | sdk/routing/paths.blood:22 | Both gateways reject malformed escapes, encoded separators, backslashes, unreserved bytes, invalid UTF-8 and encoded C0, DEL or C1 controls before hooks and handlers. |
-| ingress-rule-target | sdk/routing/rules.blood:107 | An explicit table cannot compile against an invalid catalog, an unknown service or a reserved public path. |
-| ingress-rule-template | sdk/routing/rules.blood:50 | Source and rewrite templates require valid paths of at most 8192 bytes, with at most 16 distinct whole-segment ASCII identifier captures and a catch-all only in final position. |
-| ingress-rule-conflict | sdk/routing/rules.blood:123 | Duplicate identical rules collapse while distinct rules with indistinguishable normalized patterns fail compilation regardless of insertion order. |
-| ingress-rewrite-bindings | sdk/routing/rules.blood:80 | Rewrites cannot repeat the source template, refer to unbound names or narrow a catch-all to one segment. |
+| ingress-rule-target | sdk/routing/rules.blood:109 | An explicit table cannot compile against an invalid catalog, an unknown service or a reserved public path. |
+| ingress-rule-template | sdk/routing/rules.blood:52 | Source and rewrite templates require valid paths of at most 8192 bytes, with at most 16 distinct whole-segment ASCII identifier captures and a catch-all only in final position. |
+| ingress-rule-conflict | sdk/routing/rules.blood:129 | Duplicate identical rules collapse while distinct rules with indistinguishable normalized patterns fail compilation regardless of insertion order. |
+| ingress-rewrite-bindings | sdk/routing/rules.blood:82 | Rewrites cannot repeat the source template, refer to unbound names or narrow a catch-all to one segment. |
 | ingress-explicit-exposure | sdk/routing/README.md:21 | Only paths in the separate explicit table are exposed, independent of catalog visibility and method, with an empty table returning 404. |
 | ingress-route-priority | sdk/routing/README.md:22 | Explicit matching is case-sensitive and prefers a complete literal over a parameter over a catch-all, including fallback and a slash-delimited empty tail. |
-| ingress-literal-decoding | sdk/routing/rules.blood:158 | Explicit matching compares decoded literals once without promoting escaped syntax to a capture or decoding forwarded path bytes. |
-| ingress-rewrite-parameters | sdk/routing/rules.blood:189 | Only the selected service receives the rewritten path, pattern and raw capture values in destination order, including empty and multi-segment tails. |
+| ingress-literal-decoding | sdk/routing/rules.blood:164 | Explicit matching compares decoded literals once without promoting escaped syntax to a capture or decoding forwarded path bytes. |
+| ingress-rewrite-parameters | sdk/routing/rules.blood:195 | Only the selected service receives the rewritten path, pattern and raw capture values in destination order, including empty and multi-segment tails. |
 | ingress-rewrite-envelope | sdk/routing/README.md:23 | Rewriting preserves the method, original query including an empty delimiter, headers and body. |
-| ingress-rewrite-extent | sdk/routing/rules.blood:195 | Missing capture data or an unrepresentable 32-bit request span stops rewriting without a target call. |
-| ingress-rewrite-restore | sdk/routing/rules.blood:209 | After forwarding, response hooks and the caller see the original public request rather than the temporary destination view. |
+| ingress-rewrite-extent | sdk/routing/rules.blood:201 | Missing capture data or an unrepresentable 32-bit request span stops rewriting without a target call. |
+| ingress-rewrite-restore | sdk/routing/rules.blood:215 | After forwarding, response hooks and the caller see the original public request rather than the temporary destination view. |
 | ingress-private-context | sdk/routing/edge.blood:56 | A public request bearing any case variant of the internal context header prefix is forbidden before hooks, trace creation or service dispatch. |
 | ingress-browser-ambiguity | sdk/routing/edge.blood:59 | Repeated Origin or Sec-Fetch-Site headers are rejected before dispatch even on safe methods. |
 | ingress-origin-form | sdk/routing/edge.blood:74 | A supplied Origin must be a parseable HTTP or HTTPS origin without path, query, fragment or wildcard, even if trusted by policy. |
 | ingress-write-metadata | sdk/routing/edge.blood:85 | GET, HEAD and OPTIONS bypass the write gate; other methods with fetch metadata require same-origin, none or an allowed same-site or cross-site origin, never an unknown site value. |
 | ingress-write-fallback | sdk/routing/edge.blood:91 | Without fetch metadata a write needs absent Origin, an exact HTTP or HTTPS Host match or permission for that origin. |
 | ingress-write-trust | sdk/routing/edge.blood:95 | Cross-origin writes require exact trusted origin or enabled CORS, with the CORS path requiring exact credential trust for Cookie or Authorization and never wildcard credential trust. |
-| ingress-cors-grant | sdk/routing/edge.blood:145 | Gateway CORS grants credentials only to an exact configured origin and adds a wildcard only for otherwise uncredentialed requests, never when CORS is disabled. |
-| ingress-preflight | sdk/routing/edge.blood:154 | With CORS enabled, matched OPTIONS with valid Origin returns a gateway preflight without starting a trace or invoking hooks or service; disabled CORS delegates it. |
+| ingress-cors-grant | sdk/routing/edge.blood:146 | Gateway CORS grants credentials only to an exact configured origin and adds a wildcard only for otherwise uncredentialed requests, never when CORS is disabled. |
+| ingress-preflight | sdk/routing/edge.blood:155 | With CORS enabled, matched OPTIONS with valid Origin returns a gateway preflight without starting a trace or invoking hooks or service; disabled CORS delegates it. |
 | ingress-fresh-context | docs/runtime.md:25 | Public calls start a new root with no caller-supplied trace parent, identity or inherited request-local fields. |
-| ingress-context-failure | sdk/routing/edge.blood:158 | Failure to establish the root trace returns 503 without running hooks or service code. |
-| ingress-trace-attribution | sdk/routing/edge.blood:163 | Each started request records one completion with selected service, method, public template rather than raw input, final status and the same ID returned in X-Trace-Id. |
+| ingress-context-failure | sdk/routing/edge.blood:159 | Failure to establish the root trace returns 503 without running hooks or service code. |
+| ingress-trace-attribution | sdk/routing/edge.blood:164 | Each started request records one completion with selected service, method, public template rather than raw input (no route on a protected policy miss), final status and the same ID returned in X-Trace-Id. |
 | ingress-hook-order | sdk/routing/edge.blood:117 | Request hooks share request-local state in registration order and only unanimous Proceed invokes the target once, regardless of response policy or outcome. |
-| ingress-hook-unwind | sdk/routing/edge.blood:182 | Target replies and Respond short-circuits unwind only the proceeded prefix in reverse. Under DropFailedEdits a failed callback neither stops the unwind nor hides valid edits from earlier callbacks. |
+| ingress-hook-unwind | sdk/routing/edge.blood:183 | Target replies and Respond short-circuits unwind only the proceeded prefix in reverse. Under DropFailedEdits a failed callback neither stops the unwind nor hides valid edits from earlier callbacks. |
 | ingress-hook-failure | sdk/routing/edge.blood:130 | Failed and Unavailable terminate the request chain under either policy with 500 and 503 respectively without invoking target or response hooks. |
 | ingress-hook-deadline | sdk/routing/edge.blood:99 | Each callback gets a fresh monotonic budget, default 5000 ms. Zero, regression or expiry at the boundary fails closed with 503 before forwarding; a late response returns 503 by default or loses its edit under DropFailedEdits. |
 | ingress-hook-annotation | sdk/routing/edge.blood:104 | Only valid X- annotations outside case-insensitive trace, Senketsu and Encore prefixes are set. Invalid edits stop with 500 by default; DropFailedEdits discards them, including underscore aliases of Encore headers. |
-| ingress-hook-callback | sdk/routing/edge.blood:186 | A fallible response callback runs instead of the ordinary callback. No edit is success. Strict, the default, stops on Failed with 500 or Unavailable and TimedOut with 503. |
-| ingress-hook-preserve | sdk/routing/edge.blood:194 | DropFailedEdits preserves the original status, body and unrelated headers of target replies and short-circuits through one or more failed edits, without replay. |
-| ingress-hook-diagnostic | sdk/routing/edge.blood:196 | DropFailedEdits records a fixed diagnostic per discarded annotation or response failure, without header names, values or request data, within the trace span budget. |
+| ingress-hook-callback | sdk/routing/edge.blood:187 | A fallible response callback runs instead of the ordinary callback. No edit is success. Strict, the default, stops on Failed with 500 or Unavailable and TimedOut with 503. |
+| ingress-hook-preserve | sdk/routing/edge.blood:195 | DropFailedEdits preserves the original status, body and unrelated headers of target replies and short-circuits through one or more failed edits, without replay. |
+| ingress-hook-diagnostic | sdk/routing/edge.blood:197 | DropFailedEdits records a fixed diagnostic per discarded annotation or response failure, without header names, values or request data, within the trace span budget. |
 | ingress-client-edge | sdk/gateway.blood:49 | Neither explicit nor discovered service clients can be constructed for an undeclared caller-to-target edge. |
 | ingress-client-discovery | sdk/gateway.blood:38 | Discovery requires valid security settings and the target's environment binding, restricted under external security to an exact loopback provider origin. |
 | ingress-client-base | sdk/gateway.blood:51 | Service bases require an HTTP or HTTPS origin with a valid host and optional valid prefix, excluding userinfo, query, fragment and trailing slash. |
