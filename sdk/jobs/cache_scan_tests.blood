@@ -290,3 +290,40 @@ test "Redis scans: disconnected pooled cursor fails once, retires its socket and
         assert writer.del(key)?
     }
 }
+
+test "Redis scans: cancellation interrupts a stalled fetch and releases the only lease" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cache = Cache { name: "scan-cancellation" }
+        let env = channel_env(cache, "redis://127.0.0.1:$port/0?protocol=2", "app")
+        let p = provide { std.sys.Env.Fixed(env) } { cache.pool(1)? }
+        let peer = {
+            errdefer p.close()
+            let lease = p.acquire()?
+            lease.release()
+            std.sys.Net.accept(listener)?
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let owned = Mutex.new(move p)
+        defer owned.into_inner().close()
+        let start = std.sys.Clock.now()
+        let timed_out = try {
+            with_timeout(std.time.millis(150)) {
+                owned.with { mut clients =>
+                    let group = clients.scans()
+                    let cursor = group.scan<str>()
+                    let _ = cursor.next()
+                }
+            }
+            false
+        } catch { std.tasks.Timeout {} => true }
+        assert timed_out && std.sys.Clock.now() - start < 3_000_000_000
+        let stats = owned.with { mut clients => clients.stats() }
+        assert stats.idle == 0 && stats.in_use == 0 && stats.hits == 1
+        let data = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(peer, mut data, 1024)? > 0 {}
+        assert data.to_str()?.contains("SCAN")
+    }
+}

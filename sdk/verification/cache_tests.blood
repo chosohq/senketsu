@@ -749,7 +749,15 @@ test "proof cache-scan-access" {
 }
 
 @derive(Copy)
-priv enum ScanProof { Namespace, Cursor, Order, Decode, Shape, Failure, Pool, Watch }
+priv enum ScanProof { Namespace, Cursor, Order, Decode, Shape, Failure, Pool, Interrupt, Watch }
+
+priv layer InterruptedScan: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>)
+        -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ECANCELED }, "cancelled")
+    }
+    ..
+}
 
 priv fn scan_frame(cursor: str, items: [str]) -> str {
     "*2\r\n${redis_blob(cursor)}\r\n${redis_frame(items)}"
@@ -803,6 +811,13 @@ priv fn scan_pool_proof_wire(i: u64, listener: std.os.Fd) -> bool
     let blocked = i == 1 && scan.next() == .Some(.Err(.PoolFull))
     lease.release()
     if i == 1 { return blocked && scan.next().is_none() && redis_received(peer)?.is_empty() && p.stats().idle == 1 }
+    if i >= 4 {
+        if i == 5 { std.sys.Net.send(peer, "*2\r\n$$1\r\n0\r\n*1\r\n$$4\r\nha")? }
+        let failed = provide { InterruptedScan } { scan.next() }
+        return failed == .Some(.Err(.Connection)) && scan.next().is_none()
+            && p.stats().in_use == 0 && p.stats().idle == 0
+            && redis_received(peer)? == redis_frame(["SSCAN", "senketsu:a:k", "0"])
+    }
     if i == 2 { std.sys.Net.shutdown_write(peer)? }
     else { std.sys.Net.send(peer, scan_frame("8", ["a", "b"]))? }
     if i == 3 { scan.cancel() }
@@ -821,6 +836,7 @@ priv fn scan_exchange(kind: ScanProof, i: u64) -> bool
     let listener = redis_listener()?
     defer std.sys.Net.close_quiet(move listener)
     if kind is .Pool { return scan_pool_proof_wire(i, listener)? }
+    if kind is .Interrupt { return scan_pool_proof_wire(if i == 0 { 0 } else { i + 3 }, listener)? }
     let conn = (Cache { name: "a" }).connect()?
     defer conn.close()
     let peer = std.sys.Net.accept(listener)?
@@ -925,6 +941,7 @@ priv fn scan_decode_proof(i: u64) -> Observation { check_scan(.Decode, i, i % 4 
 priv fn scan_shape_proof(i: u64) -> Observation { check_scan(.Shape, i, i % 10 != 0) }
 priv fn scan_failure_proof(i: u64) -> Observation { check_scan(.Failure, i, i % 5 != 0) }
 priv fn scan_pool_proof(i: u64) -> Observation { check_scan(.Pool, i, i != 0) }
+priv fn scan_interrupt_proof(i: u64) -> Observation { check_scan(.Interrupt, i, i != 0) }
 priv fn scan_watch_proof(i: u64) -> Observation { check_scan(.Watch, i, i != 0) }
 
 test "proof cache-scan-namespace" {
@@ -936,6 +953,7 @@ test "proof cache-scan-namespace" {
         assert_inputs("cache-scan-shape", 20, scan_shape_proof)
         assert_inputs("cache-scan-failure", 10, scan_failure_proof)
         assert_inputs("cache-scan-pool", 4, scan_pool_proof)
+        assert_inputs("cache-scan-interrupt", 3, scan_interrupt_proof)
         assert_inputs("cache-scan-watch", 4, scan_watch_proof)
     }
 }
