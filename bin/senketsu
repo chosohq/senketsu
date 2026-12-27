@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+root=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
+cd "$root"
+version=0.0.25
+home=${XDG_DATA_HOME:-"$HOME/.local/share"}/senketsu
+toolchain=$home/blood-$version
+entry=${SENKETSU_ENTRY:-storefront.main}
+export PORT=${PORT:-9400}
+command=${1:-help}
+shift || true
+
+usage() {
+    cat <<'EOF'
+Usage: bin/senketsu <command>
+  setup            Install Blood 0.0.25 if needed and fetch locked dependencies
+  check            Check the Blood workspace
+  build [-o FILE]  Compile the app (default: .senketsu/app)
+  plan             Print the app's JSON plan without starting services
+  run [--watch]    Start local services and the app (default port: 9400)
+  test             Check, lint and run Blood and E2E tests with disposable services
+  inspect          Print the running app's catalog
+  cron NAME        Trigger a job in the running app
+EOF
+}
+
+die() { printf 'senketsu: %s\n' "$*" >&2; exit 1; }
+
+case $command in
+    help|-h|--help) usage; exit ;;
+    check|setup|plan|inspect|test) [[ $# == 0 ]] || die "$command takes no arguments" ;;
+    build) [[ $# == 0 || ( $# == 2 && $1 == -o && -n $2 ) ]] || die 'usage: build [-o FILE]' ;;
+    run) [[ $# == 0 || ( $# == 1 && $1 == --watch ) ]] || die 'usage: run [--watch]' ;;
+    cron) [[ $# == 1 && $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die 'usage: cron NAME' ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+if [[ $command == run || $command == inspect || $command == cron ]]; then
+    [[ $PORT =~ ^[1-9][0-9]{0,4}$ && $PORT -le 65535 ]] || die 'PORT must be 1..65535'
+fi
+
+dashboard() {
+    curl -q --noproxy '*' --silent --show-error --fail-with-body \
+        -H 'X-Senketsu: dashboard' "http://127.0.0.1:$PORT/dev/$1" "${@:2}"
+}
+
+case $command in
+    inspect) dashboard catalog; printf '\n'; exit ;;
+    cron) dashboard "cron/$1" --data ''; printf '\n'; exit ;;
+esac
+
+scratch='' app_pid='' postgres=''
+containers=()
+
+stop_app() {
+    if [[ -n $app_pid ]]; then
+        local deadline=$((SECONDS + 5))
+        kill "$app_pid" 2>/dev/null || true
+        while kill -0 "$app_pid" 2>/dev/null; do
+            if (( SECONDS >= deadline )); then
+                kill -KILL "$app_pid" 2>/dev/null || true
+                break
+            fi
+            sleep .1
+        done
+        wait "$app_pid" 2>/dev/null || true
+        app_pid=
+    fi
+}
+
+cleanup() {
+    trap '' INT TERM HUP
+    stop_app
+    if (( ${#containers[@]} )); then
+        docker stop --time 5 "${containers[@]}" >/dev/null || true
+    fi
+    if [[ -n $scratch ]]; then rm -rf -- "$scratch"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+install_blood() {
+    [[ $(uname -sm) == 'Linux x86_64' ]] || die "install Blood $version on PATH for this platform"
+    mkdir -p "$home"
+    scratch=$(mktemp -d "$home/.install-XXXXXXXX")
+    local archive=blood-$version-linux-x86_64.tar.gz
+    local sha=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+    printf 'Installing Blood %s at %s\n' "$version" "$toolchain"
+    curl -qfsSL --proto '=https' --retry 2 -o "$scratch/$archive" \
+        "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+    printf '%s  %s\n' "$sha" "$scratch/$archive" | sha256sum --check
+    mkdir "$scratch/release"
+    tar -xzf "$scratch/$archive" -C "$scratch/release"
+    mv -T "$scratch/release" "$toolchain"
+}
+
+export BLOOD_TOOLCHAIN=local
+blood=$toolchain/blood
+if [[ ! -x $blood ]]; then
+    if [[ $(blood --version 2>/dev/null || true) == "blood $version "* ]]; then
+        blood=blood
+    elif [[ $command == setup ]]; then
+        install_blood
+    else
+        die "Blood $version is required; run bin/senketsu setup"
+    fi
+fi
+
+build() { "$blood" --frozen build "$entry" -o "$1"; }
+
+case $command in
+    setup) "$blood" pkg fetch; exit ;;
+    check) "$blood" --frozen check; exit ;;
+    build)
+        output=${2:-.senketsu/app}
+        mkdir -p "$(dirname "$output")"
+        build "$output"
+        exit ;;
+esac
+
+start_container() {
+    local name=$1 port=$2 mount=$3
+    shift 3
+    if (( ${#containers[@]} == 0 )); then
+        docker info >/dev/null 2>&1 || die 'a running local Docker daemon is required for managed services'
+    fi
+    local args=(--rm --detach --publish "127.0.0.1::$port")
+    if [[ $command == run ]]; then
+        args+=(--name "$project-$name" --volume "$project-$name:$mount")
+    fi
+    container=$(docker run "${args[@]}" "$@")
+    containers+=("$container")
+}
+
+wait_for_service() {
+    local deadline=$((SECONDS + 45))
+    until docker exec "$@" >/dev/null 2>&1; do
+        (( SECONDS < deadline )) || die "$2 did not report ready"
+        sleep .25
+    done
+}
+
+database() {
+    local name=$1 key=$2 password
+    [[ $name != template0 && $name != template1 ]] || die "$name is a reserved PostgreSQL template"
+    if [[ -z $postgres ]]; then
+        if [[ ! -s $state/postgres-password ]]; then
+            od -An -N24 -tx1 /dev/urandom | tr -d ' \n' >"$state/postgres-password"
+        fi
+        password=$(<"$state/postgres-password")
+        POSTGRES_PASSWORD=$password start_container pg 5432 /var/lib/postgresql/data \
+            --env POSTGRES_PASSWORD postgres:17-alpine
+        postgres=$container
+        wait_for_service "$postgres" pg_isready -q -h 127.0.0.1 -U postgres
+        pg_url="postgres://postgres:$password@$(docker port "$postgres" 5432/tcp)"
+        existing=$(docker exec "$postgres" psql -U postgres -Atc 'SELECT datname FROM pg_database')
+    fi
+    if ! grep -Fxq "$name" <<< "$existing"; then
+        docker exec "$postgres" createdb -U postgres "$name"
+    fi
+    export "$key=$pg_url/$name?sslmode=disable"
+}
+
+cache() {
+    local name=$1 key=$2 address
+    start_container "redis-$name" 6379 /data redis:7-alpine redis-server --appendonly yes
+    wait_for_service "$container" redis-cli -e ping
+    address=$(docker port "$container" 6379/tcp)
+    export "$key=redis://$address/0"
+}
+
+resources() { "$1" plan | jq -ersf bin/resources.jq; }
+
+sources() {
+    find . \( -name .git -o -name .senketsu -o -name .terraform -o -name node_modules \
+        -o -samefile "$SENKETSU_STORAGE" \) -prune -o \
+        \( -name '*.blood' -o -name package.lock -o -name '*.sql' -o -name '*.json' \
+        -o -name '*.html' -o -name '*.js' -o -name '*.css' \) -printf '%p %T@\n' |
+        sort | sha256sum
+}
+
+scratch=$(mktemp -d)
+if [[ $command == plan ]]; then
+    build "$scratch/app" >&2
+    "$scratch/app" plan
+    exit
+fi
+
+command -v jq >/dev/null || die 'jq is required to read the app plan'
+if [[ $command == test ]]; then
+    unset "${!SENKETSU_DB_@}" "${!SENKETSU_CACHE_@}" "${!SENKETSU_SECRET_@}" \
+        SENKETSU_TEST_DATABASE_URL SENKETSU_BIND_ALL SENKETSU_PREVIEW_HOST
+    "$blood" --frozen check
+    "$blood" --frozen lint
+    state=$scratch
+    SENKETSU_STORAGE=$scratch/storage
+    SENKETSU_SQL=1
+    while :; do
+        PORT=$((20000 + RANDOM % 10000))
+        ( : >/dev/tcp/127.0.0.1/"$PORT" ) 2>/dev/null || break
+    done
+fi
+
+build "$scratch/app"
+manifest=$(resources "$scratch/app")
+mapfile -t rows <<< "$manifest"
+if [[ $command == run ]]; then
+    key=$(printf '%s\0' "$root" "$entry" "${rows[0]}" | sha256sum)
+    project=senketsu-${key:0:16}
+    state=$home/$project
+    mkdir -p "$state"
+    exec 9>"$state/run.lock"
+    flock -n 9 || die 'this app is already running in this worktree'
+    SENKETSU_STORAGE=${SENKETSU_STORAGE:-$state/storage}
+fi
+export SENKETSU_STORAGE SENKETSU_DEV=1 SENKETSU_SQL=${SENKETSU_SQL:-0}
+[[ $SENKETSU_STORAGE == /* ]] || die 'SENKETSU_STORAGE must be an absolute path'
+mkdir -p "$SENKETSU_STORAGE"
+if [[ ${1:-} == --watch ]]; then previous=$(sources); fi
+
+for row in "${rows[@]:1}"; do
+    read -r kind name variable <<< "$row"
+    if [[ $command == test && ( $variable == SENKETSU_DB_SDK_TEST || $variable == SENKETSU_CACHE_TEST_REDIS ) ]]; then
+        die "$variable is reserved for SDK tests"
+    fi
+    if [[ -z ${!variable:-} ]]; then
+        case $kind in
+            database) database "$name" "$variable" ;;
+            cache) cache "$name" "$variable" ;;
+        esac
+    fi
+done
+
+start_app() {
+    "$scratch/app" &
+    app_pid=$!
+}
+
+if [[ $command == test ]]; then
+    database _broker_test SENKETSU_TEST_DATABASE_URL
+    database _sdk_test SENKETSU_DB_SDK_TEST
+    cache _test SENKETSU_CACHE_TEST_REDIS
+    BLOOD_NO_VERDICT_CACHE=1 "$blood" --frozen test
+    if [[ -f tests/e2e.sh ]]; then
+        if [[ $entry == storefront.main ]]; then
+            SENKETSU_SECRET_SERVICE_REPORTS__ReportsKey=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+            export SENKETSU_SECRET_SERVICE_REPORTS__ReportsKey
+        fi
+        start_app
+        deadline=$((SECONDS + 45))
+        until dashboard catalog --max-time 1 >/dev/null 2>&1; do
+            kill -0 "$app_pid" 2>/dev/null || die 'app exited before tests'
+            (( SECONDS < deadline )) || die 'app did not become ready'
+            sleep .2
+        done
+        kill -0 "$app_pid" 2>/dev/null || die 'app exited before tests'
+        bash tests/e2e.sh
+    fi
+    exit
+fi
+
+printf 'Senketsu: http://127.0.0.1:%s (Ctrl+C to stop)\n' "$PORT"
+start_app
+if [[ ${1:-} == --watch ]]; then
+    while kill -0 "$app_pid" 2>/dev/null; do
+        sleep 1
+        current=$(sources)
+        if [[ $previous != "$current" ]]; then
+            previous=$current
+            if build "$scratch/next"; then
+                next=$(resources "$scratch/next")
+                [[ $manifest == "$next" ]] || die 'app, database or cache plan changed; restart bin/senketsu run --watch'
+                stop_app
+                mv "$scratch/next" "$scratch/app"
+                start_app
+            fi
+        fi
+    done
+fi
+wait "$app_pid"

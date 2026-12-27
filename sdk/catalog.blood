@@ -1,0 +1,151 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct Route {
+    pub method: str,
+    pub path: str,
+    pub public: bool = false,
+}
+
+@derive(std.Json)
+pub struct Service {
+    pub name: str,
+    pub domain: str = "",
+    pub folder: str = "",
+    pub description: str = "",
+    pub calls: Vec<str> = [],
+    pub routes: Vec<Route> = [],
+}
+
+@derive(std.Json)
+pub struct Resource {
+    pub kind: str,
+    pub name: str,
+    pub service: str,
+    pub detail: str = "",
+}
+
+@derive(std.Json)
+pub struct Catalog {
+    pub app: str,
+    pub services: Vec<Service>,
+    pub resources: Vec<Resource> = [],
+}
+
+@derive(Show)
+pub struct InvalidPlan {
+    pub reason: str,
+}
+
+priv fn letter(c: u8) -> bool { c >= 97 && c <= 122 }
+
+priv fn valid_name(s: str, kind: str) -> bool {
+    if s.is_empty() || s.len() > 63 { return false }
+    let secret = kind == "secret" || kind == "config"
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if letter(c) || (i > 0 && c >= 48 && c <= 57) { continue }
+        if secret && (c == 95 || (c >= 65 && c <= 90)) { continue }
+        if i == 0 || i == s.len() - 1 { return false }
+        if kind == "service" && c == 45 && s.byte(i - 1) == 45 { return false }
+        if !secret && kind != "service" && c == 95 { continue }
+        if !secret && kind != "database" && c == 45 { continue }
+        if kind == "topic" && c == 46 { continue }
+        return false
+    }
+    kind != "database" || !s.starts_with("senketsu_")
+}
+
+pub fn Catalog.has(c: Catalog, owner: str, kind: str, name: str) -> bool {
+    for r in c.resources {
+        if r.service == owner && r.kind == kind && r.name == name { return true }
+    }
+    false
+}
+
+pub fn Catalog.can_call(c: Catalog, caller: str, target: str) -> bool {
+    for s in c.services {
+        if s.name == caller { return s.calls.contains(target) }
+    }
+    false
+}
+
+pub fn Catalog.validate(c: Catalog) fails { InvalidPlan } {
+    if !valid_name(c.app, "app") || c.services.is_empty() || c.services.len() > 65535 {
+        fail InvalidPlan { reason: "Expected a valid application name and at least one service" }
+    }
+    let names: Set<str> = Set.new()
+    let routes: Set<str> = Set.new()
+    for s in c.services {
+        if !valid_name(s.name, "service") || s.name == "all" || s.name == "shared" || !names.insert(s.name.clone()) {
+            fail InvalidPlan { reason: "Invalid or duplicate service: ${s.name}" }
+        }
+        if s.routes.len() > 65536 { fail InvalidPlan { reason: "Too many routes for ${s.name}" } }
+        for r in s.routes {
+            if !r.path.starts_with("/") || r.path.contains("?") || r.path.contains("#")
+                || r.path.contains(" ") || r.path.contains("//")
+                || routing_method(r.method) is .None {
+                fail InvalidPlan { reason: "Invalid route: ${r.method} ${r.path}" }
+            }
+            if !routes.insert("${s.name} ${r.method} ${r.path}") {
+                fail InvalidPlan { reason: "Duplicate route in ${s.name}: ${r.method} ${r.path}" }
+            }
+            if r.public && (r.path == "/healthz" || r.path == "/readyz" || r.path == "/dev" || r.path.starts_with("/dev/") ||
+                !routes.insert("${r.method} ${r.path}")) {
+                fail InvalidPlan { reason: "Duplicate or reserved gateway route: ${r.method} ${r.path}" }
+            }
+        }
+    }
+    for s in c.services {
+        let calls: Set<str> = Set.new()
+        for target in s.calls {
+            if !names.contains(target) || target == s.name || !calls.insert(target.clone()) {
+                fail InvalidPlan { reason: "Invalid call: ${s.name} -> $target" }
+            }
+        }
+    }
+    let resources: Set<str> = Set.new()
+    for r in c.resources {
+        let scoped = r.kind == "secret" || r.kind == "config"
+        let key = if scoped { "${r.service}:${r.name}" } else { r.name.replace("-", "_") }
+        if !names.contains(r.service) || !valid_name(r.name, r.kind)
+            || !resources.insert("${r.kind}:$key") {
+            fail InvalidPlan { reason: "Invalid or duplicate ${r.kind} ${r.name} for ${r.service}" }
+        }
+        match r.kind {
+            "database" | "cache" | "topic" | "subscription" | "bucket" | "secret" | "config" | "cron" => ()
+            _ => fail InvalidPlan { reason: "Unknown resource kind: ${r.kind}" }
+        }
+    }
+    let b = http.RouterBuilder.new()
+    try {
+        c.mount(mut b)?
+        let _ = b.compile()?
+    } catch {
+        _ => fail InvalidPlan { reason: "Conflicting or malformed public route patterns" }
+    }
+}
+
+priv fn routing_method(method: str) -> Option<http.Method> {
+    match method {
+        "GET" => .Some(.Get)
+        "POST" => .Some(.Post)
+        "PUT" => .Some(.Put)
+        "PATCH" => .Some(.Patch)
+        "DELETE" => .Some(.Delete)
+        "HEAD" => .Some(.Head)
+        "OPTIONS" => .Some(.Options)
+        _ => .None
+    }
+}
+
+pub fn Catalog.mount(c: Catalog, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for i in 0..c.services.len() {
+        let routes = c.services[i].routes
+        for j in 0..routes.len() {
+            if routes[j].public && routing_method(routes[j].method) is .Some(method) {
+                b.add(method, routes[j].path, (i * 65536 + j).to_u32())?
+            }
+        }
+    }
+}

@@ -1,0 +1,145 @@
+namespace storefront
+
+@derive(std.Json)
+struct Purchase {
+    shopper: str,
+    total: u64,
+    currency: str,
+}
+
+@derive(std.Json)
+struct Order {
+    id: i64,
+    shopper: str,
+    total: u64,
+    currency: str,
+    status: str,
+}
+
+@derive(std.Json)
+struct Checkout {
+    max_total: u64,
+    currencies: Vec<str>,
+}
+
+service Pricing {
+    fn accept(input: Purchase) -> bool
+}
+
+layer Policy(policy: Checkout): Pricing {
+    fn accept(input: Purchase) -> bool {
+        input.total > 0 && input.total <= policy.max_total && policy.currencies.contains(input.currency)
+            && input.shopper.len() <= 80 && !input.shopper.trim().is_empty() && !input.shopper.contains("\0")
+    }
+}
+
+fn orders_db() -> senketsu.Database {
+    senketsu.Database { name: "orders", migrations: "examples/storefront/migrations" }
+}
+
+fn placed() -> senketsu.Topic<Order> { senketsu.Topic.new<Order>("order-placed") }
+fn receipts() -> senketsu.Subscription<Order> { placed().subscription("issue-receipt") }
+fn invoices() -> senketsu.Bucket { senketsu.Bucket { name: "invoices" } }
+fn sessions() -> senketsu.Cache { senketsu.Cache { name: "sessions" } }
+fn reports_key() -> senketsu.Secret { senketsu.Secret { name: "ReportsKey", service: "reports" } }
+
+fn first_cell(result: pg.QueryResult) -> str fails { pg.Error } {
+    if result.rows.is_empty() || result.rows[0].is_empty() { fail .Config("No row returned") }
+    let .Some(bytes) = result.rows[0][0] else { fail .Config("Unexpected NULL") }
+    std.bytes.to_str(bytes) ?? fail .Config("Non-UTF8 result")
+}
+
+fn query(mut db: pg.Conn, mut ctx: senketsu.Context, name: str, statement: str, params: [pg.Param], slot: u64)
+    -> pg.QueryResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    ctx.begin(senketsu.Operation {
+        service: "orders", name: name.clone(), resource: "orders", kind: "database", detail: statement.clone(),
+    })
+    let result = try db.query(statement, params, slot, .Auto)
+    ctx.end(result.is_ok())
+    result?
+}
+
+fn create_order(mut db: pg.Conn, mut ctx: senketsu.Context, purchase: Purchase)
+    -> Order needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let row = query(mut db, mut ctx, "INSERT orders",
+        r"INSERT INTO orders (shopper, total, currency) VALUES ($1, $2, $3) RETURNING id",
+        [pg.Param.text(purchase.shopper), pg.Param.text("${purchase.total}"), pg.Param.text(purchase.currency)], 1)?
+    let id = std.num.parse_i64(first_cell(row)?) ?? fail pg.Error.Config("Invalid order ID")
+    let order = Order {
+        id, shopper: purchase.shopper.clone(), total: purchase.total, currency: purchase.currency.clone(), status: "placed",
+    }
+    ctx.begin(senketsu.Operation { service: "orders", name: "PUBLISH order-placed", kind: "pubsub", resource: placed().name })
+    let published = try placed().publish(mut db, order)
+    ctx.end(published.is_ok())
+    let _ = published?
+    order
+}
+
+priv fn cache_read(cache: senketsu.CachePool, key: str) -> Option<Order>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { senketsu.CacheError } {
+    let lease = cache.acquire()?
+    defer lease.release()
+    lease.conn.get_json<Order>(key)?
+}
+
+priv fn cache_write(cache: senketsu.CachePool, key: str, order: Order)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { senketsu.CacheError } {
+    let lease = cache.acquire()?
+    defer lease.release()
+    lease.conn.set_json(key, order, 60)?
+}
+
+fn orders(pool: sql.pg.Pool, cache: senketsu.CachePool, req: http.Request, mut ctx: senketsu.Context) -> http.Response
+    needs { Pricing, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, sql.Error } {
+    if req.method() == .Post {
+        let input = req.json<Purchase>() ?? return http.Response.status_json(422)
+        ctx.begin(senketsu.Operation { service: "pricing", name: "POST /quote", kind: "client" })
+        let valid = Pricing.accept(input)
+        ctx.end(valid)
+        if !valid { return http.Response.error_json(422, "invalid_order", "Check shopper, currency and total in minor units.") }
+        let lease = pool.acquire()?
+        defer pool.release(move lease)
+        let order = lease.conn.tx<Order>(|mut tx: pg.Conn| -> Order { create_order(mut tx, mut ctx, input)? })?
+        return http.Response.json(201, order)
+    }
+    if req.param(0) is .Some(raw) {
+        let id = std.num.parse_i64(raw) ?? return http.Response.status_json(400)
+        if id <= 0 { return http.Response.status_json(400) }
+        let key = "orders:$id"
+        ctx.begin(senketsu.Operation { service: "orders", name: "GET order", kind: "cache", resource: "sessions" })
+        let cached = try cache_read(cache, key)
+        ctx.end(cached.is_ok())
+        if cached is .Ok(.Some(hit)) && hit.id == id { return http.Response.json(200, hit) }
+        let lease = pool.acquire()?
+        defer pool.release(move lease)
+        let result = query(mut lease.conn, mut ctx, "SELECT orders",
+            r"SELECT row_to_json(o) FROM (SELECT id, shopper, total, currency, status FROM orders WHERE id = $1) o",
+            [pg.Param.text("$id")], 2)?
+        if result.rows.is_empty() { return http.Response.status_json(404) }
+        let order = std.json.decode<Order>(first_cell(result)?) ?? fail pg.Error.Config("Invalid order")
+        ctx.begin(senketsu.Operation { service: "orders", name: "SET order", kind: "cache", resource: "sessions" })
+        ctx.end((try cache_write(cache, key, order)).is_ok())
+        return http.Response.json(200, order)
+    }
+    let lease = pool.acquire()?
+    defer pool.release(move lease)
+    let result = query(mut lease.conn, mut ctx, "SELECT orders",
+        "SELECT COALESCE(json_agg(o), '[]') FROM (SELECT id, shopper, total, currency, status FROM orders ORDER BY id DESC LIMIT 100) o",
+        [], 3)?
+    senketsu.json_response(first_cell(result)?)
+}
+
+fn download_receipt(req: http.Request, mut ctx: senketsu.Context) -> http.Response
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let id = std.num.parse_i64(req.param(0) ?? "") ?? return http.Response.status_json(400)
+    ctx.begin(senketsu.Operation { service: "receipts", name: "GET receipt", kind: "bucket", resource: invoices().name })
+    let data = invoices().download("$id.json") catch {
+        senketsu.BucketError.NotFound => { ctx.end(false); return http.Response.status_json(404) }
+        err => { ctx.end(false); return http.Response.error_json(503, "storage", "$err") }
+    }
+    ctx.end(true)
+    http.Response.bytes(200, move data).with_content_type("application/json")
+}

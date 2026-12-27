@@ -1,0 +1,78 @@
+namespace senketsu
+
+priv struct MigrationFile {
+    version: u64,
+    name: str,
+}
+
+priv fn migration_files(dir: str) -> Vec<MigrationFile> needs { std.sys.Fs } fails { pg.Error } {
+    let entries = std.sys.Fs.list(dir) ?? fail pg.Error.Config("Cannot list migrations in $dir")
+    let files: Vec<MigrationFile> = []
+    for entry in entries {
+        let name = entry.name
+        if !(entry.kind is .File) || !name.ends_with(".up.sql") { continue }
+        let cut = name.find("_") ?? (name.len() - 7)
+        let version = std.num.parse_u64(name[0..cut]) ?? fail pg.Error.Config("Expected a numeric migration version in $name")
+        if version > std.i64.MAX.to_u64() { fail pg.Error.Config("Migration version is too large in $name") }
+        files.push(MigrationFile { version, name: name.clone() })
+    }
+    files.sort_by { a, b => a.version.cmp(b.version) }
+    for i in 1..files.len() {
+        if files[i].version == files[i - 1].version {
+            fail pg.Error.Config("Duplicate migration version ${files[i].version}")
+        }
+    }
+    files
+}
+
+priv fn apply_migrations(mut tx: pg.Conn, db: Database, files: Vec<MigrationFile>) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = tx.simple_query("""
+        SELECT pg_advisory_xact_lock(hashtext('senketsu_internal'), hashtext('migrations'));
+        CREATE SCHEMA IF NOT EXISTS senketsu_internal;
+        CREATE TABLE IF NOT EXISTS senketsu_internal.migrations (
+            resource text NOT NULL,
+            version bigint NOT NULL,
+            filename text NOT NULL,
+            checksum text NOT NULL,
+            applied_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY (resource, version)
+        )
+    """)?
+    let history = tx.query(
+        "SELECT filename, checksum FROM senketsu_internal.migrations WHERE resource = $1 ORDER BY version",
+        [pg.Param.text(db.name)], 0, .None,
+    )?
+    if history.rows.len() > files.len() { fail pg.Error.Config("Applied migrations are missing for ${db.name}") }
+    for i in 0..files.len() {
+        let file = files[i]
+        let path = std.path.join(db.migrations, file.name)
+        let script = std.sys.Fs.read_text(path) ?? fail pg.Error.Config("Cannot read UTF-8 migration $path")
+        let checksum = std.enc.hex_32(std.crypto.sha256(script))
+        if i < history.rows.len() {
+            let row = history.rows[i]
+            if row[0] != .Some(std.bytes.of_str(file.name)) || row[1] != .Some(std.bytes.of_str(checksum)) {
+                fail pg.Error.Config("Migration history changed at ${file.name}; restore applied files and append a new migration")
+            }
+            continue
+        }
+        let _ = tx.simple_query(script)?
+        if !(tx.tx_status() is .InTx) { fail pg.Error.Config("Migration ${file.name} ended its transaction") }
+        let _ = tx.exec(
+            "INSERT INTO senketsu_internal.migrations (resource, version, filename, checksum) VALUES ($1, $2, $3, $4)",
+            [pg.Param.text(db.name), pg.Param.text("${file.version}"), pg.Param.text(file.name), pg.Param.text(checksum)],
+            0, .None,
+        )?
+    }
+    files.len() - history.rows.len()
+}
+
+pub fn Database.migrate(db: Database) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    if db.migrations.is_empty() { return 0 }
+    let files = migration_files(db.migrations)?
+    let conn = db.open()?
+    defer conn.close()
+    conn.tx<u64>(|mut tx: pg.Conn| -> u64 { apply_migrations(mut tx, db, files)? })?
+}

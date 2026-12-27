@@ -1,0 +1,123 @@
+namespace senketsu
+
+@derive(std.Json, Eq, Show)
+priv struct CacheTestProfile {
+    pub name: str,
+    pub visits: u64,
+}
+
+test "cache resolves only its named URL and does not include values in errors" {
+    provide { std.sys.Env.Test } {
+        let cache = Cache { name: "user-sessions-2" }
+        assert cache.env_key() == "SENKETSU_CACHE_USER_SESSIONS_2"
+        assert (try cache_config(cache)).err() == .Some(.MissingConfig)
+        std.sys.Env.Test.set(cache.env_key(), "redis://localhost:not-a-port")
+        assert (try cache_config(cache)).err() == .Some(.InvalidConfig)
+        std.sys.Env.Test.set(cache.env_key(), "redis://localhost:6380/3")
+        let config = cache_config(cache)?
+        assert config.port == 6380 && config.db == 3
+        assert config.read_timeout_ms > 0 && config.write_timeout_ms > 0
+        let invalid = Cache { name: "bad_name" }
+        assert (try cache_config(invalid)).err() == .Some(.InvalidName)
+    }
+}
+
+test "cache rejects session-changing commands before batching" {
+    for name in ["", "EXEC", "multi", "Discard", "AUTH", "select", "SUBSCRIBE", "client"] {
+        assert (try check_cache_command([name.clone()])).is_err()
+    }
+    assert (try check_cache_command([])).is_err()
+    check_cache_command(["HGET", "profile", "name"])?
+}
+
+test "cache pool starts empty and rejects zero capacity before dialing Redis" {
+    provide { std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live } {
+        let cache = Cache { name: "empty" }
+        std.sys.Env.Test.set(cache.env_key(), "redis://127.0.0.1:6379/0")
+        match move (try cache.pool(0)) {
+            .Err(e) => assert e == .InvalidConfig,
+            .Ok(unexpected) => { unexpected.close(); assert false },
+        }
+        let clients = cache.pool(3)?
+        defer clients.close()
+        assert clients.stats().max_size == 3 && clients.stats().in_use == 0 && clients.stats().idle == 0
+    }
+}
+
+test "Redis integration: lease capacity, connection reuse and last owner cleanup" {
+    provide { std.sys.Host } {
+        let cache = Cache { name: "test-redis" }
+        if std.sys.Env.var(cache.env_key()).is_some() {
+            let clients = cache.pool(1)?
+            defer clients.close()
+            let client_id = {
+                let lease = clients.acquire()?
+                defer lease.release()
+                match move (try clients.acquire()) {
+                    .Err(e) => assert e == .PoolFull,
+                    .Ok(unexpected) => { unexpected.release(); assert false },
+                }
+                assert clients.stats().in_use == 1 && clients.stats().idle == 0
+                lease.conn.command(["CLIENT", "ID"])?
+            }
+            assert clients.stats().idle == 1 && clients.stats().rejected_full == 1
+            let next = clients.acquire()?
+            defer next.release()
+            assert clients.stats().hits == 1 && clients.stats().misses == 1
+            assert next.conn.command(["CLIENT", "ID"])? == client_id
+            let final_lease = {
+                let temporary = cache.pool(1)?
+                defer temporary.close()
+                temporary.acquire()?
+            }
+            defer final_lease.release()
+            assert final_lease.conn.command(["PING"])? == .SimpleString("PONG")
+        } else {
+            assert (try cache_config(cache)).err() == .Some(.MissingConfig)
+        }
+    }
+}
+
+test "Redis integration: one connection, JSON, atomic TTL writes, pipeline and transaction outcomes" {
+    provide { std.sys.Host } {
+        let cache = Cache { name: "test-redis" }
+        if std.sys.Env.var(cache.env_key()).is_some() {
+            let conn = cache.connect()?
+            defer conn.close()
+            let key = "senketsu:test:${std.sys.Clock.wall().ns}"
+            let id = conn.command(["CLIENT", "ID"])?
+            assert conn.get_json<CacheTestProfile>(key)?.is_none()
+            assert conn.ttl(key)? == -2
+            assert !conn.set_xx(key, "missing", 60)?
+            assert conn.set_nx(key, "first", 60)?
+            assert !conn.set_nx(key, "second", 0)?
+            assert conn.get(key)? == .Some("first")
+            assert conn.ttl(key)? > 0
+            assert (try conn.get_json<CacheTestProfile>(key)).err() == .Some(.InvalidJson)
+            assert conn.set_xx(key, "12", 0)?
+            assert conn.ttl(key)? == -1 && conn.incr(key, -2)? == 10
+            assert conn.expire(key, 30)? && conn.ttl(key)? > 0
+            assert conn.expire(key, 0)? && conn.get(key)?.is_none()
+            let profile = CacheTestProfile { name: "Ada", visits: 2 }
+            conn.set_json(key, profile, 60)?
+            assert conn.get_json<CacheTestProfile>(key)? == .Some(profile.clone())
+            let replies = conn.pipeline([["HGET", key.clone(), "name"], ["DEL", key.clone()], ["INCR", key.clone()]])?
+            assert replies.len() == 3
+            assert replies[0] == .Err(.WrongType)
+            assert replies[1] == .Ok(.Int(1)) && replies[2] == .Ok(.Int(1))
+            let aborted = try conn.transaction([["SET", key.clone(), "99"], ["SET"]])
+            assert aborted.is_err()
+            assert conn.get(key)? == .Some("1")
+            let results = conn.transaction([["INCR", key.clone()], ["HGET", key.clone(), "name"], ["INCR", key.clone()]])?
+            assert results.len() == 3
+            assert results[0] == .Ok(.Int(2)) && results[1] == .Err(.WrongType)
+            assert results[2] == .Ok(.Int(3))
+            assert conn.get(key)? == .Some("3")
+            assert conn.command(["CLIENT", "ID"])? == id
+            assert conn.del(key)?
+            assert conn.get(key)?.is_none()
+        } else {
+            assert (try cache_config(cache)).err() == .Some(.MissingConfig)
+        }
+    }
+}

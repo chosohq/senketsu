@@ -1,0 +1,78 @@
+namespace senketsu
+
+test "database names map to explicit PostgreSQL environment keys" {
+    assert Database { name: "orders_v2" }.env_key()? == "SENKETSU_DB_ORDERS_V2"
+    for name in ["", "9app", "BAD", "my-db", "orders ", "db_", "très"] {
+        let db = Database { name: name.clone() }
+        assert (try db.env_key()).is_err()
+    }
+}
+
+test "migration order is numeric, and duplicate versions are rejected" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        assert migration_files("/db")?.is_empty()
+        std.sys.write_text("/db/10_second.up.sql", "")?
+        std.sys.write_text("/db/10_second.down.sql", "")?
+        std.sys.write_text("/db/2_first.up.sql", "")?
+        let files = migration_files("/db")?
+        assert files.len() == 2 && files[0].version == 2 && files[1].version == 10
+        std.sys.write_text("/db/002_conflict.up.sql", "")?
+        assert (try migration_files("/db")).is_err()
+    }
+}
+
+test "postgres pool parameterized queries and dedicated connection reuse" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SENKETSU_DB_SDK_TEST").is_none() { return }
+        let db = Database { name: "sdk_test" }
+        assert db.migrate()? == 0
+        let pool = db.pool(1)?
+        defer pool.close()
+        let pid = provide { sql.pg.Pooled(pool) } {
+            let _ = sql.exec("CREATE TEMP TABLE messages(body text)", [])?
+            assert sql.exec("INSERT INTO messages (body) VALUES ($1)", [sql.text("O'Reilly")])? == 1
+            assert sql.scalar<str>("SELECT body FROM messages WHERE body = $1", [sql.text("O'Reilly")])? == "O'Reilly"
+            sql.scalar<i64>("SELECT pg_backend_pid()", [])?
+        }
+        let lease = pool.acquire()?
+        defer pool.release(move lease)
+        assert lease.conn.backend_pid().to_i64() == pid
+        let affected = lease.conn.tx<i64>(|mut tx: pg.Conn| -> i64 {
+            tx.exec("DELETE FROM messages WHERE body = $1", [pg.Param.text("O'Reilly")], 0, .None)?
+        })?
+        assert affected == 1
+    }
+}
+
+test "postgres migrations run once, detect drift and roll back failed batches" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SENKETSU_DB_SDK_TEST").is_none() { return }
+        let dir = std.r#test.TempDir.with_prefix("senketsu-migrate")?
+        defer dir.close_quiet()
+        let db = Database { name: "sdk_test", migrations: dir.path() }
+        let conn = db.open()?
+        defer conn.close()
+        let table = "senketsu_migrate_${conn.backend_pid()}"
+        let first = dir.join("2_create.up.sql")?
+        let second = dir.join("10_add.up.sql")?
+        std.sys.write_text(first, "CREATE TABLE public.$table (id int PRIMARY KEY); INSERT INTO public.$table VALUES (1)")?
+        std.sys.write_text(second, "INSERT INTO public.$table VALUES (2)")?
+        assert db.migrate()? == 2
+        defer {
+            let _ = conn.simple_query("DROP TABLE public.$table; DELETE FROM senketsu_internal.migrations WHERE resource = 'sdk_test'")?
+        }
+        assert db.migrate()? == 0
+        std.sys.write_text(dir.join("11_more.up.sql")?, "INSERT INTO public.$table VALUES (3)")?
+        let bad = dir.join("12_duplicate.up.sql")?
+        std.sys.write_text(bad, "INSERT INTO public.$table VALUES (1)")?
+        assert (try db.migrate()).is_err()
+        assert conn.query("SELECT id FROM public.$table", [], 0, .None)?.rows.len() == 2
+        std.sys.Fs.remove(bad)?
+        assert db.migrate()? == 1
+        std.sys.write_text(second, "SELECT 1")?
+        assert (try db.migrate()).is_err()
+        std.sys.Fs.remove(second)?
+        assert (try db.migrate()).is_err()
+    }
+}

@@ -1,0 +1,77 @@
+namespace senketsu
+
+pub linear struct CachePool {
+    priv config: redis.Config,
+    priv inner: Shared<Mutex<pool.Pool<CacheConnection>>>,
+}
+
+pub linear struct CacheLease {
+    pub conn: CacheConnection,
+    priv ticket: pool.LeaseTicket,
+    priv inner: Shared<Mutex<pool.Pool<CacheConnection>>>,
+}
+
+priv fn cache_pool_error(error: pool.Error) -> CacheError {
+    match error {
+        .Full => .PoolFull,
+        .Closed => .Closed,
+        .InvalidConfig | .KeyLimitReached => .InvalidConfig,
+    }
+}
+
+pub fn Cache.pool(cache: Cache, max_size: u64) -> CachePool needs { std.sys.Env } fails { CacheError } {
+    let config = cache_config(cache)?
+    let slots = pool.Pool.new<CacheConnection>(pool.Config { max_size }) catch { e => fail cache_pool_error(e) }
+    CachePool { config: move config, inner: Shared.new_mutex(move slots) }
+}
+
+pub fn CachePool.stats(p: CachePool) -> pool.Stats {
+    p.inner.with_mutex() { mut slots => slots.stats() }
+}
+
+pub fn CachePool.acquire(p: CachePool) -> CacheLease
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { CacheError }
+{
+    let now_ns = std.sys.Clock.now()
+    let outcome: Result<pool.AcquireOutcome<CacheConnection>, pool.Error> = p.inner.with_mutex() { mut slots =>
+        try slots.acquire(now_ns)
+    }
+    match move outcome {
+        .Err(e) => fail cache_pool_error(e),
+        .Ok(.Reused { value, ticket }) => CacheLease { conn: move value, ticket: move ticket, inner: p.inner.share() },
+        .Ok(.Create { ticket }) => {
+            let conn = open_cache_connection(p.config) catch { e => {
+                p.inner.with_mutex() { mut slots => slots.discard(move ticket) }
+                fail e
+            } }
+            CacheLease { conn: move conn, ticket: move ticket, inner: p.inner.share() }
+        },
+    }
+}
+
+priv fn release_cache_pool(move inner: Shared<Mutex<pool.Pool<CacheConnection>>>) needs { std.sys.Net, std.sys.Poll } {
+    Shared.release_mutex_with(move inner) { move slots =>
+        let idle = slots.into_idle()
+        for conn in move idle { conn.close() }
+    }
+}
+
+pub fn CacheLease.release(move lease: CacheLease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let CacheLease { conn, ticket, inner } = move lease
+    let healthy = !conn.is_closed()
+    let now_ns = std.sys.Clock.now()
+    let dropped: Option<CacheConnection> = inner.with_mutex() { mut slots =>
+        slots.release_if_healthy(move ticket, move conn, healthy, now_ns)
+    }
+    match move dropped {
+        .Some(stale) => stale.close(),
+        .None => (),
+    }
+    release_cache_pool(move inner)
+}
+
+pub fn CachePool.close(move p: CachePool) needs { std.sys.Net, std.sys.Poll } {
+    let CachePool { inner, .. } = move p
+    release_cache_pool(move inner)
+}

@@ -1,0 +1,116 @@
+namespace senketsu
+
+priv fn example_plan() -> Catalog {
+    Catalog {
+        app: "forms",
+        services: [
+            Service { name: "inbox", calls: ["router"], routes: [
+                Route { method: "GET", path: "/form/{id}", public: true },
+                Route { method: "POST", path: "/form", public: true },
+            ] },
+            Service { name: "router", routes: [Route { method: "GET", path: "/rules" }] },
+        ],
+    }
+}
+
+priv layer Forms: Application needs { std.sys.Clock } {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        ctx.begin(Operation { service: service.clone(), kind: "client", name: "lookup" })
+        ctx.end(true)
+        http.Response.ok("$service:${req.param(0) ?? ""}")
+    }
+}
+
+priv layer NoInspector: Inspector {
+    fn database(body: str) -> http.Response { http.Response.ok("db") }
+    fn bucket(name: str) -> http.Response { http.Response.ok("bucket") }
+    fn trigger(name: str) -> http.Response { http.Response.ok("job") }
+}
+
+test "plans reject aliased resources, missing destinations and conflicting parameter names" {
+    let p = example_plan()
+    p.validate()?
+    p.services[1].calls.push("missing")
+    assert (try p.validate()) is .Err
+    p.services[1].calls.clear()
+    p.resources.push(Resource { kind: "bucket", name: "first-last", service: "inbox" })
+    p.resources.push(Resource { kind: "bucket", name: "first_last", service: "router" })
+    assert (try p.validate()) is .Err
+    p.resources.clear()
+    p.services[0].routes.push(Route { method: "GET", path: "/form/{key}", public: true })
+    assert (try p.validate()) is .Err
+}
+
+test "gateway mounts only public routes and records the pattern, not sensitive parameters" {
+    provide { std.sys.Host, Forms, Telemetry.Local, Gateway(example_plan()) } {
+        let r = http.call(.Get, "/form/private?key=sensitive")
+        assert r.status == 200
+        assert std.bytes.to_str(r.body.as_bytes())? == "inbox:private"
+        assert http.call(.Post, "/form").status == 200
+        assert http.call(.Get, "/rules").status == 404
+        assert http.call(.Get, "/dev/catalog").status == 404
+        assert http.call(.Delete, "/form").status == 405
+        let log = Telemetry.recent()
+        assert !log.contains("private")
+        assert !log.contains("sensitive")
+        let items = std.json.decode<Vec<Trace>>(log)?
+        assert items.len() == 2
+        assert items[1].id == (r.header("X-Trace-Id") ?? "")
+        assert items[1].spans.len() == 2
+        assert items[1].spans[1].parent == items[1].spans[0].id
+        assert items[1].path == "/form/{id}"
+    }
+}
+
+test "local dashboard rejects cross-origin hosts and requires the intent header" {
+    let assets = Assets { html: "index", js: "", css: "" }
+    provide { std.sys.Host, Forms, Telemetry.Local, Gateway(example_plan()), NoInspector,
+        Dashboard(move assets, "{}", 9400, "") } {
+        let host = "Host: localhost:9400\r\n"
+        assert http.call(.Get, "/dev/catalog", host).status == 200
+        assert http.call(.Get, "/dev/catalog", "Host: example.net\r\n").status == 403
+        assert http.call(.Get, "/dev/catalog", "${host}Origin: https://example.net\r\n").status == 403
+        assert http.call(.Post, "/dev/db", host).status == 403
+        assert http.call(.Post, "/dev/db", "${host}X-Senketsu: dashboard\r\n").status == 200
+    }
+}
+
+test "service client requires an edge and performs typed JSON calls" {
+    let p = example_plan()
+    assert (try p.client("router", "inbox", "http://inbox")) is .Err(.Forbidden)
+    let target = p.client("inbox", "router", "http://router")?
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/rules", 200, "[1,2]")
+        let ctx = Context.start(RequestInfo { method: "GET", service: "inbox", pattern: "/form" })?
+        let rules = target.call<str, Vec<u64>>(mut ctx, "GET", "/rules", "")?
+        assert rules.len() == 2
+        let trace = ctx.finish(200)
+        assert trace.spans[1].ok
+    }
+}
+
+test "trace parent propagation, span limits, retention and metrics" {
+    provide { std.sys.Host, Telemetry.Local } {
+        let info = RequestInfo { method: "GET", service: "inbox", pattern: "/form" }
+        let root = Context.start(info)?
+        let downstream = Context.start(RequestInfo {
+            method: "GET", service: "router", pattern: "/rules", parent: root.traceparent(),
+        })?
+        assert downstream.id() == root.id()
+        let child = downstream.finish(200)
+        assert child.spans[0].parent != ""
+        for i in 0..160 {
+            root.begin(Operation { service: "inbox", kind: "job", name: "$i" })
+            root.end(true)
+        }
+        let trace = root.finish(503)
+        assert trace.spans.len() == 128
+        assert !trace.spans[0].ok
+        Telemetry.record(move trace)
+        for i in 0..205 {
+            Telemetry.record(Context.start(info)?.finish(200))
+        }
+        assert std.json.decode<Vec<Trace>>(Telemetry.recent())?.len() == 200
+        assert Telemetry.metrics().contains("senketsu_errors_total 1\n")
+    }
+}

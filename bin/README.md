@@ -1,0 +1,74 @@
+# Senketsu CLI
+
+Use `bin/senketsu` from the checkout, or put its `bin/` directory on `PATH`.
+Commands run from the repository root, including when invoked through a symlink.
+The CLI orchestrates the Blood workspace and local services; the Blood app
+owns migrations and serves both the API and dashboard.
+
+```sh
+bin/senketsu setup
+bin/senketsu check
+bin/senketsu build                 # .senketsu/app, or use -o FILE
+bin/senketsu plan                  # build and print JSON without Docker
+bin/senketsu run --watch           # omit --watch to run once
+```
+
+Use Linux with Bash, Clang 16+, curl 7.76+, jq, GNU coreutils, findutils, tar,
+`flock` and a local Docker daemon. `setup` uses Blood 0.0.25 on `PATH` if
+available. Otherwise, on Linux x86-64 it downloads the official release,
+checks its pinned SHA-256 before extraction and installs it under
+`${XDG_DATA_HOME:-$HOME/.local/share}/senketsu/`. It then runs `blood pkg fetch`
+against `package.lock`. Repeat `setup` after dependency changes. Checks,
+builds and tests run with `--frozen`.
+
+## Local development
+
+`run` builds the entry and reads its JSON plan. For each `database` it
+creates a database on a shared PostgreSQL 17 server. Each `cache` gets its
+own Redis 7 instance and volume, so reordering or adding caches can't
+reassign their data. Docker selects random loopback ports.
+
+Set a resource's URL to skip provisioning it. For example, database `orders`
+uses `SENKETSU_DB_ORDERS`, and cache `user-sessions` uses
+`SENKETSU_CACHE_USER_SESSIONS`. Names are uppercased and cache hyphens become
+underscores. Supply all URLs to run without Docker. Use development resources
+only: the app applies migrations on startup.
+
+Ctrl+C stops the app and removes containers, retaining named Docker volumes.
+The `senketsu-<hash>` prefix and matching data directory under the install
+location are scoped to the checkout path, Blood entry and plan's app name.
+Keep the generated PostgreSQL password file with its volume. Only one `run`
+per app and checkout may hold the lock.
+
+`--watch` polls Blood sources, lockfiles, JSON, SQL and web assets once per
+second. A successful rebuild restarts the app; a compiler error leaves the
+previous app running. A change to the app name or database/cache list stops
+the session with a restart prompt, so it can't run with stale resource URLs.
+In another terminal, talk to the running development server:
+
+```sh
+bin/senketsu inspect               # GET /dev/catalog
+bin/senketsu cron NAME             # POST /dev/cron/NAME
+```
+
+- `PORT` defaults to `9400`; set it for `run`, `inspect` and `cron` together.
+- `run` sets `SENKETSU_DEV=1`. Set `SENKETSU_SQL=1` to enable local SQL controls.
+- `SENKETSU_STORAGE` overrides file storage with an absolute directory.
+- `SENKETSU_ENTRY` selects a Blood entry other than `storefront.main`.
+
+## Isolated tests
+
+`bin/senketsu test` always uses fresh Docker containers, temporary storage
+and a separate app port, ignoring development URLs, storage, `PORT` and
+inherited `SENKETSU_SECRET_*` values. The storefront gets a fresh reports key
+for the duration of the end-to-end checks. The CLI runs frozen `check`, `lint`, `build`
+and `test`, disabling cached test verdicts. The broker
+(`SENKETSU_TEST_DATABASE_URL`) and database SDK (`SENKETSU_DB_SDK_TEST`)
+get their own PostgreSQL databases, separate from the app. Cache tests
+use a separate Redis instance (`SENKETSU_CACHE_TEST_REDIS`). These SDK
+environment keys are reserved in test mode.
+If `tests/e2e.sh` exists, it starts the app, waits for the catalog and
+runs the script with Bash. The script inherits the isolated service URLs,
+`SENKETSU_STORAGE`, `PORT`, `SENKETSU_DEV=1` and `SENKETSU_SQL=1`.
+Test containers, their anonymous volumes and temporary files are removed on
+exit, including failures and Ctrl+C.

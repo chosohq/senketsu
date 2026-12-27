@@ -1,0 +1,191 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct Span {
+    pub id: str,
+    pub parent: str,
+    pub name: str,
+    pub service: str,
+    pub kind: str,
+    pub resource: str,
+    pub detail: str,
+    pub start_us: u64,
+    pub duration_us: u64 = 0,
+    pub ok: bool = true,
+}
+
+@derive(std.Json)
+pub struct Trace {
+    pub id: str,
+    pub method: str,
+    pub path: str,
+    pub service: str,
+    pub started_ms: i64,
+    pub status: u16 = 0,
+    pub duration_us: u64 = 0,
+    pub spans: Vec<Span> = [],
+}
+
+pub struct Context {
+    priv trace: Trace,
+    priv start: u64,
+    priv active: Vec<u64> = [],
+    priv skipped: u64 = 0,
+    priv prefix: str,
+}
+
+pub struct RequestInfo {
+    pub service: str,
+    pub method: str,
+    pub pattern: str,
+    pub parent: str = "",
+}
+
+pub struct Operation {
+    pub service: str,
+    pub kind: str,
+    pub name: str,
+    pub resource: str = "",
+    pub detail: str = "",
+}
+
+priv fn valid_parent(s: str) -> bool {
+    if s.len() != 55 || !s.starts_with("00-") || s.byte(35) != 45 || s.byte(52) != 45 {
+        return false
+    }
+    for i in 3..55 {
+        if i != 35 && i != 52 && !std.enc.is_lower_hex_byte(s.byte(i)) { return false }
+    }
+    s[3..35] != "00000000000000000000000000000000" && s[36..52] != "0000000000000000"
+}
+
+priv fn clipped(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    s[..s.floor_char_boundary(limit)].clone()
+}
+
+pub fn Context.start(request: RequestInfo) -> Context
+    needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let seed = std.sys.Random.bytes(24)?
+    if seed.len() != 24 { fail std.os.Errno { code: std.os.EIO } }
+    let parent = request.parent
+    let internal = valid_parent(parent)
+    let id = if internal { parent[3..35].clone() } else { std.enc.hex_str(seed[..16]) }
+    let trace = Trace {
+        id, service: clipped(request.service, 63), method: clipped(request.method, 16), path: clipped(request.pattern, 512),
+        started_ms: std.time.wall_ns() / 1_000_000,
+    }
+    let ctx = Context { trace, start: std.sys.Clock.now(), prefix: std.enc.hex_str(seed[16..23]) }
+    ctx.begin(Operation { service: request.service.clone(), kind: "server", name: "${request.method} ${request.pattern}" })
+    if internal { ctx.trace.spans[0].parent = parent[36..52].clone() }
+    ctx
+}
+
+pub fn Context.id(c: Context) -> str { c.trace.id.clone() }
+
+pub fn Context.traceparent(c: Context) -> str {
+    if c.active.is_empty() { return "" }
+    let span = c.trace.spans[c.active[c.active.len() - 1]].id
+    "00-${c.trace.id}-$span-01"
+}
+
+priv fn elapsed(c: Context) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now > c.start { (now - c.start) / 1000 } else { 0 }
+}
+
+pub fn Context.begin(mut c: Context, op: Operation)
+    needs { std.sys.Clock } {
+    let index = c.trace.spans.len()
+    if index >= 128 {
+        c.skipped += 1
+        return
+    }
+    let parent = if c.active.is_empty() { "" } else { c.trace.spans[c.active[c.active.len() - 1]].id.clone() }
+    let suffix = std.enc.hex_str([(index + 1).to_u8()])
+    let span = Span {
+        id: "${c.prefix}$suffix", parent, service: clipped(op.service, 63), kind: clipped(op.kind, 32),
+        name: clipped(op.name, 160), resource: clipped(op.resource, 128), detail: clipped(op.detail, 1024),
+        start_us: elapsed(c),
+    }
+    c.trace.spans.push(move span)
+    c.active.push(index)
+}
+
+pub fn Context.end(mut c: Context, ok: bool) needs { std.sys.Clock } {
+    if c.skipped > 0 {
+        c.skipped -= 1
+        return
+    }
+    let index = c.active.pop() ?? return
+    let since = c.trace.spans[index].start_us
+    let now = elapsed(c)
+    c.trace.spans[index].duration_us = if now > since { now - since } else { 0 }
+    c.trace.spans[index].ok = ok
+}
+
+pub fn Context.finish(move c: Context, status: u16) -> Trace needs { std.sys.Clock } {
+    let ctx = move c
+    ctx.skipped = 0
+    while ctx.active.len() > 1 { ctx.end(false) }
+    ctx.end(status < 400)
+    ctx.trace.status = status
+    ctx.trace.duration_us = elapsed(ctx)
+    let Context { trace, .. } = move ctx
+    trace
+}
+
+pub service Telemetry {
+    fn record(move trace: Trace)
+    fn recent() -> str
+    fn metrics() -> str
+}
+
+priv struct Journal {
+    priv items: std.VecDeque<str>,
+    priv bytes: u64 = 0,
+    priv count: u64 = 0,
+    priv errors: u64 = 0,
+    priv micros: u64 = 0,
+}
+
+priv fn Journal.append(mut j: Journal, move line: str, status: u16, duration: u64) {
+    j.count += 1
+    if status >= 500 { j.errors += 1 }
+    j.micros += duration
+    if line.len() > 262144 { return }
+    while j.items.len() >= 200 || j.bytes + line.len() > 2097152 {
+        let .Some(old) = j.items.pop_back() else { break }
+        j.bytes -= old.len()
+    }
+    j.bytes += line.len()
+    j.items.push_front(move line)
+}
+
+pub layer Telemetry.Local: Telemetry {
+    let state: std.sync.Mutex<Journal> = std.sync.Mutex.new(Journal { items: std.VecDeque.new<str>() })
+
+    fn record(move trace: Trace) {
+        let line = std.json.encode(trace)
+        state.with { mut journal => journal.append(line.clone(), trace.status, trace.duration_us) }
+    }
+
+    fn recent() -> str {
+        state.with { journal =>
+            let s = std.text.with_capacity(journal.bytes + journal.items.len() + 2)
+            s.push("[")
+            for i in 0..journal.items.len() {
+                if i != 0 { s.push(",") }
+                if journal.items.get(i) is .Some(line) { s.push(line) }
+            }
+            s.push("]")
+            s
+        }
+    }
+
+    fn metrics() -> str {
+        state.with { j =>
+            "senketsu_requests_total ${j.count}\nsenketsu_errors_total ${j.errors}\nsenketsu_request_duration_microseconds_sum ${j.micros}\nsenketsu_trace_bytes ${j.bytes}\n"
+        }
+    }
+}

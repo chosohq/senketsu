@@ -1,0 +1,57 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct DeadLetter {
+    pub id: i64,
+    pub ordering_key: str,
+    pub attempt: i64,
+    pub reason: str,
+    pub published_ms: i64,
+    pub dead_ms: i64
+}
+
+pub fn Subscription.dead_letters<T: std.Json>(
+    sub: Subscription<T>, mut db: pg.Conn, limit: u64
+) -> Vec<DeadLetter> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if limit > 1_000 { fail .Config("dead letter limit exceeds 1000") }
+    let result = db.query(r"
+        SELECT message_id, ordering_key, attempt, reason,
+               (extract(epoch FROM published_at) * 1000)::bigint,
+               (extract(epoch FROM dead_at) * 1000)::bigint
+        FROM senketsu_deliveries
+        WHERE topic = $1 AND subscription = $2 AND dead_at <= statement_timestamp()
+        ORDER BY dead_at DESC, message_id DESC LIMIT $3",
+        [pg.Param.text(sub.topic.name), pg.Param.text(sub.name), pg.Param.text("$limit")], 0, .None
+    )?
+    let letters: Vec<DeadLetter> = []
+    for row in result.rows {
+        letters.push(DeadLetter {
+            id: pg.decode_i64(broker_column(row, 0)?)?,
+            ordering_key: broker_column(row, 1)?,
+            attempt: pg.decode_i64(broker_column(row, 2)?)?,
+            reason: broker_column(row, 3)?,
+            published_ms: pg.decode_i64(broker_column(row, 4)?)?,
+            dead_ms: pg.decode_i64(broker_column(row, 5)?)?
+        })
+    }
+    letters
+}
+
+pub fn Subscription.replay<T: std.Json>(sub: Subscription<T>, mut db: pg.Conn, id: i64) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    db.exec(r"
+        WITH gate AS MATERIALIZED (
+            SELECT message_id, CASE WHEN ordering_key <> '' THEN
+                pg_advisory_xact_lock(hashtextextended(topic, hashtextextended(ordering_key, 0))) END
+            FROM senketsu_deliveries
+            WHERE topic = $1 AND subscription = $2 AND message_id = $3
+              AND dead_at <= statement_timestamp()
+            FOR UPDATE
+        )
+        UPDATE senketsu_deliveries d SET
+            position = nextval('senketsu_broker_seq'), available_at = clock_timestamp(),
+            attempt = 0, lease_token = NULL, lease_until = NULL, dead_at = NULL, reason = ''
+        FROM gate g WHERE d.topic = $1 AND d.subscription = $2 AND d.message_id = g.message_id",
+        [pg.Param.text(sub.topic.name), pg.Param.text(sub.name), pg.Param.text("$id")], 0, .None
+    )? == 1
+}

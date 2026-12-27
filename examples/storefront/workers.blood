@@ -1,0 +1,62 @@
+namespace storefront
+
+fn daily() -> senketsu.Job {
+    senketsu.Job { name: "daily-summary", schedule: "0 0 * * *", path: "/internal/summary" }
+}
+
+fn report(mut db: pg.Conn, mut ctx: senketsu.Context, run: senketsu.JobRun)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
+    let _ = query(mut db, mut ctx, "INSERT reports", r"
+        INSERT INTO reports (execution_id, trigger, totals)
+        SELECT $1, $2, COALESCE(jsonb_object_agg(currency, count), '{}'::jsonb)
+        FROM (SELECT currency, COUNT(*) FROM orders GROUP BY currency) grouped
+        ON CONFLICT (execution_id) DO NOTHING",
+        [pg.Param.text(run.execution_id), pg.Param.text(run.trigger)], 4)?
+}
+
+fn run_report(pool: sql.pg.Pool, run: senketsu.JobRun) -> bool
+    needs { senketsu.Telemetry, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let ctx = senketsu.Context.start(senketsu.RequestInfo {
+        service: "reports", method: "POST", pattern: run.path.clone(),
+    }) ?? return false
+    ctx.begin(senketsu.Operation { service: "reports", name: run.name.clone(), kind: "cron", detail: run.trigger.clone() })
+    let ok = run.dispatch() { attempt =>
+        let lease = pool.acquire() ?? return false
+        defer pool.release(move lease)
+        (try report(mut lease.conn, mut ctx, attempt)).is_ok()
+    }
+    ctx.end(ok)
+    senketsu.Telemetry.record(ctx.finish(if ok { 200 } else { 503 }))
+    ok
+}
+
+fn issue_receipt(mut db: pg.Conn) -> bool
+    needs { senketsu.Telemetry, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { pg.Error } {
+    let .Some(msg) = receipts().claim(mut db)? else { return false }
+    let ctx = senketsu.Context.start(senketsu.RequestInfo {
+        method: "SUB", service: "receipts", pattern: receipts().name,
+    }) ?? fail pg.Error.Config("Trace unavailable")
+    ctx.begin(senketsu.Operation {
+        service: "receipts", name: "PUT receipt", kind: "bucket", resource: invoices().name,
+    })
+    let result = try invoices().upload_if_absent("${msg.data.id}.json", std.json.encode(msg.data))
+    let written = match result {
+        .Ok(_) | .Err(.PreconditionFailed) => true
+        .Err(_) => false
+    }
+    ctx.end(written)
+    let done = if written { msg.ack(mut db)? } else { msg.retry(mut db, "storage")? }
+    senketsu.Telemetry.record(ctx.finish(if done && written { 200 } else { 503 }))
+    done && written
+}
+
+fn read_reports(pool: sql.pg.Pool, mut ctx: senketsu.Context) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, sql.Error } {
+    let lease = pool.acquire()?
+    defer pool.release(move lease)
+    let result = query(mut lease.conn, mut ctx, "SELECT reports",
+        "SELECT COALESCE(json_agg(r), '[]') FROM (SELECT * FROM reports ORDER BY created_at DESC LIMIT 50) r", [], 5)?
+    senketsu.json_response(first_cell(result)?)
+}
