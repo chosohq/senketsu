@@ -20,7 +20,24 @@ db() {
         '{database:"orders",action:$action,table:"orders",sql:$sql,columns:[],values:[],limit:5,offset:0}')"
 }
 
-api / | grep -q 'app.js'
+public=${SENKETSU_DASHBOARD:-dashboard/.output/public}
+api / -D "$tmp/headers" >"$tmp/index.html"
+cmp "$public/index.html" "$tmp/index.html"
+grep -iq '^Cache-Control: no-store' "$tmp/headers"
+grep -oE '/_nuxt/[[:alnum:]_./-]+\.(js|css|ico|svg)"' "$tmp/index.html" | sort -u >"$tmp/assets"
+grep -q '\.js"$' "$tmp/assets"
+while IFS= read -r asset; do
+    path=${asset%\"}
+    type=$(api "$path" -o "$tmp/asset" -w '%{content_type}')
+    cmp "$public$path" "$tmp/asset"
+    case $path in
+        *.js) [[ $type == text/javascript ]] ;;
+        *.css) [[ $type == text/css ]] ;;
+        *.svg) [[ $type == image/svg+xml ]] ;;
+        *.ico) [[ $type == image/* ]] ;;
+    esac
+done <"$tmp/assets"
+expect 404 /_nuxt/not-a-dashboard-chunk.js
 api /healthz | grep -qx alive
 api /readyz | grep -qx ready
 if [[ ${SENKETSU_ENTRY:-storefront.main} == hello.main ]]; then
