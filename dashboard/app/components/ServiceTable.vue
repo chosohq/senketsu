@@ -29,8 +29,8 @@ const rows = catalog.services.map(service => ({
             <td class="muted calls"><span class="sm:hidden">Calls: </span>{{ row.calls.join(', ') || '—' }}</td>
             <td class="resources">
               <div class="row muted">
-                <UIcon v-for="item in row.resources" :key="`${item.kind}:${item.name}`"
-                  :name="sectionFor(resourcePage[item.kind]).icon" :title="`${item.kind}: ${item.name}`" />
+                <UIcon v-for="item in row.resources" :key="resourceLink(item)"
+                  :name="sectionFor(resourcePage[item.kind]).icon" :title="`${item.kind}: ${resourceName(item)}`" />
                 <span v-if="!row.resources.length">—</span>
               </div>
             </td>

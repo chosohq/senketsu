@@ -14,7 +14,7 @@ const groups = [
   { id: 'services', label: 'Services', items: catalog.services.map(s => item(s.name, 'i-lucide-server', hash('compute', s.name))) },
   { id: 'routes', label: 'Public routes', items: publicRoutes(catalog).map(r => item(`${r.method} ${r.path}`, 'i-lucide-send', requestLink(r))) },
   { id: 'resources', label: 'Resources', items: catalog.resources.map(r =>
-    item(`${r.name} · ${r.kind} · ${r.service}`, sectionFor(resourcePage[r.kind]).icon, resourceLink(r))) },
+    item(`${resourceName(r)} · ${r.kind} · ${r.service}`, sectionFor(resourcePage[r.kind]).icon, resourceLink(r))) },
 ]
 </script>
 

@@ -120,3 +120,47 @@ run "deny_foreign_secret" {
   }
   expect_failures = [var.catalog]
 }
+
+run "topic_scoped_subscriptions" {
+  command = plan
+  variables {
+    catalog = merge(jsondecode(file("../fixture.json")), {
+      resources = [
+        { kind = "topic", name = "orders.created", service = "orders", detail = "" },
+        { kind = "topic", name = "orders.paid", service = "orders", detail = "" },
+        { kind = "subscription", name = "notify", service = "mail", detail = "orders.created" },
+        { kind = "subscription", name = "notify", service = "orders", detail = "orders.paid" }
+      ]
+      uses = [
+        { kind = "subscription", name = "orders.created.notify", service = "mail", action = "consume" },
+        { kind = "subscription", name = "orders.paid.notify", service = "orders", action = "consume" }
+      ]
+    })
+  }
+  assert {
+    condition = (
+      output.resources.subscription["orders.created.notify"].id == "shop-dev-subscription-orders-created--notify" &&
+      output.resources.subscription["orders.paid.notify"].dead_letter_id == "shop-dev-dlq-orders-paid--notify" &&
+      output.resources.subscription["orders.paid.notify"].topic == "orders.paid" &&
+      keys(output.permissions.mail.subscription) == ["orders.created.notify"] &&
+      keys(output.permissions.orders.subscription) == ["orders.paid.notify"]
+    )
+    error_message = "Each subscription and its dead letter queue must remain scoped to the correct topic and receiver."
+  }
+}
+
+run "ambiguous_subscription" {
+  command = plan
+  variables {
+    catalog = merge(jsondecode(file("../fixture.json")), {
+      resources = [
+        { kind = "topic", name = "a", service = "orders", detail = "" },
+        { kind = "topic", name = "b", service = "orders", detail = "" },
+        { kind = "subscription", name = "notify", service = "orders", detail = "a" },
+        { kind = "subscription", name = "notify", service = "mail", detail = "b" }
+      ]
+      uses = [{ kind = "subscription", name = "notify", service = "mail", action = "consume" }]
+    })
+  }
+  expect_failures = [output.permissions]
+}

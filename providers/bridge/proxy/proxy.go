@@ -45,6 +45,9 @@ func validName(kind, name string) bool {
 	if kind == "secret" {
 		return secret.MatchString(name)
 	}
+	if i := strings.LastIndexByte(name, '.'); kind == "subscription" && i >= 0 {
+		return resource.MatchString(name[:i]) && resource.MatchString(name[i+1:])
+	}
 	return resource.MatchString(name) && (kind == "topic" || !strings.Contains(name, "."))
 }
 
@@ -78,6 +81,14 @@ func Load(path string) (Bindings, error) {
 				return nil, errors.New("object operations require the same bucket binding")
 			}
 		}
+	}
+	queues := make(map[string]bool)
+	for name, target := range out["subscription"] {
+		i := strings.LastIndexByte(name, '.')
+		if queues[target] || (i >= 0 && out["subscription"][name[i+1:]] != "") {
+			return nil, errors.New("ambiguous subscription binding")
+		}
+		queues[target] = true
 	}
 	if total == 0 {
 		return nil, errors.New("no cloud bindings")
