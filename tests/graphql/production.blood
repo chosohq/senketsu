@@ -1,0 +1,123 @@
+namespace hello
+
+priv layer FixtureLookup: http.HostLookup needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "slow.test" {
+            std.time.sleep(std.time.millis(1200))
+            return ["127.0.0.1"]
+        }
+        if host == "api.test" || host == "wrong.test" || host == "127.0.0.1" { return ["127.0.0.1"] }
+        fail .NoAddress { host: host.clone() }
+    }
+}
+
+priv fn slow_lookup(peer: senketsu.Client, mut ctx: senketsu.Context)
+    needs { senketsu.ClientStreams, http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let start = std.sys.Clock.now()
+    let call = options("never")
+    call.timeout_ms = 100
+    assert (try hello.feed.execute_ready(peer, mut ctx, mut call)) is .Err(e) && e.code is .DeadlineExceeded
+    let session = try hello.feed.tls_call_on_tick<()>(peer, mut ctx, mut call, variables()) { _ => assert false }
+    assert session is .Err(e) && e.code is .DeadlineExceeded
+    let req = http.ClientRequest.post("never").with_timeout(http.ClientTimeout { total_ms: 100 })
+    let upload = try peer.send_stream_tls(mut ctx, move req) { => assert false; .Ok(.None) }
+    assert upload is .Err(.Transport)
+    assert std.sys.Clock.now() - start < 1000000000
+}
+
+priv fn secure_session(peer: senketsu.Client, mut ctx: senketsu.Context, name: str)
+    needs { senketsu.ClientStreams, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { senketsu.GraphqlCallError } {
+    let call = options(name)
+    let result = hello.feed.tls_call_on_tick<i32>(peer, mut ctx, mut call, variables()) { stream =>
+        if name == "silent" { return 0 }
+        let .Ok(.Some(first)) = try stream.message() else { assert false; return 0 }
+        assert first.update.count == 1
+        if name == "close" {
+            stream.close()
+            return 1
+        }
+        let .Some(.Ok(second)) = stream.next() else { assert false; return 0 }
+        assert stream.next().is_none()
+        second.update.count
+    }?
+    assert result == (if name == "close" { 1 } else if name == "silent" { 0 } else { 2 })
+    assert call.response.status == 101 && call.response.headers.get("x-gql-sub") == .Some("ok")
+}
+
+priv fn secure_failures(peer: senketsu.Client, mut ctx: senketsu.Context)
+    needs { senketsu.ClientStreams, http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let call = options("never")
+    let rejected = try hello.feed.execute_ready(peer, mut ctx, mut call)
+    assert rejected is .Err(e) && e.code is .Unavailable && call.response.status == 0
+    let failed = try hello.feed.tls_call_on_tick<()>(peer, mut ctx, mut call, variables()) { _ => assert false }
+    assert failed.is_err() && call.response.status == 0
+    let blocked = try peer.send_stream_tls(mut ctx, http.ClientRequest.post("never")) { =>
+        assert false
+        .Ok(.None)
+    }
+    assert blocked is .Err(.Transport)
+}
+
+priv fn secure_uploads(peer: senketsu.Client, mut ctx: senketsu.Context)
+    needs { senketsu.ClientStreams, std.sys.Clock } fails { senketsu.CallError } {
+    for code in [303u64, 307] {
+        let at: u64 = 0
+        let result = peer.send_stream_tls(mut ctx, http.ClientRequest.post("upload/$code")) { =>
+            at += 1
+            if at == 1 { .Ok(.Some(Vec.filled<u8>(65536, 255))) }
+            else if at == 2 { .Ok(.Some(std.bytes.of_str("end"))) }
+            else { .Ok(.None) }
+        }?
+        assert at == 3
+        if code == 303 { assert result.method == .Get && result.body == std.bytes.of_str("42") }
+        else { assert result.status == 307 && result.body == std.bytes.of_str("stop") }
+    }
+    assert (try peer.send_stream_tls(mut ctx, http.ClientRequest.post("producer")) { => .Err(.Transport) }) is .Err(.Transport)
+}
+
+priv fn production(peer: senketsu.Client, secure: senketsu.Client, mut ctx: senketsu.Context, url: str)
+    needs { http.Client, senketsu.ClientStreams, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { senketsu.CallError, senketsu.GraphqlCallError, std.json.Bad } {
+    assert peer.call<str, u64>(mut ctx, "GET", "pool", "")? == 42
+    let answer = peer.send(mut ctx, http.ClientRequest.post("pool").with_bytes_body([0, 255, 1]))?
+    assert answer.status == 200 && answer.body == std.bytes.of_str("42")
+    http_calls(peer, mut ctx)?
+    let call = options("redirect")
+    assert hello.feed.execute_ready(peer, mut ctx, mut call)?.ready && call.response.status == 200
+    for path in ["truncated", "oversized", "lost-eof"] {
+        assert (try peer.send(mut ctx, http.ClientRequest.get(path))) is .Err(.Transport)
+    }
+    let timed = http.ClientRequest.get("slow").with_timeout(http.ClientTimeout { total_ms: 150 })
+    assert (try peer.send(mut ctx, move timed)) is .Err(.Transport)
+    assert peer.send(mut ctx, http.ClientRequest.get("downgrade"))?.status == 302
+    let outbound = http.ClientRequest.get("cross").with_header("Authorization", "fixture") ?? fail senketsu.CallError.Configuration
+    assert peer.send(mut ctx, move outbound)?.body == std.bytes.of_str("42")
+    let idle = http.ClientRequest.get("$url/idle").with_timeout(http.ClientTimeout { idle_ms: 100, total_ms: 2000 })
+    assert (try http.Client.execute(idle)) is .Err(.Request { kind: .Timeout { phase: .Idle }, .. })
+    let tiny = http.ClientRequest.get("$url/tiny").with_max_response_bytes(1)
+    assert (try http.Client.execute(tiny)) is .Err(.Response { status: 200, kind: .BodyTooLarge { seen: 2, max: 1 }, .. })
+    call = senketsu.GraphqlCall {}
+    let denied = try hello.feed.tls_call_on_tick<()>(peer, mut ctx, mut call, variables()) { _ => assert false }
+    assert denied is .Err(e) && e.code is .PermissionDenied
+    secure_uploads(peer, mut ctx)?
+    assert peer.call<str, u64>(mut ctx, "GET", "done", "")? == 42
+    let batch = http.Client.execute_all([http.ClientRequest.get("$url/batch"), http.ClientRequest.get("http://api.test/never")], 2)
+    assert batch.len() == 2 && batch[0] is .Ok(r) && r.status == 200 && batch[1] is .Err(.Request { kind: .Insecure, .. })
+    for name in ["wrong-protocol", "timeout", "rejected"] {
+        call = options(name)
+        if name == "timeout" { call.timeout_ms = 300 }
+        let result = try hello.feed.tls_call_on_tick<()>(peer, mut ctx, mut call, variables()) { _ => assert false }
+        let .Err(e) = result else { assert false; return }
+        if name == "timeout" { assert e.code is .DeadlineExceeded }
+        else if name == "rejected" { assert e.status == 401 && e.code is .Unauthenticated }
+        else { assert e.code is .Unavailable }
+    }
+    call = options("raw")
+    let item = hello.raw.subscribe_tls<std.json.Value, Result<Option<std.json.Value>, senketsu.GraphqlCallError>>(
+        peer, mut ctx, mut call, raw("subscription { tick(userID:\"raw\") { count } }")
+    ) { stream => try stream.message() }?
+    assert item is .Ok(.Some(value)) && value.encode() == r#"{"tick":{"count":5}}"#
+    for name in ["close", "silent", "recovered"] { secure_session(peer, mut ctx, name)? }
+    secure_session(secure, mut ctx, "tls")?
+}

@@ -1,0 +1,234 @@
+namespace senketsu
+
+@repr(transparent)
+priv linear struct TlsContext { priv raw: u64 }
+
+@repr(transparent)
+priv linear struct TlsSession { priv raw: u64 }
+
+priv shareable extern service ClientTlsNative {
+    fn context(roots: [u8]) -> Option<TlsContext> = "senketsu_tls_context"
+    fn release(ctx: TlsContext) = "senketsu_tls_release"
+    fn client(ctx: TlsContext, host: [u8], ip: i32) -> Option<TlsSession> = "senketsu_tls_client"
+    fn free(session: TlsSession) = "senketsu_tls_free"
+    fn handshake(session: TlsSession) -> i32 = "senketsu_tls_handshake"
+    fn read(session: TlsSession, mut dst: [u8]) -> i32 = "senketsu_tls_read"
+    fn write(session: TlsSession, src: [u8]) -> i32 = "senketsu_tls_write"
+    fn ingest(session: TlsSession, src: [u8]) -> i32 = "senketsu_tls_ingest"
+    fn drain(session: TlsSession, mut dst: [u8]) -> i32 = "senketsu_tls_drain"
+    fn shutdown(session: TlsSession) = "senketsu_tls_shutdown"
+    fn pending(session: TlsSession) -> i32 = "senketsu_tls_pending"
+}
+
+pub bundle OpenSslClient = { ClientTlsNative }
+
+pub struct ClientTrust {
+    priv roots: Vec<u8>,
+    pub allow_private_ips: bool = false,
+}
+
+priv const CLIENT_ROOT_LIMIT: u64 = 16777216
+
+pub fn ClientTrust.pem(move bytes: Vec<u8>) -> ClientTrust fails { CallError } {
+    if bytes.is_empty() || bytes.len() > CLIENT_ROOT_LIMIT { fail .Configuration }
+    ClientTrust { roots: move bytes }
+}
+
+pub fn ClientTrust.system() -> ClientTrust needs { std.sys.TlsRoots } fails { CallError } {
+    let source = std.sys.TlsRoots.system_roots() ?? fail .Configuration
+    let .Pem { bytes } = move source else { fail .Configuration }
+    ClientTrust.pem(bytes.into_vec())?
+}
+
+pub fn ClientTrust.from_env() -> ClientTrust
+    needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { CallError } {
+    let .Some(raw) = std.sys.Env.var_bytes("SSL_CERT_FILE") else { return ClientTrust.system()? }
+    let path = raw.into_str() ?? fail .Configuration
+    if path.is_empty() || path.contains("\0") { fail .Configuration }
+    let pem = std.sys.Fs.read_regular_bounded(path, CLIENT_ROOT_LIMIT) ?? fail .Configuration
+    ClientTrust.pem(pem.into_vec())?
+}
+
+priv fn client_context(trust: ClientTrust) -> std.sync.Mutex<TlsContext> needs { OpenSslClient } fails { CallError } {
+    let context = ClientTlsNative.context(trust.roots) ?? fail .Configuration
+    std.sync.Mutex.new(move context)
+}
+
+priv fn release_context(move store: std.sync.Mutex<TlsContext>) needs { OpenSslClient } {
+    let context = store.into_inner()
+    ClientTlsNative.release(context)
+    let TlsContext { raw: _ } = move context
+}
+
+priv fn release_session(move session: TlsSession) needs { OpenSslClient } {
+    ClientTlsNative.free(session)
+    let TlsSession { raw: _ } = move session
+}
+
+priv struct ServiceSocket {
+    socket: http.Socket,
+    session: Option<TlsSession> = .None,
+}
+
+priv shareable service ClientIO {
+    fn open(url: http.Url, dial: GraphqlDial) -> ServiceSocket from {} fails { GraphqlCallError }
+    fn read(mut wire: ServiceSocket, mut dst: std.bytes.Bytes, max: u64, deadline: u64) -> u64 fails { std.sys.IoError }
+    fn write(mut wire: ServiceSocket, data: [u8], deadline: u64) fails { std.sys.IoError }
+    fn clean(wire: ServiceSocket) -> bool
+    fn close(move wire: ServiceSocket, deadline: u64)
+}
+
+pub bundle ClientStreams = { ClientIO }
+
+priv layer DevelopmentSockets: ClientIO
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    fn open(url: http.Url, dial: GraphqlDial) -> ServiceSocket fails { GraphqlCallError } {
+        ServiceSocket { socket: graphql_socket(url, dial)? }
+    }
+
+    fn read(mut wire: ServiceSocket, mut dst: std.bytes.Bytes, max: u64, deadline: u64)
+        -> u64 fails { std.sys.IoError } {
+        wire.socket.read(mut dst, max, deadline) catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail client_io_error(),
+        }
+    }
+
+    fn write(mut wire: ServiceSocket, data: [u8], deadline: u64) fails { std.sys.IoError } {
+        wire.socket.write_all(data, deadline) ?? fail client_io_error()
+    }
+
+    fn clean(_wire: ServiceSocket) -> bool { false }
+
+    fn close(move wire: ServiceSocket, deadline: u64) {
+        let ServiceSocket { socket, session } = move wire
+        if move session is .Some(handle) { let TlsSession { raw: _ } = move handle }
+        socket.close_before(deadline)
+    }
+}
+
+priv fn client_io_error() -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: "service transport" }
+}
+
+priv fn client_ready(deadline: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.tasks.scope_cancelled() { fail client_io_error() }
+    if std.sys.Clock.now() >= deadline { fail std.sys.IoError { kind: .TimedOut, path: "service transport" } }
+}
+
+priv bundle TlsIO = { OpenSslClient, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+priv fn client_drain(session: TlsSession, mut socket: http.Socket, deadline: u64)
+    needs { TlsIO } fails { std.sys.IoError } {
+    let buf = [0u8; 16384]
+    loop {
+        let count = ClientTlsNative.drain(session, mut buf)
+        if count < 0 { fail client_io_error() }
+        if count == 0 { return }
+        client_ready(deadline)?
+        socket.write_all(buf[..count.to_u64()], deadline) ?? fail client_io_error()
+    }
+}
+
+priv fn client_ingest(session: TlsSession, mut socket: http.Socket, deadline: u64)
+    needs { TlsIO } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let n = socket.read(mut data, 16384, deadline) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => fail client_io_error(),
+    }
+    if n == 0 || ClientTlsNative.ingest(session, data.view_of()) != 1 { fail client_io_error() }
+}
+
+priv fn client_handshake(session: TlsSession, mut socket: http.Socket, deadline: u64)
+    needs { TlsIO } fails { std.sys.IoError } {
+    loop {
+        client_ready(deadline)?
+        let result = ClientTlsNative.handshake(session)
+        if result != 1 && result != -2 { fail client_io_error() }
+        client_drain(session, mut socket, deadline)?
+        if result == 1 { client_ready(deadline)?; return }
+        client_ingest(session, mut socket, deadline)?
+    }
+}
+
+priv fn client_tls_policy(url: http.Url, dial: GraphqlDial, allow_private: bool)
+    -> (i32, GraphqlDial) fails { GraphqlCallError } {
+    if !(url.scheme is .Https) { fail graphql_failed(.PermissionDenied) }
+    let name = tls.ServerName.parse(url.host) ?? fail graphql_failed(.InvalidArgument)
+    let ip: i32 = if name is .Ip4 { .. } | .Ip6 { .. } { 1 } else { 0 }
+    (ip, GraphqlDial { deadline: dial.deadline, allow_http: false, allow_private_ips: allow_private && dial.allow_private_ips })
+}
+
+priv fn client_tls_connect(context: std.sync.Mutex<TlsContext>, resolver: ClientResolver, url: http.Url, dial: GraphqlDial, allow_private: bool)
+    -> ServiceSocket needs { TlsIO } fails { GraphqlCallError } {
+    let (ip, strict) = client_tls_policy(url, dial, allow_private)?
+    let session = context.with { mut ctx => ClientTlsNative.client(ctx, url.host, ip) } ?? fail graphql_failed(.Unavailable)
+    errdefer release_session(move session)
+    let ips = client_addresses(resolver, url.host, dial.deadline)?
+    let fd = client_connect(url, strict, ips)?
+    let socket = http.Socket.from_fd(move fd) ?? fail graphql_transport(dial.deadline)
+    errdefer socket.close_before(0)
+    client_handshake(session, mut socket, dial.deadline) ?? fail graphql_transport(dial.deadline)
+    ServiceSocket { socket, session: .Some(move session) }
+}
+
+pub layer ProductionTls(trust: ClientTrust, resolver: ClientResolver): ClientIO needs { TlsIO } fails { CallError } {
+    let context: std.sync.Mutex<TlsContext> = client_context(trust)?
+    defer release_context(move context)
+
+    fn open(url: http.Url, dial: GraphqlDial) -> ServiceSocket fails { GraphqlCallError } {
+        client_tls_connect(context, resolver, url, dial, trust.allow_private_ips)?
+    }
+
+    fn read(mut wire: ServiceSocket, mut dst: std.bytes.Bytes, max: u64, deadline: u64)
+        -> u64 fails { std.sys.IoError } {
+        let .Some(session) = wire.session else { fail client_io_error() }
+        if max == 0 { return 0 }
+        let buf = [0u8; 16384]
+        let size = std.num.min<u64>(max, 16384)
+        loop {
+            client_ready(deadline)?
+            let result = ClientTlsNative.read(session, mut buf[..size])
+            client_drain(session, mut wire.socket, deadline)?
+            if result >= 0 {
+                dst.push_bytes(buf[..result.to_u64()])
+                return result.to_u64()
+            }
+            if result != -2 { fail client_io_error() }
+            client_ingest(session, mut wire.socket, deadline)?
+        }
+    }
+
+    fn write(mut wire: ServiceSocket, data: [u8], deadline: u64) fails { std.sys.IoError } {
+        let .Some(session) = wire.session else { fail client_io_error() }
+        let at = 0
+        while at < data.len() {
+            client_ready(deadline)?
+            let end = at + std.num.min<u64>(data.len() - at, 16384)
+            let result = ClientTlsNative.write(session, data[at..end])
+            client_drain(session, mut wire.socket, deadline)?
+            if result == -2 { client_ingest(session, mut wire.socket, deadline)?; continue }
+            if result <= 0 { fail client_io_error() }
+            at += result.to_u64()
+        }
+    }
+
+    fn clean(wire: ServiceSocket) -> bool {
+        let .Some(session) = wire.session else { return false }
+        wire.socket.buffered() == 0 && ClientTlsNative.pending(session) == 0
+    }
+
+    fn close(move wire: ServiceSocket, deadline: u64) {
+        let ServiceSocket { socket, session } = move wire
+        if move session is .Some(tls_session) {
+            if deadline > std.sys.Clock.now() && !std.tasks.scope_cancelled() {
+                ClientTlsNative.shutdown(tls_session)
+                let until = std.num.min<u64>(deadline, http.read_deadline(std.sys.Clock.now(), 100))
+                let _ = (try client_drain(tls_session, mut socket, until)).is_ok()
+            }
+            release_session(move tls_session)
+        }
+        socket.close_before(0)
+    }
+}

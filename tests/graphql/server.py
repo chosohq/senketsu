@@ -39,8 +39,16 @@ class Service(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def check_tls(self):
+        assert isinstance(self.connection, ssl.SSLSocket)
+        assert self.connection.selected_alpn_protocol() == "http/1.1"
+        name = "api.test" if self.headers["Host"].startswith("api.test:") else None
+        assert self.connection.fixture_name == name
+
     def start_case(self):
         self.close_connection = True
+        if isinstance(self.connection, ssl.SSLSocket):
+            self.check_tls()
         assert self.path == "/base/gql"
         assert self.headers["traceparent"].startswith("00-")
         assert self.headers["x-senketsu-meta-ctx-tenant"] == "InRlc3Qi"
@@ -60,6 +68,41 @@ class Service(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        if self.path == "/base/books":
+            self.check_tls()
+            assert self.headers["x-senketsu-meta-ctx-tenant"] == "InRlc3Qi"
+            assert self.rfile.read(int(self.headers["Content-Length"])) == b"[]"
+            self.case = "openapi"
+            self.reply(200, [42])
+            done[self.case] += 1
+            return
+        if self.path == "/base/pool":
+            self.check_tls()
+            assert self.request is self.server.pooled
+            assert self.rfile.read(int(self.headers["Content-Length"])) == b"\x00\xff\x01"
+            self.case = "pool"
+            self.reply(200, 42)
+            done["reuse"] += 1
+            return
+        if self.path.startswith("/base/upload/") or self.path == "/base/producer":
+            self.check_tls()
+            assert self.headers["Transfer-Encoding"] == "chunked" and "Content-Length" not in self.headers
+            assert self.headers["x-senketsu-meta-ctx-tenant"] == "InRlc3Qi"
+            if self.path == "/base/producer":
+                assert not self.rfile.read(1)
+                done["producer"] += 1
+                return
+            for chunk in (b"\xff" * 65536, b"end", b""):
+                assert int(self.rfile.readline(), 16) == len(chunk)
+                assert self.rfile.read(len(chunk) + 2) == chunk + b"\r\n"
+            self.send_response(int(self.path.rsplit("/", 1)[-1]))
+            self.send_header("Location", "../done")
+            self.send_header("Content-Length", "4")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"stop")
+            done[self.path] += 1
+            return
         if self.headers.get("x-case") == "redirect":
             self.case = "redirect"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -133,6 +176,53 @@ class Service(BaseHTTPRequestHandler):
         assert not self.rfile.read(1)
 
     def do_GET(self):
+        if self.path != "/base/gql":
+            self.check_tls()
+            if self.path not in ("/base/batch", "/outside", "/base/idle", "/base/tiny"):
+                assert self.headers["x-senketsu-meta-ctx-tenant"] == "InRlc3Qi"
+            if self.path == "/base/pool":
+                self.server.pooled = self.request
+                self.wfile.write(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n42")
+            elif self.path == "/base/truncated":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n42")
+                self.close_connection = True
+            elif self.path == "/base/oversized":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n")
+                self.close_connection = True
+            elif self.path == "/base/lost-eof":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n42")
+                self.close_connection = True
+            elif self.path == "/base/slow":
+                assert not self.rfile.read(1)
+                self.close_connection = True
+            elif self.path == "/base/cross":
+                assert self.headers["Authorization"] == "fixture"
+                self.send_response(307)
+                self.send_header("Location", f"https://127.0.0.1:{self.server.server_port}/outside")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/outside":
+                assert self.headers["Host"] == f"127.0.0.1:{self.server.server_port}"
+                assert not {"authorization", "traceparent", "x-senketsu-meta-ctx-tenant"}.intersection(
+                    name.lower() for name in self.headers)
+                self.case = "outside"
+                self.reply(200, 42)
+            elif self.path == "/base/idle":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n4")
+                assert not self.rfile.read(1)
+                self.close_connection = True
+            elif self.path == "/base/tiny":
+                self.case = "tiny"
+                self.reply(200, 42)
+            elif self.path == "/base/downgrade":
+                self.wfile.write(b"HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: http://127.0.0.1/never\r\nContent-Length: 0\r\n\r\n")
+                self.close_connection = True
+            else:
+                assert self.path in ("/base/done", "/base/batch")
+                assert "Transfer-Encoding" not in self.headers
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n4\r\n1\r\n2\r\n0\r\n\r\n")
+            done[self.path] += 1
+            return
         case = self.start_case()
         assert self.headers["Upgrade"].lower() == "websocket"
         assert self.headers["Sec-WebSocket-Version"] == "13"
@@ -253,6 +343,8 @@ class Server(ThreadingHTTPServer):
 with Server(("127.0.0.1", 0), Service) as plain, Server(("127.0.0.1", 0), Service) as secure:
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain("server.pem", "server.key")
+    tls.set_alpn_protocols(["http/1.1"])
+    tls.set_servername_callback(lambda conn, name, ctx: setattr(conn, "fixture_name", name))
     secure.socket = tls.wrap_socket(secure.socket, server_side=True)
     for service in (plain, secure):
         threading.Thread(target=service.serve_forever, daemon=True).start()
@@ -260,6 +352,9 @@ with Server(("127.0.0.1", 0), Service) as plain, Server(("127.0.0.1", 0), Servic
         client = subprocess.run(["./caller"], timeout=45, env={
             "SENKETSU_SERVICE_USERS": f"http://127.0.0.1:{plain.server_port}/base",
             "SENKETSU_SERVICE_SECURE": f"https://127.0.0.1:{secure.server_port}/base",
+            "SENKETSU_SERVICE_BOOK_STORE": f"https://api.test:{secure.server_port}/base",
+            "HTTPS_PORT": str(secure.server_port),
+            "SSL_CERT_FILE": "ca.pem",
         })
     finally:
         for service in (plain, secure):
@@ -269,6 +364,11 @@ expected = """query mutation raw-query raw-mutation partial unknown status plain
 /base/gql /base/next /base/gql /base/next
 close drop backpressure silent blocked malformed bad-data bad-frame lost denied ws-partial missing abnormal normal-close
 no-protocol wrong-protocol bad-ack timeout upgrade-timeout rejected ack-close recovered tls""".split()
+expected += """query mutation raw-query raw-mutation partial unknown status plain-error empty invalid
+/base/gql /base/next /base/pool reuse /base/truncated /base/oversized /base/lost-eof /base/slow /base/downgrade
+/base/upload/303 /base/upload/307 /base/done /base/done producer /base/batch
+openapi /base/cross /outside /base/idle /base/tiny
+wrong-protocol timeout rejected raw close silent recovered tls""".split()
 assert not failures, failures
 assert client.returncode == 0 and done == collections.Counter(expected), done
 print(f"GraphQL: {len(expected)} real HTTP, WS and WSS calls closed and verified")

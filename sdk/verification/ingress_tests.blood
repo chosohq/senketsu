@@ -1061,6 +1061,13 @@ priv fn propagate_batch(i: u64) -> Observation { propagate_cases(i, true) }
 priv fn upload_policy(i: u64) -> Observation {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
         std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        upload_policy_case(i)
+    }
+}
+
+priv fn upload_policy_case(i: u64) -> Observation
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { DevelopmentSockets } {
         let listener = http.listen_on(http.LOOPBACK, 9333) ?? return .Violation
         defer std.sys.Net.close_quiet(move listener)
         let policy = http.ClientFetchConfig { allow_http: i % 2 == 1, allow_private_ips: i % 4 >= 2 }
@@ -1070,7 +1077,7 @@ priv fn upload_policy(i: u64) -> Observation {
         if deadline != now + (if ms == 2 { 2000000 } else { 5000000 }) { return .Violation }
         let url = http.parse_url("http://127.0.0.1:9333/svc") ?? return .Violation
         let socket = upload_socket(url, deadline, policy) ?? return observe(i % 4 != 3, true)
-        socket.close_before(deadline)
+        ClientIO.close(move socket, deadline)
         observe(i % 4 == 3, false)
     }
 }
@@ -1078,13 +1085,20 @@ priv fn upload_policy(i: u64) -> Observation {
 priv fn upload_framing(i: u64) -> Observation {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
         std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        upload_framing_case(i)
+    }
+}
+
+priv fn upload_framing_case(i: u64) -> Observation
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { DevelopmentSockets } {
         let listener = http.listen_on(http.LOOPBACK, 9333) ?? return .Violation
         defer std.sys.Net.close_quiet(move listener)
         let url = http.parse_url("http://127.0.0.1:9333/svc") ?? return .Violation
         let deadline = std.sys.Clock.now() + 1000000000
         let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         let socket = upload_socket(url, deadline, policy) ?? return .Violation
-        defer socket.close_before(deadline)
+        defer ClientIO.close(move socket, deadline)
         let server = std.sys.Net.accept(listener) ?? return .Violation
         defer std.sys.Net.close_quiet(move server)
         let frames = ["Content-Length: 2\r\n\r\n42", "Transfer-Encoding: chunked\r\n\r\n2\r\n42\r\n0\r\n\r\n", "\r\n42",
@@ -1097,10 +1111,339 @@ priv fn upload_framing(i: u64) -> Observation {
         std.sys.Net.send(server, raw) ?? return .Violation
         std.sys.Net.shutdown_write(server) ?? return .Violation
         let rx = std.bytes.Bytes.new()
-        let (status, headers, framing) = upload_head(mut socket, mut rx, n == 3, deadline) ?? return observe(n == 8, true)
+        let (status, headers, framing, _) = upload_head(mut socket, mut rx, n == 3, deadline) ?? return observe(n == 8, true)
         if status != 307 || headers.get("location") != .Some("next") || n == 8 { return .Violation }
         let bytes = upload_body(mut socket, mut rx, framing, 2, 0, deadline) ?? return observe(n >= 4, true)
         observe(n < 4 && (if n == 3 { bytes.is_empty() } else { bytes == [52, 50] }), false)
+    }
+}
+
+priv fn client_roots_case(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.TlsRoots.Test } {
+        if i != 1 { std.sys.TlsRoots.Test.set_pem(b"system") }
+        if i == 2 { std.sys.TlsRoots.Test.set_pem(b"") }
+        if i >= 3 {
+            std.sys.Env.Test.set("SSL_CERT_FILE", if i == 4 { "" } else { "/roots" })
+            if i == 5 { std.sys.Env.Test.set_bytes("SSL_CERT_FILE", [255]) ?? return .Violation }
+            if i == 6 { std.sys.write_text("/roots", "") ?? return .Violation }
+            if i == 7 { std.sys.write_text("/roots", "explicit") ?? return .Violation }
+        }
+        let result = ClientTrust.from_env() ?? return observe(i >= 1 && i <= 6, true)
+        let expected = if i == 0 { "system" } else { "explicit" }
+        observe((i == 0 || i == 7) && result.roots == std.bytes.of_str(expected) && !result.allow_private_ips, false)
+    }
+}
+
+priv fn client_policy_case(i: u64) -> Observation {
+    let host = ["stock.test", "127.0.0.1", "127.1", "bad..test"][i % 4]
+    let url = http.parse_url(if i % 8 >= 4 { "http://stock.test/" } else { "https://stock.test/" }) ?? return .Violation
+    url.host = host.clone()
+    let dial = GraphqlDial { deadline: 55, allow_http: true, allow_private_ips: i % 16 >= 8 }
+    let valid = i % 8 < 2
+    let (ip, strict) = client_tls_policy(url, dial, i % 32 >= 16) ?? return observe(!valid, true)
+    let addresses: Vec<str> = match i / 32 {
+        0 => ["8.8.8.8"], 1 => ["8.8.8.8", "127.0.0.1"], 2 => ["bad"], _ => [],
+    }
+    let expected = i / 32 == 0 || (i / 32 == 1 && i % 32 >= 24)
+    observe(valid && ip == (if i % 4 == 1 { 1 } else { 0 }) && strict.deadline == 55 && !strict.allow_http
+        && graphql_allowed(addresses, strict) == expected, !expected)
+}
+
+priv fn client_queue_case(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed } {
+        let resolver = ClientResolver.new()
+        defer resolver.release()
+        let now = std.sys.Clock.now()
+        let until = now + 1000000
+        if i == 1 { resolver.close() }
+        if i == 2 {
+            let responses = std.sync.Channel.new<Vec<str>>(1)
+            defer responses.release()
+            for _ in 0..64 {
+                let job = ClientLookup { name: "stock.test", deadline: until, reply: responses.sink() }
+                match move resolver.pending.try_send(move job) {
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        match move err {
+                            .Full { item } => drop_lookup(move item),
+                            .Closed { item } => drop_lookup(move item),
+                        }
+                        return .Violation
+                    },
+                }
+            }
+        }
+        let name = if i == 0 || i == 3 { "127.0.0.1" } else { "stock.test" }
+        let result = try client_addresses(resolver, name, if i >= 3 { now } else { until })
+        let ok = match i {
+            0 => result is .Ok(ips) && ips == ["127.0.0.1"],
+            1 | 2 => result is .Err(e) && e.code is .Unavailable,
+            _ => result is .Err(e) && e.code is .DeadlineExceeded,
+        }
+        observe(ok && resolver.pending.len() == (if i == 2 { 64 } else { 0 }), i != 0)
+    }
+}
+
+priv fn https_head_case(i: u64) -> Observation {
+    let url = if i >= 40 { "http://api.test:81/svc/x" } else { "https://api.test:8443/svc/x" }
+    let parsed = http.parse_url(url) ?? return .Violation
+    let req = http.ClientRequest.post(url)
+    req.body = match i % 4 {
+        0 => .Empty, 1 => .Json { data: "{}" }, 2 => .Text { data: "abc" }, _ => .Bytes { data: [255] },
+    }
+    let header = ["accept", "content-type", "host", "Connection", "upgrade", "transfer-encoding", "content-length", "trailer", "expect", "x-test"]
+    req.headers.set(header[(i / 4) % 10], "custom") ?? return .Violation
+    let valid = i < 8 || (i >= 36 && i < 40)
+    let head = https_head(req, parsed) ?? return observe(!valid, true)
+    let len = [0u64, 2, 3, 1][i % 4]
+    let json = i % 4 == 1 && i / 4 != 1
+    observe(valid && head.starts_with("POST /svc/x HTTP/1.1\r\nHost: api.test:8443\r\n") && head.contains("Content-Length: $len\r\n")
+        && head.contains("Content-Type: application/json\r\n") == json && head.contains(": custom\r\n"), false)
+}
+
+priv fn https_deadline_case(i: u64) -> Observation {
+    let now = if i >= 4 { std.u64.MAX - 5 } else { 10u64 }
+    let ms = [0u64, 1, 3, std.u64.MAX][i % 4]
+    let total = if i >= 4 { std.u64.MAX - 1 } else { 2000010u64 }
+    let expected = if i == 1 { 1000010u64 } else { total }
+    observe(https_deadline(now, ms, total) == expected, i >= 2)
+}
+
+priv fn https_reuse_case(i: u64) -> Observation {
+    let headers = http.ClientHeaders.new()
+    let n = i % 6
+    if n == 1 || n == 2 { headers.append("Connection", "Keep-Alive") ?? return .Violation }
+    if n == 2 || n == 3 { headers.append("connection", "close") ?? return .Violation }
+    if n == 4 { headers.append("UpGrade", "websocket") ?? return .Violation }
+    if n == 5 { headers.append("Connection", "keep-alive, close") ?? return .Violation }
+    let frame: http.BodyFraming = match (i / 6) % 4 {
+        0 => .Empty, 1 => .Sized { len: 2 }, 2 => .Chunked, _ => .UntilClose,
+    }
+    let allowed = i < 18 && n <= 1
+    observe(https_reusable(if i % 48 >= 24 { 0 } else { 1 }, headers, frame, i / 48) == allowed, !allowed)
+}
+
+priv fn https_batch_case(i: u64) -> Observation {
+    let cap = [0u64, 2, 1048577][i % 3]
+    let req = http.ClientRequest.get("https://stock/").with_max_response_bytes(cap)
+    let remaining = [1u64, 3, 1048577][(i / 3) % 3]
+    let limit = [0u64, 1, 1, 0, 2, 3, 0, 2, 1048576][i % 9]
+    if https_limit(req, remaining) != limit { return .Violation }
+    let accepted = i < 9 && limit > 0
+    let result: Result<http.ClientResponse, http.ClientError> = if accepted {
+        .Ok(http.ClientResponse { status: 200, method: .Get, url: req.url.clone(), headers: req.headers.clone(), body: [42] })
+    } else { .Err(https_failure(req, .Cancelled)) }
+    observe(batch_remaining(remaining, result) == (if accepted { remaining - 1 } else { remaining }), !accepted)
+}
+
+priv fn https_state_case(i: u64, pool: bool) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        https_state_check(i, pool)
+    }
+}
+
+priv fn https_state_check(i: u64, pool: bool) -> Observation
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { DevelopmentSockets } {
+        let store = std.sync.Mutex.new(HttpsState {})
+        defer release_https(move store)
+        if !pool { return store.with { mut state => https_body_check(mut state, i) } }
+        let listener = http.listen_on(http.LOOPBACK, 9333) ?? return .Violation
+        defer std.sys.Net.close_quiet(move listener)
+        let url = http.parse_url("http://127.0.0.1:9333/svc") ?? return .Violation
+        let count = if i == 4 { 17u64 } else { 1u64 }
+        let now = std.sys.Clock.now()
+        for _ in 0..count {
+            let dial = GraphqlDial { deadline: now + 1000000000, allow_http: true, allow_private_ips: true }
+            let socket = ClientIO.open(url, dial) ?? return .Violation
+            let peer = std.sys.Net.accept(listener) ?? {
+                ClientIO.close(move socket, 0)
+                return .Violation
+            }
+            std.sys.Net.close_quiet(move peer)
+            https_return(store, url, move socket)
+        }
+        let len = store.with { state => state.idle.len_linear() }
+        if len != (if i == 4 { 16 } else { 1 }) { return .Violation }
+        let origin = match i { 1 => "http://127.0.0.1:9334", 2 => "https://127.0.0.1:9333", _ => "http://127.0.0.1:9333" }
+        let clock = if i == 3 { std.u64.MAX } else { now }
+        let taken = store.with { mut state => https_take(mut state, origin, clock) }
+        match move taken {
+            .None => observe(i == 1 || i == 2, true),
+            .Some(entry) => {
+                let IdleClient { wire, expires, .. } = move entry
+                ClientIO.close(move wire, 0)
+                observe((i == 0 || i >= 3) && (expires <= clock) == (i == 3), i >= 3)
+            },
+        }
+    }
+}
+
+priv fn https_body_check(mut state: HttpsState, i: u64) -> Observation {
+    if i == 5 { state.next = std.u64.MAX }
+    if i == 6 { for id in 0..256 { state.bodies.insert(id, BufferedReply { body: [] }) } }
+    if i == 7 { state.next = 4294967297 }
+    let saved = https_save(mut state, [7, 8, 9])
+    let .Some(handle) = move saved else { return observe(i == 5 || i == 6, true) }
+    let foreign = http.BodyHandle.mint(if i == 3 { state.issuer } else { http.next_client_issuer() }, 1, if i == 3 { 1 } else { 0 })
+    let rejected = https_read(mut state, foreign, 1).is_none()
+    let denied = !https_close(mut state, move foreign)
+    let count = std.num.min<u64>(i, 3)
+    let first = https_read(mut state, handle, count)
+    let last = https_read(mut state, handle, std.u64.MAX)
+    let closed = https_close(mut state, move handle)
+    let bytes: Vec<u8> = [7, 8, 9]
+    observe(rejected && denied && closed && state.bodies.is_empty() && first is .Some(a) && last is .Some(b)
+        && a.data == bytes.slice(0, count) && a.done == (count == 3) && b.data == bytes.slice(count, 3) && b.done, i == 3)
+}
+
+priv fn https_pool_case(i: u64) -> Observation { https_state_case(i, true) }
+priv fn https_body_case(i: u64) -> Observation { https_state_case(i, false) }
+
+@derive(Copy, Eq, Hash)
+priv enum TlsRule { Lookup, Identity, Progress, Lifetime, Upload, Subscription }
+@derive(Copy, Eq, Hash)
+priv enum TlsPhase { Start, Waiting, Connecting, Negotiating, Draining, Input, Ready, Upgrading, Ack, Receiving, Closing, Done }
+@derive(Copy, Eq, Hash)
+priv enum TlsEvent {
+    Queue, Full, Resolve, Empty, Connect, NeedInput, Flush, Receive, Verified, BadName, BadChain, BadAlpn, Timeout,
+    Cancel, Write, Upgrade, Ack, Complete, CloseNotify, Lost, Preserve, Fault, Release, Recover,
+}
+@derive(Copy)
+priv struct TlsModel { rule: TlsRule }
+@derive(Copy, Eq, Hash)
+priv struct TlsAttempt {
+    kind: u8,
+    phase: TlsPhase = .Start,
+    retried: bool = false,
+    failed: bool = false,
+    queued: bool = false,
+    resolved: bool = false,
+    connected: bool = false,
+    authenticated: bool = false,
+    pending: bool = false,
+    written: bool = false,
+    upgraded: bool = false,
+    subscribed: bool = false,
+    completed: bool = false,
+    eof: bool = false,
+    clean: bool = false,
+    sessions: u8 = 1,
+    sockets: u8 = 0,
+    producers: u8 = 0,
+}
+
+impl SafetyRule<TlsAttempt, TlsEvent> for TlsModel {
+    fn init(m: Self, mut out: Vec<TlsAttempt>) {
+        for kind in 0u8..3 {
+            if m.rule is .Upload && kind != 1 { continue }
+            if m.rule is .Subscription && kind != 2 { continue }
+            out.push(TlsAttempt { kind })
+        }
+    }
+    fn actions(_m: Self, _s: TlsAttempt, mut out: Vec<TlsEvent>) {
+        for e in [TlsEvent.Queue, .Full, .Resolve, .Empty, .Connect, .NeedInput, .Flush, .Receive, .Verified,
+            .BadName, .BadChain, .BadAlpn, .Timeout, .Cancel, .Write, .Upgrade, .Ack, .Complete,
+            .CloseNotify, .Lost, .Preserve, .Fault, .Release, .Recover] { out.push(e) }
+    }
+    fn step(_m: Self, s: TlsAttempt, e: TlsEvent) -> Option<TlsAttempt> {
+        let n = s
+        match e {
+            .Queue if s.phase is .Start => { n.queued = true; n.phase = .Waiting },
+            .Full if s.phase is .Start => n.failed = true,
+            .Resolve if s.phase is .Waiting => { n.resolved = true; n.phase = .Connecting },
+            .Empty if s.phase is .Waiting => n.failed = true,
+            .Connect if s.phase is .Connecting => { n.sockets += 1; n.connected = true; n.phase = .Negotiating },
+            .NeedInput | .Verified if s.phase is .Negotiating => {
+                n.authenticated = e is .Verified
+                n.pending = true
+                n.phase = .Draining
+            },
+            .BadName | .BadChain | .BadAlpn if s.phase is .Negotiating => n.failed = true,
+            .Flush if s.phase is .Draining => { n.pending = false; n.phase = if s.authenticated { .Ready } else { .Input } },
+            .Receive if s.phase is .Input => n.phase = .Negotiating,
+            .Cancel | .Timeout | .Fault if !(s.phase is .Done | .Closing) => n.failed = true,
+            .Write if s.phase is .Ready => {
+                n.written = true
+                if s.kind == 1 { n.producers += 1 }
+                n.phase = if s.kind == 2 { .Upgrading } else { .Receiving }
+            },
+            .Upgrade if s.phase is .Upgrading => { n.upgraded = true; n.phase = .Ack },
+            .Ack if s.phase is .Ack => { n.subscribed = true; n.phase = .Receiving },
+            .Preserve if s.phase is .Receiving && s.kind == 1 => {
+                let client = edge_book().client("shop", "stock", "https://stock") ?? return .None
+                let c = client.with_redirects() ?? return .None
+                let req = http.ClientRequest.post("https://stock/send")
+                let headers = http.ClientHeaders.new()
+                headers.set("location", "again") ?? return .None
+                if advance_hop(c, mut req, 307, headers, 0, true) { n.phase = .Ready }
+                else { n.completed = true; n.phase = .Closing }
+            },
+            .Complete if s.phase is .Receiving => { n.completed = true; n.phase = .Closing },
+            .CloseNotify | .Lost if s.phase is .Receiving => {
+                n.eof = true
+                n.clean = e is .CloseNotify && s.kind != 2
+                n.completed = n.clean
+                n.failed = !n.clean
+                n.phase = .Closing
+            },
+            .Release if s.phase is .Closing => {
+                n.sessions -= 1
+                if s.connected { n.sockets -= 1 }
+                n.phase = .Done
+            },
+            .Recover if s.phase is .Done && !s.retried && s.failed => {
+                return .Some(TlsAttempt { kind: s.kind, retried: true })
+            },
+            _ => return .None,
+        }
+        if n.failed && !(n.phase is .Done) { n.phase = .Closing }
+        .Some(n)
+    }
+    fn audit(m: Self, s: TlsAttempt) -> Observation {
+        let valid = match m.rule {
+            .Lookup => (!s.connected || (s.queued && s.resolved)) && (!s.resolved || s.queued),
+            .Identity => !s.written || (s.authenticated && s.connected && !s.pending),
+            .Progress => (!s.pending || s.phase is .Draining | .Closing | .Done) && (!s.eof || s.completed == s.clean),
+            .Lifetime => if s.phase is .Done { s.sessions == 0 && s.sockets == 0 }
+                else { s.sessions == 1 && s.sockets == (if s.connected { 1 } else { 0 }) },
+            .Upload => s.producers <= 1 && (s.producers == 0 || (s.authenticated && s.written)),
+            .Subscription => (!s.upgraded || (s.authenticated && s.written)) && (!s.subscribed || s.upgraded)
+                && (!s.completed || s.subscribed),
+        }
+        if !valid { return .Violation }
+        if !(s.phase is .Done) { return .Pending }
+        if s.completed && s.retried { return .Normal }
+        let adverse = match m.rule {
+            .Lookup => !s.resolved,
+            .Identity => s.connected && !s.authenticated,
+            .Progress => s.eof && !s.clean,
+            .Lifetime => s.connected && s.failed,
+            .Upload => s.producers == 1 && s.failed,
+            .Subscription => s.upgraded && !s.subscribed,
+        }
+        if adverse { .Adverse } else { .Pending }
+    }
+}
+
+test "proof ingress-tls-roots" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-tls-roots", 8, client_roots_case)
+        assert_inputs("ingress-tls-policy", 128, client_policy_case)
+        assert_rule<TlsModel, TlsAttempt, TlsEvent>("ingress-tls-lookup", TlsModel { rule: .Lookup })
+        assert_inputs("ingress-tls-queue", 5, client_queue_case)
+        assert_rule<TlsModel, TlsAttempt, TlsEvent>("ingress-tls-identity", TlsModel { rule: .Identity })
+        assert_rule<TlsModel, TlsAttempt, TlsEvent>("ingress-tls-progress", TlsModel { rule: .Progress })
+        assert_rule<TlsModel, TlsAttempt, TlsEvent>("ingress-tls-lifetime", TlsModel { rule: .Lifetime })
+        assert_rule<TlsModel, TlsAttempt, TlsEvent>("ingress-tls-upload", TlsModel { rule: .Upload })
+        assert_rule<TlsModel, TlsAttempt, TlsEvent>("ingress-tls-subscription", TlsModel { rule: .Subscription })
+        assert_inputs("ingress-https-content", 44, https_head_case)
+        assert_inputs("ingress-https-budget", 8, https_deadline_case)
+        assert_inputs("ingress-https-reuse", 96, https_reuse_case)
+        assert_inputs("ingress-https-pool", 5, https_pool_case)
+        assert_inputs("ingress-https-body", 8, https_body_case)
+        assert_inputs("ingress-https-batch", 18, https_batch_case)
     }
 }
 

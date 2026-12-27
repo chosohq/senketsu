@@ -42,7 +42,7 @@ Both public gateways reject client-provided `x-senketsu-meta-ctx-*` fields and a
 
 Local discovery and explicit clients accept HTTP(S) bases with a path prefix and no trailing slash. With `http://internal:8000/catalog`, `items` and `/items` both call `/catalog/items`. Absolute URL overrides, traversal, userinfo and fragments in the initial path are rejected. `Catalog.resolve` requires a declared edge. A manually supplied base never opts in to request-field propagation. The external security profile's discovered loopback providers and [verified mTLS peers](../peers/README.md) stay single-hop.
 
-Use a single-hop `http.Client` such as `http.ClientFetch` or `http.Client.Reactor`. **Do not stack a redirect or retry layer underneath a service client.** By default a redirect is terminal. Opt in at client construction, not from inbound request data:
+Use a single-hop `http.Client`: [Senketsu's OpenSSL profile](#production-https-and-wss) for direct production HTTPS, or `http.ClientFetch` / `http.Client.Reactor` for development or a trusted local cleartext hop. **Do not stack a redirect or retry layer underneath a service client.** By default a redirect is terminal. Opt in at client construction, not from inbound request data:
 
 ```blood
 let catalog = plan.resolve("reports", "catalog")?.with_redirects()?
@@ -59,14 +59,41 @@ let response = catalog.send(mut ctx, move request)?
 - `with_redirects(["https://files.example/inbox"])` additionally allows that external origin under `/inbox`. This explicitly authorizes delivery of replayable payloads there, **including writes**. Never include a destination that must not receive the body. Only negotiation and representation headers survive a change of origin, not credentials, custom headers, W3C trace headers or request fields. Coming back to the service restores the active service context, not stripped credentials. This is stricter than Encore's origin-only check and its retention of the baseline `traceparent`.
 - Blood uses the explicit `Context` passed at send time. A sampled raw request to a discovered service uses one child across service hops unless the request already supplies a `traceparent`. Raw requests must leave Host, connection and framing headers to the transport. Never assume tracing authenticates the caller.
 
+### Production HTTPS and WSS
+
+For direct HTTPS origins, select the **OpenSSL 3** profile at the application root. This is a transport selection, **not** a new `SENKETSU_SECURITY_PROFILE` value. The `external` profile still requires discovered calls through its exact loopback providers; do not replace its authenticated sidecars with this layer. The production client refuses HTTP and WS, even with a local cleartext opt-in. Do not wrap it in a redirect or retry layer.
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, senketsu.OpenSslClient } {
+    let trust = senketsu.ClientTrust.from_env()?
+    let resolver = senketsu.ClientResolver.new()
+    defer resolver.release()
+    scope {
+        let worker = fork { resolver.serve() }
+        defer worker.join_ok()
+        defer resolver.close()
+        provide { senketsu.ProductionTls(trust, resolver), senketsu.Https } {
+            let catalog = plan.resolve("reports", "catalog")?
+            let count = catalog.call<str, u64>(mut ctx, "GET", "/count", "")?
+        }
+    }
+}
+```
+
+- Wire once around the service lifetime, not once per request. `OpenSslClient` grants the separate client FFI service, **not** the existing digest-only `OpenSsl`. The direct `senketsu` dependency requires `allow_ffi: true`; provide the native binding and `ProductionTls` in `main` or a test. `ProductionTls` supplies `senketsu.ClientStreams`; `Https` supplies the standard single-hop `http.Client` for `call`, `send`, OpenAPI and HTTP GraphQL. No additional FFI grant is needed by a generated client. TCP and readiness polling remain Blood effects; OpenSSL handles TLS through memory BIOs.
+- `ClientTrust.system()` requires `std.sys.TlsRoots` and reads Linux system PEM roots. `from_env()` additionally requires `Env` and `Fs`: if set, `SSL_CERT_FILE` **replaces** the store. `ClientTrust.pem(move bytes)` accepts a supplied PEM bundle. Empty, unreadable, unparseable or oversized (over 16 MiB) stores fail configuration; there is no fallback to other roots or a different TLS transport. Recreate the scope to rotate trust. Native OS DER/distrust stores are not converted. Private addresses are denied unless the operator explicitly sets `trust.allow_private_ips = true`; WSS also requires the call's own opt-in.
+- The original DNS name selects SNI and DNS SAN verification, or an IP literal requires its IP SAN (no SNI). The existing TLS 1.3 floor remains. ALPN offers HTTP/1.1, not HTTP/2. The lower transport never follows redirects. A failed or stale connection is not retried, even for GET.
+- `Https` shares up to 16 idle HTTP/1.1 connections for 15 seconds within this trust scope, keyed by origin. It buffers replies up to the lower of the requested limit and 1 MiB, with at most 256 outstanding response handles. Batches run in order under Blood's aggregate limit. Use the normal `http.Client` body-close protocol. Only complete persistent responses without surplus data can return a socket. WebSockets and one-shot uploads use dedicated connections.
+- `ClientResolver.serve` workers use the provided `http.HostLookup`; IP literals require no DNS. Run additional workers as needed. Each name lookup waits only within its connection deadline; a full 64-entry queue fails closed. A stalled synchronous resolver can still occupy a worker until the host call returns, including during shutdown. Stop admission, close the resolver, join workers, then release the queue. The resolver does not grant DNS or filesystem access itself.
+
 ### One-shot uploads
 
-Blood 0.0.25's `http.ClientBody` has only buffered variants. `send_stream` writes a real chunked HTTP/1.1 request over `http.Socket`, using `http.HostLookup`, `std.sys.Net`, `Poll`, `Clock`, `Random` and `TlsRoots` (TLS 1.3 for HTTPS; [Blood TLS is unaudited](../../docs/blood.md)). Supply an explicit `http.ClientFetchConfig` for this first connection; its defaults deny cleartext and private addresses. This first write does **not** run through custom `http.Client` middleware. Subsequent bodyless hops use the normal single-hop client. The producer returns `.Ok(.Some(bytes))`, `.Ok(.None)` at EOF, or `.Err(.Transport)` on failure; a blocking producer or resolver cannot be preempted.
+Blood 0.0.25's `http.ClientBody` has only buffered variants. In production use `send_stream_tls` with `ClientStreams` and `std.sys.Clock` for real chunked HTTP/1.1 uploads. Both the initial write and any permitted bodyless redirect use the selected OpenSSL transport, not application HTTP middleware. The producer returns `.Ok(.Some(bytes))`, `.Ok(.None)` at EOF, or `.Err(.Transport)` on failure. It must cooperate with deadlines.
 
 ```blood
 let chunks = [std.bytes.of_str("one"), std.bytes.of_str("two")]
 let i: u64 = 0
-let response = catalog.send_stream(mut ctx, http.ClientRequest.post("import"), policy) { =>
+let response = catalog.send_stream_tls(mut ctx, http.ClientRequest.post("import")) { =>
     if i == chunks.len() { .Ok(.None) } else {
         i += 1
         .Ok(.Some(chunks[i - 1].clone()))
@@ -75,6 +102,8 @@ let response = catalog.send_stream(mut ctx, http.ClientRequest.post("import"), p
 ```
 
 Supply an empty request body and no `Expect`. If following would require resending this upload, the original redirect response is returned. A rewrite that discards the upload can proceed without invoking the producer again.
+
+**Development compatibility only:** `send_stream(mut ctx, request, policy) { ... }` keeps the earlier initial `http.Socket` path under `http.HostLookup`, `std.sys.Net`, `Poll`, `Clock`, `Random` and `TlsRoots`. Its `http.ClientFetchConfig` denies HTTP and private destinations by default. Bodyless follow-ups use the application's `http.Client`. Providing `Https` alone does **not** upgrade this older initial write. [Blood TLS is not for production](../../docs/blood.md); use `send_stream_tls` instead.
 
 ### Propagation without following
 
