@@ -1,0 +1,209 @@
+namespace senketsu
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ShutdownResult { Success, Timeout, Failed }
+
+pub fn ShutdownResult.code(result: ShutdownResult) -> u8 {
+    if result == .Success { 0 } else { 1 }
+}
+
+pub shareable service FinalExport {
+    fn flush() -> bool
+}
+
+pub service Managed {
+    fn run(stop: Shutdown) -> bool
+}
+
+pub layer FinalExport.None: FinalExport {
+    fn flush() -> bool { true }
+}
+
+pub bundle ShutdownHost = { std.os.Libc, std.tasks.PoolTasks }
+
+priv const SHUT_RDWR: i32 = 2
+priv const EXPORT_LIMIT_MS: i64 = 5000
+
+fn shutdown_budget(ms: u64) -> u64 fails { std.sys.IoError } {
+    if ms == 0 || ms > 3_600_000 { fail std.sys.io(.Invalid, "shutdown budget") }
+    ms * 1_000_000
+}
+
+pub fn shutdown_ms() -> u64 needs { std.sys.Env } fails { std.sys.IoError } {
+    let .Some(raw) = std.sys.Env.var_bytes("SENKETSU_SHUTDOWN_MS") else { return 5000 }
+    let text = std.bytes.Bytes.into_str(move raw) ?? fail std.sys.io(.Invalid, "shutdown budget")
+    let value = std.num.parse_u64(text) ?? 0
+    let _ = shutdown_budget(value)?
+    value
+}
+
+@derive(Copy, Eq, Hash)
+struct Drain {
+    started: Option<u64> = .None,
+    failed: bool = false,
+}
+
+fn Drain.accepts(d: Drain) -> bool {
+    d.started.is_none()
+}
+
+fn Drain.stop(mut d: Drain, now: u64, failed: bool = false) -> bool {
+    if failed { d.failed = true }
+    if d.started.is_some() { return false }
+    d.started = .Some(now)
+    true
+}
+
+fn Drain.remaining(d: Drain, now: u64, budget: u64) -> u64 {
+    let .Some(start) = d.started else { return budget }
+    if now < start || now - start >= budget { return 0 }
+    budget - (now - start)
+}
+
+fn Drain.result(d: Drain, now: u64, budget: u64, flushed: bool) -> ShutdownResult {
+    if d.remaining(now, budget) == 0 { return .Timeout }
+    if d.failed || !flushed { return .Failed }
+    .Success
+}
+
+@derive(Copy)
+struct Intake {
+    drain: Drain = Drain {},
+    listener: Option<i32> = .None,
+}
+
+pub linear struct Shutdown {
+    signals: std.sys.SignalWatcher,
+    intake: std.sync.Mutex<Intake>,
+    wake: Option<std.sys.Waker>,
+}
+
+fn Shutdown.new(move signals: std.sys.SignalWatcher, move wake: Option<std.sys.Waker>) -> Shutdown {
+    Shutdown { signals, intake: std.sync.Mutex.new(Intake {}), wake }
+}
+
+fn Shutdown.close(move stop: Shutdown) needs { std.sys.Signals } fails { std.sys.IoError } {
+    let Shutdown { signals, wake, intake, .. } = move stop
+    let state = intake.into_inner()
+    let local = wake.is_none()
+    if move wake is .Some(w) { w.release() }
+    signals.close()?
+    if local && state.drain.failed { fail std.sys.io(.Invalid, "shutdown signals") }
+}
+
+fn request_stop(intake: std.sync.Mutex<Intake>, wake: Option<std.sys.Waker>, failed: bool) needs { std.sys.Clock } {
+    let first = intake.with { mut state =>
+        state.drain.stop(std.sys.Clock.now(), failed)
+    }
+    if first && wake is .Some(w) { w.wake() }
+}
+
+pub fn Shutdown.begin(stop: Shutdown) needs { std.sys.Clock } {
+    request_stop(stop.intake, stop.wake, false)
+}
+
+pub fn Shutdown.wait(stop: Shutdown, delay_ns: u64 = 0) -> bool needs { std.sys.Signals, std.sys.Clock } {
+    if delay_ns > 0 && stop.intake.with({ state => !state.drain.accepts() }) { return true }
+    let received = if delay_ns == 0 { try std.sys.Signals.try_recv(stop.signals) }
+        else { try std.sys.Signals.wait(stop.signals, .Some(delay_ns)) }
+    match received {
+        .Ok(.Some(_)) => stop.begin()
+        .Err(_) => request_stop(stop.intake, stop.wake, true)
+        .Ok(.None) => {}
+    }
+    stop.intake.with { state => !state.drain.accepts() }
+}
+
+fn Shutdown.attach(stop: Shutdown, listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let native = std.os.linux() && std.sys.Net.native_fd(listener).is_some()
+    stop.intake.with { mut state =>
+        state.attach(native, listener.borrow().raw_fd())
+    }
+}
+
+fn Shutdown.detach(stop: Shutdown) {
+    stop.intake.with { mut state => state.detach() }
+}
+
+priv fn wait_stop(mut queue: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Poll.wait(mut queue, mut events, .None)? == 0 {}
+}
+
+priv fn final_export() -> bool needs { FinalExport, std.tasks.Tasks, std.sys.Process, std.sys.Stdio } {
+    let done = std.sync.Latch.new(1)
+    scope {
+        let task = fork {
+            let ok = FinalExport.flush()
+            done.count_down()
+            ok
+        }
+        if !done.wait_timeout(std.time.millis(EXPORT_LIMIT_MS)) {
+            std.sys.Stdio.eprintln("Shutdown incomplete: final export exceeded five seconds")
+            std.sys.Process.exit(1)
+        }
+        task.join_ok()
+    }
+}
+
+priv fn supervise(intake: std.sync.Mutex<Intake>, done: std.sync.Latch, queue: std.sync.Mutex<std.sys.Poller>, budget: u64) -> ShutdownResult
+    needs { FinalExport, ShutdownHost, std.sys.Process, std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    let error = queue.with { mut poller => (try wait_stop(mut poller)).is_err() }
+    let left = intake.with { mut state =>
+        let _ = state.drain.stop(std.sys.Clock.now(), error)
+        if state.listener is .Some(fd) && (try std.os.Libc.shutdown(fd, SHUT_RDWR)).is_err() { state.drain.failed = true }
+        state.drain.remaining(std.sys.Clock.now(), budget)
+    }
+    let released = done.wait_timeout(std.time.nanos(left))
+    let flushed = final_export()
+    if !released {
+        std.sys.Stdio.eprintln("Shutdown incomplete: drain deadline exceeded")
+        std.sys.Process.exit(1)
+        return .Timeout
+    }
+    intake.with { state => state.drain.result(std.sys.Clock.now(), budget, flushed) }
+}
+
+priv fn watch_shutdown() -> (Shutdown, std.sys.Poller)
+    needs { std.sys.Signals, std.sys.Poll } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    errdefer signals.close() ?? ()
+    let poller = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poller) ?? ()
+    let .Some(fd) = std.sys.Signals.poll_fd(signals) else { fail std.sys.io(.Invalid, "shutdown signals") }
+    std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let wake = poller.waker(std.sys.WAKE_TOKEN)?
+    (Shutdown.new(move signals, .Some(move wake)), move poller)
+}
+
+pub fn Shutdown.run(grace_ms: u64 = 5000) -> ShutdownResult
+    needs { Managed, FinalExport, ShutdownHost, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let budget = shutdown_budget(grace_ms)?
+    let (stop, poller) = watch_shutdown()?
+    defer stop.close()?
+    let queue = std.sync.Mutex.new(move poller)
+    defer {
+        let p = queue.into_inner()
+        std.sys.Poll.close(mut p)?
+    }
+    let intake: view std.sync.Mutex<Intake> = stop.intake
+    let released = std.sync.Latch.new(1)
+    scope {
+        let guard = fork { supervise(intake, released, queue, budget) }
+        let ok = Managed.run(stop)
+        request_stop(stop.intake, stop.wake, !ok)
+        released.count_down()
+        guard.join_ok()
+    }
+}
+
+fn Intake.attach(mut state: Intake, native: bool, raw: i32) -> bool {
+    if !state.drain.accepts() || state.listener.is_some() { return false }
+    if native { state.listener = .Some(raw) }
+    true
+}
+
+fn Intake.detach(mut state: Intake) {
+    state.listener = .None
+}

@@ -39,7 +39,7 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-run-ownership | bin/senketsu:399 | Only one run may hold a checkout, entry and app namespace and no run may enter a fork in progress or a pending fork. |
 | tools-managed-resources | bin/README.md:58 | Development preserves explicit bindings and otherwise assigns persistent resources by checkout, entry, app and logical name, never declaration order. |
 | tools-run-cleanup | bin/senketsu:155 | Runner cleanup stops its own app before its managed containers and retains development volumes. |
-| tools-watch-replacement | bin/senketsu:475 | A failed build leaves the previous app running and a rebuilt app may replace it only under an unchanged managed manifest. |
+| tools-watch-replacement | bin/senketsu:480 | A failed build leaves the previous app running and a rebuilt app may replace it only under an unchanged managed manifest. |
 | tools-dashboard-build | bin/senketsu:297 | Reuse a dashboard only with a nonempty index and either an explicit prebuilt root or matching input and output stamps in run mode. |
 | tools-build-environment | bin/senketsu:313 | Dashboard builds, GraphQL generation and MCP startup discard inherited database, cache and secret bindings. |
 | tools-test-environment | bin/senketsu:378 | Test mode replaces development bindings, storage, port and dashboard settings, drops inherited runtime settings and secrets and supplies a fresh storefront E2E key. |

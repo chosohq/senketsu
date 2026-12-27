@@ -59,18 +59,18 @@ pub fn Runtime.run_with_replay(move runtime: Runtime)
     provide { NoQueues } { runtime.run_with_inspection()? }
 }
 
-pub fn Runtime.run_with_inspection(move runtime: Runtime)
+pub fn Runtime.run_until(move runtime: Runtime, stop: Shutdown)
     needs { Application, Telemetry, Lifecycle, Inspector, CronReplay, QueueInspector, std.sys.Env, std.sys.Fs,
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random }
     fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
     if runtime.redact {
-        provide { Telemetry.Redacted } { runtime.listen()? }
+        provide { Telemetry.Redacted } { runtime.listen(stop)? }
     } else {
-        runtime.listen()?
+        runtime.listen(stop)?
     }
 }
 
-priv fn Runtime.listen(move runtime: Runtime)
+priv fn Runtime.listen(move runtime: Runtime, stop: Shutdown)
     needs { Application, Telemetry, Lifecycle, Inspector, CronReplay, QueueInspector, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Signals, std.sys.Random }
     fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
@@ -87,11 +87,20 @@ priv fn Runtime.listen(move runtime: Runtime)
         if dev {
             let assets = Assets.load(std.sys.Env.var("SENKETSU_DASHBOARD") ?? "dashboard/.output/public")?
             let host = std.sys.Env.var("SENKETSU_PREVIEW_HOST") ?? ""
-            provide { ReplayDashboard(move assets, move catalog, server.port, move host) } { server.listen()? }
+            provide { ReplayDashboard(move assets, move catalog, server.port, move host) } { server.listen_until(stop)? }
         } else {
-            server.listen()?
+            server.listen_until(stop)?
         }
     }
+}
+
+pub fn Runtime.run_with_inspection(move runtime: Runtime)
+    needs { Application, Telemetry, Lifecycle, Inspector, CronReplay, QueueInspector, std.sys.Env, std.sys.Fs,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random }
+    fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
+    let stop = Shutdown.new(std.sys.Signals.open([.Int, .Term])?, .None)
+    defer stop.close()?
+    runtime.run_until(stop)?
 }
 
 priv const LIVE: u32 = 4294901776
@@ -116,19 +125,50 @@ priv layer Probes: http.App needs { http.App, Lifecycle } {
 pub fn Server.listen(s: Server)
     needs { http.App, Lifecycle, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { std.sys.IoError, http.RouteConflict } {
+    let stop = Shutdown.new(std.sys.Signals.open([.Int, .Term])?, .None)
+    defer stop.close()?
+    s.listen_until(stop)?
+}
+
+priv layer StopSignals(intake: std.sync.Mutex<Intake>, wake: Option<std.sys.Waker>): std.sys.Signals
+    needs { std.sys.Signals, std.sys.Clock } {
+    fn try_recv(signals: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let signal = std.sys.Signals.try_recv(signals)?
+        if signal.is_some() { request_stop(intake, wake, false) }
+        if intake.with({ state => state.drain.accepts() }) { .None } else { .Some(.Term) }
+    }
+
+    ..
+}
+
+priv layer StopIntake(intake: std.sync.Mutex<Intake>): http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if !intake.with({ state => state.drain.accepts() }) { return http.Response.text(503, "shutting down\n") }
+        http.App.handle(mut req)
+    }
+    ..
+}
+
+pub fn Server.listen_until(s: Server, stop: Shutdown)
+    needs { http.App, Lifecycle, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict } {
+    if stop.wait() { return }
     let addr = if s.external { http.ANY_ADDR } else { http.LOOPBACK }
     let listener = http.listen_on(addr, s.port)?
-    defer { std.sys.Net.close(move listener) ?? () }
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer signals.close() ?? ()
+    defer std.sys.Net.close(move listener)?
+    if !stop.attach(listener) { return }
+    defer stop.detach()
     let options = http.ServeOptions {
         config: http.Config { max_body: s.max_body, idle_ms: 15000, read_progress_ms: 5000, write_ms: 10000 },
         max_conns: s.max_conns, drain_ms: s.drain_ms, tick_ms: .Some(s.tick_ms),
     }
-    provide { Probes } {
-        http.serve_on_signals(listener, signals, options, { _ =>
-            Lifecycle.tick()
-            .Continue
-        })?
+    provide { Probes, StopIntake(stop.intake) } {
+        provide { StopSignals(stop.intake, stop.wake) } {
+            http.serve_on_signals(listener, stop.signals, options, { _ =>
+                if stop.wait() { return .Stop }
+                Lifecycle.tick()
+                .Continue
+            })?
+        }
     }
 }
