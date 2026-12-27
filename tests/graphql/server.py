@@ -60,6 +60,24 @@ class Service(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        if self.headers.get("x-case") == "redirect":
+            self.case = "redirect"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert body["query"] == "query Ready{ready}" and body["variables"] == {}
+            assert self.headers["x-senketsu-meta-ctx-tenant"] == "InRlc3Qi"
+            assert self.headers["traceparent"].startswith("00-")
+            if self.path == "/base/gql":
+                self.server.moved = (body, self.headers["traceparent"])
+                self.send_response(308)
+                self.send_header("Location", "next")
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            else:
+                assert self.path == "/base/next" and self.server.moved == (body, self.headers["traceparent"])
+                self.reply(200, {"data": {"ready": True}})
+            done[self.path] += 1
+            return
         case = self.start_case()
         assert self.headers.get_content_type() == "application/json"
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -248,6 +266,7 @@ with Server(("127.0.0.1", 0), Service) as plain, Server(("127.0.0.1", 0), Servic
             service.shutdown()
 
 expected = """query mutation raw-query raw-mutation partial unknown status plain-error empty invalid normal iter raw
+/base/gql /base/next /base/gql /base/next
 close drop backpressure silent blocked malformed bad-data bad-frame lost denied ws-partial missing abnormal normal-close
 no-protocol wrong-protocol bad-ack timeout upgrade-timeout rejected ack-close recovered tls""".split()
 assert not failures, failures

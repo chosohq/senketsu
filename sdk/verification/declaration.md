@@ -195,16 +195,17 @@ DELETE, HEAD and OPTIONS.
 | declaration-image-entry-map | bin/package:81 | Explicit entry maps must supply exactly one entry per planned workload, no extra keys and at most 128 workloads. |
 | declaration-image-entry-name | bin/package:82 | An entry must be a string of at most 192 characters with at least two dot-separated ASCII identifier components. |
 | declaration-image-environment | bin/package-images:4 | Native builds must strip managed database, cache and secret variables before invoking the build tools. |
-| declaration-image-compilation | bin/package-images:37 | Each distinct entry must compile successfully under the locked generic-CPU build before use and may be reused only for that same entry within one build. |
-| declaration-image-context | bin/package-images:44 | Every workload must receive its selected executable and its own runtime projection (exported in both modes), not another group's files, checkout contents or launch credentials. |
-| declaration-image-locks | bin/package-images:64 | Initial private data directories contain lock files in both namespaces for precisely the workload's granted buckets. |
-| declaration-image-index | bin/package-images:68 | Every workload maps to its entry and its own application and group specific local tag even when entries are shared. |
-| declaration-image-publish | bin/package-images:73 | Native image output can appear only after every image, index and Compose plan succeeds, and publication cannot replace a competing output path. |
-| declaration-image-cleanup | bin/package-images:16 | A failed or interrupted native build must clean its private stage and request removal only of its recorded images. |
+| declaration-image-inputs | bin/package-images:5 | Native builds remove all three deployment selectors, the scope and the independent pin without removing build inputs. |
+| declaration-image-compilation | bin/package-images:38 | Each distinct entry must compile successfully under the locked generic-CPU build before use and may be reused only for that same entry within one build. |
+| declaration-image-context | bin/package-images:45 | Every workload must receive its selected executable and its own runtime projection (exported in both modes), not another group's files, checkout contents or launch credentials. |
+| declaration-image-locks | bin/package-images:65 | Initial private data directories contain lock files in both namespaces for precisely the workload's granted buckets. |
+| declaration-image-index | bin/package-images:69 | Every workload maps to its entry and its own application and group specific local tag even when entries are shared. |
+| declaration-image-publish | bin/package-images:74 | Native image output can appear only after every image, index and Compose plan succeeds, and publication cannot replace a competing output path. |
+| declaration-image-cleanup | bin/package-images:17 | A failed or interrupted native build must clean its private stage and request removal only of its recorded images. |
 | declaration-image-runtime | deploy/workloads/Blood.Dockerfile:14 | Default native images run as the nonroot user with a read-only packaged runtime file selected by SENKETSU_RUNTIME. |
 | declaration-image-mount-mode | bin/package:29 | Only explicit entry builds can opt into mounted bindings, with or without a supported provider pair. |
 | declaration-image-mount-context | deploy/workloads/Blood.Dockerfile:8 | Mounted contexts include the program, initial data, launcher and static placement, never runtime JSON, its digest, checkout sources or launch credentials. |
-| declaration-image-placement | bin/package-images:54 | Only the application and group, hosted service names, calls and uses, and hosted gateway and worker names enter the placement descriptor. |
+| declaration-image-placement | bin/package-images:55 | Only the application and group, hosted service names, calls and uses, and hosted gateway and worker names enter the placement descriptor. |
 | declaration-image-mount-compose | deploy/workloads/runtime.jq:27 | Mounted Compose services select their own exported file read-only without creating a missing host path and pass its matching checksum, never baking the pin into an image. |
 | declaration-image-links | deploy/workloads/runtime.jq:6 | Each distinct direct cross-workload pair shares exactly one internal link and no unrelated workload joins it. |
 | declaration-image-exposure | deploy/workloads/runtime.jq:24 | Only gateway workloads may publish an ephemeral loopback port; other workload host networks must be internal. |
