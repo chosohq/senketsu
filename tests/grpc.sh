@@ -2,6 +2,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+bash tests/grpc-sources.sh
 export BLOOD_TOOLCHAIN=local
 blood=${XDG_DATA_HOME:-"$HOME/.local/share"}/senketsu/blood-0.0.25/blood
 if [[ ! -x $blood ]]; then blood=blood; fi
@@ -109,7 +110,7 @@ request() {
     start
     curl -qfsS --noproxy '*' --http2-prior-knowledge --max-time 5 \
         -H 'content-type: application/grpc' -H 'te: trailers' --data-binary @"$1" \
-        -D "$tmp/headers" -o "$tmp/reply" "http://127.0.0.1:$port/catalog.v1.Books/Get"
+        -D "$tmp/headers" -o "$tmp/reply" "http://127.0.0.1:$port/catalog.v1.Books/${3:-Get}"
     finish
     grep -q '^HTTP/2 200' "$tmp/headers"
     grep -qi '^content-type: application/grpc+proto' "$tmp/headers"
@@ -126,6 +127,15 @@ printf '\x00\x00\x00\x00\x0f' > "$tmp/prefix"
 head -c5 "$tmp/reply" | cmp - "$tmp/prefix"
 tail -c+6 "$tmp/reply" | protoc -Ishared -Iprotos --decode=catalog.v1.Book books.proto > "$tmp/book"
 printf 'title: "Atlas"\nid: 42\ntags: "a"\ntags: "b"\n' | cmp - "$tmp/book"
+printf 'syntax="proto3"; package catalog.v1; message Book { uint64 id=2; uint64 future=99; }\n' > "$tmp/new.proto"
+printf 'id: 42\nfuture: 999\n' > "$tmp/new-book"
+{
+    printf '\x00\x00\x00\x00\x06'
+    protoc -I"$tmp" --encode=catalog.v1.Book new.proto < "$tmp/new-book"
+} > "$tmp/new-message"
+request "$tmp/new-message" 0 Internal
+cmp "$tmp/new-message" "$tmp/reply"
+tail -c+6 "$tmp/reply" | protoc -I"$tmp" --decode=catalog.v1.Book new.proto | cmp - "$tmp/new-book"
 cat "$tmp/message" "$tmp/message" > "$tmp/duplicate"
 request "$tmp/duplicate" 3
 [[ ! -s $tmp/reply ]] || fail 'two requests yielded a unary response'

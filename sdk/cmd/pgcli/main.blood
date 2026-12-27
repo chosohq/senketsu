@@ -1,0 +1,83 @@
+namespace pgcli
+
+struct Command {
+    db: senketsu.Database,
+    scope: str,
+}
+
+fn run(cmd: Command, operation: str, n: i64, review: str) -> senketsu.MigrationResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    if operation == "set" { return cmd.db.set_migration_version(n, review, cmd.scope)? }
+    if n < 0 || !review.is_empty() { fail pg.Error.Config("Invalid migration arguments") }
+    let action: senketsu.MigrationAction = match operation {
+        "up" => .Up(n.to_u64()),
+        "down" => .Down(n.to_u64()),
+        "to" => .To(n.to_u64()),
+        _ => fail pg.Error.Config("Unknown migration operation"),
+    }
+    cmd.db.migrate_selected(action)?
+}
+
+fn print_version(version: i64, dirty: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let number = if version < 0 { 0 } else { version }
+    let suffix = if dirty { " (dirty)" } else { "" }
+    std.sys.Stdio.write_out("version: $number$suffix\n")?
+}
+
+fn execute(cmd: Command, op: str, n: i64, token: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+    fails { pg.Error, std.sys.IoError } {
+    match op {
+        "version" => {
+            let state = cmd.db.migration_version()?
+            print_version(state.version, state.dirty.is_some())?
+        },
+        "status" => std.sys.Stdio.write_out("${std.json.encode(cmd.db.migration_status()?)}\n")?,
+        "pending" => {
+            let status = cmd.db.migration_status()?
+            let pending = status.migrations.filter { m => m.pending }
+            std.sys.Stdio.write_out("${std.json.encode(pending)}\n")?
+        },
+        "mcp" => return serve(cmd),
+        "set" if token.is_empty() => {
+            let review = cmd.db.review_migration_version(n, cmd.scope)?
+            std.sys.Stdio.write_out("${std.json.encode(review)}\n")?
+            std.sys.Stdio.eprintln("No version changed. Verify schema and data first. Re-run with --review TOKEN to change bookkeeping and clear the reviewed attempt without running migration SQL.")
+            return 2
+        },
+        _ => print_version(run(cmd, op, n, token)?.version, false)?,
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 6 || args[2].is_empty() { return 2 }
+        let db = senketsu.Database { name: args[0].clone(), migrations: args[1].clone() }
+        let key = db.env_key() ?? return 2
+        let url = std.sys.Env.var(key) ?? return 2
+        let cfg = pg.Config.from_url(url) ?? return 2
+        if cfg.host != "127.0.0.1" || cfg.port < 1024 || cfg.database != db.name || cfg.user != "postgres"
+            || cfg.password.is_empty() || url != "postgres://postgres:${cfg.password}@127.0.0.1:${cfg.port}/${db.name}?sslmode=disable" {
+            return 2
+        }
+        let cmd = Command { db, scope: args[2].clone() }
+        let n = std.num.parse_i64(args[4]) ?? return 2
+        execute(cmd, args[3], n, args[5]) catch {
+            pg.Error.Config(message) => {
+                std.sys.Stdio.eprintln("senketsu postgres: ${std.json.encode(message)}")
+                1
+            },
+            pg.Error.Server(error) => {
+                std.sys.Stdio.eprintln("senketsu postgres: SQLSTATE ${error.code}; check status and actual schema before retrying")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("senketsu postgres: operation failed; inspect status before retrying")
+                1
+            },
+        }
+    }
+}

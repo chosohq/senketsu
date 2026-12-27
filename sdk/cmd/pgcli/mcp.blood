@@ -1,0 +1,70 @@
+namespace pgcli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Inspect {
+    database: str,
+    review_set: Option<i64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Apply {
+    database: str,
+    operation: str = "up",
+    count: Option<i64> = .None,
+    review: str = "",
+    confirm: bool,
+}
+
+fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let inspect = mcp.Tool.new("postgres_migrations", "Inspect this local database's migration history and pending files. Supply review_set for a bookkeeping-only change preview.",
+        mcp.Schema.parse(r#"{"type":"object","properties":{"database":{"type":"string"},"review_set":{"type":"integer","minimum":-1}},"required":["database"],"additionalProperties":false}"#)?)
+    let apply = mcp.Tool.new("postgres_migrate", "Ask the user before changing local data. Default: apply all pending migrations. Down and to can lose data. Zero count means all. Set requires the exact token after manual schema review.",
+        mcp.Schema.parse(r#"{"type":"object","properties":{"database":{"type":"string"},"operation":{"type":"string","enum":["up","down","to","set"]},"count":{"type":"integer","minimum":-1},"confirm":{"type":"boolean"},"review":{"type":"string"}},"required":["database","confirm"],"additionalProperties":false}"#)?)
+    mcp.Catalog.new(tools: [
+        inspect.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), destructive_hint: .Some(false), open_world_hint: .Some(false) }),
+        apply.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false), destructive_hint: .Some(true), open_world_hint: .Some(false) }),
+    ])?
+}
+
+fn handle(cmd: Command, call: mcp.Tool.Call) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if call.name == "postgres_migrations" {
+        let input = call.decode<Inspect>() ?? return .None
+        if input.database != cmd.db.name { return .None }
+        if input.review_set is .Some(target) {
+            return .Some(std.json.encode(cmd.db.review_migration_version(target, cmd.scope) ?? return .None))
+        }
+        return .Some(std.json.encode(cmd.db.migration_status() ?? return .None))
+    }
+    if call.name != "postgres_migrate" { return .None }
+    let input = call.decode<Apply>() ?? return .None
+    if !input.confirm || input.database != cmd.db.name { return .None }
+    if (input.operation == "to" || input.operation == "set") && input.count.is_none() { return .None }
+    let result = run(cmd, input.operation, input.count ?? 0, input.review) ?? return .None
+    .Some(std.json.encode(result))
+}
+
+fn serve(cmd: Command) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    try {
+        let config = mcp.Session.Config.new("senketsu-postgres", "0.1.0")
+        config.max_message_bytes = 65536
+        let session = mcp.Session.new(move config, catalog()?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if move event is .CallTool(call) {
+                let result = match handle(cmd, call) {
+                    .Some(data) if data.len() <= 524288 => mcp.Tool.Result.text(move data),
+                    _ => mcp.Tool.Result.error("Invalid or unconfirmed request, or migration failed. Inspect status before retrying."),
+                }
+                let _ = session.reply_tool(call.id, move result)
+            }
+        }
+        0
+    } catch {
+        mcp.Error { .. } => 1,
+        mcp.stdio.Error { .. } => 1,
+    }
+}

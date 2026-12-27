@@ -1,0 +1,151 @@
+namespace rpcgen
+
+priv fn source_spec() -> Selection {
+    Selection { roots: ["main.proto"], shared: ["shared.proto", "types.proto", "unused.proto"],
+        services: [], expose: [], gateway: false }
+}
+
+test "canonical literal joins preserve escape boundaries, quotes and comments" {
+    let fragments = [
+        r#""a" 'b'"#, r#""\x61"/* " */"b""#, r#"'\141'"b""#,
+        r#""\x6" '1'"#, r#"'\7' "1""#, r#"'"' "b""#, r#""a\"""b""#, r#""a\\" "b""#,
+        r#""\303" "\251""#, r#""\541" "b""#, r#""\uD83D\uDE00""#,
+    ]
+    let expected = ["ab", "ab", "ab", "\u{6}1", "\u{7}1", "\"b", "a\"b", "a\\b", "é", "ab", "\u{1f600}"]
+    for i in 0..fragments.len() {
+        let s = Source { path: "file.proto", text: "syntax = ${fragments[i]};" }
+        let (normalized, _) = normalize(s)?
+        let parsed = proto.gen.parse_proto(s.path, normalized)
+        let .Some(raw) = parsed.raw else { assert false; return }
+        assert raw.syntax == expected[i]
+    }
+}
+
+test "only the reachable public closure is read, once, and files stay in canonical path order" {
+    provide { std.sys.MemFs } {
+        let spec = source_spec()
+        std.sys.Fs.make_dir_all("schemas")?
+        std.sys.write_text("schemas/main.proto", """
+            syntax = "proto3";
+            package shop;
+            import "shared.proto";
+            service Books { rpc Get(types.Id) returns (types.Id); }
+        """)?
+        std.sys.write_text("schemas/shared.proto", """
+            syntax = "proto3";
+            package bridge;
+            import public "types.proto";
+            service Imported { rpc Read(types.Id) returns (types.Id); }
+        """)?
+        std.sys.write_text("schemas/types.proto", """
+            syntax = "proto3"; package types; message Id { uint64 id = 1; }
+        """)?
+        let schema = compile_sources(spec)?
+        assert schema.files.len() == 3 && schema.files[0].path == "main.proto" && schema.files[2].path == "types.proto"
+        let routes = select_methods(mut schema, spec)?
+        assert routes.len() == 1 && routes[0].path == "/shop.Books/Get"
+        spec.services = ["shop.Books", "bridge.Imported"]
+        let both = compile_sources(spec)?
+        let selected = select_methods(mut both, spec)?
+        assert selected.len() == 2 && selected[0].path == "/shop.Books/Get" && selected[1].path == "/bridge.Imported/Read"
+        std.sys.write_text("schemas/shared.proto", r#"syntax="proto3"; import "types.proto";"#)?
+        assert (try compile_sources(spec)) is .Err
+        std.sys.write_text("schemas/shared.proto", r#"syntax="proto3"; import public "main.proto";"#)?
+        assert (try compile_sources(spec)) is .Err
+        std.sys.write_text("schemas/shared.proto", r#"syntax="proto3"; package shop.Books.extension; import public "types.proto";"#)?
+        let .Err(conflict) = (try compile_sources(spec)) else { assert false; return }
+        assert conflict.reason.contains("conflicts with package: shop.Books")
+    }
+}
+
+test "joining literals preserves original byte columns and later lines on errors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("schemas")?
+        let s = "\u{feff}syntax = \"pro\" /* abc */ \"to3\";"
+        std.sys.write_text("schemas/main.proto", "$s !")?
+        let .Err(error) = (try compile_sources(source_spec())) else { assert false; return }
+        assert error.reason.contains("main.proto:1:${s.len() + 2}:")
+        std.sys.write_text("schemas/main.proto", "syntax = 'pro' // hidden \"\n 'to3';\nimport 'x' 'y';")?
+        let .Err(missing) = (try compile_sources(source_spec())) else { assert false; return }
+        assert missing.reason.contains("main.proto:3:1:") && missing.reason.contains("xy")
+    }
+}
+
+test "malformed source variants, shadowed and colliding declarations never publish" {
+    provide { std.sys.MemFs } {
+        let spec = source_spec()
+        std.sys.Fs.make_dir_all("schemas")?
+        for tail in [
+            r#"import 'not/' 'found.proto';"#, r#"import '../' 'main.proto';"#, r#"import 'main.proto';"#,
+            r#"import "main.proto" "x" "#, r#"import "bad\";"#, r#"import "\x" "f";"#,
+            r#"import "\u12" "34";"#, r#"import "bad" /* /* */ "x";"#, r#"import "bad" /*"#,
+            r#"message D { reserved "old" "Name"; string oldName = 1; }"#,
+            r#"message D { reserved "old" "Name", "oldName"; }"#,
+            r#"message D { string id=1 [json_name="a",json_name="b"]; }"#,
+            r#"message D { string id=1 [debug_redact=1]; }"#,
+            r#"message D { int32 id=1 [feature_support={bad:thing}]; }"#,
+            r#"message D { string id=1 [packed=false,]; }"#, r#"option unknown = 1;"#,
+            r#"option (encore.expose) = true;"#, r#"option java_package = ;"#,
+            "message D { int32 value = +1; }", "message B { message C {} } message D {message B {} B.C nested = 1;}",
+            "enum E {option allow_alias=true; A=0;}", "message StoreClient {}",
+            "service Other { rpc Read(Item) returns(Item); rpc ReadReply(Item) returns(Item); }",
+            "service Other { rpc Item(Item) returns(Item); }",
+        ] {
+            let src = "syntax = 'proto3'; package p; message Item {} service Store {rpc Get(Item) returns(Item);} $tail"
+            std.sys.write_text("schemas/main.proto", src)?
+            assert (try compile_sources(spec)) is .Err
+        }
+        std.sys.write_text("schemas/main.proto", """
+            syntax = 'proto3'; package p;
+            message B { message C {} }
+            message D { message B {} .p.B.C nested = 1; }
+            message Info {
+              string detail = 1 [feature_support.edition_introduced=EDITION_2023];
+              int32 id = 2 [edition_defaults={edition:EDITION_PROTO3 value:"1"}];
+            }
+            enum E { option allow_alias = true; A = 0; Alias = 0; }
+            service Store { rpc Get(D) returns(D); }
+        """)?
+        let _ = compile_sources(spec)?
+    }
+}
+
+test "manifest input refuses ambiguity, escapes, empty and malformed services" {
+    for bad in [
+        r#"{"type":"grpc","protos":"../proto"}"#, r#"{"type":"grpc","protos":"C:\\dir"}"#,
+        r#"{"type":"grpc","protos":"/root"}"#, r#"{"type":"grpc","protos":"a/../b"}"#,
+        r#"{"type":"grpc","protos":"dir\u0000bad"}"#, r#"{"type":"grpc","protos":""}"#,
+        r#"{"type":"grpc","protos":"dir","services":[]}"#, r#"{"type":"grpc","protos":"p","services":["x..y"]}"#,
+        r#"{"type":"grpc","protos":"dir","services":null}"#, r#"{"type":"grpc","protos":"dir","service":"x"}"#,
+        r#"{"type":"grpc","protos":"dir","protos":"other"}"#,
+        r#"{"type":"grpc","protos":"a"},{"type":"openapi","name":"grpc"}"#,
+    ] {
+        let doc = std.json.Doc.parse("{\"api\":{\"specs\":[$bad]}}")?
+        assert (try plan_for(doc.root(), "grpc")) is .Err
+    }
+    let app = Source { path: "app", text: r#"{"url":"// /* https:// */",/* shared */"api":{"protos":["one","two",],},}"# }
+    let json = app_json(app)?
+    let doc = manifest(app, json)?
+    assert doc.root().get("url") is .Some(url) && url.as_str() == .Some("// /* https:// */")
+    assert (try manifest(app, app.text)) is .Err
+}
+
+test "runtime package isolation keeps wire names and avoids existing namespace segments" {
+    let parsed = proto.gen.build_schema_grpc([
+        proto.gen.SourceFile { path: "health.proto", source: """
+            syntax="proto3"; package grpc.health.v1;
+            message Query {}
+            service Health { rpc Check(Query) returns(Query); }
+        """ },
+        proto.gen.SourceFile { path: "other.proto", source: """
+            syntax="proto3"; package rpcschema; message Other {}
+        """ },
+    ])
+    let .Some(schema) = parsed.schema else { assert false; return }
+    isolate_runtime_namespaces(mut schema)
+    let .Some(file) = proto.gen.generate_file(schema, "health.proto") else { assert false; return }
+    assert file.content.contains("namespace rpcschema_.grpc.health.v1")
+    assert file.content.contains("/grpc.health.v1.Health/Check")
+    assert file.content.contains("input_proto: \"grpc.health.v1.Query\"")
+    assert file.content.contains("input_blood: \"rpcschema_.grpc.health.v1.Query\"")
+}

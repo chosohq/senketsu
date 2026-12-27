@@ -1,0 +1,163 @@
+namespace rpcgen
+
+@derive(Copy)
+priv struct Replacement {
+    priv start: u64
+    priv end: u64
+    priv original_end: u64
+}
+
+priv struct Source {
+    priv path: str
+    priv text: str
+    priv edits: Vec<Replacement> = []
+}
+
+priv fn position(s: Source, offset: u64) -> proto.gen.Span {
+    let at = offset
+    for edit in s.edits {
+        if offset < edit.start { break }
+        if offset < edit.end { at -= offset - edit.start; break }
+        at = edit.original_end + (offset - edit.end)
+    }
+    let span = proto.gen.Span { offset: at }
+    for i in 0..at {
+        if s.text.byte(i) == '\n' { span.line += 1; span.col = 1 } else { span.col += 1 }
+    }
+    span
+}
+
+priv fn source_error(s: Source, offset: u64, message: str) -> Invalid {
+    let span = position(s, offset)
+    Invalid { reason: "${s.path}:${span.line}:${span.col}: $message" }
+}
+
+priv fn trivia(s: Source, start: u64, proto_source: bool = true) -> u64 fails { Invalid } {
+    let i = start
+    let text = s.text
+    while i < text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_space(b) || b == 11 { i += 1; continue }
+        if b != '/' || i + 1 == text.len() { break }
+        if text.byte(i + 1) == '/' {
+            i = std.bytes.find_byte(text, i + 2, text.len(), '\n')
+        } else if text.byte(i + 1) == '*' {
+            let end = text.find_from("*/", i + 2) ?? fail source_error(s, i, "unterminated block comment")
+            if proto_source && text[i + 2..end].contains("/*") {
+                fail source_error(s, i, "nested block comment")
+            }
+            i = end + 2
+        } else { break }
+    }
+    i
+}
+
+priv fn quote_end(s: Source, start: u64) -> u64 fails { Invalid } {
+    let delimiter = s.text.byte(start)
+    let i = start + 1
+    while i < s.text.len() {
+        let b = s.text.byte(i)
+        if b == delimiter { return i + 1 }
+        if b == '\\' {
+            i += 1
+            if i == s.text.len() { break }
+        }
+        if s.text.byte(i) == '\n' || s.text.byte(i) == '\r' {
+            fail source_error(s, i, "newline in string literal")
+        }
+        i += 1
+    }
+    fail source_error(s, start, "unterminated string literal")
+}
+
+priv fn append_literal(mut out: std.bytes.Bytes, s: Source, start: u64, end: u64) fails { Invalid } {
+    let bytes: [u8] = s.text
+    let i = start + 1
+    let limit = end - 1
+    while i < limit {
+        let b = bytes[i]
+        i += 1
+        if b == '"' { out.push_byte('\\') }
+        out.push_byte(b)
+        if b != '\\' { continue }
+        let escape = bytes[i]
+        if escape == 'x' || escape == 'X' {
+            i += 1
+            if i == limit || !std.text.is_ascii_hexdigit(bytes[i]) { fail source_error(s, i, "invalid hex escape") }
+            out.push_byte('x')
+            if i + 1 == limit || !std.text.is_ascii_hexdigit(bytes[i + 1]) { out.push_byte('0') }
+        } else if escape >= '0' && escape <= '7' {
+            let n: u64 = 1
+            while n < 3 && i + n < limit && bytes[i + n] >= '0' && bytes[i + n] <= '7' { n += 1 }
+            for _ in n..3 { out.push_byte('0') }
+            if n == 3 {
+                out.push_byte('0' + (escape - '0') % 4)
+                i += 1
+                continue
+            }
+        } else if escape == 'u' || escape == 'U' {
+            let width: u64 = if escape == 'u' { 4 } else { 8 }
+            if i + width >= limit { fail source_error(s, i, "short unicode escape") }
+            for j in i + 1..i + width + 1 {
+                if !std.text.is_ascii_hexdigit(bytes[j]) { fail source_error(s, j, "invalid unicode escape") }
+            }
+            let cp = std.num.parse_u64_radix(s.text[i + 1..i + width + 1], 16) ??
+                fail source_error(s, i, "invalid unicode escape")
+            if cp >= 55296 && cp <= 56319 && i + width + 6 < limit &&
+                bytes[i + width + 1] == '\\' && bytes[i + width + 2] == 'u' {
+                let at = i + width + 3
+                for j in at..at + 4 {
+                    if !std.text.is_ascii_hexdigit(bytes[j]) { fail source_error(s, j, "invalid unicode escape") }
+                }
+                let low = std.num.parse_u64_radix(s.text[at..at + 4], 16) ?? fail source_error(s, i, "invalid unicode escape")
+                if low < 56320 || low > 57343 { fail source_error(s, i, "invalid surrogate pair") }
+                out.truncate(out.len() - 1)
+                out.push_str(std.text.from_scalar((65536 + (cp - 55296) * 1024 + (low - 56320)).to_u32()))
+                i = at + 4
+                continue
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+}
+
+priv fn quoted(text: str, i: u64) -> bool {
+    i < text.len() && (text.byte(i) == '"' || text.byte(i) == '\'')
+}
+
+priv fn normalize(s: Source) -> (str, Vec<Replacement>) fails { Invalid } {
+    let bytes: [u8] = s.text
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let edits: Vec<Replacement> = []
+    let copied: u64 = 0
+    if bytes.len >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 {
+        out.push_str("   ")
+        copied = 3
+    }
+    let i = copied
+    while i < bytes.len {
+        i = trivia(s, i)?
+        if i == bytes.len { break }
+        if !quoted(s.text, i) { i += 1; continue }
+        let end = quote_end(s, i)?
+        let next = trivia(s, end)?
+        if !quoted(s.text, next) && !s.text[i..end].contains("\\") { i = next; continue }
+        out.push_bytes(bytes[copied..i])
+        let start = out.len()
+        out.push_byte('"')
+        append_literal(mut out, s, i, end)?
+        while quoted(s.text, next) {
+            end = quote_end(s, next)?
+            append_literal(mut out, s, next, end)?
+            next = trivia(s, end)?
+        }
+        out.push_byte('"')
+        edits.push(Replacement { start, end: out.len(), original_end: end })
+        copied = end
+        i = next
+    }
+    out.push_bytes(bytes[copied..bytes.len])
+    let text = out.to_str() ?? fail Invalid { reason: "${s.path}: invalid UTF-8" }
+    (text.replace("\r", " "), edits)
+}
