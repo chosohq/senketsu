@@ -106,7 +106,7 @@ not automated release gates. A successful preview, startup or smoke run is not t
 | release-bindings-mount | deploy/chart/README.md:30 | Only the cloud bridge mounts the identifier map, read-only, never as application credentials. |
 | release-provider-startup | deploy/secure/cloud.yaml:7 | Compose gates API and worker startup on database and applicable bridge health, with managed API startup also gated on cache health. |
 | release-process-selection | examples/storefront/main.blood:69 | The standard image's worker and migrate commands take no extra arguments, require valid external deployment settings and never start HTTP; worker additionally requires a cloud target. |
-| release-report-secret | examples/storefront/runtime.blood:158 | Cloud startup requires the provider's nonempty ReportsKey without local fallback; the optional self-hosted key cannot be empty when set. |
+| release-report-secret | examples/storefront/runtime.blood:171 | Cloud startup requires the provider's nonempty ReportsKey without local fallback; the optional self-hosted key cannot be empty when set. |
 | release-report-access | examples/storefront/runtime.blood:19 | A configured reports key requires a matching bearer token before reading reports. |
 | release-runtime-readiness | examples/storefront/runtime.blood:67 | A failed SQL or Redis read prevents readiness; worker progress is not readiness evidence. |
 | release-cloud-cutover | tests/cloud.sh:50 | A cloud API leaves committed delivery pending without workers rather than creating local receipts or acknowledging on their behalf. |
