@@ -144,7 +144,7 @@ DELETE, HEAD and OPTIONS.
 | declaration-local-keys | bin/resources.jq:15 | Managed keys must be unique after kind prefixing, uppercasing and hyphen-to-underscore conversion, independent of declaration order. |
 | declaration-local-provision | bin/senketsu:445 | A supplied nonempty URL suppresses provisioning for that managed key and PostgreSQL template databases must never be provisioned. |
 | declaration-local-test-keys | bin/senketsu:442 | Test catalogs cannot claim the SDK test database or cache variable. |
-| declaration-local-reload | bin/senketsu:503 | A rebuilt app must not inherit old managed bindings if the app name or database and cache manifest changed. |
+| declaration-local-reload | bin/senketsu:508 | A rebuilt app must not inherit old managed bindings if the app name or database and cache manifest changed. |
 | declaration-policy-input | bin/policy.jq:10 | Policy, catalog and optional baseline must each be a single readable JSON document without duplicate keys. |
 | declaration-policy-catalog | bin/policy.jq:97 | Policy independently checks catalog identity, service bounds and uniqueness, resource keys, owners, subscription references and explicit, well-formed unique uses. |
 | declaration-policy-schema | bin/policy.jq:101 | Policy must match the catalog app and contain only app, a required rules array and optional workloads. |

@@ -2,11 +2,12 @@ namespace storefront
 
 fn cloud_invoices() -> senketsu.CloudBucket { senketsu.CloudBucket { name: invoices().name } }
 
-fn forward_order(pool: sql.pg.Pool) -> bool
-    needs { senketsu.Telemetry, http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+fn forward_order(pool: sql.pg.Pool, stop: senketsu.Shutdown) -> bool
+    needs { senketsu.Telemetry, http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals }
     fails { sql.Error, pg.Error, senketsu.CloudError } {
     let lease = pool.acquire()?
     defer pool.release(move lease)
+    if stop.wait() { return false }
     let .Some(delivery) = receipts().claim(mut lease.conn)? else { return false }
     let topic: senketsu.CloudTopic<Order> = senketsu.CloudTopic { name: placed().name }
     let ctx = senketsu.Context.start(senketsu.RequestInfo {
@@ -63,6 +64,16 @@ fn pull_receipt() -> bool needs { senketsu.Telemetry, http.Client, std.sys.Clock
 }
 
 fn cloud_worker(isolated: bool = false) -> u8 needs { senketsu.Telemetry, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, http.Client, senketsu.ShutdownHost, senketsu.FinalExport, std.sys.Process } {
+    provide { Relay(isolated) } { managed() }
+}
+
+priv layer Relay(isolated: bool): senketsu.Managed needs { senketsu.Telemetry, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
+    std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, http.Client } {
+    fn run(stop: senketsu.Shutdown) -> bool { relay(isolated, stop) == 0 }
+}
+
+priv fn relay(isolated: bool, stop: senketsu.Shutdown) -> u8 needs { senketsu.Telemetry, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns,
     std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, http.Client } {
     let progress = Progress.begin(isolated) ?? return problem("Cannot initialize worker readiness")
     let pool = orders_db().pool(2) ?? return problem("Invalid worker database binding")
@@ -73,26 +84,22 @@ fn cloud_worker(isolated: bool = false) -> u8 needs { senketsu.Telemetry, std.sy
         let allowed = if isolated { worker_access(mut lease.conn) } else { runtime_access(mut lease.conn) }
         if !allowed { return problem("Worker requires a migrated runtime database") }
     }
-    let signals = std.sys.Signals.open([.Int, .Term]) ?? return problem("Cannot register worker signals")
-    defer signals.close() ?? ()
     let delay: u64 = 0
     loop {
-        let signal = std.sys.Signals.wait(signals, .Some(delay)) ?? return problem("Worker signal failure")
-        if signal.is_some() { break }
+        if stop.wait(delay) { break }
         let healthy = true
-        let sent = forward_order(pool) ?? {
+        let sent = forward_order(pool, stop) ?? {
             healthy = false
             std.sys.Stdio.eprintln("Order forwarding failed; retrying")
             false
         }
-        let before_pull = std.sys.Signals.wait(signals, .Some(0)) ?? return problem("Worker signal failure")
-        if before_pull.is_some() { break }
+        if stop.wait() { break }
         let received = pull_receipt() ?? {
             healthy = false
             std.sys.Stdio.eprintln("Receipt delivery failed; retrying")
             false
         }
-        if healthy { progress.completed() ?? return problem("Cannot update worker readiness") }
+        if healthy && !stop.wait() { progress.completed() ?? return problem("Cannot update worker readiness") }
         delay = if sent || received { 0 } else { 500_000_000 }
     }
     0

@@ -51,5 +51,5 @@ Scoped variables in one app process are names, not an access-control boundary.
 | environment-export | bin/settings:22 | Only a fully received, successful candidate reaches the app child by NUL-delimited assignments; no partial export to the runner or its other children. |
 | environment-errors | bin/settings.mjs:294 | Diagnostics use fixed locations and reasons or a generic failure, never input values or raw parser exceptions. |
 | environment-watch-inputs | bin/senketsu:364 | With a settings root, watch dotenv layers and user TOML by path, inode and change time, excluding pruned directories and unrelated files. |
-| environment-watch | bin/senketsu:493 | Settings-only changes reuse a clean binary; failed builds and loads retain pending source work for the next observed change. |
-| environment-reload | bin/senketsu:505 | A rejected load preserves the running app and settings; valid changes replace the snapshot from scratch, including deletions. |
+| environment-watch | bin/senketsu:498 | Settings-only changes reuse a clean binary; failed builds and loads retain pending source work for the next observed change. |
+| environment-reload | bin/senketsu:510 | A rejected load preserves the running app and settings; valid changes replace the snapshot from scratch, including deletions. |

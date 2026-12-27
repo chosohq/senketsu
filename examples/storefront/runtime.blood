@@ -1,10 +1,10 @@
 namespace storefront
 
 layer Shop(pool: sql.pg.Pool, cache: senketsu.CachePool, key: Option<std.Redacted<str>>, move job: Option<senketsu.DurableJob>,
-    cloud: bool, created: senketsu.Counter, isolated: bool):
+    cloud: bool, created: senketsu.Counter, isolated: bool, stop: senketsu.Shutdown):
     senketsu.Application, senketsu.Inspector, senketsu.Lifecycle, senketsu.CronReplay, senketsu.QueueInspector
     needs { Pricing, http.Client, senketsu.Telemetry, senketsu.OpenSsl, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns,
-        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals } {
     let last_poll: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
 
     fn handle(service: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {
@@ -80,13 +80,13 @@ layer Shop(pool: sql.pg.Pool, cache: senketsu.CachePool, key: Option<std.Redacte
                 last = now
                 true
             }
-            if poll && !scheduled_report(pool, schedule) { std.sys.Stdio.eprintln("Daily summary failed") }
+            if poll && !stop.wait() && !scheduled_report(pool, schedule) { std.sys.Stdio.eprintln("Daily summary failed") }
         }
         if cloud || isolated { return }
         let lease = pool.acquire() ?? return
         defer pool.release(move lease)
         for _ in 0..8 {
-            if !(issue_receipt(mut lease.conn) ?? false) { break }
+            if stop.wait() || !(issue_receipt(mut lease.conn) ?? false) { break }
         }
     }
 }
@@ -150,6 +150,18 @@ fn runtime_access(mut conn: pg.Conn, isolated: bool = false) -> bool needs { std
 
 fn serve(move runtime: senketsu.Runtime, isolated: bool = false) -> u8
     needs { senketsu.Telemetry, senketsu.OpenSsl, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, senketsu.ShutdownHost, senketsu.FinalExport, std.sys.Process } {
+    provide { Api(runtime, isolated) } { managed() }
+}
+
+priv layer Api(runtime: senketsu.Runtime, isolated: bool): senketsu.Managed
+    needs { senketsu.Telemetry, senketsu.OpenSsl, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn run(stop: senketsu.Shutdown) -> bool { listen(runtime.clone(), isolated, stop) == 0 }
+}
+
+priv fn listen(move runtime: senketsu.Runtime, isolated: bool, stop: senketsu.Shutdown) -> u8
+    needs { senketsu.Telemetry, senketsu.OpenSsl, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals,
         std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let config: senketsu.Config<Checkout> = senketsu.Config { path: "examples/storefront/checkout.json" }
     let policy = config.get_validated(invalid_checkout) ?? return problem("Invalid checkout configuration")
@@ -183,8 +195,8 @@ fn serve(move runtime: senketsu.Runtime, isolated: bool = false) -> u8
     ], runtime.dev) ?? return problem("Invalid application metrics")
     defer registry.close()
     let created = registry.counter("orders", "orders.created", [("source", .Text("http"))]) ?? return problem("Invalid order counter")
-    provide { senketsu.Telemetry.WithMetrics(registry), Policy(policy), Shop(pool, cache, key, move job, cloud, created, isolated) } {
-        runtime.run_with_inspection() ?? return problem("HTTP server failed")
+    provide { senketsu.Telemetry.WithMetrics(registry), Policy(policy), Shop(pool, cache, key, move job, cloud, created, isolated, stop) } {
+        runtime.run_until(stop) ?? return problem("HTTP server failed")
     }
     0
 }
