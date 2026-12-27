@@ -1,15 +1,15 @@
 # Plan infrastructure from a Blood catalog
 
-`aws/` and `gcp/` are **alternative Terraform/OpenTofu roots**. Both read the same JSON snapshot through `catalog/`. They describe infrastructure, not application deployment. Nothing here runs an apply, creates a gateway, deploys services or changes Blood's runtime.
+For the application runtime, start with [the three deployment targets](targets.md), [automatic HTTPS](acme/README.md) or [Kubernetes](chart/README.md). This page describes the separate `aws/` and `gcp/` Terraform/OpenTofu roots. Both read the same JSON snapshot through `catalog/`. The CLI does not run an apply or change DNS.
 
-Blood currently delivers durable messages through PostgreSQL and stores bucket objects on the local filesystem. **Creating cloud buckets or queues will not switch those adapters.** PostgreSQL and Redis endpoints also need separate runtime configuration, private connectivity, users, TLS support and migrations. In particular, do not assume the Redis client supports Google cluster routing or IAM token renewal.
+Self-hosting uses PostgreSQL delivery and file objects. Cloud deployments explicitly select a target and load the matching `bindings` output into the [provider bridge](../providers/bridge/README.md). Creating resources alone does not switch adapters. The reference runtime still requires separately configured PostgreSQL and Redis with certificate authentication on all three targets. The optional managed data resources below do **not** implement that contract.
 
 ## Preview without cloud access
 
-From the repository root, capture `GET /dev/catalog` from the running local app (`BASE` is its printed origin), or substitute `deploy/fixture.json` for a sample. Keep catalog snapshots free of secret values.
+From the repository root, capture the compiled application's plan. Keep catalog snapshots free of secret values. The smaller `deploy/fixture.json` is for Terraform tests, not a storefront binding map.
 
 ```sh
-curl -fsS "$BASE/dev/catalog" -o deploy/catalog.json
+bin/senketsu plan > deploy/catalog.json
 jq '{prefix: "shop-dev", catalog: .}' deploy/catalog.json > deploy/catalog/preview.tfvars.json
 terraform -chdir=deploy/catalog init -backend=false -input=false
 terraform -chdir=deploy/catalog plan -input=false -var-file=preview.tfvars.json

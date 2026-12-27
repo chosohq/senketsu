@@ -1,6 +1,6 @@
 # External security profile
 
-This is a self-hosted **reference configuration for staging**. It preserves the Blood service API and delegates network encryption and client authentication to established providers. It does not certify Blood's compiler, implement end-user login or make the sample safe for customer data. It does not apply any Terraform or require a cloud account.
+This is the shared **reference configuration for staging**. It preserves the Blood service API and delegates network encryption and client authentication to established providers. It does not certify Blood's compiler, implement end-user login or make the sample safe for customer data. The base stack does not apply Terraform or require a cloud account. See [deployment targets](../targets.md) for cloud bindings and the CLI wrapper.
 
 ## What trusts what
 
@@ -43,7 +43,7 @@ Use a clean database deployment, a private cache and an existing Docker network 
 | `runtime/` | `client.crt` (CN `senketsu_app`), `client.key`, `ca.crt` (Postgres server CA) | 65532 |
 | `owner/` | `client.crt` (CN `senketsu_owner`), `client.key`, `ca.crt` | 65532 |
 
-Use a secret mount, restrict keys to the indicated UID, keep the issuing CA private keys elsewhere and monitor expiry. Do not use a shared parent directory as a provider mount. To rotate material, replace it through the secret manager and recreate the affected providers and all containers sharing their network namespace. Verify readiness and drain old traffic. This example does not implement certificate renewal or zero-downtime rotation.
+Use a secret mount, restrict keys to the indicated UID, keep the issuing CA private keys elsewhere and monitor expiry. Do not use a shared parent directory as a provider mount. To rotate private material, replace it through the secret manager and recreate the affected providers and all containers sharing their network namespace. Verify readiness and drain old traffic. [Automatic Let's Encrypt renewal](../acme/README.md) covers the public server certificate only, not these private certificates.
 
 3. In a maintenance window, start only the migration provider, run the one-off migration and remove that provider. Use a fixed Compose project name per environment. If the job fails, remove the migration provider before investigating.
 
@@ -61,7 +61,7 @@ docker compose --profile migrate rm -sf migration-provider
 
 `SENKETSU_SECURITY_PROFILE` defaults to `local`. The only other supported value is `external`. In that profile `senketsu.configure` rejects developer mode, SQL controls and all-interface HTTP binding. PostgreSQL and Redis URL bindings must match the passwordless loopback forms in [compose.yaml](compose.yaml); real upstream addresses, passwords and Blood TLS options are refused. The storefront also checks PostgreSQL session evidence, role and table access, and Redis reachability before serving.
 
-For a different app, use `Catalog.resolve` for service calls, with an explicitly provisioned loopback HTTP egress provider for each destination. Only the PostgreSQL and cache egress providers ship here. `Catalog.client` is a lower-level direct-origin helper, **not** a managed connection. The profile cannot police an arbitrary direct HTTP client, third-party library, OTLP exporter or raw `pg`/`redis` connection. Do not enable those paths for production without a transport review.
+For a different app, use `Catalog.resolve` for service calls, with an explicitly provisioned loopback HTTP egress provider for each destination. Neither the data providers nor the cloud bridge proxy arbitrary service calls. `Catalog.client` is a lower-level direct-origin helper, **not** a managed connection. The profile cannot police an arbitrary direct HTTP client, third-party library, OTLP exporter or raw `pg`/`redis` connection. Do not enable those paths for production without a transport review.
 
 Provide `senketsu.OpenSsl` at your Blood root, enable `allow_ffi: true` on the SDK dependency, and use `bucket.profiled()` for storage. OpenSSL's EVP SHA-256 protects the external file format; local BLAKE3 storage remains separate. Digests detect corruption, not malicious replacement. Do not switch profiles expecting data to migrate automatically. Use `senketsu.secure_equal` to compare a candidate with a redacted secret. It compares fixed-size OpenSSL digests using `CRYPTO_memcmp` and clears the temporary buffers. It is not a password storage mechanism. PostgreSQL computes migration SHA-256 on the server. The [native shim](../../sdk/security/openssl.c) uses libcrypto 3; there is no custom implementation of TLS or cryptographic algorithms.
 

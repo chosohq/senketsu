@@ -57,6 +57,12 @@ bin/senketsu cron NAME             # POST /dev/cron/NAME
 - `SENKETSU_ENTRY` selects a Blood entry other than `storefront.main`.
 - `run`, `inspect` and `cron` are development commands. Use the [external profile](../deploy/secure/README.md) separately, never as a flag on a local dashboard.
 
+## Deployment
+
+`bin/senketsu provider` builds a static bridge with Go 1.26+ and packages it as `senketsu-provider` (override with `SENKETSU_PROVIDER_IMAGE`). This is not needed for local development or self-hosting.
+
+`bin/senketsu deploy TARGET ACTION` runs the reference storefront stack with Docker Compose 2.24.4+. `TARGET` is `aws`, `gcp` or `self-hosted`. `plan` prints a filtered Compose summary; it does not run Terraform. `migrate` runs the isolated owner job. `up` starts the runtime, `status` shows containers and `stop` takes down the dedicated project without deleting named volumes. See [the operator sequence](../deploy/targets.md) for database grants, workload identity, project naming and HTTPS. Do not use a project name shared with unrelated services.
+
 ## Isolated tests
 
 `bin/senketsu test` always uses fresh Docker containers, temporary storage

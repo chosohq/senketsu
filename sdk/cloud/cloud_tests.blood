@@ -1,0 +1,219 @@
+namespace senketsu
+
+priv const CLOUD_OK: str = r#"{"data":"","id":"","token":"","cursor":"","items":[]}"#
+
+@derive(Copy, std.Json)
+priv struct CloudTestEvent {
+    number: u64,
+}
+
+priv fn cloud_expect(index: u64, path: str, expected: str) needs { http.ClientStubCtrl } {
+    let requests = http.ClientStubCtrl.requests()
+    assert index < requests.len()
+    let req = requests[index]
+    assert req.method == .Post
+    assert req.url == "http://127.0.0.1:9410/v1/$path"
+    assert req.headers.get("content-type") == .Some("application/json")
+    assert req.headers.get("x-senketsu-provider") == .Some("1")
+    assert req.headers.len() == 2
+    assert req.timeout.total_ms == 30_000
+    assert req.max_response_bytes > 0 && req.max_response_bytes < 7_000_000
+    let .Json { data } = req.body else { assert false; return }
+    assert data == expected
+}
+
+test "cloud bucket sends conditional binary writes and keeps keys out of the route" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/bucket/photos/put", 200, CLOUD_OK)
+        http.ClientStubCtrl.on_post("/v1/bucket/photos/get", 200,
+            r#"{"data":"AP/+AQ==","id":"","token":"","cursor":"","items":[]}"#)
+        http.ClientStubCtrl.on_post("/v1/bucket/photos/delete", 200, CLOUD_OK)
+        let bucket = CloudBucket { name: "photos" }
+        let bytes: Vec<u8> = [0, 255, 254, 1]
+        let key = "image/one?size=2"
+        bucket.put(key, bytes, true)?
+        assert bucket.get(key)? == bytes
+        bucket.put(key, b"x")?
+        bucket.delete(key)?
+        assert http.ClientStubCtrl.request_count() == 4
+        cloud_expect(0, "bucket/photos/put", r#"{"key":"image/one?size=2","data":"AP/+AQ==","if_absent":true}"#)
+        cloud_expect(1, "bucket/photos/get", r#"{"key":"image/one?size=2"}"#)
+        cloud_expect(2, "bucket/photos/put", r#"{"key":"image/one?size=2","data":"eA==","if_absent":false}"#)
+        cloud_expect(3, "bucket/photos/delete", r#"{"key":"image/one?size=2"}"#)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "cloud bucket lists a bounded page and forwards the opaque cursor unchanged" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/bucket/files/list", 200,
+            r#"{"data":"","id":"","token":"","cursor":"A+/=","items":[{"key":"a/cat","size":56}]}"#)
+        let bucket = CloudBucket { name: "files" }
+        let page = bucket.list()?
+        assert page.items.len() == 1
+        assert page.items[0].key == "a/cat" && page.items[0].size == 56
+        assert page.cursor == "A+/="
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/bucket/files/list", 200, CLOUD_OK)
+        let last = bucket.list("a/", page.cursor, 2)?
+        assert last.cursor.is_empty() && last.items.is_empty()
+        cloud_expect(0, "bucket/files/list", r#"{"limit":100}"#)
+        cloud_expect(1, "bucket/files/list", r#"{"prefix":"a/","cursor":"A+/=","limit":2}"#)
+    }
+}
+
+test "cloud messages round trip typed JSON and settle only the original subscription" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/topic/orders.created/publish", 200,
+            r#"{"data":"","id":"abc-1","token":"","cursor":"","items":[]}"#)
+        http.ClientStubCtrl.on_post("/v1/subscription/issue-receipt/pull", 200,
+            r#"{"data":"eyJudW1iZXIiOjQyfQ==","id":"abc-1","token":"ab+/=","cursor":"","items":[]}"#)
+        http.ClientStubCtrl.on_post("/v1/subscription/issue-receipt/ack", 200, CLOUD_OK)
+        http.ClientStubCtrl.on_post("/v1/subscription/issue-receipt/retry", 200, CLOUD_OK)
+        let topic = CloudTopic<CloudTestEvent> { name: "orders.created" }
+        let sub = CloudSubscription<CloudTestEvent> { name: "issue-receipt" }
+        let id = topic.publish(CloudTestEvent { number: 42 })?
+        assert id == "abc-1"
+        let .Some(first) = sub.pull()? else { assert false; return }
+        assert first.id == id && first.data.number == 42
+        first.retry()?
+        let .Some(second) = sub.pull()? else { assert false; return }
+        second.ack()?
+        cloud_expect(0, "topic/orders.created/publish", r#"{"data":"eyJudW1iZXIiOjQyfQ=="}"#)
+        cloud_expect(1, "subscription/issue-receipt/pull", "{}")
+        cloud_expect(2, "subscription/issue-receipt/retry", r#"{"token":"ab+/="}"#)
+        cloud_expect(3, "subscription/issue-receipt/pull", "{}")
+        cloud_expect(4, "subscription/issue-receipt/ack", r#"{"token":"ab+/="}"#)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/subscription/issue-receipt/pull", 404, "")
+        assert sub.pull()?.is_none()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/subscription/issue-receipt/pull", 503, "")
+        assert (try sub.pull()) is .Err(.Unavailable)
+    }
+}
+
+test "cloud secrets distinguish binary and UTF-8 and redact both" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/secret/ReportsKey/get", 200,
+            r#"{"data":"cHJpdmF0ZQ==","id":"","token":"","cursor":"","items":[]}"#)
+        http.ClientStubCtrl.on_post("/v1/secret/_Bin2/get", 200,
+            r#"{"data":"AP/+AQ==","id":"","token":"","cursor":"","items":[]}"#)
+        let reports = CloudSecret { name: "ReportsKey" }
+        let bin = CloudSecret { name: "_Bin2" }
+        let text = reports.get()?
+        assert text.expose() == "private"
+        let raw = bin.get_bytes()?
+        assert raw.expose().len() == 4 && raw.expose()[1] == 255
+        assert "$text" == "<REDACTED>" && "$raw" == "<REDACTED>"
+        assert (try bin.get()) is .Err(.InvalidEncoding)
+        cloud_expect(0, "secret/ReportsKey/get", "{}")
+        cloud_expect(1, "secret/_Bin2/get", "{}")
+    }
+}
+
+test "cloud handles reject unsafe names, keys, limits and large payloads before transport" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for name in ["", "../x", "a/b", "bad?query", "x#f", "a%2fb", "A", "a.b", "1file", "a".repeat(64)] {
+            let bucket = CloudBucket { name: name.clone() }
+            assert (try bucket.get("k")) is .Err(.InvalidName)
+        }
+        let secret = CloudSecret { name: "team/ReportsKey" }
+        let topic = CloudTopic<str> { name: "billing..//test" }
+        let sub = CloudSubscription<str> { name: "with.period" }
+        assert (try secret.get()) is .Err(.InvalidName)
+        assert (try topic.publish("x")) is .Err(.InvalidName)
+        assert (try sub.pull()) is .Err(.InvalidName)
+        let files = CloudBucket { name: "files" }
+        for key in ["", "/k", "x/", "x//y", "x/./y", "..", "x/..", "a\\b", "k\n", "é".repeat(513)] {
+            assert (try files.get(key)) is .Err(.Invalid)
+        }
+        assert (try files.delete("x/../a")) is .Err(.Invalid)
+        assert (try files.put("/x", b"a")) is .Err(.Invalid)
+        assert (try files.list("x//")) is .Err(.Invalid)
+        assert (try files.list("", "", 0)) is .Err(.Invalid)
+        assert (try files.list("", "", 1001)) is .Err(.Invalid)
+        assert (try files.list("", "A".repeat(16_385))) is .Err(.Invalid)
+        assert (try files.put("k", Vec.filled<u8>(4_194_305, 0))) is .Err(.TooLarge)
+        let events = CloudTopic<str> { name: "events" }
+        assert (try events.publish("x".repeat(262_143))) is .Err(.TooLarge)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "cloud provider failures expose typed errors without following redirects or retrying" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let bucket = CloudBucket { name: "files" }
+        let cases: Vec<(u16, CloudError)> = [
+            (400, .Invalid), (403, .Forbidden), (404, .NotFound), (409, .Exists),
+            (503, .Unavailable), (201, .BadResponse), (500, .BadResponse),
+        ]
+        for (status, expected) in cases {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/bucket/files/put", status, "private detail")
+            let .Err(err) = try bucket.put("key", b"", true) else { assert false; return }
+            assert err == expected
+            assert !std.text.show(err).contains("private detail")
+        }
+        cloud_expect(0, "bucket/files/put", r#"{"key":"key","data":"","if_absent":true}"#)
+        http.ClientStubCtrl.clear_routes()
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "/v1/bucket/other/put")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 307, move headers, []))
+        assert (try bucket.put("key", b"x")) is .Err(.BadResponse)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header })
+        assert (try bucket.get("key")) is .Err(.Unavailable)
+        assert http.ClientStubCtrl.request_count() == cases.len() + 2
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "cloud provider rejects malformed success bodies, bad base64 and excessive responses" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let secret = CloudSecret { name: "Token" }
+        for body in [
+            "not JSON", "{}",
+            r#"{"data":"eA","id":"","token":"","cursor":"","items":[]}"#,
+            r#"{"data":"AP_-AQ==","id":"","token":"","cursor":"","items":[]}"#,
+        ] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/secret/Token/get", 200, body)
+            assert (try secret.get_bytes()) is .Err(.BadResponse)
+        }
+        http.ClientStubCtrl.clear_routes()
+        let oversized = "A".repeat(87_384)
+        http.ClientStubCtrl.on_post("/v1/secret/Token/get", 200,
+            "{\"data\":\"$oversized\",\"id\":\"\",\"token\":\"\",\"cursor\":\"\",\"items\":[]}")
+        assert (try secret.get_bytes()) is .Err(.TooLarge)
+        http.ClientStubCtrl.on_post("/v1/bucket/files/delete", 200, "x".repeat(1025))
+        let bucket = CloudBucket { name: "files" }
+        assert (try bucket.delete("object")) is .Err(.TooLarge)
+        http.ClientStubCtrl.on_post("/v1/bucket/files/list", 200,
+            r#"{"data":"","id":"","token":"","cursor":"","items":[{"key":"other","size":1}]}"#)
+        assert (try bucket.list("some/")) is .Err(.BadResponse)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "cloud delivery rejects missing receipts and malformed events without acknowledging" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let topic = CloudTopic<CloudTestEvent> { name: "orders" }
+        let sub = CloudSubscription<CloudTestEvent> { name: "worker" }
+        http.ClientStubCtrl.on_post("/v1/topic/orders/publish", 200, CLOUD_OK)
+        assert (try topic.publish(CloudTestEvent { number: 1 })) is .Err(.BadResponse)
+        http.ClientStubCtrl.on_post("/v1/subscription/worker/pull", 200,
+            r#"{"data":"eyJudW1iZXIiOjQyfQ==","id":"abc","token":"","cursor":"","items":[]}"#)
+        assert (try sub.pull()) is .Err(.BadResponse)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/subscription/worker/pull", 200,
+            r#"{"data":"eyJudW1iZXIiOiJvb3BzIn0=","id":"abc","token":"def","cursor":"","items":[]}"#)
+        assert (try sub.pull()) is .Err(.InvalidEncoding)
+        http.ClientStubCtrl.clear_routes()
+        let long_token = "x".repeat(16_385)
+        http.ClientStubCtrl.on_post("/v1/subscription/worker/pull", 200,
+            "{\"data\":\"eyJudW1iZXIiOjQyfQ==\",\"id\":\"abc\",\"token\":\"$long_token\",\"cursor\":\"\",\"items\":[]}")
+        assert (try sub.pull()) is .Err(.BadResponse)
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
