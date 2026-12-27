@@ -34,9 +34,16 @@ reject() {
 invalid() {
     jq "$1" "$spec" >"$scratch/bad.json"
     reject "$2" gateway "$plan" book-store "$scratch/bad.json" hello.books
+    { printf '%s\n' '---'; jq -c . "$scratch/bad.json"; } >"$scratch/bad.yaml"
+    reject "$2" gateway "$plan" book-store "$scratch/bad.yaml" hello.books
+}
+invalid_yaml() {
+    printf '%s\n' "$1" >"$scratch/bad.yml"
+    reject "$2" internal "$plan" book-store "$scratch/bad.yml" hello.books
 }
 
 jq -S '.paths["/shelves/{shelf}/books/{id}"].parameters |= reverse' "$spec" >"$scratch/reordered.json"
+cp "$fixtures/books.yaml" "$scratch/books.yml"
 for mode in internal gateway; do
     name=books
     if [[ $mode == gateway ]]; then name=public_books; fi
@@ -45,6 +52,8 @@ for mode in internal gateway; do
     diff -u "$fixtures/$mode.golden" "$file"
     generate "$mode" "$plan" book-store "$spec" "hello.$name" | cmp "$file" -
     generate "$mode" "$plan" book-store "$scratch/reordered.json" "hello.$name" | cmp "$file" -
+    generate "$mode" "$plan" book-store "$fixtures/books.yaml" "hello.$name" | cmp "$file" -
+    generate "$mode" "$plan" book-store "$scratch/books.yml" "hello.$name" | cmp "$file" -
 done
 grep -Fq 'pub fn Client.restock(' "$package/books.blood"
 if grep -E 'Inventory|restock|PATCH' "$package/public_books.blood" ||
@@ -74,6 +83,35 @@ jq 'del(.services[2].routes[0])' "$plan" >"$scratch/bad-plan.json"
 reject 'undeclared catalog route' gateway "$scratch/bad-plan.json" book-store "$spec" hello.books
 printf '%s\n' '{"paths":{"/books":{"get":{}}},"paths":{}}' >"$scratch/duplicate.json"
 reject 'duplicate JSON key' gateway "$plan" book-store "$scratch/duplicate.json" hello.books
+printf '%s\n' '{"paths":{}}' '{"paths":{}}' >"$scratch/multiple.json"
+reject 'multiple documents' internal "$plan" book-store "$scratch/multiple.json" hello.books
+cp "$fixtures/books.yaml" "$scratch/yaml.json"
+reject 'expected a plan and an OpenAPI document' internal "$plan" book-store "$scratch/yaml.json" hello.books
+printf '%s\n' 'services: [{name: book-store, routes: []}]' >"$scratch/plan.yaml"
+reject 'expected a plan and an OpenAPI document' internal "$scratch/plan.yaml" book-store "$scratch/empty.json" hello.books
+minimal=$'openapi: 3.0.3\ninfo: {title: Books, version: "1.0"}\npaths: {}'
+for name in books books.JSON; do
+    printf '%s\n' "$minimal" >"$scratch/$name"
+    generate internal "$plan" book-store "$scratch/$name" hello.empty | cmp "$package/empty.blood" -
+done
+invalid_yaml 'paths: [' 'invalid YAML'
+invalid_yaml '# no spec' 'empty YAML input'
+invalid_yaml "$minimal"$'\n---\n'"$minimal" 'multiple YAML documents'
+invalid_yaml "$minimal"$'\n---' 'multiple YAML documents'
+invalid_yaml "$minimal"$'\n"\\u0070aths": {}' 'duplicate mapping key'
+invalid_yaml "info: {200: ok, '200': other}" 'duplicate YAML key'
+invalid_yaml 'info: {true: yes}' 'quote non-string YAML keys'
+invalid_yaml 'info: {[a, b]: yes}' 'scalar YAML key'
+invalid_yaml 'info: {<<: {title: ok}}' 'merge keys'
+invalid_yaml 'info: &a [*a]' 'aliases, anchors'
+invalid_yaml 'info: !include other.yaml' 'explicit tags'
+invalid_yaml 'info: {version: .inf}' 'non-finite YAML number'
+invalid_yaml $'openapi: 3.1.0\ninfo: {title: Books, version: 1.0}\npaths: {}' 'info.title/version'
+invalid_yaml "$minimal"$'\ncomponents: {schemas: {Book: {$ref: "./model.yaml#/Book"}}}' 'invalid local reference'
+invalid_yaml "${minimal% \{\}}"$'\n  /books:\n    post: {operationId: bad-name}' 'operationId'
+truncate -s 1048577 "$scratch/large.yaml"
+reject 'at most 1 MiB' internal "$plan" book-store "$scratch/large.yaml" hello.books
+reject 'local file' internal "$plan" book-store "$scratch/missing.yaml" hello.books
 invalid '.openapi = "2.0"' 'expected OpenAPI'
 invalid '.servers = [{"url":"https://untrusted.invalid"}]' 'unsupported OpenAPI'
 invalid 'del(.paths[].patch.operationId)' 'operationId'
