@@ -44,7 +44,7 @@ api() {
     curl -q --noproxy '*' --max-time 5 -fsS "http://127.0.0.1:$PORT$1" "${@:2}"
 }
 start_app() {
-    SENKETSU_SQL=$1 bin/senketsu run >"$tmp/app.log" 2>&1 &
+    SENKETSU_SQL=$1 bin/senketsu run "${@:2}" >"$tmp/app.log" 2>&1 &
     app=$!
     local deadline=$((SECONDS + 180))
     until api /readyz >/dev/null 2>&1; do
@@ -98,6 +98,32 @@ bin/senketsu trace get "$trace" | jq -e --arg id "$trace" '
     (tostring | contains("debug-private") | not)
 ' >/dev/null
 bin/senketsu metrics list | jq -e 'any(.[]; .name == "senketsu_requests_total" and .value >= 2)' >/dev/null
+bin/senketsu mcp >"$tmp/replies" <<EOF
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"service_catalog","arguments":{}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"trace_list","arguments":{}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"trace_get","arguments":{"id":"$trace"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"metrics_list","arguments":{}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"trace_get","arguments":{"id":"$trace","url":"https://example.invalid"}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"postgres_query","arguments":{}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"metrics_list","arguments":{"port":1}}}
+EOF
+jq -se --arg id "$trace" '
+    def body: .result.content[0].text | fromjson;
+    length == 9 and .[0].result.protocolVersion == "2025-11-25"
+    and ([.[1].result.tools[].name] | sort) == ["metrics_list","service_catalog","trace_get","trace_list"]
+    and all(.[1].result.tools[]; .annotations.readOnlyHint)
+    and (.[2] | body | .app == "storefront" and (has("resources") | not) and any(.services[]; .name == "orders"))
+    and (.[3] | body | any(.[]; .id == $id and .status == 201))
+    and (.[4] | body | length == 2 and any(.[]; .method == "SUB") and all(.[].spans[]; has("detail") == false))
+    and (.[5] | body | .senketsu_requests_total >= 2)
+    and .[6].result.isError and (.[7].error != null or .[7].result.isError) and .[8].result.isError
+    and (tostring | contains("debug-private") | not)
+' "$tmp/replies" >/dev/null
+SENKETSU_TARGET=aws reject mcp
+SENKETSU_BIND_ALL=1 reject mcp
 http_proxy=http://127.0.0.1:1 no_proxy='' NO_PROXY='' bin/senketsu metrics get senketsu_errors_total |
     jq -e '.value == 0' >/dev/null
 bin/senketsu postgres rows orders orders --limit 1 --offset 1 | jq -e '.total == 2 and .rows[0][0] == "2"' >/dev/null
@@ -140,6 +166,20 @@ api /dev/traces | jq -c --arg id "$trace" '
        $other, $request]
 ' >"$tmp/journal"
 stop_app
+start_app 0 --redact
+api /orders --json '{"shopper":"debug-private","total":4200,"currency":"IDR"}' |
+    jq -e '.status == "placed"' >/dev/null
+deadline=$((SECONDS + 10))
+until api /dev/traces | jq -e 'any(.[]; .method == "SUB")' >/dev/null; do
+    (( SECONDS < deadline )) || exit 1
+    sleep .1
+done
+api /dev/traces | jq -e '
+    any(.[]; .status == 201) and all(.[]; .path == "[redacted]")
+    and all(.[].spans[]; .name == .kind and .detail == "" and .resource == "")
+    and (tostring | contains("debug-private") | not)
+' >/dev/null
+stop_app
 (
     cat >"$tmp/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -168,4 +208,4 @@ EOF
     reject postgres tables orders
     reject bucket list invoices
 )
-printf 'Local inspection: trace groups, metrics, PostgreSQL reads, buckets and rejection paths passed\n'
+printf 'Local inspection: native MCP stdio, trace groups, metrics, PostgreSQL reads, buckets and rejection paths passed\n'

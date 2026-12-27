@@ -23,6 +23,10 @@ builds and tests run with `--frozen`.
 
 ## Local development
 
+`bin/senketsu discover ROOT --locations` prints a [static infrastructure catalog](../codegen/discovery/README.md) for a package with service roots. Use `SENKETSU_SOURCES=ROOT` to cross-check a compiled plan. The ordinary explicit-catalog workflow does not require a manifest.
+
+`bin/senketsu run --redact` removes application text from local spans and paths before storage. Use it before `--watch` or `--detach`. Run `bin/senketsu mcp` in another process to connect a [read-only stdio client](../cli/mcp/README.md) to the same loopback `PORT`.
+
 `run` and `test` build the static dashboard with Bun 1.5.0.
 `run` reuses the last successful build until the sources,
 lockfile or generated files change. To build and check the UI independently:
@@ -85,6 +89,8 @@ An explicit execution ID sends an empty POST and `X-Senketsu-Cron-Execution` (1â
 Use [local inspection](../docs/inspect.md) to query the running process: `trace list`, `trace get ID`, `metrics list`, `postgres tables orders` and `bucket list invoices`. When using a detached session, set `PORT` to the value in its status.
 
 Run `bin/senketsu policy check policy/storefront.json` to check [declared permissions](../policy/README.md). This is an offline review step, not an authorization grant. [OpenAPI generation](../codegen/README.md) writes typed Blood clients to stdout, separately for gateway and internal routes. [GraphQL generation](../codegen/graphql/README.md) validates a schema and named operations, then writes a typed Blood client to a separate source file.
+
+For [unary gRPC](../sdk/grpc/README.md), install `protoc`, run `bin/senketsu generate grpc setup`, then `bin/senketsu generate grpc --protos DIR --out DIR`. The generator and consumer have a separate locked Blood workspace. Exposing methods in a generated client does not configure a public listener.
 
 ## Deployment
 

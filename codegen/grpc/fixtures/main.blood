@@ -1,0 +1,77 @@
+namespace rpcapp
+
+priv struct Library {}
+
+impl catalog.v1.BooksServer for Library {
+    fn rpc_get(mut _h: Library, mut ctx: grpc.ServerContext, req: common.Id)
+        -> Option<catalog.v1.Book> fails { grpc.Status } {
+        if req.id == 0 { fail grpc.Status.not_found("missing book").with_details_bin([8, 5])? }
+        if req.id == 1 { return .None }
+        let meta = grpc.Metadata.new()
+        meta.append("x-shelf", "reference")?
+        ctx.set_trailing_metadata(move meta)
+        .Some(catalog.v1.Book { title: "Atlas", id: req.id, tags: ["a", "b"] })
+    }
+
+    fn rpc_get_close(mut _h: Library, _ctx: grpc.ServerContext, _end: grpc.ServerEnd) {}
+
+    fn rpc_internal(mut _h: Library, mut _ctx: grpc.ServerContext, req: catalog.v1.Book)
+        -> Option<catalog.v1.Book> fails { grpc.Status } {
+        .Some(req.clone())
+    }
+
+    fn rpc_internal_close(mut _h: Library, _ctx: grpc.ServerContext, _end: grpc.ServerEnd) {}
+}
+
+priv fn serve() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, http.FetchError } {
+    let listener = http.listen(0)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("$port\n")?
+    let fd = std.sys.Net.accept(listener)?
+    let socket = http.H2Socket.accept(move fd, http.H2Config.streaming())?
+    let handler = catalog.v1.BooksDispatcher.new(Library {})
+    let connection = grpc.ServerConnection.new(move socket, move handler)
+    defer connection.close()
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5_000)
+    while !connection.is_closed() && std.sys.Clock.now() < deadline {
+        connection.poll(deadline)
+    }
+}
+
+priv fn probe(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { grpc.Status, proto.Error } {
+    let client = catalog.v1.BooksClient.new(loopback(port)?)
+    defer client.close()
+    let reply = client.get_reply(common.Id { id: 42 })?
+    assert reply.value == catalog.v1.Book { id: 42, title: "Atlas", tags: ["a", "b"] }
+    assert reply.trailers.get("x-shelf") == .Some("reference")
+    let .Err(status) = (try client.get(common.Id {})) else { assert false; return }
+    assert status.code == .NotFound && status.message == "missing book"
+    assert status.details_wire() == .Some([8, 5])
+    let limit = grpc.CallOptions.default().with_timeout_ms(100)
+    let late = try client.get_with(common.Id { id: 1 }, move limit)
+    assert late is .Err(grpc.Status { code: .DeadlineExceeded, .. })
+    let bad = try client.channel.unary(catalog.v1.BOOKS_GET.path, [8, 128], grpc.CallOptions.default())
+    assert bad is .Err(grpc.Status { code: .InvalidArgument, .. })
+    let absent = try client.channel.unary("/catalog.v1.Books/Absent", b"", grpc.CallOptions.default())
+    assert absent is .Err(grpc.Status { code: .Unimplemented, .. })
+    let data: Vec<u8> = [16, 42, 80, 1]
+    let book = catalog.v1.Book.decode(data, proto.Options.standard())?
+    assert client.internal(book)?.encode() == data
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let arg = std.sys.Env.arg(0) ?? ""
+        if arg == "serve" {
+            serve() ?? return 1
+        } else {
+            let port = std.num.parse_u64(arg) ?? return 2
+            if port == 0 || port > 65535 { return 2 }
+            probe(port.to_u16()) ?? return 1
+        }
+        0
+    }
+}

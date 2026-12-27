@@ -42,6 +42,8 @@ The CLI accepts a single `SELECT` up to 8,192 bytes, with no comment delimiters 
 
 ## Boundaries and verification
 
+`bin/senketsu mcp` starts the [read-only Blood MCP server](../cli/mcp/README.md) over stdio against an already running development app. `bin/senketsu run --redact` withholds route text, custom operation names, resource labels, logs and details in the local journal. This does not change live payloads or restrict the database explorer.
+
 The CLI only calls `http://127.0.0.1:$PORT/dev/` with proxying and redirects disabled, a 15-second request timeout and a 4 MiB response cap. It rejects nonlocal profiles, cloud targets, binding to all interfaces and explicitly disabled development mode. A loopback port does not authenticate the server or isolate other local users. Don't point the app at real data or expose its dashboard. Diagnostics omit raw response bodies and database errors. Span details (including log messages and SQL text) are omitted, but application-defined names, keys and requested database results can still be sensitive.
 
 After `bin/senketsu setup`, with Bun 1.5.0 and local Docker available, run `bash tests/debug.sh` from the checkout with the storefront stopped. It boots `bin/senketsu run` against fresh PostgreSQL and Redis containers and temporary file storage, checks SQL off and on, and exercises a multi-segment fixture built from the live journal. It does not test cloud providers.

@@ -47,3 +47,8 @@ Blood 0.0.25's TLS is pre-alpha and unaudited.
 
 `blood test --engine native sdk/export/` uses `http.Client.Stub` and decodes the
 outbound protobuf with Blood's `otel` package. No collector is required.
+## Local redaction
+
+`bin/senketsu run --redact` sets `SENKETSU_REDACT=1` for the development runtime. It wraps gateway telemetry with `Telemetry.Redacted`. For background work, install `provide { senketsu.Telemetry.Redacted }` **before** constructing layers that capture the telemetry service when `runtime.redact` is true, as in [the storefront](../../examples/storefront/main.blood). Wrapping the HTTP listener alone does not intercept a worker's captured service.
+
+The wrapper changes only the consumed trace. It removes paths, custom names, details, resource keys and arbitrary method/kind values, preserving service, IDs, timing, statuses and parent links. Keep service names and IDs free of sensitive data. This does not scrub application stdout, credentials, actual HTTP responses, separate exporters outside the layer, SQL explorer results or object contents.

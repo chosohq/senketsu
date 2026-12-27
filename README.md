@@ -58,7 +58,8 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | --- | --- |
 | [CLI](bin/README.md) · [Sessions](docs/sessions.md) · [Inspection](docs/inspect.md) · [Runtime](docs/runtime.md) | Watch, detach, reattach, planning, trace lookup, request context and shutdown |
 | [Gateway](sdk/routing/README.md) · [Private calls](sdk/peers/README.md) | Explicit path rules, rewrites, hooks, browser write protection and authenticated private calls |
-| [OpenAPI](codegen/README.md) · [GraphQL](codegen/graphql/README.md) | Generate typed Blood clients from service contracts |
+| [OpenAPI](codegen/README.md) · [GraphQL](codegen/graphql/README.md) · [Unary gRPC](sdk/grpc/README.md) | Generate typed Blood clients from service contracts |
+| [Source discovery](codegen/discovery/README.md) · [MCP](cli/mcp/README.md) | Infer resource permissions from restricted Blood declarations and inspect a running app over stdio |
 | [PostgreSQL](sdk/database/README.md) · [Readers](sdk/database/READERS.md) · [ClickHouse](sdk/clickhouse/README.md) | Pools, migrations, typed cardinality checks, read-only roles and dirty migration recovery |
 | [Messages](sdk/broker/README.md) | Attribute filters, trace propagation, ordered keys, batches, retry and replay |
 | [Objects](sdk/storage/README.md) · [Conditions](sdk/storage/CONDITIONS.md) · [Settings](sdk/storage/CONFIG.md) | Streaming writes, ETags, revisions, retention, scoped secrets and validated configuration reloads |
@@ -92,6 +93,9 @@ SENKETSU_ENTRY=hello.main bin/senketsu test
 bash tests/policy.sh
 bash tests/codegen.sh
 bash tests/graphql.sh
+bash tests/discovery.sh
+bin/senketsu generate grpc setup
+bash tests/grpc.sh
 bash tests/sessions.sh
 bash tests/debug.sh
 bash tests/workloads.sh
