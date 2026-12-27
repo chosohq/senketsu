@@ -151,6 +151,7 @@ request 200 GET /api/
 stop
 start edge.json
 ./app call
+./app redirect
 request 404 POST /books
 request 200 GET /books/
 request 200 GET /books/8
