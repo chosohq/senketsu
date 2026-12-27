@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { readFileSync, realpathSync, statSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
+import { queueNames } from "./subscriptions.mjs"
 
 const [compiler, directory, mode, compiled] = process.argv.slice(2)
 const types = {
@@ -244,17 +245,12 @@ function analyze() {
     bindings.set(ref.name, binding)
   }
   const calls = callers(bindings.keys(), "all")
-  const subscriptions = new Set()
-  const repeated = new Set()
   for (const binding of bindings.values()) {
     if (binding.named) continue
     if (binding.topic) {
       const topics = calls.filter(c => c.name === binding.symbol && bindings.get(c.target)?.type === "Topic")
       if (topics.length !== 1) fail(binding.at, `unresolved subscription topic: ${binding.topic}`)
       binding.resource.detail = bindings.get(topics[0].target).resource.name
-      const {name} = binding.resource
-      if (subscriptions.has(name)) repeated.add(name)
-      subscriptions.add(name)
     }
     const id = key(binding.resource)
     const prior = resources.get(id)
@@ -273,6 +269,7 @@ function analyze() {
       b.resource = target.resource
     }
   }
+  const queues = queueNames([...resources.values()].map(b => b.resource))
   const bodies = sources([...calls, ...methods].map(c => c.name))
   const helpers = [...bodies].filter(([name, body]) => !bindings.has(name) && /^(?:namespace [\w.]+;\s*)?(?:priv )?fn /.test(body))
   const tests = new Set(symbols(helpers.map(([name]) => name), "--callers", "--kind", "all")
@@ -285,7 +282,7 @@ function analyze() {
     const service = owner(call)
     const binding = bindings.get(call.target)
     const {kind, name: local, service: owning, detail} = binding.resource
-    const name = kind === "subscription" && repeated.has(local) ? `${detail}.${local}` : local
+    const name = kind === "subscription" ? queues.get(`${detail}.${local}`) : local
     const body = expressions(bodies.get(call.name), location(call))
     const namespace = body.match(/^namespace ([\w.]+);/)?.[1]
     const matches = [...body.matchAll(/\b\w+(?:\s*\.\s*\w+)*\b/g)].filter(m => {

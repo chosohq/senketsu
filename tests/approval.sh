@@ -65,6 +65,56 @@ edit() {
     jq "$1" "$release" >"$work/change"
     mv "$work/change" "$release"
 }
+queue_review() {
+    local role=$1 consumer=$2 bindings=$3
+    cp "$release" "$work/one"
+    cp "$bindings" "$work/single-bindings"
+    jq --arg role "$role" --arg consumer "$consumer" '
+      .catalog.resources += [{kind:"topic",name:"orders.paid",service:"orders"},
+        {kind:"subscription",name:"issue-receipt",detail:"orders.paid",service:$consumer}]
+      | (.catalog.uses[]|select(.kind=="subscription")).name="order-placed.issue-receipt"
+      | .catalog.uses += [{service:$consumer,kind:"subscription",name:"orders.paid.issue-receipt",action:"consume"}]
+      | .grants[$role].subscription={"order-placed.issue-receipt":["pull","ack","retry"],"orders.paid.issue-receipt":["pull"]}' \
+        "$work/one" >"$release"
+    reject deploy preview up
+    jq '.subscription["issue-receipt"] as $id |
+        .subscription={"order-placed.issue-receipt":$id,"orders.paid.issue-receipt":($id+"-paid")}' \
+        "$work/single-bindings" >"$bindings"
+    preview
+    jq -e --arg role "$role" '
+      .requires_approval and .removals==[] and .replacements==[] and
+      ([.policy.permissions[]|select(.kind=="subscription" and .workload==$role)|.name]|sort)==
+         ["order-placed.issue-receipt","orders.paid.issue-receipt"] and
+      (.access.physical["subscription:orders.paid.issue-receipt"]|endswith("-paid")) and
+      any(.grants.added[]; .kind=="bridge" and .workload==$role and .grant.name=="orders.paid.issue-receipt")' \
+        "$work/preview" >/dev/null
+    deploy approve up "$id"
+    deploy up --plan "$id"
+    edit '.catalog.resources += [{kind:"topic",name:"orders.refunded",service:"orders"}]
+      | (.catalog.resources[] | select(.detail=="orders.paid")).detail="orders.refunded"
+      | (.catalog.uses[] | select(.name=="orders.paid.issue-receipt")).name="orders.refunded.issue-receipt"
+      | .grants[].subscription? |= (if . then del(.["orders.paid.issue-receipt"]) + {"orders.refunded.issue-receipt":["pull"]} else . end)
+      | .grants |= map_values(with_entries(select(.value!=null)))'
+    jq '.subscription |= (del(.["orders.paid.issue-receipt"]) +
+      {"orders.refunded.issue-receipt":(.["order-placed.issue-receipt"]+"-refund")})' "$bindings" >"$work/rebound-queue"
+    mv "$work/rebound-queue" "$bindings"
+    preview
+    jq -e '.removals==["subscription:orders.paid.issue-receipt"] and
+      any(.grants.removed[]; .kind=="bridge" and .grant.name=="orders.paid.issue-receipt") and
+      any(.grants.added[]; .kind=="bridge" and .grant.name=="orders.refunded.issue-receipt")' "$work/preview" >/dev/null
+    reject deploy approve up "$id" --confirm-remove subscription:issue-receipt
+    reject deploy approve up "$id" --confirm-remove subscription:order-placed.issue-receipt
+    deploy approve up "$id" --confirm-remove subscription:orders.paid.issue-receipt
+    jq '.subscription["orders.refunded.issue-receipt"]+="-other"' "$bindings" >"$work/rebound-queue"
+    mv "$work/rebound-queue" "$bindings"
+    reject deploy up --plan "$id"
+    mv "$work/one" "$release"
+    mv "$work/single-bindings" "$bindings"
+    preview
+    jq -e '.removals==["subscription:orders.paid.issue-receipt","topic:orders.paid"]' "$work/preview" >/dev/null
+    deploy approve up "$id" --confirm-remove subscription:orders.paid.issue-receipt --confirm-remove topic:orders.paid
+    deploy up --plan "$id"
+}
 : >"$work/effects"
 jq -n --slurpfile catalog "$work/shared" --slurpfile policy policy/storefront.json \
     '{catalog:$catalog[0],policy:$policy[0]}' >"$release"
@@ -189,6 +239,7 @@ reject deploy preview up
 edit '.identities.worker="arn:aws:iam::111122223333:role/worker"'
 SENKETSU_WORKERS=2 reject deploy up --plan "$id"
 deploy up --plan "$id"
+queue_review worker fulfillment "$work/worker"
 edit '.grants.worker.bucket.invoices=["put-if-match"]
     | .scopes.worker["put-if-match"].invoices="demo-bucket"'
 reject deploy preview up
@@ -231,4 +282,5 @@ deploy approve up "$id"
 deploy up --plan "$id"
 jq -e '.services.provider.environment.SENKETSU_PROVIDER_ROLE=="api" and
     .services.provider.environment.SENKETSU_GRANTS=="/config/grants.json"' "$work/executed" >/dev/null
+queue_review storefront receipts "$work/all"
 printf 'Protected Compose changes, exact removal approvals, effective grants, stale plans and recovery passed\n'

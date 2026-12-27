@@ -106,39 +106,39 @@ DELETE, HEAD and OPTIONS.
 | declaration-use-resolution | sdk/catalog.blood:171 | Uses must resolve a declared key, with secret and config confined to the using service. |
 | declaration-use-identity | sdk/catalog.blood:173 | No service may repeat a use of the same kind, name and action. |
 | declaration-source-isolation | bin/senketsu:198 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
-| declaration-source-package | bin/discover.mjs:87 | Discovery needs successful frozen checks, resolved symbols and at least one local production workspace member other than the SDK at or below the selected root. |
-| declaration-source-dependencies | bin/discover.mjs:90 | Analysis includes the transitive closure of local production dependencies, not unrelated workspace apps, downloaded packages, test-only members or the SDK. |
-| declaration-source-manifest | bin/discover.mjs:101 | Each app or member service manifest must be a canonical local file containing a single duplicate-free JSON object no larger than 1 MiB. |
-| declaration-source-app-schema | bin/discover.mjs:114 | The app manifest accepts only an app slug and optional services array and the combined app and member declarations must include at least one service. |
-| declaration-source-services | bin/discover.mjs:117 | Both service forms require component names and distinct calls to other declared services, with only app-level entries specifying a root. |
-| declaration-source-components | bin/discover.mjs:136 | Member service files add only their own selected member root to the shared service namespace; duplicate names must identify both sites. |
-| declaration-source-roots | bin/discover.mjs:121 | Service roots must be real canonical directories within the app, containing or contained by a selected member, with no alias, overlap or nesting. |
-| declaration-source-attribution | bin/discover.mjs:285 | Tracked operations require an owning service subtree; importing a local library grants it neither ownership nor permissions. |
-| declaration-source-tests | bin/discover.mjs:67 | Inline tests, tests.blood, *_tests.blood and *_spec.blood cannot add production resource uses. |
-| declaration-source-helpers | bin/discover.mjs:279 | A private operation helper is excluded only if it has direct callers and all are tests; exported, mixed-use and unused helpers remain analyzed. |
-| declaration-source-bindings | bin/discover.mjs:156 | Tracked resources require typed top-level zero-argument bindings with a single supported direct constructor and unique literal options. |
-| declaration-source-names | bin/discover.mjs:213 | Discovery validates literal names by resource kind, using slugs for cache, bucket, subscription and job. |
-| declaration-source-migrations | bin/discover.mjs:201 | A supplied migrations path must identify an existing canonical directory within the selected app root. |
-| declaration-source-private-secret | bin/discover.mjs:194 | A secret binding must name its enclosing service. |
-| declaration-source-job | bin/discover.mjs:196 | A discovered job requires a slash-prefixed path and nonempty schedule preserved as its cron detail. |
-| declaration-source-topic | bin/discover.mjs:171 | Topic detail must distinguish JSON, raw and Protobuf encoding and standard versus confirmed delivery. |
-| declaration-source-subscription | bin/discover.mjs:253 | A subscription must resolve a topic binding and carry that topic's logical name. |
-| declaration-source-identity | bin/discover.mjs:264 | Distinct declarations across packages with the same normalized resource key must fail with both declaration sites, including underscore and hyphen aliases. |
-| declaration-source-queue-key | bin/discover.mjs:288 | Resolve a single topic edge before duplicate detection; references to the same topic collide regardless of spelling. Shared names produce distinct qualified consume edges and source sites. |
-| declaration-source-named | bin/discover.mjs:272 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
-| declaration-source-shared-binding | bin/discover.mjs:164 | Unowned libraries may bind a named database or receive a restricted handle but never declare a resource or acquire the handle themselves. |
+| declaration-source-package | bin/discover.mjs:88 | Discovery needs successful frozen checks, resolved symbols and at least one local production workspace member other than the SDK at or below the selected root. |
+| declaration-source-dependencies | bin/discover.mjs:91 | Analysis includes the transitive closure of local production dependencies, not unrelated workspace apps, downloaded packages, test-only members or the SDK. |
+| declaration-source-manifest | bin/discover.mjs:102 | Each app or member service manifest must be a canonical local file containing a single duplicate-free JSON object no larger than 1 MiB. |
+| declaration-source-app-schema | bin/discover.mjs:115 | The app manifest accepts only an app slug and optional services array and the combined app and member declarations must include at least one service. |
+| declaration-source-services | bin/discover.mjs:118 | Both service forms require component names and distinct calls to other declared services, with only app-level entries specifying a root. |
+| declaration-source-components | bin/discover.mjs:137 | Member service files add only their own selected member root to the shared service namespace; duplicate names must identify both sites. |
+| declaration-source-roots | bin/discover.mjs:122 | Service roots must be real canonical directories within the app, containing or contained by a selected member, with no alias, overlap or nesting. |
+| declaration-source-attribution | bin/discover.mjs:282 | Tracked operations require an owning service subtree; importing a local library grants it neither ownership nor permissions. |
+| declaration-source-tests | bin/discover.mjs:68 | Inline tests, tests.blood, *_tests.blood and *_spec.blood cannot add production resource uses. |
+| declaration-source-helpers | bin/discover.mjs:276 | A private operation helper is excluded only if it has direct callers and all are tests; exported, mixed-use and unused helpers remain analyzed. |
+| declaration-source-bindings | bin/discover.mjs:157 | Tracked resources require typed top-level zero-argument bindings with a single supported direct constructor and unique literal options. |
+| declaration-source-names | bin/discover.mjs:214 | Discovery validates literal names by resource kind, using slugs for cache, bucket, subscription and job. |
+| declaration-source-migrations | bin/discover.mjs:202 | A supplied migrations path must identify an existing canonical directory within the selected app root. |
+| declaration-source-private-secret | bin/discover.mjs:195 | A secret binding must name its enclosing service. |
+| declaration-source-job | bin/discover.mjs:197 | A discovered job requires a slash-prefixed path and nonempty schedule preserved as its cron detail. |
+| declaration-source-topic | bin/discover.mjs:172 | Topic detail must distinguish JSON, raw and Protobuf encoding and standard versus confirmed delivery. |
+| declaration-source-subscription | bin/discover.mjs:252 | A subscription must resolve a topic binding and carry that topic's logical name. |
+| declaration-source-identity | bin/discover.mjs:260 | Distinct declarations across packages with the same normalized resource key must fail with both declaration sites, including underscore and hyphen aliases. |
+| declaration-source-queue-key | bin/discover.mjs:285 | Resolve a single topic edge before duplicate detection; references to the same topic collide regardless of spelling. Shared names produce distinct qualified consume edges and source sites. |
+| declaration-source-named | bin/discover.mjs:268 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
+| declaration-source-shared-binding | bin/discover.mjs:165 | Unowned libraries may bind a named database or receive a restricted handle but never declare a resource or acquire the handle themselves. |
 | declaration-source-rename | tests/discovery.sh:186 | File and migration moves must preserve resource identity while a logical rename must update all references and resulting grants together. |
-| declaration-source-symbols | bin/discover.mjs:293 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
-| declaration-source-direct-use | bin/discover.mjs:301 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
-| declaration-source-operation | bin/discover.mjs:6 | A tracked method grants exactly its mapped actions at the caller, distinguishing database reader from writer, cache dual access and all four bucket operations. |
-| declaration-source-consumer | bin/discover.mjs:17 | Subscription filter registration, inspection, release, replay and pause are consume uses only in the owning service; other resource kinds do not inherit them. |
-| declaration-source-scoped-use | bin/discover.mjs:304 | Secret, subscription and cron operations must remain in the owning service. |
-| declaration-source-sites | bin/discover.mjs:308 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |
-| declaration-source-calls | bin/discover.mjs:322 | Every service lookup in a function must be a literal resolve call with the enclosing caller and a declared target; indirect references fail. |
-| declaration-source-locations | bin/discover.mjs:355 | Location output must distinguish selected packages and service roots from dependencies and preserve binding service, resource owner and source line independently. |
-| declaration-source-option-diagnostic | bin/discover.mjs:39 | Duplicate literal fields must fail discovery with the compiler location and first occurrence, without echoing source text. |
-| declaration-source-drift-diagnostic | bin/discover.mjs:340 | Catalog mismatches must fail at the affected service, declaration or use site, or the app manifest for app, shape or excess-row errors. |
-| declaration-source-agreement | bin/discover.mjs:333 | Source checks require order-independent equality of app, services, calls, resource keys and owners, topic, subscription and cron details, and uses. |
+| declaration-source-symbols | bin/discover.mjs:290 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
+| declaration-source-direct-use | bin/discover.mjs:298 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
+| declaration-source-operation | bin/discover.mjs:7 | A tracked method grants exactly its mapped actions at the caller, distinguishing database reader from writer, cache dual access and all four bucket operations. |
+| declaration-source-consumer | bin/discover.mjs:18 | Subscription filter registration, inspection, release, replay and pause are consume uses only in the owning service; other resource kinds do not inherit them. |
+| declaration-source-scoped-use | bin/discover.mjs:301 | Secret, subscription and cron operations must remain in the owning service. |
+| declaration-source-sites | bin/discover.mjs:305 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |
+| declaration-source-calls | bin/discover.mjs:319 | Every service lookup in a function must be a literal resolve call with the enclosing caller and a declared target; indirect references fail. |
+| declaration-source-locations | bin/discover.mjs:352 | Location output must distinguish selected packages and service roots from dependencies and preserve binding service, resource owner and source line independently. |
+| declaration-source-option-diagnostic | bin/discover.mjs:40 | Duplicate literal fields must fail discovery with the compiler location and first occurrence, without echoing source text. |
+| declaration-source-drift-diagnostic | bin/discover.mjs:337 | Catalog mismatches must fail at the affected service, declaration or use site, or the app manifest for app, shape or excess-row errors. |
+| declaration-source-agreement | bin/discover.mjs:330 | Source checks require order-independent equality of app, services, calls, resource keys and owners, topic, subscription and cron details, and uses. |
 | declaration-source-gate | bin/senketsu:281 | With source checking enabled, failure must block plan publication, infrastructure startup and adoption of a rebuilt plan. |
 | declaration-local-manifest | bin/resources.jq:11 | The runner accepts one plan with a valid app and resource array and extracts only valid managed database and cache names. |
 | declaration-local-keys | bin/resources.jq:15 | Managed keys must be unique after kind prefixing, uppercasing and hyphen-to-underscore conversion, independent of declaration order. |
