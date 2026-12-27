@@ -1,0 +1,206 @@
+namespace senketsu
+
+@derive(std.Json)
+priv struct FixtureLease {
+    postgres: u64,
+    analytics: u64,
+    server: str,
+}
+
+priv fn fixture_lease(run: FixtureRun) -> FixtureLease {
+    FixtureLease {
+        postgres: run.config.databases.len(), analytics: run.config.analytics.len(), server: run.server.clone(),
+    }
+}
+
+priv fn fixture_pg_mark(mut admin: pg.Conn, id: str, i: u64, frozen: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { FixtureError } {
+    let rows = admin.query(r"
+        SELECT 1 FROM pg_database WHERE datname = $1 AND (NOT $3::boolean OR NOT datallowconn)
+        AND shobj_description(oid, 'pg_database') = $2",
+        [pg.Param.text("${id}_$i"), pg.Param.text(id), pg.Param.text("$frozen")], 0, .None) ?? fail .Postgres
+    rows.rows.len() == 1
+}
+
+priv fn fixture_ch_mark(admin: ClickHouse, id: str, i: u64) -> bool needs { http.Client } fails { FixtureError } {
+    let found = admin.query<FixtureServer>(
+        "SELECT comment AS label FROM system.databases WHERE name = {db:String}", [("db", "${id}_$i")]) ?? fail .Analytics
+    found.len() == 1 && found[0].label == id
+}
+
+priv fn fixture_discard(run: FixtureRun, id: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client }
+    fails { FixtureError } {
+    if !fixture_owned(id) { fail .InvalidDirectory }
+    let path = "${run.config.directory}/instances/$id"
+    let lease = fixture_read("$path/lease")?
+    if !lease.is_empty() {
+        let stores = std.json.decode<FixtureLease>(lease) ?? fail .Cleanup
+        if stores.postgres > 128 || stores.analytics > 128 { fail .Cleanup }
+        let failed = (try clear_test_prefix(run.redis_config, id)).is_err()
+        if stores.analytics != 0 && !run.config.analytics.is_empty() && stores.server == run.server {
+            let admin = fixture_clickhouse_admin(run)
+            for i in 0..stores.analytics {
+                if !(fixture_ch_mark(admin, id, i) ?? { failed = true; false }) { continue }
+                if (try admin.exec("DROP DATABASE IF EXISTS ${id}_$i SYNC")).is_err() { failed = true }
+            }
+        }
+        let admin = pg.connect(run.postgres) ?? fail .Cleanup
+        defer admin.close()
+        for i in 0..stores.postgres {
+            if !(fixture_pg_mark(mut admin, id, i, false) ?? { failed = true; false }) { continue }
+            if (try admin.simple_query("DROP DATABASE IF EXISTS ${id}_$i WITH (FORCE)")).is_err() { failed = true }
+        }
+        if failed { fail .Cleanup }
+    }
+    std.sys.Fs.remove_tree(path) ?? fail .Cleanup
+}
+
+priv fn fixture_postgres_data(run: FixtureRun, id: str, parent: str, path: str) -> std.sys.EnvMap
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { FixtureError } {
+    let admin = pg.connect(run.postgres) ?? fail .Postgres
+    defer admin.close()
+    let vars: Vec<(str, str)> = [("SENKETSU_STORAGE", path.clone())]
+    for i in 0..run.config.databases.len() {
+        let db = run.config.databases[i]
+        let template = if parent.is_empty() { "template0" } else { "${parent}_$i" }
+        let _ = admin.simple_query("CREATE DATABASE ${id}_$i TEMPLATE $template") ?? fail .Postgres
+        let _ = admin.simple_query("COMMENT ON DATABASE ${id}_$i IS '$id'") ?? fail .Postgres
+        let key = db.env_key() ?? fail FixtureError.InvalidDeclaration
+        let url = "postgres://postgres:${run.postgres.password}@127.0.0.1:${run.postgres.port}/${id}_$i?sslmode=disable"
+        vars.push((key, url))
+    }
+    let env = std.sys.EnvMap.from(vars) ?? fail .UnsafeBinding
+    if parent.is_empty() {
+        provide { std.sys.Env.Fixed(env.clone()) } {
+            for db in run.config.databases {
+                let _ = db.migrate() ?? fail FixtureError.Postgres
+                let conn = db.open() ?? fail FixtureError.Postgres
+                defer conn.close()
+                broker_schema(mut conn) ?? fail FixtureError.Postgres
+                let _ = conn.simple_query("CREATE TABLE senketsu_test_requests (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY)") ?? fail FixtureError.Postgres
+            }
+        }
+    }
+    env
+}
+
+priv fn fixture_freeze(run: FixtureRun, data: TestData)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { FixtureError } {
+    let admin = pg.connect(run.postgres) ?? fail .Postgres
+    defer admin.close()
+    provide { std.sys.Env.Fixed(data.environment()) } {
+        for i in 0..run.config.databases.len() {
+            let db = run.config.databases[i].open() ?? fail FixtureError.Postgres
+            defer db.close()
+            let _ = db.simple_query(r"
+                TRUNCATE senketsu_deliveries, senketsu_subscriptions, senketsu_confirmed_acks,
+                    senketsu_test_requests RESTART IDENTITY;
+                ALTER SEQUENCE senketsu_broker_seq RESTART;
+            ") ?? fail FixtureError.Postgres
+            let name = "${data.id}_$i"
+            let _ = admin.simple_query("ALTER DATABASE $name ALLOW_CONNECTIONS false") ?? fail FixtureError.Postgres
+        }
+    }
+}
+
+priv fn fixture_templates_exist(run: FixtureRun, id: str) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client }
+    fails { FixtureError } {
+    let admin = pg.connect(run.postgres) ?? fail .Postgres
+    defer admin.close()
+    for i in 0..run.config.databases.len() {
+        if !fixture_pg_mark(mut admin, id, i, true)? { return false }
+    }
+    for i in 0..run.config.analytics.len() {
+        if !fixture_ch_mark(fixture_clickhouse_admin(run), id, i)? { return false }
+    }
+    true
+}
+
+priv fn fixture_object(name: str) -> bool {
+    let parts = name.split(".")
+    (parts.len() == 3 || (parts.len() == 4 && bucket_valid_digest(parts[3])))
+        && storage_slug(parts[0]) && bucket_valid_digest(parts[1]) && parts[2] == "obj"
+}
+
+priv fn fixture_bucket_files(path: str, destination: str = "") -> str needs { std.sys.Fs } fails { FixtureError } {
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(path) ?? fail FixtureError.Files {
+        if !fixture_object(entry.name) { continue }
+        if !(entry.kind is .File) { fail .Snapshot }
+        let source = std.path.join(path, entry.name)
+        let stat = std.sys.Fs.lstat(source) ?? fail FixtureError.Files
+        if !(stat.kind is .File) { fail .Snapshot }
+        files.push("${entry.name}:${stat.modified.ns}:${fixture_digest_file(source)?}")
+        if !destination.is_empty() {
+            let target = std.path.join(destination, entry.name)
+            let size = std.sys.Fs.copy_file_with(source, target, .{}) ?? fail FixtureError.Files
+            if size != stat.len { fail .Snapshot }
+            std.sys.Fs.set_times_nofollow(target, .Omit, .At { value: stat.modified }) ?? fail FixtureError.Files
+        }
+    }
+    files.sort()
+    std.enc.hex_32(std.hash.blake3(std.json.encode(files)))
+}
+
+priv fn fixture_cache_used(config: redis.Config, id: str) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { FixtureError } {
+    let conn = redis.Client.connect(config) ?? fail .Redis
+    defer conn.close()
+    let marker = conn.get("$id:") ?? fail .Redis
+    marker == .Some(std.bytes.of_str(id))
+}
+
+priv fn fixture_cache_target(prefix: str, id: str, key: str) -> Option<str> fails { FixtureError } {
+    if !key.starts_with(prefix) { fail .Redis }
+    if key == prefix { return .None }
+    .Some("$id:${key[prefix.len()..key.len()]}")
+}
+
+priv fn fixture_copy_cache(config: redis.Config, source: str, id: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { FixtureError } {
+    let conn = redis.Client.connect(config) ?? fail .Redis
+    defer conn.close()
+    let prefix = "$source:"
+    let cursor: u64 = 0
+    loop {
+        let page = conn.scan(cursor, .Some("$prefix*"), .Some(128)) ?? fail .Redis
+        for key in page.keys {
+            let .Some(target) = fixture_cache_target(prefix, id, key)? else { continue }
+            let reply = conn.cmd_strs(["COPY", key.clone(), target, "REPLACE"]) ?? fail .Redis
+            let _ = cache_bool(reply) ?? fail .Redis
+        }
+        if page.cursor == 0 { break }
+        cursor = page.cursor
+    }
+    let _ = conn.cmd_strs(["SET", "$id:", id.clone()]) ?? fail .Redis
+}
+
+priv fn fixture_materialize(run: FixtureRun, parent: str, building: bool) -> TestData
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client }
+    fails { FixtureError } {
+    if !parent.is_empty() && !fixture_owned(parent) { fail .Snapshot }
+    let id = fixture_id()?
+    let root = "${run.config.directory}/instances"
+    let path = "$root/$id"
+    std.sys.Fs.create_dir_mode(path, 0o700) ?? fail .Files
+    errdefer { let _ = try fixture_discard(run, id) }
+    std.sys.Fs.write_atomic("$path/lease", std.json.encode(fixture_lease(run))) ?? fail .Files
+    std.sys.Fs.create_dir_mode("$path/files", 0o700) ?? fail .Files
+    if !parent.is_empty() {
+        let saved = read_fixture_snapshot("$root/$parent")? ?? fail FixtureError.Snapshot
+        if fixture_bucket_files("$root/$parent/files", "$path/files")? != saved.buckets { fail .Snapshot }
+        if saved.redis {
+            if !fixture_cache_used(run.redis_config, parent)? { fail .Snapshot }
+            fixture_copy_cache(run.redis_config, parent, id)?
+        }
+    }
+    let env = fixture_postgres_data(run, id, parent, "$path/files")?
+    let analytics = fixture_analytics_data(run, id, parent)?
+    TestData { id, database: run.config.databases[0].clone(), env, analytics, building, redis_config: run.redis_config.clone() }
+}

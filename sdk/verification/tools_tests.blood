@@ -1566,6 +1566,31 @@ priv fn tool_openapi_context(i: u64) -> Observation {
     }
 }
 
+priv fn tool_openapi_redirect(i: u64) -> Observation {
+    let gateway = tool_bit(i, 1)
+    let follow = tool_bit(i, 2)
+    let env = std.sys.EnvMap.from([("SENKETSU_SERVICE_BOOKS", "http://books"), ("SENKETSU_GATEWAY", "http://edge")]) ?? return .Violation
+    provide { std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let denied = tool_bit(i, 4)
+        let service = tool_resolve(gateway, if denied { "other" } else { "front" }) ?? return observe(denied, true)
+        let peer = if follow { service.with_redirects() ?? return .Violation } else { move service }
+        let ctx = tool_call_context()
+        let tenant: RequestField<str> = RequestField { name: "tenant" }
+        tenant.set(mut ctx, "north") ?? return .Violation
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "next") ?? return .Violation
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Exact { path: "/books" }, 307, move headers, []))
+        http.ClientStubCtrl.on_post("/next", 200, "true")
+        let result = try peer.call<str, bool>(mut ctx, "POST", "/books", "input")
+        let sent = http.ClientStubCtrl.requests()
+        if denied || sent.len() != (if follow { 2 } else { 1 }) { return .Violation }
+        for req in sent {
+            if req.headers.contains("x-senketsu-meta-ctx-tenant") == gateway || !req.headers.contains("traceparent") { return .Violation }
+        }
+        observe(if follow { result is .Ok(true) } else { result is .Err(.Status(307)) }, !follow)
+    }
+}
+
 @derive(http.Query)
 priv struct ToolQuery { q: str }
 
@@ -1705,6 +1730,7 @@ test "proof tools-openapi-document" {
         assert_inputs("tools-openapi-exposure", 8, tool_openapi_exposure)
         assert_inputs("tools-openapi-resolution", 32, tool_openapi_resolution)
         assert_inputs("tools-openapi-context", 4, tool_openapi_context)
+        assert_inputs("tools-openapi-redirect", 8, tool_openapi_redirect)
         assert_inputs("tools-openapi-target", 30, tool_openapi_target)
         assert_inputs("tools-openapi-response", 12, tool_openapi_response)
     }
@@ -1731,15 +1757,15 @@ priv fn tool_graphql_subset(i: u64) -> Observation {
     let kinds = ["query", "mutation", "subscription", "fragment-only"]
     let kind = kinds[i % 4]
     let op_name = if tool_bit(i, 4) { "" } else { "Find" }
-    let field = if tool_bit(i, 8) { "__typename" } else { "title" }
-    let directives: Vec<str> = if tool_bit(i, 16) { ["skip"] } else { [] }
+    let field = if tool_bit(i, 8) { "__schema" } else { "__typename" }
+    let directive = if tool_bit(i, 16) { "defer" } else if tool_bit(i, 32) { "include" } else { "skip" }
     let result = if tool_bit(i, 32) { "interface" } else { "object" }
-    let inputs = if tool_bit(i, 64) { [2u64, 1u64] } else { [2u64, 0u64] }
+    let aliased_tag = tool_bit(i, 64)
     let one_of = tool_bit(i, 128)
-    let executable = (kind == "query" || kind == "mutation") && !op_name.is_empty()
-        && directives.is_empty() && !field.starts_with("__")
-    let supported = result == "object" && !one_of && !tool_bit(tool_closure(inputs, inputs[0]), 1)
-    tool_gate(executable && supported, i < 2)
+    let executable = (kind == "query" || kind == "mutation" || kind == "subscription") && !op_name.is_empty()
+        && (directive == "skip" || directive == "include") && field == "__typename" && !aliased_tag
+    let supported = (result == "object" || result == "interface") && !one_of
+    tool_gate(executable && supported, i < 3 || (i >= 32 && i < 35))
 }
 
 priv fn tool_graphql_shape(i: u64) -> Observation {
@@ -1840,6 +1866,343 @@ priv fn tool_graphql_response(i: u64) -> Observation {
         let response = peer.call<str, ToolGqlReply>(mut ctx, "POST", "/graphql", "query") ?? return tool_gate(false, expected)
         if response.data.is_none() && response.errors.is_empty() { return tool_gate(false, expected) }
         observe(expected && response.data.is_some() == (i < 2) && response.errors.is_empty() == (i == 0), i > 0)
+    }
+}
+
+priv fn tool_graphql_sources(i: u64) -> Observation {
+    let listed = !tool_bit(i, 1)
+    let apis: Vec<str> = if tool_bit(i, 2) { ["books", "admin"] } else { ["books"] }
+    let selected = if tool_bit(i, 4) { "admin" } else { "books" }
+    let binding = ["", "*", "books", "admin", "other"][i / 8]
+    let valid = listed && apis.contains(selected)
+    let output: Option<str> = if !valid { .None }
+        else if binding.is_empty() { .Some("raw") }
+        else if binding == "*" && apis.len() == 1 { .Some("books") }
+        else if !apis.contains(binding) { .None }
+        else if selected == binding { .Some(binding.clone()) } else { .Some("raw") }
+    let expected: Option<str> = match i {
+        0 | 2 | 6 | 22 | 26 => .Some("raw"),
+        8 | 16 | 18 => .Some("books"),
+        30 => .Some("admin"),
+        _ => .None,
+    }
+    observe(output == expected, expected.is_none())
+}
+
+priv fn tool_graphql_peer(i: u64) -> Observation {
+    let peer = tool_service_catalog().client("front", "books", "http://books") ?? return .Violation
+    let service = ["", "books", "front", "Books", "books-other"][i]
+    tool_gate(service.is_empty() || peer.targets(service), i < 2)
+}
+
+priv fn tool_graphql_discovery(i: u64) -> Observation {
+    let path = ["q/a.gql", "q", "q/*.gql", "../q/a.gql", "/q", "C:/q", "q\\..\\b"][i % 7]
+    let flags = i / 7
+    let linked = tool_bit(flags, 1)
+    let bytes: u64 = if tool_bit(flags, 2) { 65537 } else { 65536 }
+    let missing = tool_bit(flags, 4)
+    let matched: Vec<str> = if path == "q/a.gql" { ["a"] } else { ["b", "a"] }
+    let files: Set<str> = Set.new()
+    if !linked && !path.starts_with("/") && !path.contains(":") && !path.replace("\\", "/").split("/").contains("..") {
+        for file in matched { let _ = files.insert(file.clone()) }
+        let _ = files.insert("a")
+    }
+    let published = bytes <= 65536 && !files.is_empty() && !missing
+    observe(published == (i < 3) && (!published || (files.contains("a") && files.len() == (if i == 0 { 1 } else { 2 }))), !published)
+}
+
+priv fn tool_graphql_variants(i: u64) -> Observation {
+    let subtype = tool_bit(i, 1)
+    let guarded = tool_bit(i, 2)
+    let duplicate = tool_bit(i, 4)
+    let existing_tag = tool_bit(i, 8)
+    let wire = if existing_tag || (subtype && !existing_tag) { "__typename" } else { "" }
+    let selections: Vec<bool> = if duplicate { [guarded, false] } else { [guarded] }
+    let required = selections.contains(false)
+    let fields: Vec<str> = ["id"]
+    if subtype { fields.push("title") }
+    let payload = if tool_bit(i, 16) { "Book" } else { "Other" }
+    let title = subtype && !wire.is_empty() && payload == "Book" && fields.contains("title")
+    observe(fields[0] == "id" && (!subtype || wire == "__typename") && required == (i % 8 < 2 || i % 8 >= 4)
+        && title == (i >= 16 && i % 2 == 1), guarded || !title)
+}
+
+priv fn tool_graphql_inputs(i: u64) -> Observation {
+    let edges = if tool_bit(i, 1) { [2u64, 1u64] } else { [2u64, 0u64] }
+    let list = tool_bit(i, 2)
+    let boxed = !list && tool_bit(tool_closure(edges, edges[0]), 1)
+    let nullable = tool_bit(i, 4)
+    let defaulted = tool_bit(i, 8)
+    let required = !nullable && !defaulted
+    observe(boxed == (i % 4 == 1) && required == (i < 4), boxed || defaulted)
+}
+
+priv fn tool_graphql_raw(i: u64) -> Observation {
+    let variables = std.json.Value.parse(["null", r#"{"n":1}"#, "[]", "3", "true"][i % 5]) ?? return .Violation
+    let query = if i >= 10 { "" } else { "query A{n} query B{m}" }
+    let name: Option<str> = if i >= 5 { .Some("B") } else { .None }
+    let doc = GraphqlDocument { query: query.clone(), operation_name: name.clone(), variables }
+    let peer = tool_service_catalog().client("front", "books", "http://books") ?? return .Violation
+    let allowed = i == 0 || i == 1 || i == 5 || i == 6
+    let req = graphql_request(peer, tool_call_context(), GraphqlCall {}, "/graphql", move doc) ?? return tool_gate(false, allowed)
+    let .Json { data } = req.body else { return .Violation }
+    let sent = std.json.decode<GraphqlDocument>(data) ?? return .Violation
+    observe(allowed && sent.operation_name == name && sent.query == query && sent.variables.is_object()
+        && sent.variables.len() == i % 5, false)
+}
+
+priv fn tool_graphql_context(i: u64) -> Observation {
+    let discovered = i % 2 == 1
+    let peer = tool_service_catalog().client("front", "books", "https://books/api") ?? return .Violation
+    peer.forward_fields = discovered
+    let name = ["x-tenant", "Host", "connection", "Sec-WebSocket-Protocol", "x-senketsu-meta-ctx-tenant", "Upgrade", "content-length"][i / 2]
+    let ctx = tool_call_context()
+    let field = RequestField<str> { name: "tenant" }
+    field.set(mut ctx, "secret") ?? return .Violation
+    let call = GraphqlCall {}
+    call.headers.set(name, "sample") ?? return .Violation
+    let doc = GraphqlDocument { query: "subscription { books }" }
+    let req = graphql_request(peer, ctx, call, "/g", move doc) ?? return tool_gate(false, i < 2)
+    observe(i < 2 && req.url == "https://books/api/g" && req.headers.contains("traceparent")
+        && req.headers.contains("x-senketsu-meta-ctx-tenant") == discovered && req.headers.get("x-tenant") == .Some("sample"), !discovered)
+}
+
+priv fn tool_graphql_errors(i: u64) -> Observation {
+    let first = ["NOT_FOUND", "unrecognized", "", "UnAuthEnticated"][i % 4]
+    let body = "{\"errors\":[{\"message\":\"private\",\"extensions\":{\"code\":\"$first\"},\"extra\":8},{\"message\":\"other\",\"extensions\":{\"code\":\"aborted\"}}],\"data\":"
+    body.push(if i < 4 { "null}" } else { "true}" })
+    let envelope = std.json.Value.parse(body) ?? return .Violation
+    let .Err(err) = try graphql_data<bool>(envelope, 0, b"") else { return .Violation }
+    let expected = [GraphqlCode.NotFound, .Unknown, .Unknown, .Unauthenticated][i % 4]
+    observe(err.code == expected && err.message == "private; other" && !std.text.show(err).contains("private")
+        && err.partial_data.is_null() == (i < 4) && err.graphql_errors.len() == 2
+        && err.graphql_errors[0].encode().contains("extra") && graphql_string(err.graphql_errors[1], "message") == "other",
+        expected is .Unknown)
+}
+
+priv fn tool_graphql_status(i: u64) -> Observation {
+    let names = ["canceled", "unknown", "invalid_argument", "deadline_exceeded", "not_found", "already_exists",
+        "permission_denied", "resource_exhausted", "failed_precondition", "aborted", "out_of_range",
+        "unimplemented", "internal", "unavailable", "data_loss", "unauthenticated"]
+    let status: Vec<u16> = [499, 500, 400, 504, 404, 409, 403, 429, 400, 409, 400, 501, 500, 503, 500, 401]
+    let name = names[i % 16]
+    let errors = std.json.Value.parse("{\"extensions\":{\"code\":\"$name\"}}") ?? return .Violation
+    let err = graphql_error(errors, if i >= 16 { 418 } else { 200 }, .Null)
+    observe(err.status == (if i >= 16 { 418 } else { status[i] }) && err.graphql_errors.len() == 1, i >= 16)
+}
+
+priv fn tool_graphql_execute(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let peer = tool_service_catalog().client("front", "books", "http://books") ?? return .Violation
+        let call = GraphqlCall {}
+        let ctx = tool_call_context()
+        let path = "/graphql"
+        let cases = [r#"{"data":true}"#, r#"{"data":true,"errors":[]}"#, r#"{"data":null}"#, r#"{"data":5}"#, "bad"]
+        let status: u16 = if i < 5 { 200 } else { 503 }
+        http.ClientStubCtrl.on_post(path, status, cases[i % 5])
+        let item = try call.execute<bool>(peer, mut ctx, path, GraphqlDocument { query: "query Q{n}" })
+        if call.response.status != status || (item is .Ok(true)) != (i < 2) { return .Violation }
+        if i >= 5 && !(item is .Err(e) && e.code is .Unavailable && e.status == 503) { return .Violation }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header })
+        let failed = try call.execute<bool>(peer, mut ctx, path, GraphqlDocument { query: "query Q{n}" })
+        observe(failed is .Err(e) && e.code is .DeadlineExceeded && e.status == 0 && e.graphql_errors.is_empty()
+            && call.response.status == 0 && http.ClientStubCtrl.open_body_count() == 0, i >= 2)
+    }
+}
+
+priv fn tool_graphql_redirect(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let c = tool_service_catalog().client("front", "books", "http://books/svc") ?? return .Violation
+        let peer = if i == 0 { move c } else { c.with_redirects() ?? return .Violation }
+        let call = GraphqlCall { timeout_ms: 1800 }
+        let ctx = tool_call_context()
+        if !redirect_reply("http://books/svc/query", 308, "next") { return .Violation }
+        let outcome: http.StubReply = match i {
+            2 => .Err { kind: .Timeout { phase: .Header } }
+            3 => .Err { kind: .Cancelled }
+            4 => .Ok { status: 503 }
+            _ => .Ok { status: 200, body: std.bytes.of_str(r#"{"data":true}"#) }
+        }
+        http.ClientStubCtrl.add_route(http.StubRoute.any(.Exact { path: "/svc/next" }, move outcome))
+        let answer = try call.execute<bool>(peer, mut ctx, "/query", GraphqlDocument { query: "query Q{n}" })
+        let sent = http.ClientStubCtrl.requests()
+        if http.ClientStubCtrl.open_body_count() != 0 { return .Violation }
+        if i == 0 { return observe(sent.len() == 1 && call.response.status == 308 && answer.is_err(), true) }
+        if sent.len() != 2 || sent[1].method != .Post || sent[1].body != sent[0].body || sent[1].timeout.total_ms != 1800
+            || call.response.headers.contains("Location") { return .Violation }
+        let ok = match i {
+            1 => answer is .Ok(true) && call.response.status == 200
+            2 => answer is .Err(e) && e.code == .DeadlineExceeded && call.response.status == 0
+            3 => answer is .Err(e) && e.code == .Canceled && call.response.status == 0
+            _ => answer is .Err(e) && e.code == .Unavailable && call.response.status == 503
+        }
+        observe(ok, i != 1)
+    }
+}
+
+priv fn tool_graphql_dial(i: u64) -> Observation {
+    let allow_http = tool_bit(i, 1)
+    let clear = tool_bit(i, 2)
+    let allow_private = tool_bit(i, 4)
+    let ips: Vec<str> = match i / 8 {
+        0 => ["8.8.8.8"], 1 => ["8.8.8.8", "127.0.0.1"], 2 => [], _ => ["bad"],
+    }
+    let dial = GraphqlDial { allow_http, allow_private_ips: allow_private, deadline: http.read_deadline(5, 10) }
+    let granted = (!clear || dial.allow_http) && graphql_allowed(ips, dial)
+    tool_gate(granted && dial.deadline == 10000005, (i < 8 || (i >= 12 && i < 16)) && i % 4 != 2)
+}
+
+priv fn tool_graphql_control(i: u64) -> Observation {
+    let kind = ["ping", "pong", "connection_ack", "next", "error", "complete", "unknown", "invalid"][i % 8]
+    let active = i >= 16
+    let id = if tool_bit(i, 8) { "other" } else { "1" }
+    let text = if kind == "invalid" { "{" } else { "{\"type\":\"$kind\",\"id\":\"$id\"}" }
+    let step = graphql_step(active, text) ?? return tool_gate(false, i % 8 != 7)
+    let valid = match i {
+        0 | 8 | 16 | 24 => step is .Pong,
+        2 | 10 => step is .Acknowledge,
+        19 => step is .Next(_),
+        20 => step is .Error(_),
+        21 => step is .Complete,
+        _ => step is .Ignore,
+    }
+    observe(valid, step is .Ignore)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolWsPhase { Dial, AwaitAck, Receiving, Finishing, Closed, Joined }
+@derive(Copy, Eq, Hash)
+priv enum ToolWsStop { None, Timeout, BadUpgrade, Complete, Cancel, Drop, Error, Lost }
+@derive(Copy, Eq, Hash)
+priv enum ToolWsAction { Upgrade, Reject, Timeout, Ack, Next, Read, Complete, Error, Cancel, Drop, Lose, Flush, Abort, Join }
+@derive(Copy, Eq, Hash)
+priv enum ToolWsRule { Handshake, Delivery, Cancel, Release }
+@derive(Copy)
+priv struct ToolWsModel { rule: ToolWsRule }
+
+@derive(Copy, Eq, Hash)
+priv struct ToolWs {
+    phase: ToolWsPhase = .Dial,
+    stop: ToolWsStop = .None,
+    init: bool = false,
+    subscribed: bool = false,
+    emitted: u8 = 0,
+    pending: u8 = 0,
+    received: u8 = 0,
+    ordered: bool = true,
+    errors: u8 = 0,
+    complete: bool = false,
+    writable: bool = true,
+    socket: bool = true,
+    worker: bool = true,
+}
+
+impl SafetyRule<ToolWs, ToolWsAction> for ToolWsModel {
+    fn init(_m: Self, mut out: Vec<ToolWs>) { out.push(ToolWs {}) }
+    fn actions(_m: Self, _s: ToolWs, mut out: Vec<ToolWsAction>) {
+        for a in [ToolWsAction.Upgrade, .Reject, .Timeout, .Ack, .Next, .Read, .Complete, .Error, .Cancel,
+            .Drop, .Lose, .Flush, .Abort, .Join] { out.push(a) }
+    }
+    fn step(_m: Self, s: ToolWs, a: ToolWsAction) -> Option<ToolWs> {
+        let n = s
+        let active = s.phase is .Receiving
+        let starting = s.phase is .Dial | .AwaitAck
+        match a {
+            .Upgrade if s.phase is .Dial => { n.init = true; n.phase = .AwaitAck },
+            .Reject if s.phase is .Dial => n.stop = .BadUpgrade,
+            .Timeout if starting => n.stop = .Timeout,
+            .Ack if s.phase is .AwaitAck => {
+                let step = graphql_step(active, r#"{"type":"connection_ack"}"#) ?? return .None
+                n.subscribed = step is .Acknowledge
+                n.phase = .Receiving
+            },
+            .Next if active && s.pending == 0 && s.emitted < 2 => {
+                n.emitted += 1
+                n.pending = n.emitted
+            },
+            .Read if s.pending != 0 && !(s.phase is .Joined) && !(s.stop is .Cancel | .Drop) => {
+                n.received += 1
+                n.ordered = s.ordered && s.pending == n.received
+                n.pending = 0
+            },
+            .Complete if active => n.stop = .Complete,
+            .Cancel if active => n.stop = .Cancel,
+            .Drop if active => n.stop = .Drop,
+            .Error if active => n.stop = .Error,
+            .Lose if starting || active => { n.stop = .Lost; n.writable = false },
+            .Flush | .Abort if s.phase is .Finishing => {
+                n.complete = s.writable && s.subscribed && !(s.stop is .Complete)
+                if a is .Abort { n.writable = false }
+                n.socket = false
+                n.phase = .Closed
+            },
+            .Join if s.phase is .Closed && (s.pending == 0 || s.stop is .Cancel | .Drop) => {
+                n.pending = 0
+                n.worker = false
+                n.phase = .Joined
+            },
+            _ => return .None,
+        }
+        if s.stop is .None && !(n.stop is .None) {
+            n.phase = .Finishing
+            if n.stop is .Error | .Lost | .BadUpgrade | .Timeout { n.errors += 1 }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolWs) -> Observation {
+        let terminal = s.phase is .Closed | .Joined
+        match m.rule {
+            .Handshake => {
+                if !s.init && s.subscribed { return .Violation }
+                if s.phase is .Receiving && !s.subscribed { return .Violation }
+                if s.stop is .Timeout | .BadUpgrade { return observe(!s.subscribed && s.emitted == 0 && s.errors == 1, true) }
+                if s.subscribed { .Normal } else { .Pending }
+            },
+            .Delivery => {
+                let failure = s.stop is .Error | .Lost | .BadUpgrade | .Timeout
+                if !s.ordered || s.received > s.emitted || (s.emitted > 0 && !s.subscribed)
+                    || s.errors != (if failure { 1 } else { 0 }) { return .Violation }
+                if s.phase is .Joined && !(s.stop is .Cancel | .Drop) {
+                    return observe(s.received == s.emitted && s.pending == 0, failure)
+                }
+                .Pending
+            },
+            .Cancel => {
+                if !terminal { return .Pending }
+                let expected = s.stop is .Cancel | .Drop | .Error
+                observe(s.complete == expected && (!s.complete || s.subscribed), expected)
+            },
+            .Release => {
+                if s.socket == terminal || (!s.worker && s.socket) { return .Violation }
+                if s.phase is .Joined {
+                    return observe(!s.worker && s.pending == 0, !s.writable || s.received < s.emitted)
+                }
+                if !s.worker { .Violation } else { .Pending }
+            },
+        }
+    }
+}
+
+test "proof tools-graphql-sources" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-graphql-sources", 40, tool_graphql_sources)
+        assert_inputs("tools-graphql-peer", 5, tool_graphql_peer)
+        assert_inputs("tools-graphql-discovery", 56, tool_graphql_discovery)
+        assert_inputs("tools-graphql-variants", 32, tool_graphql_variants)
+        assert_inputs("tools-graphql-inputs", 16, tool_graphql_inputs)
+        assert_inputs("tools-graphql-raw", 15, tool_graphql_raw)
+        assert_inputs("tools-graphql-context", 14, tool_graphql_context)
+        assert_inputs("tools-graphql-errors", 8, tool_graphql_errors)
+        assert_inputs("tools-graphql-status", 32, tool_graphql_status)
+        assert_inputs("tools-graphql-execute", 10, tool_graphql_execute)
+        assert_inputs("tools-graphql-redirect", 5, tool_graphql_redirect)
+        assert_inputs("tools-graphql-dial", 32, tool_graphql_dial)
+        assert_inputs("tools-graphql-control", 32, tool_graphql_control)
+        assert_rule<ToolWsModel, ToolWs, ToolWsAction>("tools-graphql-handshake", ToolWsModel { rule: .Handshake })
+        assert_rule<ToolWsModel, ToolWs, ToolWsAction>("tools-graphql-delivery", ToolWsModel { rule: .Delivery })
+        assert_rule<ToolWsModel, ToolWs, ToolWsAction>("tools-graphql-cancel", ToolWsModel { rule: .Cancel })
+        assert_rule<ToolWsModel, ToolWs, ToolWsAction>("tools-graphql-release", ToolWsModel { rule: .Release })
     }
 }
 

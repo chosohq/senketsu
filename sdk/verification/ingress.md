@@ -6,6 +6,8 @@ Finite input classes represent path bytes, templates, methods, headers, policies
 
 The filesystem model orders edits around snapshot creation. The count boundary uses distinct virtual filenames backed by one identical file; the byte boundary uses actual buffers. For rewrites a symbolic receive-buffer offset exercises 32-bit extent checks without allocating four GiB; representable targets and missing slots use the real forwarder. The reference inspector's database and SQL permission handoff is modeled, not linked to the example binary. PostgreSQL effects, resource-specific inspector logic and user authorization are outside the proof.
 
+Outbound models exercise the SDK's real follow decision, preparation, propagation layer and buffered exchange with a recording single-hop transport. Domains include all seven routed methods, representative response codes and URL forms, both replay classes, the ten-hop boundary, and service/external transitions. Upload proofs cover the one-shot decision and loaded response framing limits, not network scheduling, TLS verification, chunk production, DNS, elapsed deadlines or arbitrary inputs. The separate two-listener test checks actual HTTP writes, reads, timeouts and recovery.
+
 The server model abstracts startup, two connection arrivals, two ticks, either shutdown signal, completion, grace expiry and failures. It checks ownership, release ordering and work accounting, not timely shutdown or OS-level close success. The server's connection limits and mode flags are checked as configuration; timeout settings are replayed against Blood HTTP connection phases. Runtime composition, the listener options handoff, OS signal delivery and socket scheduling remain modeled, not verified against a live listener. No graph proves behavior for arbitrary bytes, arbitrary-length hook chains or an actual browser or deployment.
 
 This inventory covers the implemented subset in docs/release.md and docs/runtime.md, including sdk/routing/README.md, sdk/gateway_tests.blood, sdk/routing/*_tests.blood and tests/e2e.sh. Catalog and security-profile validation, authenticated peer listeners, field codecs, trace retention, SQL execution and job deduplication have separate contracts. The SQL opt-in here is the development handler's handoff to the explorer, not an automatic restriction on arbitrary Inspector implementations.
@@ -16,7 +18,7 @@ The access example's startup options and strict JSON queue handler are modeled i
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| ingress-public-mount | sdk/catalog.blood:203 | The default gateway mounts only public routes and dispatches a match to its declaring service, including when another service has private routes. |
+| ingress-public-mount | sdk/catalog.blood:217 | The default gateway mounts only public routes and dispatches a match to its declaring service, including when another service has private routes. |
 | ingress-method-match | sdk/gateway.blood:15 | A default gateway miss returns 404 and a method mismatch returns 405 with the allowed methods, without invoking the application. |
 | ingress-reserved-paths | sdk/routing/paths.blood:50 | Neither public gateway forwards /healthz, /readyz, /dev or its descendants to application code, even through a wildcard. |
 | ingress-path-form | sdk/routing/paths.blood:46 | Both gateways reject non-origin-form, non-ASCII, control, space, backslash, fragment, duplicate-separator or dot-segment paths before hooks and handlers. |
@@ -51,22 +53,34 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-hook-callback | sdk/routing/edge.blood:187 | A fallible response callback runs instead of the ordinary callback. No edit is success. Strict, the default, stops on Failed with 500 or Unavailable and TimedOut with 503. |
 | ingress-hook-preserve | sdk/routing/edge.blood:195 | DropFailedEdits preserves the original status, body and unrelated headers of target replies and short-circuits through one or more failed edits, without replay. |
 | ingress-hook-diagnostic | sdk/routing/edge.blood:197 | DropFailedEdits records a fixed diagnostic per discarded annotation or response failure, without header names, values or request data, within the trace span budget. |
-| ingress-client-edge | sdk/gateway.blood:49 | Neither explicit nor discovered service clients can be constructed for an undeclared caller-to-target edge. |
-| ingress-client-discovery | sdk/gateway.blood:38 | Discovery requires valid security settings and the target's environment binding, restricted under external security to an exact loopback provider origin. |
-| ingress-client-base | sdk/gateway.blood:51 | Service bases require an HTTP or HTTPS origin with a valid host and optional valid prefix, excluding userinfo, query, fragment and trailing slash. |
-| ingress-client-target | sdk/gateway.blood:65 | Unsupported verbs and invalid relative targets fail before transport, and either leading-slash form preserves the configured authority and prefix. |
-| ingress-client-context | sdk/gateway.blood:84 | Outgoing calls propagate the active trace parent, but only discovered clients send request-local field headers. |
-| ingress-client-request | sdk/gateway.blood:90 | GET and HEAD send no body and other supported verbs send the JSON input with the selected method. |
-| ingress-client-limits | sdk/gateway.blood:82 | Outgoing service calls use a five-second total timeout and a one-MiB response limit. |
-| ingress-client-result | sdk/gateway.blood:91 | A call succeeds only on decodable typed 2xx output, terminates on transport errors or redirects and closes its client span with the result. |
+| ingress-client-edge | sdk/gateway.blood:52 | Neither explicit nor discovered service clients can be constructed for an undeclared caller-to-target edge. |
+| ingress-client-discovery | sdk/gateway.blood:40 | Discovery requires valid security settings and the target's environment binding, restricted under external security to an exact loopback provider origin. |
+| ingress-client-base | sdk/gateway.blood:58 | Service bases require an HTTP or HTTPS origin with a valid host and optional valid prefix, excluding userinfo, query, fragment and trailing slash. |
+| ingress-client-target | sdk/gateway.blood:71 | Unsupported verbs and invalid relative targets fail before transport, and either leading-slash form preserves the configured authority and prefix. |
+| ingress-client-context | sdk/routing/redirect.blood:65 | Outgoing calls propagate the active trace parent, but only discovered clients send request-local field headers. |
+| ingress-client-request | sdk/gateway.blood:93 | GET and HEAD send no body and other supported verbs send the JSON input with the selected method. |
+| ingress-client-limits | sdk/gateway.blood:91 | Outgoing service calls use a five-second total timeout and a one-MiB response limit per request. |
+| ingress-client-result | sdk/gateway.blood:97 | A call succeeds only on decodable typed 2xx output, terminates on transport errors or unfollowed redirects and closes its client span with the result. |
+| ingress-redirect-policy | sdk/routing/redirect.blood:3 | Following is opt-in; reject provider profiles, malformed external bases, same-origin scope extensions and HTTPS downgrades. |
+| ingress-redirect-location | sdk/routing/redirect.blood:91 | Resolve one valid Location against the current URL without escaping configured origins and path prefixes; refuse malformed or ambiguous destinations and downgrades. |
+| ingress-redirect-method | sdk/routing/redirect.blood:94 | Only POST on 301/302 or non-GET/HEAD on 303 becomes a bodyless GET without representation headers; otherwise preserve method and body on the five redirect codes. |
+| ingress-client-raw | sdk/routing/redirect.blood:147 | Raw calls reject unsupported verbs, caller-supplied host or framing controls and nonrelative targets before transport, preserving lower bounds and capping the response at one MiB. |
+| ingress-redirect-stream | sdk/routing/upload.blood:118 | A one-shot upload follows only a rewrite that drops the body, otherwise returning the current response without a replay. |
+| ingress-redirect-budget | sdk/routing/redirect.blood:130 | Follow at most ten hops, preserving the terminal status, URL, headers and body, closing every response and keeping per-hop timeout and size budgets. |
+| ingress-redirect-context | sdk/routing/redirect.blood:45 | Replace stale context, drop credentials and private metadata on origin changes and reprepare only the declared destination without restoring credentials. |
+| ingress-redirect-recovery | sdk/routing/redirect.blood:138 | A failed hop stops immediately without retry or leaked handles or active child; a subsequent independent call can succeed. |
+| ingress-upload-policy | sdk/routing/upload.blood:8 | The upload dialer refuses cleartext and private addresses unless explicitly permitted, and uses the tighter phase or total deadline. |
+| ingress-upload-framing | sdk/routing/upload.blood:32 | Upload replies preserve redirect status and fields after informational responses, respect HEAD, sized, chunked and close-delimited bodies, and reject ambiguous framing, truncation and overflow. |
+| ingress-propagate-hop | sdk/routing/propagate.blood:32 | The propagation layer never follows; preserve the underlying answer or error and prepare context only for the discovered explicit origin and prefix. |
+| ingress-propagate-batch | sdk/routing/propagate.blood:42 | Independent batch entries preserve order and outcomes, propagating only on eligible requests, with separate sampled children unless a parent was supplied. |
 | ingress-plan-only | sdk/server.blood:32 | Configuration validates catalog and security before emitting a plan or returning a runtime; plan emits only the catalog without serving and other commands fail. |
 | ingress-runtime-endpoint | sdk/server.blood:39 | Serving requires a port from 1 through 65535, default 9400, and forbids a development runtime binding all interfaces. |
-| ingress-dev-visibility | sdk/server.blood:85 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
-| ingress-redaction-selection | sdk/server.blood:66 | Only development plus explicit redaction selects the configured redacted gateway telemetry layer. |
-| ingress-probes | sdk/server.blood:107 | Liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
-| ingress-server-limits | sdk/server.blood:124 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
-| ingress-server-drain | sdk/server.blood:129 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
-| ingress-server-release | sdk/server.blood:121 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
+| ingress-dev-visibility | sdk/server.blood:86 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
+| ingress-redaction-selection | sdk/server.blood:67 | Only development plus explicit redaction selects the configured redacted gateway telemetry layer. |
+| ingress-probes | sdk/server.blood:117 | While serving, liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
+| ingress-server-limits | sdk/server.blood:163 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
+| ingress-server-drain | sdk/server.blood:168 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
+| ingress-server-release | sdk/server.blood:159 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
 | ingress-dashboard-host | sdk/dashboard.blood:90 | Dashboard-wrapped requests require an exact localhost or IPv4 loopback Host with configured port, or an exact configured preview host. |
 | ingress-dashboard-origin | sdk/dashboard.blood:91 | Except for preview-enabled HTML and assets, the dashboard requires absent, same-origin or none fetch metadata and any Origin must match local HTTP or configured preview HTTPS. |
 | ingress-dashboard-dispatch | sdk/dashboard.blood:38 | Only registered method and path pairs reach their designated developer operations, with matched application routes delegated and no dashboard catch-all. |

@@ -1,10 +1,12 @@
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
+import { select } from "./envset.mjs"
 
-const [directory, catalog, action, option] = process.argv.slice(2)
+const [directory, catalog, action, option, compiler, targetName = ""] = process.argv.slice(2)
 const slug = name => typeof name === "string" && name.length <= 63 && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
 const tag = name => name.toUpperCase().replaceAll("-", "_")
-const secretKey = (service, name) => `SENKETSU_SECRET_SERVICE_${tag(service)}__${name}`
+const secretKey = (service, name, scope) => scope ? `SENKETSU_SECRET_${tag(scope)}__${name}` :
+  `SENKETSU_SECRET_SERVICE_${tag(service)}__${name}`
 const envName = /^APP_[A-Z][A-Z0-9_]{0,58}$/
 const limit = 65536
 
@@ -24,7 +26,7 @@ function read(path, at, max = limit) {
   try {
     const file = fstatSync(fd)
     if (!file.isFile() || file.size > max) fail(at, "not a regular file or too large")
-    if (at === "secrets.user.toml" && (file.uid !== process.getuid() || (file.mode & 0o077) || file.nlink !== 1)) {
+    if (at.endsWith(".user.toml") && (file.uid !== process.getuid() || (file.mode & 0o077) || file.nlink !== 1)) {
       fail(at, "expected a private file owned by this user (0600)")
     }
     const bytes = Buffer.alloc(file.size + 1)
@@ -46,18 +48,30 @@ function services(root, plan) {
   const all = new Map()
   for (const {name} of plan.services) {
     if (!slug(name) || ["all", "shared"].includes(name) || all.has(name)) fail("catalog", "invalid service")
-    all.set(name, {name, secrets:new Set(), values:new Map()})
+    all.set(name, {name, secrets:new Map(), values:new Map()})
   }
   if (!slug(plan.app) || !all.size) fail("catalog", "invalid application")
-  for (const {service, kind, name} of plan.resources) {
+  const shared = {name:"shared", secrets:new Map(), values:new Map()}
+  const privateKeys = new Set()
+  for (const {service, kind, name, secret_scope:scope = "", required_in:selector} of plan.resources) {
     if (kind !== "secret") continue
-    if (!all.has(service) || typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(name)) {
+    const owner = scope ? shared : all.get(service)
+    if (!owner || !["", "shared", "global"].includes(scope) || (scope && service !== "") ||
+        typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(name) ||
+        owner.secrets.has(name) || (scope ? privateKeys.has(name) : shared.secrets.has(name)) ||
+        (selector !== undefined && typeof selector !== "string")) {
       fail("catalog", "invalid secret declaration")
     }
-    all.get(service).secrets.add(name)
+    if (!scope) privateKeys.add(name)
+    owner.secrets.set(name, {scope, selector, key:secretKey(service, name, scope)})
   }
+  function declarations() {
+    if (shared.secrets.size) all.set("shared", shared)
+    return all
+  }
+  if (action === "check") return declarations()
   const manifest = read(join(root, "senketsu.app.json"), "senketsu.app.json")
-  if (manifest === undefined) return all
+  if (manifest === undefined) return declarations()
   const doc = JSON.parse(manifest)
   if (doc.app !== plan.app) fail("senketsu.app.json", "wrong application")
   const folders = new Set()
@@ -81,11 +95,10 @@ function services(root, plan) {
     }
   }
   if (folders.size !== all.size) fail("manifest", "missing service directory")
-  return all
+  return declarations()
 }
 
-function secrets(text, all) {
-  const file = "secrets.user.toml"
+function secrets(text, all, file = "secrets.user.toml") {
   if (text === undefined) return
   let tables
   try {
@@ -107,15 +120,23 @@ function secrets(text, all) {
 
 function listSecrets(all) {
   const entries = []
+  const missing = action === "check" || option === "--missing"
+  const selectors = [...all.values()].flatMap(({secrets}) =>
+    [...secrets.values()].flatMap(({selector}) => selector === undefined ? [] : [selector]))
+  const matches = select(compiler, selectors, action === "check" ? option : "local", action === "check" ? targetName : "local")
+  if (matches.includes(null)) fail("catalog", "invalid required_in environment selector")
+  let index = 0
   for (const {name:service, secrets, values} of all.values()) {
-    for (const name of secrets) {
-      const source = process.env[secretKey(service, name)] !== undefined ? "environment" :
+    for (const [name, {key, scope, selector}] of secrets) {
+      const required = selector === undefined || matches[index++]
+      const source = process.env[key] !== undefined ? "environment" :
         values.has(name) ? "file" : "missing"
-      if (option !== "--missing" || source === "missing") entries.push({service, name, source})
+      if (!missing || (required && source === "missing")) entries.push({service, name, source,
+        ...(scope && {scope}), ...(selector !== undefined && {required_in:selector})})
     }
   }
   console.log(JSON.stringify(entries))
-  if (option === "--missing" && entries.length) process.exitCode = 1
+  if (missing && entries.length) process.exitCode = 1
 }
 
 function inputValue() {
@@ -133,7 +154,7 @@ function inputValue() {
 
 function setSecret(path, original, all) {
   const file = "secrets.user.toml"
-  const [service, key] = option.split(".")
+  const [service, key] = option.includes(".") ? option.split(".") : ["shared", option]
   const target = all.get(service)
   if (!target?.secrets.has(key)) fail("set", "expected a declared service secret")
   const value = inputValue()
@@ -234,13 +255,16 @@ function load() {
   if ((root !== process.cwd() && !root.startsWith(process.cwd() + "/")) ||
       realpathSync(root) !== root || !lstatSync(root).isDirectory()) fail("root", "expected a checkout directory")
   const all = services(root, JSON.parse(read(catalog, "catalog", 4194304)))
+  if (action === "check") return listSecrets(all)
   const path = join(root, "secrets.user.toml")
   const original = read(path, "secrets.user.toml")
   secrets(original, all)
   if (action === "list") return listSecrets(all)
   if (action === "set") return setSecret(path, original, all)
-  if (action !== undefined) fail("action", "unknown operation")
-  const app = layers(root, new Map())
+  if (action === "test") {
+    for (const file of ["secrets.test.toml", "secrets.test.user.toml"]) secrets(read(join(root, file), file), all, file)
+  } else if (action !== undefined) fail("action", "unknown operation")
+  const app = action === "test" ? new Map() : layers(root, new Map())
   const output = []
   let total = 0
   function add(key, value) {
@@ -253,12 +277,13 @@ function load() {
   for (const [key, value] of app) add(key, value)
   for (const service of all.values()) {
     const {name, folder, values} = service
+    for (const [key, value] of values) add(service.secrets.get(key).key, value)
+    if (name === "shared" || action === "test") continue
     const dir = join(root, folder ?? name)
     const info = lstatSync(dir, {throwIfNoEntry:false})
     if (info ? !info.isDirectory() || realpathSync(dir) !== dir : folder) fail(name, "invalid service directory")
     const scoped = info ? layers(dir, new Map(app), service) : app
     for (const [key, value] of scoped) add(`SENKETSU_ENV_SERVICE_${tag(name)}__${key}`, process.env[key] ?? value)
-    for (const [key, value] of values) add(secretKey(name, key), value)
   }
   writeFileSync(3, output.join(""))
 }

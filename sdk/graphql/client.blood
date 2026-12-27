@@ -1,0 +1,192 @@
+namespace senketsu
+
+@derive(Copy, Eq, Show)
+pub enum GraphqlCode {
+    Canceled, Unknown, InvalidArgument, DeadlineExceeded, NotFound, AlreadyExists, PermissionDenied,
+    ResourceExhausted, FailedPrecondition, Aborted, OutOfRange, Unimplemented, Internal, Unavailable,
+    DataLoss, Unauthenticated,
+}
+
+pub struct GraphqlCallError {
+    pub code: GraphqlCode,
+    pub message: str,
+    pub status: u16 = 0,
+    pub close_code: Option<u16> = .None,
+    pub graphql_errors: Vec<std.json.Value> = [],
+    pub partial_data: std.json.Value = .Null,
+}
+
+impl std.Show for GraphqlCallError {
+    fn show(e: Self, mut out: str) {
+        out.push("GraphQL: ")
+        e.code.show(mut out)
+    }
+}
+
+priv fn graphql_failed(code: GraphqlCode) -> GraphqlCallError {
+    GraphqlCallError { code, message: std.text.show(code) }
+}
+
+priv fn graphql_code(name: str, fallback: GraphqlCode) -> GraphqlCode {
+    match std.text.ascii_lower_str(name) {
+        "canceled" => .Canceled, "unknown" => .Unknown, "invalid_argument" => .InvalidArgument,
+        "deadline_exceeded" => .DeadlineExceeded, "not_found" => .NotFound, "already_exists" => .AlreadyExists,
+        "permission_denied" => .PermissionDenied, "resource_exhausted" => .ResourceExhausted,
+        "failed_precondition" => .FailedPrecondition, "aborted" => .Aborted, "out_of_range" => .OutOfRange,
+        "unimplemented" => .Unimplemented, "internal" => .Internal, "unavailable" => .Unavailable,
+        "data_loss" => .DataLoss, "unauthenticated" => .Unauthenticated,
+        _ => fallback,
+    }
+}
+
+priv fn graphql_status(code: GraphqlCode) -> u16 {
+    match code {
+        .Canceled => 499, .Unknown | .Internal | .DataLoss => 500,
+        .InvalidArgument | .FailedPrecondition | .OutOfRange => 400,
+        .DeadlineExceeded => 504, .NotFound => 404, .AlreadyExists | .Aborted => 409,
+        .PermissionDenied => 403, .ResourceExhausted => 429, .Unimplemented => 501,
+        .Unavailable => 503, .Unauthenticated => 401,
+    }
+}
+
+priv fn graphql_string(value: std.json.Value, key: str) -> str {
+    let .Some(field) = value.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn graphql_http_error(status: u16, body: [u8]) -> GraphqlCallError {
+    let fallback: GraphqlCode = match status {
+        400 => .InvalidArgument, 401 => .Unauthenticated, 403 => .PermissionDenied, 404 => .NotFound,
+        408 | 504 => .DeadlineExceeded, 409 => .AlreadyExists, 429 => .ResourceExhausted, 499 => .Canceled,
+        500 => .Internal, 501 => .Unimplemented, 502 | 503 => .Unavailable, _ => .Unknown,
+    }
+    let parsed = std.json.Value.parse_bytes(body) ?? .Null
+    let code = graphql_code(graphql_string(parsed, "code"), fallback)
+    let message = graphql_string(parsed, "message")
+    if message.is_empty() {
+        message = if body.is_empty() { "HTTP $status" } else { std.text.from_utf8_lossy(body) }
+    }
+    GraphqlCallError { code, message, status: if status >= 400 { status } else { graphql_status(code) } }
+}
+
+priv fn graphql_error(errors: std.json.Value, status: u16, move partial_data: std.json.Value) -> GraphqlCallError {
+    let entries: Vec<std.json.Value> = []
+    let messages: Vec<str> = []
+    let count = if errors.is_array() { errors.len() } else { 1 }
+    for i in 0..count {
+        let entry = if errors.is_array() { errors.at(i) ?? .Null } else { errors.clone() }
+        if !entry.is_object() {
+            let text = std.json.encode(entry.encode())
+            entry = std.json.Value.parse("{\"message\":$text}") ?? .Null
+        }
+        messages.push(graphql_string(entry, "message"))
+        entries.push(move entry)
+    }
+    let code = GraphqlCode.Unknown
+    if !entries.is_empty() && entries[0].get_view("extensions") is .Some(extensions) {
+        code = graphql_code(graphql_string(extensions, "code"), .Unknown)
+    }
+    GraphqlCallError { code, message: std.text.join(messages, "; "), graphql_errors: entries, partial_data,
+        status: if status >= 400 { status } else { graphql_status(code) } }
+}
+
+priv fn graphql_data<T: std.Json>(envelope: std.json.Value, status: u16, body: [u8]) -> T fails { GraphqlCallError } {
+    let data = envelope.get("data") ?? .Null
+    if envelope.get_view("errors") is .Some(errors) && !errors.is_null() && (!errors.is_array() || errors.len() != 0) {
+        fail graphql_error(errors, status, move data)
+    }
+    if status != 0 && (status < 200 || status >= 300) { fail graphql_http_error(status, body) }
+    if data.is_null() { fail graphql_failed(.Unknown) }
+    std.json.decode<T>(data.encode()) ?? fail graphql_failed(.Internal)
+}
+
+pub struct GraphqlInfo {
+    pub status: u16 = 0,
+    pub headers: http.ClientHeaders = http.ClientHeaders.new(),
+}
+
+pub struct GraphqlCall {
+    pub headers: http.ClientHeaders = http.ClientHeaders.new(),
+    pub timeout_ms: u64 = 5000,
+    pub allow_http: bool = false,
+    pub allow_private_ips: bool = false,
+    pub response: GraphqlInfo = GraphqlInfo {},
+}
+
+pub fn Client.targets(peer: Client, service: str) -> bool {
+    peer.target == service
+}
+
+@derive(std.Json)
+pub struct GraphqlDocument {
+    pub query: str,
+    @std.Json(rename: "operationName", omit_empty)
+    pub operation_name: Option<str> = .None,
+    pub variables: std.json.Value = .Null,
+}
+
+pub fn GraphqlDocument.named<V: std.Json>(query: str, name: str, variables: V) -> GraphqlDocument fails { GraphqlCallError } {
+    let values = std.json.Value.parse(std.json.encode(variables)) ?? fail graphql_failed(.InvalidArgument)
+    GraphqlDocument { query: query.clone(), operation_name: .Some(name.clone()), variables: values }
+}
+
+priv fn graphql_request(
+    peer: Client, ctx: Context, call: GraphqlCall, path: str, move document: GraphqlDocument,
+) -> http.ClientRequest fails { GraphqlCallError } {
+    if !valid_path(path) || path.len() > 512 || document.query.is_empty() || document.query.len() > 65536 {
+        fail graphql_failed(.InvalidArgument)
+    }
+    if call.timeout_ms == 0 { fail graphql_failed(.DeadlineExceeded) }
+    if document.variables.is_null() {
+        document.variables = std.json.Value.parse("{}") ?? fail graphql_failed(.Internal)
+    }
+    if !document.variables.is_object() { fail graphql_failed(.InvalidArgument) }
+    let body = std.json.encode(document)
+    if body.len() > 1048576 { fail graphql_failed(.ResourceExhausted) }
+    let request = http.ClientRequest.new(.Post, "${peer.origin}$path")
+        .with_timeout(http.ClientTimeout { total_ms: call.timeout_ms })
+        .with_max_response_bytes(1048576)
+        .with_json_body(body)
+    for field in call.headers.entries() {
+        let name = std.text.ascii_lower_str(field.name)
+        if name.starts_with("x-senketsu-") || name.starts_with("sec-websocket-")
+            || name == "host" || name == "connection" || name == "upgrade" || name == "content-length"
+            || name == "transfer-encoding" || name == "content-type" {
+            fail graphql_failed(.InvalidArgument)
+        }
+        request.headers.set_bytes(name, field.value) ?? fail graphql_failed(.InvalidArgument)
+    }
+    if !request.headers.contains("traceparent") {
+        request.headers.set("traceparent", ctx.traceparent()) ?? fail graphql_failed(.InvalidArgument)
+    }
+    if peer.forward_fields {
+        for field in ctx.fields {
+            request.headers.set("x-senketsu-meta-ctx-${field.name}", field.value) ?? fail graphql_failed(.InvalidArgument)
+        }
+    }
+    request
+}
+
+pub fn GraphqlCall.execute<T: std.Json>(
+    mut call: GraphqlCall, peer: Client, mut ctx: Context, path: str, move document: GraphqlDocument,
+) -> T needs { http.Client, std.sys.Clock } fails { GraphqlCallError } {
+    call.response = GraphqlInfo {}
+    ctx.begin(Operation { service: peer.target.clone(), kind: "client", name: "POST ${peer.target}", resource: peer.target.clone() })
+    let success = false
+    defer ctx.end(success)
+    let request = graphql_request(peer, ctx, call, path, move document)?
+    let response = client_exchange(peer, ctx, move request, 0) catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => fail graphql_failed(.DeadlineExceeded),
+        http.ClientError.Request { kind: .Cancelled, .. } => fail graphql_failed(.Canceled),
+        http.ClientError.Response { status, headers, .. } => {
+            call.response = GraphqlInfo { status, headers }
+            fail graphql_failed(.Unavailable)
+        },
+        _ => fail graphql_failed(.Unavailable),
+    }
+    call.response = GraphqlInfo { status: response.status, headers: response.headers.clone() }
+    let envelope = std.json.Value.parse_bytes(response.bytes()) ?? .Null
+    let result = graphql_data<T>(envelope, response.status, response.bytes())?
+    success = true
+    result
+}

@@ -4,10 +4,13 @@ umask 077
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 out=$tmp/out
+mounted=
 stack=(docker compose --env-file /dev/null -p "sk-images-$$-$RANDOM" -f "$out/compose.json")
 cleanup() {
     if [[ -f $out/compose.json ]]; then "${stack[@]}" down --remove-orphans >/dev/null; fi
     if [[ -s $out/images ]]; then xargs -r docker image rm <"$out/images" >/dev/null; fi
+    if [[ -n $mounted ]]; then docker rm -fv "$mounted" >/dev/null 2>&1 || true; fi
+    if [[ -s $tmp/runtime/images ]]; then xargs -r docker image rm <"$tmp/runtime/images" >/dev/null || true; fi
     rm -rf -- "$tmp"
 }
 trap cleanup EXIT
@@ -48,4 +51,26 @@ chmod 0444 "$tmp/bad"
 if timeout 12 docker run --rm --network none --read-only -v "$tmp/bad:/app/runtime.json:ro" "$image" >"$tmp/rejected" 2>&1; then exit 1; fi
 grep -qx 'blood failure: std.sys.IoError' "$tmp/rejected"
 printf 'Generic packages: independent Blood entry, locked image, loopback gateway and binding drift passed\n'
+bin/senketsu package build "$tmp/hello" "$tmp/groups" development "$tmp/runtime" --entries "$tmp/entries" --mount-runtime
+image=$(jq -er .api.image "$tmp/runtime/images.json")
+printf '%s' '{"metadata":{"app_id":"hello","env_name":"staging","env_type":"production","cloud":"gcp"},
+  "hosted_services":["greeter"],"hosted_gateways":["edge"],"gateways":{"edge":{"origins":["http://hello.localhost"]}}}' >"$tmp/approved"
+pin=$(sha256sum <"$tmp/approved" | cut -d' ' -f1)
+printf '{}\n' >"$tmp/config"
+chmod 0444 "$tmp/config"
+mounted=$(docker create --read-only -p 127.0.0.1::9400 -e SENKETSU_BIND_ALL=1 \
+    -e ENCORE_INFRA_CONFIG_PATH=/etc/release -e "SENKETSU_RUNTIME_SHA256=$pin" \
+    -v "$tmp/config:/etc/release:ro" "$image")
+docker start "$mounted" >/dev/null
+[[ $(timeout 15 docker wait "$mounted") == 1 ]]
+docker logs "$mounted" 2>&1 | grep -Fxq 'senketsu: Mounted bindings do not match the deployment'
+chmod 0644 "$tmp/config"
+cp "$tmp/approved" "$tmp/config"
+chmod 0444 "$tmp/config"
+docker start "$mounted" >/dev/null
+base=http://$(docker port "$mounted" 9400/tcp)
+curl -qfs --noproxy '*' --max-time 5 --retry 5 --retry-connrefused "$base/hello/Grace" |
+    jq -e '.hello=="Grace"' >/dev/null
+[[ $(curl -qsS --noproxy '*' -o /dev/null -w '%{http_code}' "$base/dev/catalog") == 404 ]]
+printf 'Promoted SDK: stale-pin refusal, corrected same-container startup and API routing passed\n'
 bash tests/promotion.sh

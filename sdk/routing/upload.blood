@@ -1,0 +1,139 @@
+namespace senketsu
+
+priv fn upload_deadline(start: u64, ms: u64, limit: u64) -> u64 {
+    if ms == 0 || ms > 5000 { return limit }
+    std.num.min<u64>(limit, std.u64.saturating_add(start, ms * 1000000))
+}
+
+priv fn upload_socket(url: http.Url, deadline: u64, policy: http.ClientFetchConfig) -> http.Socket
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CallError } {
+    let dial = GraphqlDial { deadline, allow_http: policy.allow_http, allow_private_ips: policy.allow_private_ips }
+    graphql_socket(url, dial) ?? fail .Transport
+}
+
+priv fn upload_headers(bytes: [u8]) -> http.ClientHeaders fails { CallError } {
+    let headers = http.ClientHeaders.new()
+    let pos = 0
+    while pos < bytes.len() {
+        let end = std.bytes.find_byte(bytes, pos, bytes.len(), '\r')
+        let colon = std.bytes.find_byte(bytes, pos, end, ':')
+        if colon == end { fail .Transport }
+        let name = std.bytes.to_str(bytes[pos..colon]) ?? fail .Transport
+        let start = colon + 1
+        while start < end && (bytes[start] == 32 || bytes[start] == 9) { start += 1 }
+        let stop = end
+        while stop > start && (bytes[stop - 1] == 32 || bytes[stop - 1] == 9) { stop -= 1 }
+        headers.append_bytes(name, bytes[start..stop]) ?? fail .Transport
+        pos = end + 2
+    }
+    headers
+}
+
+priv fn upload_head(mut socket: http.Socket, mut rx: std.bytes.Bytes, head_only: bool, deadline: u64)
+    -> (u16, http.ClientHeaders, http.BodyFraming)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallError } {
+    for _ in 0..17 {
+        let from = 0
+        while std.bytes.find(rx.view_of(), from, rx.len(), b"\r\n\r\n") == rx.len() {
+            if rx.len() >= http.MAX_REPLY_HEAD { fail .Transport }
+            from = std.u64.saturating_sub(rx.len(), 3)
+            if (socket.read(mut rx, 16384, deadline) ?? fail .Transport) == 0 { fail .Transport }
+        }
+        let head = http.parse_reply_head_span(rx.view_of(), head_only) ?? fail .Transport
+        if head.status == 101 { fail .Transport }
+        if head.status >= 200 {
+            let headers = upload_headers(rx.view_range(head.head_start, head.head_end))?
+            rx.consume(head.body_start)
+            return (head.status, move headers, head.framing)
+        }
+        rx.consume(head.body_start)
+    }
+    fail .Transport
+}
+
+priv fn upload_body(mut socket: http.Socket, mut rx: std.bytes.Bytes, framing: http.BodyFraming,
+    limit: u64, idle_ms: u64, deadline: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CallError } {
+    let body = std.bytes.Bytes.new()
+    let decoder = http.ChunkedDecoder.new()
+    if framing is .Sized { len } && len > limit { fail .Transport }
+    loop {
+        match framing {
+            .Empty => return []
+            .Chunked => {
+                let _ = decoder.feed_bounded(rx.view_of(), mut body, limit) ?? fail .Transport
+                if decoder.is_done() { return body.into_vec() }
+                rx.clear()
+            }
+            .Sized { len } => {
+                if rx.len() >= len {
+                    rx.truncate(len)
+                    return std.mem.replace(mut rx, std.bytes.Bytes.new()).into_vec()
+                }
+            }
+            .UntilClose => if rx.len() > limit { fail .Transport }
+        }
+        let until = upload_deadline(std.sys.Clock.now(), idle_ms, deadline)
+        if (socket.read(mut rx, 16384, until) ?? fail .Transport) == 0 {
+            if !(framing is .UntilClose) { fail .Transport }
+            return std.mem.replace(mut rx, std.bytes.Bytes.new()).into_vec()
+        }
+    }
+}
+
+priv fn upload_once(c: Client, mut req: http.ClientRequest, policy: http.ClientFetchConfig, next: || -> Result<Option<Vec<u8>>, CallError>)
+    -> Option<http.ClientResponse>
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CallError } {
+    let start = std.sys.Clock.now()
+    let deadline = upload_deadline(start, req.timeout.total_ms, std.u64.MAX)
+    let until = upload_deadline(start, req.timeout.headers_ms, deadline)
+    let url = http.parse_url(req.url) ?? fail .Configuration
+    let fields = ""
+    for entry in req.headers.entries() {
+        let value = std.bytes.to_str(entry.value) ?? fail .Configuration
+        fields.push("${entry.name}: $value\r\n")
+    }
+    let tx = std.bytes.Bytes.new()
+    let writer = http.begin_chunked_request(mut tx, req.method, url, fields, false) ?? fail .Configuration
+    let socket = upload_socket(url, upload_deadline(start, req.timeout.connect_ms, until), policy) ?? {
+        writer.abort()
+        fail .Transport
+    }
+    defer socket.close_before(deadline)
+    {
+        errdefer writer.abort()
+        loop {
+            if std.sys.Clock.now() >= until || std.tasks.scope_cancelled() { fail .Transport }
+            socket.write_all(tx.view_of(), until) ?? fail .Transport
+            tx.clear()
+            let .Some(bytes) = next()? else { break }
+            writer.write(mut tx, bytes)
+        }
+    }
+    if !writer.finish(mut tx, "") { fail .Transport }
+    socket.write_all(tx.view_of(), until) ?? fail .Transport
+    socket.flush(until) ?? fail .Transport
+    let rx = std.bytes.Bytes.new()
+    let (status, headers, framing) = upload_head(mut socket, mut rx, req.method == .Head, until)?
+    if advance_hop(c, mut req, status, headers, 0, true) { return .None }
+    let body = upload_body(mut socket, mut rx, framing, req.max_response_bytes, req.timeout.idle_ms, deadline)?
+    if status == 205 && !body.is_empty() { fail .Transport }
+    .Some(http.ClientResponse { status, headers, body, url: req.url.clone(), method: req.method })
+}
+
+pub fn Client.send_stream(c: Client, mut ctx: Context, move req: http.ClientRequest, policy: http.ClientFetchConfig,
+    next: || -> Result<Option<Vec<u8>>, CallError>)
+    -> http.ClientResponse
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { CallError } {
+    if !(req.body is .Empty) || req.headers.contains("expect") { fail .Configuration }
+    start_request(c, mut req)?
+    let child = c.forward_fields && ctx.trace.sampled && !req.headers.contains("traceparent")
+    if child { ctx.begin(client_operation(c, req.method)) }
+    let success = false
+    defer { if child { ctx.end(success) } }
+    prepare_hop(c, ctx, mut req, true) ?? fail .Configuration
+    let reply = upload_once(c, mut req, policy, next)? ?? (client_exchange(c, ctx, move req, 1) ?? fail .Transport)
+    success = reply.status < 400
+    reply
+}

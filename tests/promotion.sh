@@ -22,11 +22,21 @@ cp -R sdk bin workspace.blood package.lock "$tmp/src/"
 cp -R "$fixture" "$tmp/src/deploy/"
 cp -R "$fixture/app" "$tmp/src/examples/library"
 unset SENKETSU_RUNTIME
+export ENCORE_RUNTIME_CONFIG=synthetic-runtime-804 ENCORE_INFRA_CONFIG_PATH=/unshipped/infra-667 \
+    ENCORE_RUNTIME_CONFIG_PATH=/unshipped/proto-606 SENKETSU_RUNTIME_SHA256=unshipped-pin-109
 export SENKETSU_SECRET_GLOBAL__Hidden=never-ship-this-secret-326 SENKETSU_DB_TEST=private-database-912
 jq '.services[1].description="unshipped-description-481"
-    | .resources += [{service:"catalog",kind:"bucket",name:"covers",detail:"unshipped-detail-477"}]
-    | .uses += [{service:"catalog",kind:"bucket",name:"covers",action:"read"}]' "$fixture/library.json" >"$tmp/catalog"
-printf '%s\n' '{"bucket":{"covers":"synthetic-bucket-78103"},"attrs":{"covers":"synthetic-bucket-78103"}}' >"$tmp/map"
+    | .resources += [{service:"catalog",kind:"bucket",name:"covers",detail:"unshipped-detail-477"},
+        {service:"catalog",kind:"topic",name:"books.created"},
+        {service:"catalog",kind:"topic",name:"books.updated"},
+        {service:"reader",kind:"subscription",name:"notify",detail:"books.created"},
+        {service:"catalog",kind:"subscription",name:"notify",detail:"books.updated"}]
+    | .uses += [{service:"catalog",kind:"bucket",name:"covers",action:"read"},
+        {service:"reader",kind:"subscription",name:"books.created.notify",action:"consume"},
+        {service:"catalog",kind:"subscription",name:"books.updated.notify",action:"consume"}]' "$fixture/library.json" >"$tmp/catalog"
+jq -n '{bucket:{covers:"synthetic-bucket-78103"},attrs:{covers:"synthetic-bucket-78103"},subscription:{
+    "books.created.notify":"https://sqs.us-east-1.amazonaws.com/123456789012/synthetic-created-787",
+    "books.updated.notify":"https://sqs.us-east-1.amazonaws.com/123456789012/synthetic-updated-989"}}' >"$tmp/map"
 printf '%s\n' '{"library":"library.main"}' >"$tmp/grouped.entries"
 printf '%s\n' '{"web":"library.main","data":"library.main"}' >"$tmp/split.entries"
 jq '.preview.name="pr-neutral-684" | .preview.origins.edge=["http://preview-923.localhost"]' \
@@ -59,7 +69,13 @@ tag=$(jq -er .library.image "$out/images.json")
 digest=$(docker image inspect -f '{{.Id}}' "$tag")
 pin=$(jq -er .library.runtime_sha256 "$out/images.json")
 jq -e '.metadata.target=="aws" and .provider_bindings.attrs.covers=="synthetic-bucket-78103" and
+    (.provider_bindings.subscription["books.created.notify"] | endswith("synthetic-created-787")) and
+    (.provider_bindings.subscription["books.updated.notify"] | endswith("synthetic-updated-989")) and
     .metadata.environment.name=="pr-neutral-684" and .app_configs.catalog.PageSize==1' "$out/library.runtime.json" >/dev/null
+jq -e '[.service_grants.reader[] | select(.kind=="subscription").name]==["books.created.notify"]' \
+    "$tmp/split/web.runtime.json" >/dev/null
+jq -e '[.service_grants.catalog[] | select(.kind=="subscription").name]==["books.updated.notify"]' \
+    "$tmp/split/data.runtime.json" >/dev/null
 docker image inspect "$digest" >"$tmp/inspect"
 docker history --no-trunc "$digest" >"$tmp/history"
 docker image save "$digest" -o "$tmp/image.tar"
@@ -70,6 +86,9 @@ markers = [value.encode() for value in [
     sys.argv[2], os.environ['SENKETSU_SECRET_GLOBAL__Hidden'], os.environ['SENKETSU_DB_TEST'],
     "synthetic-bucket-78103", "preview-923.localhost", "pr-neutral-684", "unshipped-description-481",
     "unshipped-detail-477", '"PageSize": 1',
+    "synthetic-created-787", "synthetic-updated-989",
+    os.environ['ENCORE_RUNTIME_CONFIG'], os.environ['ENCORE_INFRA_CONFIG_PATH'],
+    os.environ['ENCORE_RUNTIME_CONFIG_PATH'], os.environ['SENKETSU_RUNTIME_SHA256'],
 ]]
 def scan(data):
     if any(marker in data for marker in markers):
@@ -120,7 +139,7 @@ reject 'Expected /app/runtime.json' "${mount[@]}" -e SENKETSU_RUNTIME -e "SENKET
 bad() {
     chmod 0444 "$tmp/bad"
     reject "$1" -v "$tmp/bad:/app/runtime.json:ro" -e "SENKETSU_RUNTIME_SHA256=$(checksum "$tmp/bad")"
-    rm "$tmp/bad"
+    rm -f "$tmp/bad"
 }
 printf '{' >"$tmp/bad"
 bad 'Malformed mounted bindings'
@@ -132,6 +151,10 @@ jq '.metadata.environment.type="preview"' "$dev" >"$tmp/bad"
 bad 'Invalid workload environment'
 jq '.service_grants.catalog=[]' "$dev" >"$tmp/bad"
 bad 'Missing declared service grant'
+for subscription in notify books.updated.notify; do
+    jq --arg name "$subscription" '(.service_grants.reader[]|select(.kind=="subscription")).name=$name' "$dev" >"$tmp/bad"
+    bad 'Missing declared service grant'
+done
 for drift in '.metadata.workload="another"' '.hosted_workers=[]' '.hosted_gateways=["other"]'; do
     jq "$drift" "$dev" >"$tmp/bad"
     bad 'Workload placement does not match this image'
@@ -191,3 +214,4 @@ run() {
 run grouped development library colocated 3
 run grouped preview library colocated 1
 run split preview web remote 1
+bash tests/runtime-inputs.sh "$digest" "$tmp/grouped/catalog.json"
