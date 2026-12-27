@@ -1,0 +1,108 @@
+namespace rpcgen
+
+priv const EFFECTS: str = "needs { rpcchannel.Transport, std.sys.Clock } fails { rpcchannel.CallError }"
+
+priv fn method_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if i > 0 && std.text.is_ascii_upper(b) {
+            let prev = name.byte(i - 1)
+            let next_lower = i + 1 < name.len() && std.text.is_ascii_lower(name.byte(i + 1))
+            if std.text.is_ascii_lower(prev) || (std.text.is_ascii_upper(prev) && next_lower) {
+                out.push("_")
+            }
+        }
+        if b < 128 { out.push_byte(b) }
+    }
+    std.text.ascii_lower_str(out)
+}
+
+priv struct MessageName {
+    priv qualified: str
+    priv decoder: str
+}
+
+priv fn message_names(schema: proto.gen.Schema) -> Map<str, MessageName> {
+    let names: Map<str, MessageName> = Map.new()
+    for file in schema.files {
+        let prefix = ""
+        if !file.package.is_empty() {
+            for word in file.package.split(".") { prefix.push("r#$word.") }
+        }
+        for msg in file.messages {
+            names.insert(msg.full_name.clone(), MessageName {
+                qualified: "${prefix}r#${msg.blood_name}", decoder: "${msg.blood_name}Decoder",
+            })
+        }
+    }
+    names
+}
+
+priv fn reserve_symbol(mut occupied: Set<str>, pkg: str, name: str) fails { Invalid } {
+    if !occupied.insert("$pkg.$name") { fail Invalid { reason: "generated caller name collision: $pkg.$name" } }
+}
+
+priv fn emit_handle(mut out: str, handle: str, input: str, output: MessageName, method: proto.gen.Method) {
+    let t = output.qualified
+    let decoder = "${output.decoder} {}"
+    out.push("\npub linear struct $handle { priv call: rpcchannel.Call }\n")
+    out.push("\npub fn $handle.response_info(s: $handle) -> rpcchannel.ResponseInfo { s.call.response_info() }\n")
+    out.push("\npub fn $handle.cancel(mut s: $handle) needs { rpcchannel.Transport } { s.call.cancel() }\n")
+    out.push("\npub fn $handle.close(move s: $handle) needs { rpcchannel.Transport } {\n    let $handle { call } = move s\n    call.close()\n}\n")
+    if method.client_streaming {
+        out.push("\npub fn $handle.send(mut s: $handle, msg: $input) $EFFECTS { s.call.send(msg.encode())? }\n")
+        out.push("\npub fn $handle.finish(mut s: $handle) $EFFECTS { s.call.finish()? }\n")
+    }
+    if method.server_streaming {
+        out.push("\npub fn $handle.message(mut s: $handle) -> std.Option<$t> $EFFECTS { s.call.message($decoder)? }\n")
+        out.push("\npub fn $handle.next(mut s: $handle) -> std.Option<std.Result<$t, rpcchannel.CallError>> needs { rpcchannel.Transport, std.sys.Clock } {\n")
+        out.push("    match try s.message() {\n        .Ok(.Some(msg)) => .Some(.Ok(move msg)),\n        .Ok(.None) => .None,\n        .Err(err) => .Some(.Err(move err)),\n    }\n}\n")
+    } else {
+        out.push("\npub fn $handle.recv(mut s: $handle) -> rpcchannel.Reply<$t> $EFFECTS { s.call.reply($decoder)? }\n")
+    }
+}
+
+priv fn emit_service(mut out: str, svc: proto.gen.Service, pkg: str, names: Map<str, MessageName>,
+    mut occupied: Set<str>) fails { Invalid } {
+    let client = "${svc.name}Calls"
+    reserve_symbol(mut occupied, pkg, client)?
+    out.push("\npub struct $client { pub client: rpcchannel.Client }\n")
+    for m in svc.methods {
+        let .Some(req) = names.get_view(m.input) else { fail Invalid { reason: "missing request type" } }
+        let .Some(resp) = names.get_view(m.output) else { fail Invalid { reason: "missing response type" } }
+        let path = "/${svc.full_name}/${m.name}"
+        let name = method_name(m.name)
+        let args = if m.client_streaming { "" } else { ", req: ${req.qualified}" }
+        let signature = "pub fn ${client}.r#$name(c: $client, pool: rpcchannel.Pool$args, opts: rpcchannel.Options = rpcchannel.Options.new())"
+        let params = "pool, c.client, \"$path\", opts"
+        if !m.client_streaming && !m.server_streaming {
+            out.push("\n$signature -> rpcchannel.Reply<${resp.qualified}> $EFFECTS {\n")
+            out.push("    rpcchannel.unary($params, req.encode(), ${resp.decoder} {})?\n}\n")
+        } else {
+            let handle = "${svc.name}${m.name}Exchange"
+            reserve_symbol(mut occupied, pkg, handle)?
+            emit_handle(mut out, handle, req.qualified, resp, m)
+            let open = if m.client_streaming { "streaming($params)" } else { "server_stream($params, req.encode())" }
+            out.push("\n$signature -> $handle $EFFECTS {\n    $handle { call: rpcchannel.$open? }\n}\n")
+        }
+    }
+}
+
+priv fn emit_callers(schema: proto.gen.Schema, mut files: Vec<proto.gen.GeneratedFile>) fails { Invalid } {
+    let names = message_names(schema)
+    let occupied: Set<str> = Set.new()
+    for file in schema.files {
+        for msg in file.messages { let _ = occupied.insert("${file.package}.${msg.blood_name}") }
+        for en in file.enums { let _ = occupied.insert("${file.package}.${en.blood_name}") }
+    }
+    for binding in mut files {
+        if !binding.output_path.ends_with(".grpc.blood") { continue }
+        for file in schema.files {
+            if file.path != binding.source_path { continue }
+            for svc in file.services {
+                emit_service(mut binding.content, svc, file.package, names, mut occupied)?
+            }
+        }
+    }
+}

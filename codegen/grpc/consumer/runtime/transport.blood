@@ -1,0 +1,150 @@
+namespace rpcchannel
+
+@repr(transparent)
+priv linear struct TlsStream { priv raw: u64 }
+
+priv linear struct Socket {
+    fd: std.os.Fd,
+    tls: Option<TlsStream>,
+}
+
+priv shareable extern service TransportNative {
+    fn resolve(host: std.ffi.CStr, until: u64, mut addresses: [u8]) -> i32 = "senketsu_rpc_resolve"
+    fn create(fd: i32, host: std.ffi.CStr, ca_file: std.ffi.CStr) -> Option<TlsStream> = "senketsu_rpc_tls_new"
+    fn handshake(stream: TlsStream) -> i32 = "senketsu_rpc_tls_connect"
+    fn read(stream: TlsStream, mut dst: [u8]) -> i64 = "senketsu_rpc_tls_read"
+    fn write(stream: TlsStream, src: [u8]) -> i64 = "senketsu_rpc_tls_write"
+    fn free(stream: TlsStream) = "senketsu_rpc_tls_free"
+}
+
+pub bundle Transport = { TransportNative, std.os.Libc }
+
+priv fn dial_budget(until: u64) -> u64 needs { std.sys.Clock } fails { grpc.Status } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail grpc.Status.deadline_exceeded("connection deadline exceeded") }
+    until - now
+}
+
+priv fn resolve_host(host: str, until: u64) -> Vec<str>
+    needs { Transport, std.sys.Clock } fails { grpc.Status } {
+    if http.parse_ip(host).is_some() { return [host.clone()] }
+    std.sys.dns_validate_host(host) ?? fail grpc.Status.unavailable("invalid host")
+    let buf: [u8; 4096] = [0; 4096]
+    let n = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(host) ?? fail grpc.Status.unavailable("invalid host")
+        TransportNative.resolve(name, until, mut buf)
+    }
+    let _ = dial_budget(until)?
+    if n <= 0 || n.to_u64() > buf.len() { fail grpc.Status.unavailable("host resolution failed") }
+    let addresses = std.text.from_utf8_slice(buf[..n.to_u64()]) ?? fail grpc.Status.unavailable("invalid address")
+    addresses.lines()
+}
+
+priv fn connect_tcp(host: str, port: u16, allow_private: bool, until: u64) -> std.os.Fd
+    needs { Transport, std.sys.Clock } fails { grpc.Status } {
+    let ips = resolve_host(host, until)?
+    for ip in ips {
+        if http.parse_ip(ip).is_none() || (!allow_private && http.is_private(ip)) {
+            fail grpc.Status.unavailable("address not allowed")
+        }
+    }
+    let addresses = std.sys.SocketAddr.from_dns(ips, port) ?? fail grpc.Status.unavailable("invalid address")
+    for i in 0..addresses.len() {
+        let left = dial_budget(until)? / (addresses.len() - i)
+        let attempt = try std.os.tcp_connect_addr(addresses[i], std.sys.poll_timespec(.Some(left)))
+        if move attempt is .Ok(fd) { return move fd }
+    }
+    let _ = dial_budget(until)?
+    fail grpc.Status.unavailable("connection failed")
+}
+
+priv fn wait_socket(fd: i32, writable: bool, timeout_ns: u64) needs { Transport } {
+    let events = if writable { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+    let fds = std.os.poll_batch(fd, events)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), std.sys.poll_timeout_ms(.Some(timeout_ns))) ?? return
+}
+
+priv fn TlsStream.close(move stream: TlsStream) needs { Transport } {
+    TransportNative.free(stream)
+    let TlsStream { raw: _ } = move stream
+}
+
+priv fn connect_tls(fd: i32, host: str, ca_file: str, until: u64) -> TlsStream
+    needs { Transport, std.sys.Clock } fails { grpc.Status } {
+    let handle = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(host) ?? fail grpc.Status.unavailable("invalid host")
+        let file = std.ffi.CStr.from_str(ca_file) ?? fail grpc.Status.unavailable("invalid trust store")
+        TransportNative.create(fd, name, file)
+    }
+    let .Some(stream) = move handle else {
+        let _ = dial_budget(until)?
+        fail grpc.Status.unavailable("TLS setup failed")
+    }
+    errdefer stream.close()
+    loop {
+        let _ = dial_budget(until)?
+        let step = TransportNative.handshake(stream)
+        let left = dial_budget(until)?
+        if step == 1 { return move stream }
+        if step < 0 { fail grpc.Status.unavailable("TLS handshake failed") }
+        wait_socket(fd, step == 2, left)
+    }
+}
+
+priv fn dial(url: http.Url, allow_private: bool, ca_file: str, until: u64) -> Socket
+    needs { Transport, std.sys.Clock } fails { grpc.Status } {
+    let _ = dial_budget(until)?
+    let host = if url.host.starts_with("[") && url.host.ends_with("]") {
+        url.host[1..url.host.len() - 1].clone()
+    } else { url.host.clone() }
+    let fd = connect_tcp(host, url.port, allow_private, until)?
+    errdefer std.os.close_quiet(move fd)
+    let _ = dial_budget(until)?
+    std.os.set_nonblocking(fd) ?? fail grpc.Status.unavailable("socket setup failed")
+    let tls: Option<TlsStream> = if url.scheme is .Https {
+        .Some(connect_tls(fd.borrow().raw_fd(), host, ca_file, until)?)
+    } else { .None }
+    Socket { fd: move fd, tls: move tls }
+}
+
+priv fn socket_descriptor(s: Socket) -> i32 { s.fd.borrow().raw_fd() }
+
+priv fn socket_read(mut s: Socket, mut dst: [u8]) -> u64 needs { Transport } fails { grpc.Status } {
+    if dst.is_empty() { return 0 }
+    if s.tls is .Some(stream) {
+        let n = TransportNative.read(stream, mut dst)
+        if n < 0 { fail grpc.Status.unavailable("TLS read failed") }
+        return n.to_u64()
+    }
+    let n = std.os.recv(s.fd, mut dst) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { return 0 }
+            fail grpc.Status.unavailable("socket read failed")
+        }
+    }
+    if n == 0 { fail grpc.Status.unavailable("connection closed") }
+    n
+}
+
+priv fn socket_write(mut s: Socket, src: [u8]) -> u64 needs { Transport } fails { grpc.Status } {
+    if src.is_empty() { return 0 }
+    if s.tls is .Some(stream) {
+        let n = TransportNative.write(stream, src)
+        if n < 0 { fail grpc.Status.unavailable("TLS write failed") }
+        return n.to_u64()
+    }
+    let n = std.os.send(s.fd, src) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { return 0 }
+            fail grpc.Status.unavailable("socket write failed")
+        }
+    }
+    if n == 0 { fail grpc.Status.unavailable("connection closed") }
+    n
+}
+
+priv fn socket_close(move s: Socket) needs { Transport } {
+    let Socket { fd, tls } = move s
+    if move tls is .Some(stream) { stream.close() }
+    std.os.close_quiet(move fd)
+}

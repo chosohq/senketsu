@@ -1,0 +1,249 @@
+namespace rpcapp
+
+priv layer Idle: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + 300_000_000_000 }
+    ..
+}
+
+priv fn client(base: str) -> catalog.v1.ShelfCalls {
+    catalog.v1.ShelfCalls { client: rpcchannel.Client.new(base)
+        .timeout_ms(3_000).header("X-Tenant", "default").header("x-default", "all") }
+}
+
+priv fn mode(name: str) -> rpcchannel.Options { rpcchannel.Options.new().header("x-mode", name) }
+
+priv fn session(info: rpcchannel.ResponseInfo) -> str {
+    assert info.status == 200
+    assert info.headers.get_bin("X-Reply-Bin") == .Some([0, 255, 16])
+    assert info.headers.get("grpc-status") is .None
+    info.headers.get("x-session") ?? ""
+}
+
+priv fn completed(info: rpcchannel.ResponseInfo, expected: str) {
+    assert session(info) == expected && !expected.is_empty()
+    assert info.trailers.get("grpc-status") == .Some("0")
+    assert info.trailers.get("x-trailer") == .Some("done")
+    assert info.trailers.get_bin("x-finish-bin") == .Some([1, 2])
+}
+
+priv fn shapes(pool: rpcchannel.Pool, base: str) -> str
+    needs { rpcchannel.Transport, std.sys.Clock } fails { rpcchannel.CallError } {
+    let c = client(base)
+    let opts = mode("metadata").header("x-tenant", "old").header("X-TENANT", "override").header("x-bin", "AP8Q")
+    let reply = c.lookup(pool, common.Id { id: 42 }, opts)?
+    assert reply.value.id == 42
+    let key = session(reply.info)
+    completed(reply.info, key)
+    let chat = c.echo(pool, opts)?
+    defer chat.close()
+    assert chat.response_info().status == 0
+    let wire: Vec<u8> = [8, 42, 152, 6, 7]
+    let msg = common.Id.decode(wire, proto.Options.standard()) ?? common.Id {}
+    chat.send(msg)?
+    let .Some(answer) = chat.message()? else { assert false; return "" }
+    assert answer.encode() == wire && session(chat.response_info()) == key
+    let counter = c.count(pool, opts)?
+    defer counter.close()
+    counter.send(common.Id { id: 6 })?
+    let list = client("$base///").list(pool, catalog.v1.Page { limit: 3 }, opts)?
+    defer list.close()
+    assert session(list.response_info()) == key
+    assert list.response_info().trailers.fields.is_empty()
+    assert list.message()? == .Some(common.Id { id: 3 })
+    assert list.next() is .Some(.Ok(common.Id { id: 2, .. }))
+    assert list.message()? == .Some(common.Id { id: 1 })
+    assert list.message()? is .None && list.next() is .None
+    completed(list.response_info(), key)
+    counter.send(common.Id { id: 4 })?
+    counter.finish()?
+    assert (try counter.send(common.Id {})) is .Err(rpcchannel.CallError { code: .FailedPrecondition, .. })
+    let count = counter.recv()?
+    assert count.value.count == 2
+    completed(count.info, key)
+    chat.send(common.Id { id: 5 })?
+    assert chat.next() is .Some(.Ok(common.Id { id: 5, .. }))
+    chat.finish()?
+    assert chat.message()? is .None
+    completed(chat.response_info(), key)
+    completed(client(base).lookup(pool, msg, mode("inherited"))?.info, key)
+    let writer = proto.Writer.new()
+    writer.uint64(1, 3)
+    writer.bytes(99, Vec.filled<u8>(262_144, 97))
+    let large = writer.finish()
+    let newer = common.Id.decode(large, proto.Options.standard()) ?? common.Id {}
+    assert c.lookup(pool, newer)?.value.encode() == large
+    key
+}
+
+priv fn check_detail(err: rpcchannel.CallError) {
+    assert err.code == .NotFound && err.status == 404 && err.info.status == 200
+    assert err.grpc_details.len() == 1
+    let d = err.grpc_details[0]
+    let m = d.to_msg("common.Id", catalog.v1.IdDecoder {}) ?? common.Id {}
+    assert m.id == 73
+    assert (try d.to_msg("wrong.Type", catalog.v1.IdDecoder {})) is .Err
+}
+
+priv fn errors(pool: rpcchannel.Pool, base: str, key: str)
+    needs { rpcchannel.Transport, std.sys.Clock } fails { rpcchannel.CallError } {
+    let c = client("$base/base")
+    let msg = common.Id { id: 1 }
+    for option in [mode("plain").header("bad key", "bad"), mode("plain").header("x-bin", "xxx!"),
+        mode("plain").header("grpc-timeout", "0S"), mode("plain").header("x-id", "a\nb")] {
+        let .Err(err) = (try c.lookup(pool, msg, option)) else { assert false; return }
+        assert err.code == .InvalidArgument && err.status == 0 && err.info.status == 0
+    }
+    let .Err(missing) = (try c.lookup(pool, msg, mode("missing"))) else { assert false; return }
+    check_detail(missing)
+    assert missing.message == "not here" && missing.info.trailers.fields.is_empty()
+    assert missing.info.headers.get("grpc-status") == .Some("5")
+    assert rpcchannel.unless_not_found(try c.lookup(pool, msg, mode("missing")))? is .None
+    let stream = c.list(pool, catalog.v1.Page {}, mode("late"))?
+    defer stream.close()
+    for i in 0..3 { assert stream.message()? == .Some(common.Id { id: 3 - i }) }
+    let .Some(.Err(late)) = stream.next() else { assert false; return }
+    check_detail(late)
+    assert late.message == "gone now" && late.info.trailers.get("grpc-status") == .Some("5")
+    assert stream.message()? is .None
+    let .Err(proxy) = (try client("$base/proxy").lookup(pool, msg)) else { assert false; return }
+    assert proxy.code == .Unavailable && proxy.status == 502 && proxy.message == "upstream down"
+    assert proxy.info.status == 502 && proxy.info.headers.get("x-proxy") == .Some("yes")
+    assert proxy.grpc_details.is_empty()
+    for bad in ["none", "extra", "bad"] {
+        let .Err(err) = (try c.lookup(pool, msg, mode(bad))) else { assert false; return }
+        assert err.code == .Internal && err.status == 0 && err.info.status == 200
+    }
+    assert (try c.lookup(pool, msg, mode("reset"))) is .Err(rpcchannel.CallError { code: .Cancelled, status: 0, .. })
+    completed(c.lookup(pool, msg)?.info, key)
+    assert (try c.lookup(pool, msg, mode("drop"))) is .Err(rpcchannel.CallError { code: .Unavailable, status: 0, .. })
+    assert session(c.lookup(pool, msg)?.info) != key
+}
+
+priv fn deadlines(pool: rpcchannel.Pool, base: str)
+    needs { rpcchannel.Transport, std.sys.Clock } fails { rpcchannel.CallError } {
+    let short = catalog.v1.ShelfCalls { client: rpcchannel.Client.new(base).timeout_ms(60) }
+    let msg = common.Id { id: 8 }
+    assert (try short.lookup(pool, msg, mode("slow"))) is .Err(rpcchannel.CallError { code: .DeadlineExceeded, status: 0, .. })
+    assert short.lookup(pool, msg, mode("slow").timeout_ms(1_000))?.value.id == 8
+    let none = mode("no-timeout").no_timeout()
+    assert short.lookup(pool, msg, none)?.value.id == 8
+    let no_limit = short.list(pool, catalog.v1.Page {}, none)?
+    defer no_limit.close()
+    for i in 0..3 { assert no_limit.message()? == .Some(common.Id { id: 3 - i }) }
+    assert no_limit.message()? is .None
+    let upload = short.count(pool, none)?
+    defer upload.close()
+    upload.finish()?
+    assert upload.recv()?.value.count == 0
+    let alive = short.echo(pool, none)?
+    defer alive.close()
+    alive.send(msg)?
+    assert alive.message()? == .Some(msg.clone())
+    let stream = short.list(pool, catalog.v1.Page {}, mode("gaps").timeout_ms(150))?
+    defer stream.close()
+    assert stream.message()? == .Some(common.Id { id: 3 })
+    assert stream.message()? == .Some(common.Id { id: 2 })
+    assert (try stream.message()) is .Err(rpcchannel.CallError { code: .DeadlineExceeded, status: 0, .. })
+    assert stream.message()? is .None
+    let late = short.count(pool, mode("slow").timeout_ms(80))?
+    defer late.close()
+    late.send(msg)?
+    late.finish()?
+    assert (try late.recv()) is .Err(rpcchannel.CallError { code: .DeadlineExceeded, .. })
+    let silent = short.echo(pool, mode("silent").timeout_ms(80))?
+    defer silent.close()
+    silent.send(msg)?
+    assert (try silent.message()) is .Err(rpcchannel.CallError { code: .DeadlineExceeded, .. })
+    assert silent.message()? is .None
+    let cancelled = short.echo(pool)?
+    defer cancelled.close()
+    cancelled.cancel()
+    assert (try cancelled.message()) is .Err(rpcchannel.CallError { code: .Cancelled, .. })
+    let early = short.echo(pool)?
+    early.close()
+    alive.send(msg)?
+    assert alive.message()? == .Some(msg)
+    alive.finish()?
+    assert alive.message()? is .None
+}
+
+priv fn exercise(args: Vec<str>) needs { rpcchannel.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { rpcchannel.CallError } {
+    let plain = "http://127.0.0.1:${args[1]}"
+    let secure = "https://localhost:${args[2]}/base"
+    let pool = rpcchannel.Pool.new(rpcchannel.Policy { allow_http: true, allow_private: true })
+    defer pool.close()
+    let msg = common.Id { id: 9 }
+    if args[0] == "untrusted" {
+        assert (try client(secure).lookup(pool, msg)) is .Err(rpcchannel.CallError { code: .Unavailable, status: 0, .. })
+        return
+    }
+    let strict = rpcchannel.Pool.new()
+    defer strict.close()
+    assert (try client("$plain/base").lookup(strict, msg)) is .Err
+    assert (try client(secure).lookup(strict, msg)) is .Err
+    for url in ["https://127.0.0.1:${args[2]}/base", "https://localhost:${args[5]}/base", "http://127.0.0.1:${args[4]}/base"] {
+        assert (try client(url).lookup(pool, msg)) is .Err(rpcchannel.CallError { code: .Unavailable, status: 0, .. })
+    }
+    let start = std.sys.Clock.now()
+    let stalled = client("https://localhost:${args[3]}/base")
+    assert (try stalled.lookup(pool, msg, rpcchannel.Options.new().timeout_ms(200))) is .Err(rpcchannel.CallError { code: .DeadlineExceeded, status: 0, .. })
+    assert std.sys.Clock.now() - start < 2_000_000_000
+    let tls = shapes(pool, secure)?
+    let key = shapes(pool, "$plain/base")?
+    assert tls != key
+    assert session(client("$plain/other").lookup(pool, msg)?.info) != key
+    deadlines(pool, "$plain/base")?
+    errors(pool, plain, key)?
+    let c = client("$plain/base")
+    scope {
+        let one = fork { try c.lookup(pool, common.Id { id: 1 }, mode("slow")) }
+        let two = fork { try c.lookup(pool, common.Id { id: 2 }) }
+        let .Ok(a) = one.join_ok() else { assert false; return }
+        let .Ok(b) = two.join_ok() else { assert false; return }
+        assert a.value.id == 1 && b.value.id == 2 && session(a.info) == session(b.info)
+    }
+    let held = c.echo(pool)?
+    defer held.close()
+    held.send(msg)?
+    assert held.message()? == .Some(msg.clone())
+    let old = session(held.response_info())
+    for i in 0..65 {
+        let _ = client("$plain/evict$i").lookup(pool, msg)?
+    }
+    let renewed = session(c.lookup(pool, msg)?.info)
+    assert old != renewed
+    held.send(msg)?
+    assert held.message()? == .Some(msg.clone())
+    held.finish()?
+    assert held.message()? is .None
+    let before = std.sys.Fs.list("/proc/self/fd") ?? []
+    let then = std.sys.Clock.now()
+    for i in 0..256 {
+        let reply = c.lookup(pool, common.Id { id: i })?
+        assert reply.value.id == i && session(reply.info) == renewed
+    }
+    let elapsed = std.sys.Clock.now() - then
+    let after = std.sys.Fs.list("/proc/self/fd") ?? []
+    assert !before.is_empty() && before.len() == after.len()
+    std.sys.Stdio.eprintln("256 warm RPCs in ${elapsed / 1_000} us, ${after.len()} open descriptors")
+    let idle = provide { Idle } { c.lookup(pool, msg)? }
+    assert session(idle.info) != renewed
+    let pruned = std.sys.Fs.list("/proc/self/fd") ?? []
+    assert !pruned.is_empty() && pruned.len() + 60 < after.len()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, rpcchannel.Transport, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 6 { return 2 }
+        let before = std.sys.Fs.list("/proc/self/fd") ?? return 1
+        exercise(args) catch { e => {
+            std.sys.Stdio.eprintln("unexpected RPC error ${e.code.to_u8()} ${e.status}: ${e.message}")
+            return 1
+        } }
+        let after = std.sys.Fs.list("/proc/self/fd") ?? return 1
+        assert after.len() == before.len()
+        0
+    }
+}
