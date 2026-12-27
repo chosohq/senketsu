@@ -54,6 +54,7 @@ class Collector(BaseHTTPRequestHandler):
         clients = query("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND client_addr IS NOT NULL")
         if clients == "0":
             assert redis_clients() == 0
+        self.server.spans.extend(spans)
         self.server.batches.append((clients, [span["name"] for span in spans]))
         if self.server.hold.wait(10):
             self.send_response(self.server.status)
@@ -65,6 +66,7 @@ class Collector(BaseHTTPRequestHandler):
 def process(*args, budget=5000, status=200, hold=False, entry=binary):
     with ThreadingHTTPServer(("127.0.0.1", 0), Collector) as sink:
         sink.batches = []
+        sink.spans = []
         sink.status = status
         sink.hold = threading.Event()
         if not hold:
@@ -135,6 +137,15 @@ def post():
     return conn
 
 
+def check_receipt(sink, publish):
+    assert sink.batches == [("0", ["SUB issue-receipt", "bucket"])]
+    consumer, write = sink.spans
+    assert consumer["traceId"] == publish["traceId"] == write["traceId"]
+    assert consumer["parentSpanId"] == publish["spanId"]
+    assert write["parentSpanId"] == consumer["spanId"]
+    assert all(attr["key"] != "senketsu.resource" for attr in write["attributes"])
+
+
 with process() as (child, sink):
     until(ready)
     with socket.create_connection(("127.0.0.1", port), timeout=6) as early:
@@ -158,6 +169,7 @@ with process() as (child, sink):
     assert len(sink.batches) == 1
     clients, names = sink.batches[0]
     assert clients == "0" and names.count("POST /orders") == 1 and "INSERT orders" in names and "GET /orders" not in names
+    publish, = [span for span in sink.spans if span["name"] == "PUBLISH order-placed"]
 
 query("""
     INSERT INTO senketsu_deliveries(topic,subscription,message_id,position,ordering_key,payload,context)
@@ -177,7 +189,7 @@ with contextlib.ExitStack() as stack:
         assert child.poll() is None and not sink.batches
     finish(child)
     assert query("SELECT attempt FROM senketsu_deliveries") == "0"
-    assert sink.batches == [("0", ["SUB issue-receipt", "PUT receipt"])]
+    check_receipt(sink, publish)
 
 with open(os.path.join(storage, "invoices.lock"), "rb") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -194,7 +206,7 @@ with process("receipts") as (child, sink):
     until(lambda: query("SELECT count(*) FROM senketsu_deliveries") == "0")
     child.send_signal(signal.SIGINT)
     finish(child)
-    assert sink.batches == [("0", ["SUB issue-receipt", "PUT receipt"])]
+    check_receipt(sink, publish)
 
 with process(budget=300, hold=True) as (child, sink):
     until(ready)
