@@ -84,6 +84,14 @@ reject 'Reserved workload scope' -e SENKETSU_RUNTIME_SCOPE=forged
 reject 'Conflicting deployment bindings' -e SENKETSU_DB_BOOKS=sensitive-marker-31 -e LIBRARY_DB_PASSWORD=fixture
 input file runtime.pb
 reject 'Empty ENCORE_RUNTIME_CONFIG' -e ENCORE_RUNTIME_CONFIG=
+jq '(.resources[] | select(.kind=="subscription")).service |= (if .=="reader" then "catalog" else "reader" end) |
+    (.uses[] | select(.kind=="subscription")).service |= (if .=="reader" then "catalog" else "reader" end)' "$catalog" >"$tmp/swapped"
+chmod 0444 "$tmp/swapped"
+status=0
+timeout 15 docker run --rm --read-only --network none "${args[@]}" -e LIBRARY_DB_PASSWORD=fixture \
+    -v "$tmp/swapped:/app/catalog.json:ro" "$image" >"$tmp/log" 2>&1 || status=$?
+[[ $status == 1 ]]
+grep -Fxq 'Invalid bindings' "$tmp/log"
 input file inline
 reject 'Invalid or unsupported runtime protobuf'
 input inline inline

@@ -35,7 +35,7 @@ const resources = catalog.resources.filter(item => item.service === name)
       <div class="panel divided">
         <a v-for="item in resources" :key="resourceLink(item)" :href="resourceLink(item)" class="entry">
           <UIcon :name="sectionFor(resourcePage[item.kind]).icon" class="muted" />
-          {{ item.name }} <span class="muted">{{ item.kind }}</span>
+          {{ resourceName(item) }} <span class="muted">{{ item.kind }}</span>
           <UIcon name="i-lucide-chevron-right" class="muted ml-auto" />
         </a>
         <StateMessage v-if="!resources.length" text="No resources declared." />

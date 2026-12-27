@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, resolve } from 'node:path'
+import { queueNames } from './subscriptions.mjs'
 
 const [control, operation, action, ...args] = process.argv.slice(2)
 const project = basename(control)
@@ -80,7 +81,7 @@ function protect() {
   console.log(`Protected ${project} (${target}). Preview the intended action before execution.`)
 }
 
-function packageAccess(release, compose, groups, scratch, mounts) {
+function packageAccess(release, compose, groups, policy, scratch, mounts) {
   const roles = Object.keys(groups)
   const workload = role => split ? role : 'storefront'
   const providers = split ? { api: compose.services.provider, worker: compose.services['worker-provider'] }
@@ -138,9 +139,9 @@ function packageAccess(release, compose, groups, scratch, mounts) {
         bindings[kind] ??= Object.create(null)
         bindings[kind][resource] = id
         if (['bucket', 'topic', 'subscription', 'secret'].includes(kind)) {
-          const owner = release.catalog.resources.find(r => r.kind === kind && r.name === resource)
+          const owner = policy.permissions.find(p => p.workload === name && p.kind === kind && p.name === resource)?.owner
           requireThat(owner && typeof id === 'string', 'unmatched physical binding')
-          physical[kind === 'secret' ? `secret:${owner.service}:${resource}` : `${kind}:${resource}`] = id
+          physical[kind === 'secret' ? `secret:${owner}:${resource}` : `${kind}:${resource}`] = id
         }
       }
     }
@@ -240,16 +241,23 @@ function prepare(scratch) {
   const policy = release && policyReview(release, baseline?.policy, scratch)
   const report = policy?.report
   const mounts = new Map()
-  const access = action === 'up' ? packageAccess(release, config, policy.groups, scratch, mounts) : null
+  const access = action === 'up' ? packageAccess(release, config, policy.groups, report, scratch, mounts) : null
   const effective = access ? accessRows(report, access) : []
   const prior = baseline?.effective ?? []
   const removals = new Set(report?.pending_removals ?? [])
   const replacements = []
   if (access) {
+    const current = queueNames(report.resources)
+    const selectors = new Map()
+    for (const [pair, name] of queueNames(baseline?.policy.resources ?? [])) {
+      selectors.set(`subscription:${name}`, current.has(pair) ? `subscription:${current.get(pair)}` : null)
+    }
     for (const [id, old] of Object.entries(baseline?.physical ?? {})) {
-      if (access.physical[id] !== old) {
+      const key = selectors.has(id) ? selectors.get(id) : id
+      const after = key ? access.physical[key] ?? null : null
+      if (after !== old) {
         removals.add(id)
-        replacements.push({ id, before: old, after: access.physical[id] ?? null })
+        replacements.push({ id, before: old, after })
       }
     }
   }

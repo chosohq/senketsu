@@ -1,3 +1,5 @@
+include "subscriptions";
+
 def require(test; message):
   if test then . else error("senketsu policy: " + message) end;
 
@@ -101,21 +103,23 @@ def model($catalog; $policy):
       | map(require(type == "object" and valid_kind and valid_name and (.service | known($names));
             "invalid resource kind, name or owner")
           | if .kind == "subscription" then {kind, name, service, detail} else {kind, name, service} end)
-      | require(distinct_by(resource_id); "duplicate resource")
-      | sort_by(resource_id)) as $resources
-  | ($resources | INDEX(resource_id)) as $owners
+      | sort_by(resource_id, .detail)) as $resources
+  | ($resources | subscription_targets | require(distinct_by(resource_id); "duplicate resource")) as $targets
+  | ($targets | INDEX(resource_id)) as $owners
   | require(all($resources[]; .kind != "subscription" or
       ((.detail | type == "string") and ("topic:" + .detail | known($owners)))); "unknown subscription topic")
   | (.uses | to_entries
       | map(.key as $i | .value
-          | require(only(["service","kind","name","action"]) and valid_action and valid_name
-              and (.service | known($names)) and (resource_id | known($owners));
+          | require(only(["service","kind","name","action"]) and valid_action
+              and (if .kind == "subscription" then (.name | type == "string") else valid_name end)
+              and (.service | known($names)) and (resource_id | known($owners))
+              and (.kind != "subscription" or $owners[resource_id].service == .service);
               "uses[\($i)]: invalid service, resource or action")
           | {service, kind, name, action})
       | require(distinct_by(.); "duplicate use")
       | sort_by(.service, .kind, .name, .action)) as $uses
   | ($policy | groups($services)) as $workloads
-  | ($policy | rules($names; $resources)) as $rules
+  | ($policy | rules($names; $targets)) as $rules
   | ($uses | permissions($workloads; $owners)) as $permissions
   | {app, services: $services, resources: $resources, uses: $uses, workloads: $workloads,
      rules: $rules, permissions: $permissions, findings: ($uses | findings($rules; $owners; $workloads; $permissions))};
@@ -136,15 +140,18 @@ def changes($prior; $next):
   reduce ["services","resources","uses","rules","workloads","permissions"][] as $k
     ({}; .[$k] = {added: ($next[$k] | difference($prior[$k])), removed: ($prior[$k] | difference($next[$k]))});
 
+def removal_key: [resource_id, .detail] | @json;
+
 documents
 | model(.[1]; .[0]) as $next
-| (if $count == 3 then changes((.[2] | baseline($next.app)); $next) else null end) as $changes
-| ($next.resources | INDEX(resource_id)) as $remaining
-| [$changes.resources.removed[]?
+| (if $count == 3 then (.[2] | baseline($next.app)) else null end) as $prior
+| (if $prior then changes($prior; $next) else null end) as $changes
+| ($next.resources | INDEX(removal_key)) as $remaining
+| [($prior.resources // [] | subscription_targets)[] | resource_id] as $ids
+| [($prior.resources // [] | to_entries[]) | .key as $i | .value
     | select(.kind != "cron" and .kind != "config")
-    | select($remaining[resource_id] == null or
-        (.kind == "subscription" and .detail != $remaining[resource_id].detail))
-    | resource_id] as $removals
+    | select($remaining[removal_key] == null)
+    | $ids[$i]] as $removals
 | ($ARGS.positional | sort) as $confirmed
 | require(($confirmed | distinct_by(.)) and ($confirmed - $removals == []);
     "each --confirm-remove must name a distinct stateful removal from this baseline")

@@ -45,10 +45,10 @@ variable "catalog" {
 
   validation {
     condition = alltrue([for r in var.catalog.resources :
-      contains([for t in var.catalog.resources : t.name if t.kind == "topic"], r.detail)
+      !strcontains(r.name, ".") && contains([for t in var.catalog.resources : t.name if t.kind == "topic"], r.detail)
       if r.kind == "subscription"
     ])
-    error_message = "A subscription detail must exactly match a declared topic name."
+    error_message = "A subscription name cannot contain a period and its detail must exactly match a declared topic name."
   }
 
   validation {
@@ -60,12 +60,12 @@ variable "catalog" {
     condition = length(distinct(var.catalog.uses)) == length(var.catalog.uses) && alltrue([
       for edge in var.catalog.uses : contains(var.catalog.services[*].name, edge.service) &&
       contains(lookup(local.actions, edge.kind, []), edge.action) &&
-      anytrue([for r in var.catalog.resources :
+      (edge.kind == "subscription" || anytrue([for r in var.catalog.resources :
         r.kind == edge.kind && r.name == edge.name &&
         (!contains(["secret", "config"], r.kind) || r.service == edge.service)
-      ])
+      ]))
     ])
-    error_message = "Declare each use once with a known service, resource and action. Secrets and config require the owner."
+    error_message = "Declare each use once with a known service, resource and action. Secrets, config and subscriptions require the owner."
   }
 }
 
@@ -74,9 +74,14 @@ locals {
     database = ["read", "write"], cache = ["read", "write"], bucket = ["read", "write", "delete", "list"],
     topic    = ["publish"], subscription = ["consume"], secret = ["read"], config = ["read"], cron = ["run"]
   }
-  kinds = keys(local.actions)
-  slugs = [for r in var.catalog.resources : replace(lower(r.name), "/[._]/", "-")]
-  ids   = [for i, r in var.catalog.resources : "${var.prefix}-${r.kind}-${local.slugs[i]}"]
+  kinds         = keys(local.actions)
+  subscriptions = { for r in var.catalog.resources : r.name => r.detail... if r.kind == "subscription" }
+  shared        = [for r in var.catalog.resources : r.kind == "subscription" && length(lookup(local.subscriptions, r.name, [])) > 1]
+  names         = [for i, r in var.catalog.resources : local.shared[i] ? "${r.detail}.${r.name}" : r.name]
+  slugs = [for i, r in var.catalog.resources : replace(lower(
+    local.shared[i] ? "${r.detail}--${r.name}" : r.name
+  ), "/[._]/", "-")]
+  ids = [for i, r in var.catalog.resources : "${var.prefix}-${r.kind}-${local.slugs[i]}"]
 }
 
 output "resources" {
@@ -94,7 +99,7 @@ output "resources" {
   }
 
   value = { for kind in local.kinds : kind => {
-    for i, r in var.catalog.resources : r.name => merge(
+    for i, r in var.catalog.resources : local.names[i] => merge(
       { id = local.ids[i], service = r.service },
       kind == "subscription" ? { topic = r.detail, dead_letter_id = "${var.prefix}-dlq-${local.slugs[i]}" } : {}
     ) if r.kind == kind
@@ -114,6 +119,15 @@ output "services" {
 }
 
 output "permissions" {
+  precondition {
+    condition = alltrue([for edge in var.catalog.uses :
+      anytrue([for i, r in var.catalog.resources :
+        r.kind == "subscription" && local.names[i] == edge.name && r.service == edge.service
+      ]) if edge.kind == "subscription"
+    ])
+    error_message = "Only the owning service may consume a subscription. Qualify shared names as topic.subscription."
+  }
+
   value = { for service in var.catalog.services[*].name : service => {
     for kind in local.kinds : kind => {
       for edge in var.catalog.uses : edge.name => edge.action... if edge.kind == kind && edge.service == service

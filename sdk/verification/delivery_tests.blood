@@ -7,6 +7,48 @@ priv fn delivery_name_case(i: u64) -> Observation {
     observe((try broker_check_name(name, topic)).is_ok() == valid, !valid)
 }
 
+priv fn delivery_queue_scope(i: u64) -> Observation {
+    let topic = if i & 1 == 0 { "orders.created" } else { "orders.paid" }
+    let other = if i & 1 == 0 { "orders.paid" } else { "orders.created" }
+    let sub = Topic.utf8(topic).exactly_once().subscription("notify")
+    let rejected = i & 2 != 0
+    let op = i / 4
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let reply: Vec<u8> = []
+        if op == 0 {
+            sql_rows(mut reply, "message_id", pg.TEXT, .None, if rejected { 0 } else { 1 }, 'I')
+        } else if op == 1 {
+            sql_rows(mut reply, "outcome", pg.TEXT, .Some("requeued"), if rejected { 0 } else { 1 }, 'I')
+        } else {
+            sql_exec_reply(mut reply, if rejected { "INSERT 0 0" } else { "INSERT 0 1" })
+            if rejected { sql_rows(mut reply, "confirmed", pg.TEXT, .None, 0, 'I') }
+        }
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = sql_sent(server) ?? return .Violation
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let accepted = if op == 0 { (try sub.claim(mut conn)).is_ok() }
+        else if op == 1 { sub.replay(mut conn, 7) ?? return .Violation }
+        else {
+            let msg = Delivery { id: 7, data: "event", raw_data: [], published_ms: 0, attempt: 1,
+                ordering_key: "", meta: MessageContext {}, receipt: BrokerReceipt { topic: topic.clone(),
+                    subscription: "notify", id: 7, token: 9, lease_ms: 1000, confirmed: true } }
+            msg.ack(mut conn) ?? return .Violation
+        }
+        let wire = sql_sent(server) ?? return .Violation
+        let predicate = match op {
+            0 => r"d.topic = $1 AND d.subscription = $2 AND d.message_id = s.message_id",
+            1 => r"d.topic = $1 AND d.subscription = $2 AND d.message_id = g.message_id",
+            _ => r"topic = $1 AND subscription = $2 AND message_id = $3",
+        }
+        observe(accepted != rejected && wire.contains(predicate) && (op != 2 || wire.contains(r"AND lease_token = $4")) &&
+            wire.contains("$topic\0\0\0\x06notify") &&
+            !wire.contains(other) && (op == 0 || wire.contains("notify\0\0\0\x017")), rejected)
+    }
+}
+
 priv fn delivery_defaults(i: u64) -> Observation {
     let t = if i % 2 == 0 { Topic.utf8("x") } else { Topic.new<str>("x") }
     let a = t.subscription("a")
@@ -166,6 +208,7 @@ priv fn delivery_reasons(i: u64) -> Observation {
 test "proof delivery-binding-names" {
     provide { std.sys.SystemStdio } {
         assert_inputs("delivery-binding-names", 22, delivery_name_case)
+        assert_inputs("delivery-queue-scope", 12, delivery_queue_scope)
         assert_inputs("delivery-policy-defaults", 4, delivery_defaults)
         assert_inputs("delivery-policy-bounds", 36, delivery_bounds)
         assert_inputs("delivery-confirmed-binding", 4, delivery_confirmed)

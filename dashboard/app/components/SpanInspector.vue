@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import type { Catalog, Span } from '~/types'
 const { catalog, span } = defineProps<{ catalog: Catalog, span: Span }>()
-const resource = catalog.resources.find(r => r.name === span.resource && r.service === span.service)
-  ?? catalog.resources.find(r => r.name === span.resource)
+const resource = findResource(catalog.resources, [span.resource, span.service])
+  ?? findResource(catalog.resources, [span.resource])
 const known = catalog.services.some(service => service.name === span.service)
 const tab = ref('Span')
 const tabs = ['Span', 'Resource', 'JSON'].map(label => ({ label, value: label }))
@@ -21,7 +21,7 @@ const attributes = computed(() => tab.value === 'Span'
       <ServiceLink v-if="known" :name="span.service" :catalog />
       <span v-else>{{ span.service }}</span>
       <a v-if="resource" class="link inline-row" :href="resourceLink(resource)">
-        <UIcon :name="sectionFor(resourcePage[resource.kind]).icon" /> {{ resource.kind }} · {{ resource.name }}
+        <UIcon :name="sectionFor(resourcePage[resource.kind]).icon" /> {{ resource.kind }} · {{ resourceName(resource) }}
       </a>
     </div>
     <div v-if="span.detail">

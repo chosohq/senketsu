@@ -51,7 +51,7 @@ IAM or cloud-provider enforcement. See docs/release.md:17 and deploy/isolated/RE
 | workloads-worker-placement | sdk/workloads/bindings.blood:102 | Workers are distinct service.worker pairs with a hosted service and a valid service-style worker name. |
 | workloads-load | sdk/workloads/bindings.blood:109 | Missing, unreadable, malformed or inconsistent bindings fail loading rather than yielding a partial or permissive workload. |
 | workloads-target | sdk/workloads/bindings.blood:127 | The binding must match the resolved deployment target including the self-hosted default; an invalid target fails closed. |
-| workloads-listen-gate | sdk/server.blood:78 | A configured runtime must decode its path and validate the selected binding before exposing the catalog or listening; absent configuration preserves the full plan. |
+| workloads-listen-gate | sdk/server.blood:79 | A configured runtime must decode its path and validate the selected binding before exposing the catalog or listening; absent configuration preserves the full plan. |
 | workloads-route-projection | sdk/workloads/bindings.blood:137 | Restriction removes only unhosted services' routes, preserving hosted routes, service identities, resources and call edges. |
 | workloads-mount-file | sdk/workloads/mount.blood:33 | Native JSON launcher inputs must be readable regular files at the fixed paths, not final symlinks, invalid UTF-8, malformed documents or files over 16 MiB. |
 | workloads-mount-pin | sdk/workloads/mount.blood:89 | Only the exact independently pinned bytes can start, including fields outside the SDK projection; a missing or stale digest fails. |
@@ -71,6 +71,7 @@ IAM or cloud-provider enforcement. See docs/release.md:17 and deploy/isolated/RE
 | workloads-runtime-meta | sdk/workloads/deployment.blood:56 | Preserve distinct runtime application ID and slug, independent name, type and cloud from enums by number or name, not from a request or profile. |
 | workloads-runtime-deploy | sdk/workloads/deployment.blood:66 | Build, deployment time, hosted names and optional declared worker are taken from deployment metadata; reject malformed timestamps and invalid worker claims. |
 | workloads-runtime-scope | sdk/workloads/deployment.blood:85 | Derive exact grants only from image placement, requiring matching application, services, workers, gateways and declared peers, independent of supplied settings. |
+| workloads-runtime-subscriptions | sdk/workloads/deployment.blood:112 | Same-named subscriptions retain their full topic-qualified target and owning service through launch and catalog validation; neither a bare name nor the sibling topic grants access. |
 | workloads-runtime-target | sdk/workloads/deployment.blood:90 | Descriptive cloud metadata never enables a provider. Explicit AWS and GCP deployments must match it and still require external security. |
 | workloads-runtime-gateways | sdk/workloads/deployment.blood:132 | Gateway IDs and names are unique, with a concrete first origin and no ambiguous hosts or catch-alls. Legacy base URLs cannot claim another gateway's hostname. |
 | workloads-runtime-settings | sdk/workloads/deployment.blood:164 | Settings must be valid JSON bytes with exactly one value per supplied declared service and name; shared values reach only declared consumers. |
