@@ -72,7 +72,7 @@ Reversible migration models check the native selector, sparse step planner, pref
 | sql-pg-cli-action | bin/postgres:41 | One database and exactly one action for migrate, no actions for inspection, counts only by equals, bounded targets and review tokens only for set. |
 | sql-pg-cli-scope | bin/postgres:65 | Only loopback checkout-managed declared databases and local namespace targets are admitted; no arbitrary connection, database or migration-directory overrides. |
 | sql-pg-cli-ownership | bin/postgres:114 | A stopped namespace requires exclusive run ownership and an unused local volume; a running one requires a matching managed session and database. |
-| sql-pg-cli-pending | bin/senketsu:338 | Merely adding up or down SQL cannot trigger a watched restart and thereby apply pending migrations. |
+| sql-pg-cli-pending | bin/senketsu:357 | Merely adding up or down SQL cannot trigger a watched restart and thereby apply pending migrations. |
 | sql-pg-cli-mcp | sdk/cmd/pgcli/mcp.blood:31 | The opt-in stdio server scopes status and mutation to its selected database, requires confirmation for mutation and preserves target and review requirements. |
 | sql-explorer-input | sdk/database/explorer.blood:141 | Invalid JSON requests and bodies over 1 MiB return an error without executing database actions. |
 | sql-explorer-actions | sdk/database/explorer.blood:113 | Only tables, structure and rows are available by default, query and insert require allow_sql and unknown actions always fail. |
@@ -86,13 +86,13 @@ Reversible migration models check the native selector, sparse step planner, pref
 | sql-explorer-errors | sdk/database/explorer.blood:146 | Connection and protocol failures expose only generic errors while server failures retain SQLSTATE and message. |
 | sql-ch-endpoint | sdk/clickhouse/clickhouse.blood:52 | Only a nonzero port and a valid database name with internal hyphens allowed and senketsu_, senketsu-, encore_ and encore- prefixes reserved may target HTTP on 127.0.0.1. |
 | sql-ch-request-bounds | sdk/clickhouse/clickhouse.blood:56 | Reject blank, NUL-containing or over-256-KiB SQL, over 32 parameters, or a value or encoded URL over 8192 bytes before transport. |
-| sql-ch-parameters | sdk/clickhouse/clickhouse.blood:63 | Bind NUL-free scalar values outside the SQL body as escaped URL components under unique ASCII identifiers of at most 64 bytes starting with a letter or underscore. |
-| sql-ch-mode | sdk/clickhouse/clickhouse.blood:61 | Queries request readonly=2 while writes disable async inserts and require synchronous mutations and alters. |
+| sql-ch-parameters | sdk/clickhouse/clickhouse.blood:67 | Bind NUL-free scalar values outside the SQL body as escaped URL components under unique ASCII identifiers of at most 64 bytes starting with a letter or underscore. |
+| sql-ch-mode | sdk/clickhouse/clickhouse.blood:65 | Queries request readonly=2 while writes disable async inserts and require synchronous mutations and alters. |
 | sql-ch-budget | sdk/clickhouse/clickhouse.blood:58 | Require completion with a 10-second server limit, 15-second total client timeout, throwing result overflow, at most 4096 rows and 1 MiB response data. |
 | sql-ch-no-replay | sdk/clickhouse/README.md:26 | Each accepted operation sends one independent POST and does not automatically retry an uncertain write. |
-| sql-ch-response | sdk/clickhouse/clickhouse.blood:80 | Only HTTP 200 with no exception-code header and a nonempty query ID permits response decoding. |
-| sql-ch-query-result | sdk/clickhouse/clickhouse.blood:90 | A query must decode typed JSON data with no exception and a matching row count within the limit. |
-| sql-ch-exec-result | sdk/clickhouse/clickhouse.blood:99 | An exec response with any body is not success. |
+| sql-ch-response | sdk/clickhouse/clickhouse.blood:84 | Only HTTP 200 with no exception-code header and a nonempty query ID permits response decoding. |
+| sql-ch-query-result | sdk/clickhouse/clickhouse.blood:94 | A query must decode typed JSON data with no exception and a matching row count within the limit. |
+| sql-ch-exec-result | sdk/clickhouse/clickhouse.blood:103 | An exec response with any body is not success. |
 | sql-ch-migration-files | sdk/clickhouse/scripts.blood:55 | Only digits_description.up.sql names participate, numeric overflow and duplicate versions fail and execution order is numeric. |
 | sql-ch-migration-input | sdk/clickhouse/scripts.blood:65 | Before acquiring a lock require at most 1024 regular, non-symlink UTF-8 files, each at most 256 KiB, totaling at most 16 MiB, with digests available. |
 | sql-ch-migration-split | sdk/clickhouse/scripts.blood:10 | Split only unquoted, uncommented semicolons, require 1–256 nonempty SQL statements and reject NUL, bare dollar syntax, nested blocks and unterminated quotes or blocks. |

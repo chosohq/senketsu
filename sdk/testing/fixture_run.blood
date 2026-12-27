@@ -1,0 +1,196 @@
+namespace senketsu
+
+pub bundle FixtureHost = {
+    std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.Client, std.tasks.Tasks,
+}
+
+pub struct FixtureConfig {
+    pub directory: str,
+    pub sources: Vec<str> = ["."],
+    pub databases: Vec<Database>,
+    pub analytics: Vec<ClickHouse> = [],
+    pub modules: FixtureModule = FixtureModule { defaults: [] },
+    pub system: Option<Catalog> = .None,
+}
+
+pub struct FixtureRun {
+    priv config: FixtureConfig,
+    priv postgres: pg.Config,
+    priv redis_config: redis.Config,
+    priv server: str,
+    priv migrations: Vec<Vec<ClickHouseMigration>>,
+    priv source: str,
+    priv token: str,
+}
+
+pub linear struct FixtureSuite {
+    priv owner: std.os.Fd,
+    priv run: FixtureRun,
+}
+
+priv fn fixture_id() -> str needs { std.sys.Random } fails { FixtureError } {
+    let bytes = std.sys.Random.bytes(16) ?? fail .UnsafeBinding
+    if bytes.len() != 16 { fail .UnsafeBinding }
+    "skf_${std.enc.hex_str(bytes)}"
+}
+
+priv fn fixture_owned(id: str) -> bool {
+    id.len() == 36 && id.starts_with("skf_") && std.enc.is_lower_hex(id[4..36])
+}
+
+priv fn fixture_lock(path: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { FixtureError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) ?? fail .Files
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .Files
+    if !(stat.kind is .File) { fail .InvalidDirectory }
+    std.sys.Fs.lock(fd, mode) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .Busy,
+        _ => fail .Files,
+    }
+    move fd
+}
+
+priv fn fixture_read(path: str) -> str needs { std.sys.Fs } fails { FixtureError } {
+    if !(std.sys.Fs.exists(path) ?? fail FixtureError.Files) { return "" }
+    std.sys.Fs.read_text(path) ?? fail .Files
+}
+
+priv fn fixture_digest_file(path: str) -> str needs { std.sys.Fs } fails { FixtureError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail .Files
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? fail .Files
+    if !(stat.kind is .File) { fail .InvalidSource }
+    let hash = std.hash.Blake3.new()
+    let offset: u64 = 0
+    while offset < stat.len {
+        let n = std.num.min(stat.len - offset, 65536)
+        let part = std.sys.Fs.read_exact_at(fd, offset, n) ?? fail .Files
+        hash.update(part)
+        offset += n
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn fixture_inputs(path: str, cache: str, mut files: Vec<str>) needs { std.sys.Fs } fails { FixtureError } {
+    if path == cache { return }
+    let stat = std.sys.Fs.lstat(path) ?? fail .InvalidSource
+    if stat.kind is .File {
+        files.push("${path.len()}:$path:${fixture_digest_file(path)?}")
+        return
+    }
+    if !(stat.kind is .Dir) { fail .InvalidSource }
+    for entry in std.sys.Fs.list(path) ?? fail FixtureError.InvalidSource {
+        if entry.kind is .Dir && (entry.name == ".git" || entry.name == ".senketsu" || entry.name == "node_modules" || entry.name == ".nuxt" || entry.name == ".output") {
+            continue
+        }
+        fixture_inputs(std.path.join(path, entry.name), cache, mut files)?
+    }
+}
+
+priv fn fixture_source(config: FixtureConfig) -> str needs { std.sys.Fs } fails { FixtureError } {
+    if config.sources.is_empty() || config.databases.is_empty() || config.databases.len() > 128 || config.analytics.len() > 128 {
+        fail .InvalidDeclaration
+    }
+    let names: Set<str> = Set.new()
+    let layout: Vec<str> = ["v1", std.json.encode(config.system)]
+    let files: Vec<str> = []
+    for source in config.sources {
+        let path = std.sys.Fs.resolve(source) ?? fail FixtureError.InvalidSource
+        fixture_inputs(path, config.directory, mut files)?
+    }
+    if files.is_empty() { fail .InvalidSource }
+    for db in config.databases {
+        let key = db.env_key() ?? fail FixtureError.InvalidDeclaration
+        if !names.insert(key) { fail .InvalidDeclaration }
+        layout.push("pg:${db.name}:${db.migrations}")
+        if !db.migrations.is_empty() { fixture_inputs(db.migrations, config.directory, mut files)? }
+    }
+    for db in config.analytics {
+        if !valid_name(db.name.replace("-", "_"), "database") || !names.insert("ch:${db.name}") {
+            fail .InvalidDeclaration
+        }
+        layout.push("ch:${db.name}:${db.migrations}")
+        if !db.migrations.is_empty() { fixture_inputs(db.migrations, config.directory, mut files)? }
+    }
+    files.sort()
+    let inputs: Vec<Vec<str>> = [layout, files]
+    std.enc.hex_32(std.hash.blake3(std.json.encode(inputs)))
+}
+
+priv fn fixture_run(config: FixtureConfig, token: str) -> FixtureRun
+    needs { std.sys.Env, std.sys.Fs, http.Client, OpenSsl }
+    fails { FixtureError } {
+    let root = config.directory
+    let stat = std.sys.Fs.lstat(root) ?? fail .InvalidDirectory
+    if !root.starts_with("/") || !(stat.kind is .Dir) || (stat.mode & 0o077) != 0
+        || (std.sys.Fs.resolve(root) ?? "") != root || !fixture_owned(token) {
+        fail .InvalidDirectory
+    }
+    let (postgres, redis_config) = test_settings() ?? fail .UnsafeBinding
+    let source = fixture_source(config)?
+    let server = if config.analytics.is_empty() { "" } else { fixture_clickhouse(config.analytics)? }
+    let migrations: Vec<Vec<ClickHouseMigration>> = []
+    for db in config.analytics {
+        if db.migrations.is_empty() { migrations.push([]) }
+        else { migrations.push(clickhouse_migrations(db.migrations) ?? fail FixtureError.Analytics) }
+    }
+    FixtureRun { config: config.clone(), postgres, redis_config, server, migrations, source, token: token.clone() }
+}
+
+priv fn FixtureRun.identity(run: FixtureRun) -> str {
+    "${run.token}:${run.source}:${run.postgres.port}:${run.redis_config.port}:${run.server}"
+}
+
+pub fn FixtureSuite.start(config: FixtureConfig) -> FixtureSuite
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client, OpenSsl }
+    fails { FixtureError } {
+    let run = fixture_run(config, fixture_id()?)?
+    let root = config.directory
+    let owner = fixture_lock("$root/owner", .ExclusiveNonBlocking)?
+    errdefer std.sys.Fs.close_quiet(move owner)
+    let gate = fixture_lock("$root/gate", .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move gate)
+    std.sys.Fs.write_atomic("$root/active", b"closed") ?? fail .Files
+    std.sys.Fs.make_dir_all("$root/instances") ?? fail .Files
+    let instances = std.sys.Fs.lstat("$root/instances") ?? fail .InvalidDirectory
+    if !(instances.kind is .Dir) { fail .InvalidDirectory }
+    fixture_sweep(run, true)?
+    std.sys.Fs.write_atomic("$root/active", run.identity()) ?? fail .Files
+    FixtureSuite { owner: move owner, run }
+}
+
+pub fn FixtureSuite.run(suite: FixtureSuite) -> FixtureRun { suite.run.clone() }
+pub fn FixtureRun.token(run: FixtureRun) -> str { run.token.clone() }
+
+priv fn fixture_enter(run: FixtureRun) -> std.os.Fd needs { std.sys.Fs } fails { FixtureError } {
+    let gate = fixture_lock("${run.config.directory}/gate", .Shared)?
+    errdefer std.sys.Fs.close_quiet(move gate)
+    if fixture_read("${run.config.directory}/active")? != run.identity() { fail .Closed }
+    let abandoned = fixture_lock("${run.config.directory}/owner", .ExclusiveNonBlocking) catch {
+        FixtureError.Busy => return move gate,
+        _ => ?,
+    }
+    std.sys.Fs.close_quiet(move abandoned)
+    fail .Closed
+}
+
+pub fn FixtureRun.join(config: FixtureConfig, token: str) -> FixtureRun
+    needs { std.sys.Env, std.sys.Fs, http.Client, OpenSsl }
+    fails { FixtureError } {
+    let run = fixture_run(config, token)?
+    std.sys.Fs.close_quiet(fixture_enter(run)?)
+    run
+}
+
+pub fn FixtureSuite.close(move suite: FixtureSuite, retain: bool = true)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client }
+    fails { FixtureError } {
+    let FixtureSuite { owner, run } = move suite
+    defer std.sys.Fs.close_quiet(move owner)
+    let root = run.config.directory
+    std.sys.Fs.write_atomic("$root/active", b"closed") ?? fail .Files
+    let gate = fixture_lock("$root/gate", .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move gate)
+    fixture_sweep(run, retain)?
+}

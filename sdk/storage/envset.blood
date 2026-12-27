@@ -1,0 +1,178 @@
+namespace senketsu
+
+pub struct SecretTarget {
+    pub environment: SettingsEnvironment = .Production,
+    pub name: str = "",
+}
+
+pub fn settings_environment(kind: str) -> SettingsEnvironment fails { InvalidPlan } {
+    match kind {
+        "production" => .Production,
+        "development" => .Development,
+        "preview" => .Preview,
+        "local" => .Local,
+        "test" => .Test,
+        _ => fail InvalidPlan { reason: "Invalid environment type" },
+    }
+}
+
+priv fn env_not(a: Option<bool>) -> Option<bool> {
+    if a is .Some(b) { return .Some(!b) }
+    .None
+}
+
+priv fn env_or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == .Some(true) || b == .Some(true) { return .Some(true) }
+    if a.is_none() || b.is_none() { return .None }
+    .Some(false)
+}
+
+priv fn env_glob(pattern: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let back: u64 = 0
+    let next: u64 = 0
+    while n < name.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            p += 1
+            back = p
+            next = n
+            continue
+        }
+        if p < pattern.len() {
+            let a = std.bytes.decode_utf8_at(pattern, p) ?? return false
+            let b = std.bytes.decode_utf8_at(name, n) ?? return false
+            if pattern.byte(p) == '?' || a.c == b.c {
+                p += a.len
+                n += b.len
+                continue
+            }
+        }
+        if back == 0 { return false }
+        let scalar = std.bytes.decode_utf8_at(name, next) ?? return false
+        next += scalar.len
+        n = next
+        p = back
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn env_token(text: str, mut pos: u64) -> u8 {
+    while pos < text.len() {
+        let scalar = std.bytes.decode_utf8_at(text, pos) ?? return 0
+        if !std.text.is_whitespace(scalar.c) { return text.byte(pos) }
+        pos += scalar.len
+    }
+    0
+}
+
+priv fn env_word(text: str, mut pos: u64, quoted: bool) -> str fails { std.Malformed } {
+    let first = env_token(text, mut pos)
+    let start = pos
+    if quoted && (first == '"' || first == 39) {
+        let value = std.bytes.Bytes.new()
+        pos += 1
+        while pos < text.len() {
+            let b = text.byte(pos)
+            pos += 1
+            if b == first {
+                if value.len() == 0 { fail std.Malformed { at: start } }
+                return std.bytes.Bytes.into_str(move value)?
+            }
+            if b == '\\' {
+                if pos == text.len() { fail std.Malformed { at: pos } }
+                b = text.byte(pos)
+                if b != '\\' && b != '"' && b != 39 { fail std.Malformed { at: pos } }
+                pos += 1
+            }
+            value.push_byte(b)
+        }
+        fail std.Malformed { at: start }
+    }
+    while pos < text.len() {
+        let b = text.byte(pos)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '-' && b != '_' && b != '.' { break }
+        pos += 1
+    }
+    if start == pos { fail std.Malformed { at: start } }
+    text[start..pos].clone()
+}
+
+priv fn env_type(target: SecretTarget, word: str, at: u64) -> Option<bool> fails { std.Malformed } {
+    let kind = settings_environment(word) ?? fail std.Malformed { at }
+    .Some(kind == target.environment)
+}
+
+priv fn env_predicate(text: str, mut pos: u64, target: SecretTarget, covered: [str]) -> Option<bool> fails { std.Malformed } {
+    let start = pos
+    let word = env_word(text, mut pos, false)?
+    let call = env_token(text, mut pos) == '('
+    if word == "type" || word == "name" {
+        if !call { fail std.Malformed { at: start } }
+        let result: Option<bool> = .Some(false)
+        loop {
+            pos += 1
+            let first = env_token(text, mut pos)
+            let at = pos
+            let arg = env_word(text, mut pos, true)?
+            let matched: Option<bool> = .None
+            if word == "type" {
+                matched = env_type(target, arg, at)?
+            } else if first == 'g' && arg == "glob" && env_token(text, mut pos) == ':' {
+                pos += 1
+                let pattern = env_word(text, mut pos, true)?
+                if !target.name.is_empty() { matched = .Some(env_glob(pattern, target.name)) }
+                else if env_glob(pattern, "") { matched = .Some(true) }
+            } else if !target.name.is_empty() {
+                matched = .Some(target.name == arg)
+            } else if covered.any({ name => name == arg }) { matched = .Some(false) }
+            result = env_or(result, matched)
+            let sep = env_token(text, mut pos)
+            if sep == ')' { pos += 1; return result }
+            if sep != ',' { fail std.Malformed { at: pos } }
+        }
+    }
+    if word != "all" && word != "none" && word != "deployed" { return env_type(target, word, start)? }
+    if call {
+        pos += 1
+        if env_token(text, mut pos) != ')' { fail std.Malformed { at: pos } }
+        pos += 1
+    }
+    .Some(word == "all" || (word == "deployed" && !(target.environment is .Local | .Test)))
+}
+
+priv fn env_expression(text: str, mut pos: u64, target: SecretTarget, covered: [str], depth: u64, min: u64)
+    -> Option<bool> fails { std.Malformed } {
+    if depth >= 64 { fail std.Malformed { at: pos } }
+    let invert = false
+    while env_token(text, mut pos) == '~' { invert = !invert; pos += 1 }
+    let left: Option<bool> = .None
+    if env_token(text, mut pos) == '(' {
+        pos += 1
+        left = env_expression(text, mut pos, target, covered, depth + 1, 1)?
+        if env_token(text, mut pos) != ')' { fail std.Malformed { at: pos } }
+        pos += 1
+    } else { left = env_predicate(text, mut pos, target, covered)? }
+    if invert { left = env_not(left) }
+    loop {
+        let op = env_token(text, mut pos)
+        let precedence: u64 = match op { '|' | ',' => 1, '&' => 2, '~' => 3, _ => 0 }
+        if precedence < min { return left }
+        pos += 1
+        let right = env_expression(text, mut pos, target, covered, depth + 1, precedence + 1)?
+        left = match op {
+            '~' => env_not(env_or(env_not(left), right)),
+            '&' => env_not(env_or(env_not(left), env_not(right))),
+            _ => env_or(left, right),
+        }
+    }
+}
+
+pub fn SecretTarget.matches(target: SecretTarget, expression: str, covered: [str] = []) -> bool fails { std.Malformed } {
+    if expression.len() > 4096 || target.name.len() > 4096 { fail std.Malformed { at: 4096 } }
+    let pos: u64 = 0
+    let result = env_expression(expression, mut pos, target, covered, 0, 1)?
+    if pos != expression.len() { fail std.Malformed { at: pos } }
+    result != .Some(false)
+}

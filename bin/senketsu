@@ -33,11 +33,12 @@ Usage: bin/senketsu <command>
   generate grpc --protos DIR --out DIR [--streaming]   Generate gRPC bindings (run generate grpc setup first)
   run [--redact] [--settings ROOT] [--watch]    Start the dashboard, local services and app (port 9400)
   secret list --settings ROOT [--missing]   Show local secret names and sources, never values
-  secret set SERVICE.NAME --settings ROOT   Read one local secret from standard input
+  secret set [SERVICE.]NAME --settings ROOT   Read one local secret from standard input
+  secret check TYPE [NAME]   Check deployment environment bindings without reading local files
   session ACTION   Start, list, attach, log or stop checkout-local watch sessions
   namespace fork SOURCE_CHECKOUT | smoke [/path]   Copy stopped local data or check this checkout
   verify           Prove every inventoried framework rule with Blood (no Docker)
-  test             Check the dashboard, lint and run Blood proofs, scenarios and E2E tests with disposable services
+  test [--settings ROOT]   Check dashboard, lint, proofs, scenarios and E2E tests; opt into test secret files
   inspect          Print the running app's catalog
   mcp              Start a read-only stdio MCP server for the local app
   postgres migrate|version|status|pending|mcp -d DATABASE   Manage local migrations (postgres migrate --help)
@@ -76,12 +77,20 @@ case $command in
         (cd providers/bridge && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags='-s -w' -o ../../.senketsu/provider ./cmd/bridge)
         docker build -t "${SENKETSU_PROVIDER_IMAGE:-senketsu-provider}" -f providers/bridge/Dockerfile .
         exit ;;
-    check|setup|plan|inspect|verify|test|mcp) [[ $# == 0 ]] || die "$command takes no arguments" ;;
+    check|setup|plan|inspect|verify|mcp) [[ $# == 0 ]] || die "$command takes no arguments" ;;
+    test)
+        if (( $# )); then
+            [[ $# == 2 && $1 == --settings && -n $2 && $2 != -* ]] || die 'usage: test [--settings ROOT]'
+            source bin/settings
+            settings_local || die 'test settings require local development without a preview host'
+            settings_root=$2
+        fi ;;
     discover) [[ $# == 1 || ( $# == 2 && $2 == --locations ) ]] || die 'usage: discover ROOT [--locations]' ;;
     build) [[ $# == 0 || ( $# == 2 && $1 == -o && -n $2 ) ]] || die 'usage: build [-o FILE]' ;;
     secret)
         source bin/settings
-        settings_local || die 'secret commands require local development without a preview host'
+        target_name=''
+        if [[ ${1-} != check ]]; then settings_local || die 'secret commands require local development without a preview host'; fi
         case ${1-} in
             list)
                 [[ ( $# == 3 || ( $# == 4 && $4 == --missing ) ) && $2 == --settings && -n $3 ]] ||
@@ -89,12 +98,18 @@ case $command in
                 settings_root=$3
                 option=${4-} ;;
             set)
-                [[ $# == 4 && $3 == --settings && -n $4 && $2 =~ ^[a-z][a-z0-9-]*\.[a-zA-Z_][a-zA-Z0-9_]*$ ]] ||
-                    die 'usage: secret set SERVICE.NAME --settings ROOT'
+                [[ $# == 4 && $3 == --settings && -n $4 && $2 =~ ^([a-z][a-z0-9-]*\.)?[a-zA-Z_][a-zA-Z0-9_]*$ ]] ||
+                    die 'usage: secret set [SERVICE.]NAME --settings ROOT'
                 [[ ! -t 0 ]] || die 'pipe the value to secret set; interactive input could echo it'
                 settings_root=$4
                 option=$2 ;;
-            *) die 'expected secret list or secret set' ;;
+            check)
+                [[ ( $# == 2 || ( $# == 3 && $3 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ && ${#3} -le 63 ) ) &&
+                    $2 =~ ^(production|development|preview|local|test)$ ]] || die 'usage: secret check TYPE [NAME]'
+                settings_root=.
+                option=$2
+                target_name=${3-} ;;
+            *) die 'expected secret list, set or check' ;;
         esac ;;
     run)
         if [[ ${1-} == --redact ]]; then export SENKETSU_REDACT=1; shift; fi
@@ -220,11 +235,15 @@ case $command in
         (cd cli/mcp && "$blood" --frozen build --dev observer.main -o "$scratch/observer") >&2
         "$scratch/observer"
         exit ;;
-    check) "$blood" --frozen check; exit ;;
+    check)
+        "$blood" --frozen check
+        if [[ -n ${SENKETSU_SOURCES:-} ]]; then discover "$SENKETSU_SOURCES" >/dev/null; fi
+        exit ;;
     verify) exec bun --no-env-file --no-install bin/verify.mjs "$blood" ;;
     build)
         output=${2:-.senketsu/app}
         mkdir -p "$(dirname "$output")"
+        if [[ -n ${SENKETSU_SOURCES:-} ]]; then discover "$SENKETSU_SOURCES" >/dev/null; fi
         build "$output"
         exit ;;
 esac
@@ -357,7 +376,7 @@ scratch=$(mktemp -d)
 if [[ $command == postgres ]]; then source bin/postgres; exit; fi
 if [[ $command == secret ]]; then
     {
-        build "$scratch/app" >&2
+        (unset "${!SENKETSU_SECRET_@}"; build "$scratch/app") >&2
         plan "$scratch/app" >/dev/null
         if [[ $1 == set ]]; then
             if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -369,7 +388,7 @@ if [[ $command == secret ]]; then
             flock 8
         fi
     } </dev/null
-    bun --no-env-file --no-install bin/settings.mjs "$settings_root" "$scratch/catalog.json" "$1" "$option"
+    bun --no-env-file --no-install bin/settings.mjs "$settings_root" "$scratch/catalog.json" "$1" "$option" "$blood" "$target_name"
     exit
 fi
 if [[ $command == plan ]]; then
@@ -398,7 +417,8 @@ prepare_dashboard
 build "$scratch/app"
 manifest=$(resources "$scratch/app")
 if [[ -n $settings_root ]]; then
-    settings_load "$settings_root" "$scratch/catalog.json"
+    if [[ $command == test ]]; then settings_test_load "$settings_root" "$scratch/catalog.json"
+    else settings_load "$settings_root" "$scratch/catalog.json"; fi
     settings_root=$(realpath "$settings_root")
 fi
 mapfile -t rows <<< "$manifest"
@@ -415,6 +435,11 @@ if [[ $command == run ]]; then
     SENKETSU_STORAGE=${SENKETSU_STORAGE:-$state/storage}
 fi
 export SENKETSU_STORAGE SENKETSU_DEV=1 SENKETSU_SQL=${SENKETSU_SQL:-0} SENKETSU_REDIS_APP="${rows[0]}"
+if [[ $command == test ]]; then
+    export SENKETSU_ENV_TYPE=test SENKETSU_ENV_NAME=test
+elif [[ ! -v SENKETSU_ENV_TYPE && ! -v SENKETSU_ENV_NAME && ! -v SENKETSU_PREVIEW_HOST && ! -v SENKETSU_RUNTIME && ${SENKETSU_BIND_ALL-0} == 0 ]]; then
+    export SENKETSU_ENV_TYPE=local SENKETSU_ENV_NAME=local
+fi
 [[ $SENKETSU_STORAGE == /* ]] || die 'SENKETSU_STORAGE must be an absolute path'
 mkdir -p "$SENKETSU_STORAGE"
 if [[ ${1:-} == --watch ]]; then previous=$(sources); config=$(settings_sources); fi
@@ -450,7 +475,8 @@ if [[ $command == test ]]; then
     database _broker_test SENKETSU_TEST_DATABASE_URL
     database _sdk_test SENKETSU_DB_SDK_TEST
     cache _test SENKETSU_CACHE_TEST_REDIS
-    bun --no-env-file --no-install bin/verify.mjs "$blood" --full
+    if [[ -n $settings_root ]]; then (settings_exec bun --no-env-file --no-install bin/verify.mjs "$blood" --full)
+    else bun --no-env-file --no-install bin/verify.mjs "$blood" --full; fi
     if [[ -f tests/e2e.sh ]]; then
         if [[ $entry == storefront.main ]]; then
             (

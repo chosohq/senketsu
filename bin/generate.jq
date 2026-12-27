@@ -199,16 +199,18 @@ def fields($derive; $name):
 
 def client:
   ["pub struct Client {", "    priv peer: senketsu.Client,", "}", "",
-   "pub fn Client.resolve(plan: senketsu.Catalog, caller: str) -> Client",
+   "pub fn Client.resolve(plan: senketsu.Catalog, caller: str, redirects: Option<Vec<str>> = .None) -> Client",
    "    needs { std.sys.Env } fails { senketsu.CallError } {",
    (if $mode == "internal" then
-      "    Client { peer: plan.resolve(caller, \"\($service)\")? }"
+      "    let service = plan.resolve(caller, \"\($service)\")?"
     else
       "    senketsu.validate_security() ?? fail .Configuration",
       "    if senketsu.external_security() { fail .Configuration }",
       "    let origin = std.sys.Env.var(\"SENKETSU_GATEWAY\") ?? fail .Configuration",
-      "    Client { peer: plan.client(caller, \"\($service)\", origin)? }"
-    end), "}"] | join("\n");
+      "    let service = plan.client(caller, \"\($service)\", origin)?"
+    end),
+    "    let peer = if redirects is .Some(allowed) { service.with_redirects(allowed)? } else { move service }",
+    "    Client { peer }", "}"] | join("\n");
 
 def segment:
   ["priv fn segment(mut path: str, value: str) fails { senketsu.CallError } {",

@@ -24,6 +24,8 @@ pub struct Client {
     priv target: str,
     priv origin: str,
     priv forward_fields: bool = false,
+    priv provider: bool = false,
+    priv redirects: Option<Vec<http.Url>> = .None,
 }
 
 @derive(Copy, Show)
@@ -43,11 +45,17 @@ pub fn Catalog.resolve(c: Catalog, caller: str, target: str) -> Client needs { s
     if external_security() && !provider_origin(origin) { fail .Configuration }
     let peer = c.client(caller, target, origin)?
     peer.forward_fields = true
+    peer.provider = external_security()
     peer
 }
 
 pub fn Catalog.client(c: Catalog, caller: str, target: str, origin: str) -> Client fails { CallError } {
     if !c.can_call(caller, target) { fail .Forbidden }
+    let _ = service_base(origin)?
+    Client { target: target.clone(), origin: origin.clone() }
+}
+
+priv fn service_base(origin: str) -> http.Url fails { CallError } {
     let url = http.parse_url(origin) ?? fail .Configuration
     if !(origin.starts_with("http://") || origin.starts_with("https://")) || origin.contains("?")
         || origin.contains("#") || origin.ends_with("/") || !valid_path(url.target) {
@@ -57,12 +65,10 @@ pub fn Catalog.client(c: Catalog, caller: str, target: str, origin: str) -> Clie
         let ch = url.host.byte(i)
         if !(letter(ch) || (ch >= 48 && ch <= 57) || ch == 45 || ch == 46) { fail .Configuration }
     }
-    Client { target: target.clone(), origin: origin.clone() }
+    url
 }
 
-pub fn Client.call<I: std.Json, O: std.Json>(c: Client, mut ctx: Context, method: str, path: str, input: I) -> O
-    needs { http.Client, std.sys.Clock } fails { CallError } {
-    let .Some(verb) = routing_method(method) else { fail .Configuration }
+priv fn service_url(c: Client, path: str) -> str fails { CallError } {
     let relative = if path.starts_with("/") { path.clone() } else { "/$path" }
     let end = relative.find("?") ?? relative.len()
     if path.is_empty() || path.contains("\\") || path.contains("#") || !valid_path(relative[..end]) {
@@ -75,20 +81,20 @@ pub fn Client.call<I: std.Json, O: std.Json>(c: Client, mut ctx: Context, method
     for i in end..relative.len() {
         if relative.byte(i) <= 32 || relative.byte(i) >= 127 { fail .Configuration }
     }
-    ctx.begin(Operation { service: c.target.clone(), kind: "client", name: "$method ${c.target}", resource: c.target.clone() })
-    let success = false
-    defer ctx.end(success)
-    let request = http.ClientRequest.new(verb, "${c.origin}$relative")
+    "${c.origin}$relative"
+}
+
+pub fn Client.call<I: std.Json, O: std.Json>(c: Client, mut ctx: Context, method: str, path: str, input: I) -> O
+    needs { http.Client, std.sys.Clock } fails { CallError } {
+    let .Some(verb) = routing_method(method) else { fail .Configuration }
+    let request = http.ClientRequest.new(verb, service_url(c, path)?)
         .with_timeout(http.ClientTimeout { total_ms: 5000 })
         .with_max_response_bytes(1048576)
-        .with_header("traceparent", ctx.traceparent()) ?? fail .Configuration
-    if c.forward_fields {
-        for field in ctx.fields {
-            request.headers.set("x-senketsu-meta-ctx-${field.name}", field.value) ?? fail .Configuration
-        }
-    }
     let outgoing = if method == "GET" || method == "HEAD" { move request } else { request.with_json(input) }
-    let response = http.Client.execute(outgoing) ?? fail .Transport
+    ctx.begin(client_operation(c, verb))
+    let success = false
+    defer ctx.end(success)
+    let response = client_exchange(c, ctx, move outgoing, 0) ?? fail .Transport
     if !response.is_ok() { fail .Status(response.status) }
     let result = response.json<O>() ?? fail .InvalidResponse
     success = true

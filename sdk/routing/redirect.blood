@@ -1,0 +1,167 @@
+namespace senketsu
+
+pub fn Client.with_redirects(move c: Client, external: [str] = []) -> Client fails { CallError } {
+    if c.provider { fail .Configuration }
+    let service = service_base(c.origin)?
+    let allowed: Vec<http.Url> = []
+    for origin in external {
+        let base = service_base(origin)?
+        if http.same_origin(service, base) || (service.scheme == .Https && base.scheme == .Http) {
+            fail .Configuration
+        }
+        allowed.push(move base)
+    }
+    c.redirects = .Some(move allowed)
+    c
+}
+
+priv fn client_operation(c: Client, method: http.Method) -> Operation {
+    Operation { service: c.target.clone(), kind: "client", name: "${http.method_name(method)} ${c.target}", resource: c.target.clone() }
+}
+
+priv fn within_base(base: http.Url, url: http.Url) -> bool {
+    if !http.same_origin(base, url) { return false }
+    let end = url.target.find("?") ?? url.target.len()
+    let path = url.target[..end]
+    valid_path(path) && (base.target == "/" || path == base.target || path.starts_with("${base.target}/"))
+}
+
+priv fn at_service(c: Client, url: str) -> bool {
+    let base = http.parse_url(c.origin) ?? return false
+    let destination = http.parse_url(url) ?? return false
+    within_base(base, destination)
+}
+
+priv fn Client.permitted(c: Client, destination: http.Url) -> bool {
+    let .Some(allowed) = c.redirects else { return false }
+    let service = http.parse_url(c.origin) ?? return false
+    if http.same_origin(service, destination) { return within_base(service, destination) }
+    for base in allowed {
+        if within_base(base, destination) { return true }
+    }
+    false
+}
+
+priv fn copy_header(name: str, crossing: bool) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if crossing {
+        return lower == "accept" || lower == "accept-encoding" || lower == "accept-language"
+            || lower == "content-type" || lower == "content-encoding" || lower == "content-language"
+            || lower == "content-location"
+    }
+    let canonical = lower.replace("_", "-")
+    !canonical.starts_with("x-senketsu-meta-ctx-") && !canonical.starts_with("x-encore-meta-ctx-")
+        && canonical != "x-senketsu-peer-sha256"
+}
+
+priv fn outgoing_headers(source: http.ClientHeaders, crossing: bool) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let result = http.ClientHeaders.new()
+    for entry in source.entries() {
+        if copy_header(entry.name, crossing) { result.append_bytes(entry.name, entry.value)? }
+    }
+    result
+}
+
+priv fn prepare_hop(c: Client, ctx: Context, mut req: http.ClientRequest, service: bool) fails { http.InvalidHeader } {
+    req.headers = outgoing_headers(req.headers, false)?
+    if !service { return }
+    if !req.headers.contains("traceparent") {
+        req.headers.remove("tracestate")
+        req.headers.set("traceparent", ctx.traceparent())?
+    }
+    if c.forward_fields {
+        for field in ctx.fields {
+            req.headers.set("x-senketsu-meta-ctx-${field.name}", field.value)?
+        }
+    }
+}
+
+priv fn single_location(headers: http.ClientHeaders) -> Option<str> {
+    let found = false
+    for entry in headers.entries() {
+        if entry.name.eq_ignore_ascii_case("location") {
+            if found { return .None }
+            found = true
+            for b in entry.value { if b >= 127 || b <= 32 { return .None } }
+        }
+    }
+    headers.get("location")
+}
+
+priv fn advance_hop(c: Client, mut req: http.ClientRequest, status: u16, headers: http.ClientHeaders,
+    hops: u64, streamed: bool) -> bool {
+    if c.redirects.is_none() || hops >= 10 || !http.is_redirect(status) { return false }
+    let rewrite = http.redirects_to_get(status, req.method)
+    if streamed && !rewrite { return false }
+    let location = single_location(headers) ?? return false
+    let current = http.parse_url(req.url) ?? return false
+    let next = http.resolve_location(current, location) ?? return false
+    if (current.scheme == .Https && next.scheme == .Http) || !c.permitted(next) { return false }
+    if !http.same_origin(current, next) {
+        req.headers = outgoing_headers(req.headers, true) ?? return false
+    }
+    if rewrite {
+        req.method = .Get
+        req.body = .Empty
+        for name in ["content-type", "content-length", "content-encoding", "content-language", "content-location",
+            "expect", "trailer", "transfer-encoding"] {
+            req.headers.remove(name)
+        }
+    }
+    req.url = http.url_text(next)
+    true
+}
+
+priv fn final_response(req: http.ClientRequest, move opened: http.OpenedResponse) -> http.ClientResponse
+    needs { http.Client } fails { http.ClientError } {
+    let (status, headers, body) = opened.into_parts()
+    defer body.close_quiet()
+    let out: Vec<u8> = []
+    loop {
+        let ask = http.client_batch_next_read(http.client_batch_budget(req, out.len(), 0))
+        let chunk = http.Client.read_body(mut body, ask)?
+        http.client_batch_append(req, status, headers, 0, mut out, chunk.data)?
+        if chunk.done { break }
+        if chunk.data.is_empty() { fail http.invalid_body_handle_error(req.method, req.url, "no body progress") }
+    }
+    http.ClientResponse { status, headers, body: move out, method: req.method, url: req.url.clone() }
+}
+
+priv fn client_exchange(c: Client, ctx: Context, move req: http.ClientRequest, followed: u64) -> http.ClientResponse
+    needs { http.Client } fails { http.ClientError } {
+    let hops = followed
+    loop {
+        let service = at_service(c, req.url)
+        prepare_hop(c, ctx, mut req, service) catch {
+            err => fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .InvalidHeader { err } }
+        }
+        let opened = http.Client.open(req)?
+        if !advance_hop(c, mut req, opened.status, opened.headers, hops, false) {
+            return final_response(req, move opened)?
+        }
+        opened.close_quiet()
+        hops += 1
+    }
+}
+
+priv fn start_request(c: Client, mut req: http.ClientRequest) fails { CallError } {
+    if routing_method(http.method_name(req.method)).is_none() { fail .Configuration }
+    req.url = service_url(c, req.url)?
+    if req.timeout.total_ms == 0 || req.timeout.total_ms > 5000 { req.timeout.total_ms = 5000 }
+    req.max_response_bytes = std.num.min<u64>(req.max_response_bytes, 1048576)
+    for name in ["host", "connection", "transfer-encoding", "content-length", "upgrade", "trailer"] {
+        if req.headers.contains(name) { fail .Configuration }
+    }
+}
+
+pub fn Client.send(c: Client, mut ctx: Context, move req: http.ClientRequest) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock } fails { CallError } {
+    start_request(c, mut req)?
+    let child = c.forward_fields && ctx.trace.sampled && !req.headers.contains("traceparent")
+    if child { ctx.begin(client_operation(c, req.method)) }
+    let success = false
+    defer { if child { ctx.end(success) } }
+    let reply = client_exchange(c, ctx, move req, 0) ?? fail .Transport
+    success = reply.status < 400
+    reply
+}

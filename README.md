@@ -75,7 +75,7 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | [Source discovery](codegen/discovery/README.md) · [MCP](cli/mcp/README.md) | Infer resource permissions from restricted Blood declarations and inspect a running app over stdio |
 | [PostgreSQL](sdk/database/README.md) · [Readers](sdk/database/READERS.md) · [ClickHouse](sdk/clickhouse/README.md) | Pools, migrations, typed cardinality checks, read-only roles and dirty migration recovery |
 | [Messages](sdk/broker/README.md) | JSON, bytes and Protobuf, checked attribute filters, trace propagation, ordered keys, batches, retry and replay |
-| [Local settings](docs/settings.md) | Load app and service defaults plus private secrets with `run --settings ROOT --watch` |
+| [Local settings](docs/settings.md) | Load app and service defaults plus scoped secrets, check deployment selectors and isolate test overrides |
 | [Objects](sdk/storage/README.md) · [Conditions](sdk/storage/CONDITIONS.md) · [Settings](sdk/storage/CONFIG.md) | Streaming writes, ETags, revisions, retention, scoped secrets and validated configuration reloads |
 | [Redis](sdk/jobs/REDIS.md) · [Cron](sdk/jobs/DURABILITY.md) | Key namespaces, optimistic transactions and PostgreSQL-backed missed runs |
 | [Isolated tests](sdk/testing/README.md) · [Service policy](policy/README.md) | Independent fixtures, explicit event delivery, declared permission checks and removal previews |

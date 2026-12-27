@@ -1,0 +1,150 @@
+namespace senketsu
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InfraConfig {
+    @std.Json(rename: r"$schema")
+    schema: Option<str>,
+    metadata: InfraIdentity,
+    hosted_services: Vec<str>,
+    hosted_workers: Vec<str> = [],
+    hosted_gateways: Vec<str> = [],
+    gateways: Map<str, InfraGateway> = Map.new(),
+    service_discovery: Map<str, InfraLocation> = Map.new(),
+    auth: Vec<InfraAuth> = [],
+    app_configs: Vec<InfraSetting> = [],
+    sql_servers: Vec<InfraServer> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InfraLocation {
+    base_url: str,
+    auth: Vec<InfraAuth> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InfraAuth { type: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InfraIdentity {
+    app_id: str,
+    env_name: str,
+    env_type: str = "development",
+    cloud: str = "local",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InfraGateway {
+    origins: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InfraSetting {
+    name: str,
+    service: Option<str>,
+    value: std.json.Value,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InfraServer {
+    host: str,
+    databases: Map<str, InfraDatabase>,
+    tls_config: InfraTls = InfraTls {},
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InfraTls {
+    disabled: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InfraDatabase {
+    name: Option<str>,
+    username: str,
+    password: std.json.Value,
+    auth_method: str = "password",
+    min_connections: i32 = 0,
+    max_connections: i32 = 100,
+}
+
+priv fn map_infra(data: [u8]) -> RuntimeConfig fails { InvalidPlan } {
+    let input = config_json<InfraConfig>(data)?
+    let meta = input.metadata
+    if input.schema is .Some(schema) && schema != "https://encore.dev/schemas/v2/infra.schema.json" {
+        fail InvalidPlan { reason: "Unexpected infrastructure schema" }
+    }
+    let types: Vec<str> = ["production", "development", "test", "ephemeral"]
+    if !types.contains(meta.env_type) {
+        fail InvalidPlan { reason: "Invalid infrastructure environment type" }
+    }
+    let clouds: Vec<str> = ["aws", "gcp", "azure", "encore"]
+    let cloud = if clouds.contains(meta.cloud) { meta.cloud.clone() } else { "local" }
+    let config = RuntimeConfig {
+        environment: RuntimeIdentity {
+            app_slug: meta.app_id.clone(), env_name: meta.env_name.clone(),
+            env_type: .Str { value: meta.env_type.clone() }, cloud: .Str { value: cloud },
+        },
+        deployment: RuntimeDeployment {
+            hosted_workers: input.hosted_workers.clone(), hosted_gateways: input.hosted_gateways.clone(),
+        },
+    }
+    if input.auth.any({ auth => auth.type != "noop" }) { fail InvalidPlan { reason: "Unsupported service authentication" } }
+    for name in input.service_discovery.keys_view() {
+        let peer = input.service_discovery.get(name) ?? fail InvalidPlan { reason: "Missing peer" }
+        if peer.auth.any({ auth => auth.type != "noop" }) { fail InvalidPlan { reason: "Unsupported service authentication" } }
+        config.deployment.service_discovery.services.insert(name.clone(), RuntimeLocation { base_url: peer.base_url.clone() })
+    }
+    for name in input.hosted_services {
+        config.deployment.hosted_services.push(RuntimeService { name: name.clone() })
+    }
+    for name in input.gateways.keys_view() {
+        let gateway = input.gateways.get(name) ?? fail InvalidPlan { reason: "Invalid gateway" }
+        config.infra.resources.gateways.push(RuntimeGateway {
+            rid: name.clone(), encore_name: name.clone(), origins: gateway.origins.clone(),
+        })
+    }
+    for setting in input.app_configs {
+        let services: Vec<str> = []
+        if setting.service is .Some(owner) { services.push(owner.clone()) }
+        config.infra.resources.app_configs.push(RuntimeSetting {
+            encore_name: setting.name.clone(), services, value: std.enc.base64_str(setting.value.encode(), .Standard),
+        })
+    }
+    for server in input.sql_servers {
+        let cluster = RuntimeCluster {
+            servers: [RuntimeSqlServer {
+                host: server.host.clone(), kind: std.json.Value.from_u64(1),
+                tls_config: if server.tls_config.disabled { .None } else { .Some(RuntimeSqlTls {}) },
+            }],
+        }
+        for name in server.databases.keys_view() {
+            let db = server.databases.get(name) ?? fail InvalidPlan { reason: "Missing SQL database" }
+            let password = RuntimeSource {}
+            if db.password.as_str() is .Some(value) {
+                password.embedded = .Some(std.enc.base64_str(value, .Standard))
+            } else {
+                let key = db.password.get(r"$env") ?? fail InvalidPlan { reason: "Invalid SQL password reference" }
+                if db.password.len() != 1 || !key.is_str() { fail InvalidPlan { reason: "Invalid SQL password reference" } }
+                password.env = key.as_str()
+            }
+            config.infra.credentials.sql_roles.push(RuntimeRole {
+                rid: name.clone(), username: db.username.clone(), password: RuntimePassword { source: password },
+                auth_method: .Str { value: db.auth_method.clone() },
+            })
+            cluster.databases.push(RuntimeDatabase {
+                encore_name: name.clone(), cloud_name: db.name ?? name.clone(),
+                conn_pools: [RuntimePool { role_rid: name.clone(), min_connections: db.min_connections, max_connections: db.max_connections }],
+            })
+        }
+        config.infra.resources.sql_clusters.push(move cluster)
+    }
+    move config
+}
