@@ -658,6 +658,338 @@ test "proof cache-stream-fields" {
     }
 }
 
+priv fn channel_scope_proof(i: u64) -> Observation {
+    let apps: Vec<Option<str>> = [.Some("a"), .Some("ab"), .Some("a-b"), .None, .Some(""), .Some("x:y"),
+        .Some("*"), .Some("[a]"), .Some("a?"), .Some("a\\")]
+    let app = apps[i % apps.len()]
+    let db = (i / 10) % 2
+    let key = ["senketsu:a:", "senketsu:ab:", "skt_aa:a:", "skt_bb:a:"][i / 20 % 4]
+    let name = ["", "*", "senketsu:channel:ab:1:senketsu:a:room", "a\r\nb"][i / 80]
+    let source = cache_channel_target(redis.Config { db: db.to_u32() }, app, key)
+    let publication = try cache_publication(source.prefix, name, [0, 255])
+    let subscription = try cache_routes(source, [name.clone()], true)
+    if i % 10 >= 3 {
+        let expected = if app.is_none() { CacheError.MissingConfig } else { CacheError.InvalidConfig }
+        return observe(publication.err() == .Some(expected) && subscription.err() == .Some(expected), true)
+    }
+    let .Some(id) = app else { return .Violation }
+    let wire = std.bytes.of_str("senketsu:channel:$id:$db:$key$name")
+    let .Ok(routes) = subscription else { return .Violation }
+    observe(publication == .Ok([.Str("PUBLISH"), .Bytes(wire.clone()), .Bytes([0, 255])])
+        && routes.targets == [wire] && routes.patterns, false)
+}
+
+priv fn channel_access_proof(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let cache = Cache { name: "a-b" }
+        let writer = "redis://127.0.0.1:6380/0"
+        std.sys.Env.Test.set(cache.env_key(), writer)
+        std.sys.Env.Test.set("SENKETSU_REDIS_APP", "shop")
+        if i >= 5 { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+        let readers = ["", "redis://127.0.0.1:6381/0", "redis://127.0.0.1:6382/1", "bad", "redis://reader:6383/0"]
+        let n = i % 5
+        if n != 0 { std.sys.Env.Test.set("SENKETSU_CACHE__READ_A_B", readers[n]) }
+        let group = try cache.pubsub()
+        if n == 2 || n == 3 || (i >= 5 && n == 4) {
+            return observe(group.err() == .Some(.InvalidConfig), true)
+        }
+        let .Ok(g) = group else { return .Violation }
+        let read = g.read()
+        let primary = g.read_primary()
+        let port: u16 = if n == 1 { 6381 } else if n == 4 { 6383 } else { 6380 }
+        observe(read.config.port == port && primary.config.port == 6380 && read.prefix == primary.prefix
+            && primary.prefix == .Ok("senketsu:channel:shop:0:senketsu:a-b:"), false)
+    }
+}
+
+priv fn channel_raw_proof(i: u64) -> Observation {
+    let commands = ["GET", "publish", "PUBLISH", "spublish", "SUBSCRIBE", "psubscribe", "SSuBscribE",
+        "unsubscribe", "punsubscribe", "sunsubscribe", "pubsub", "BLPOP", "XREAD", "PUBLISH\r\nPING"]
+    let args: Vec<str> = [commands[i].clone(), "outside", "*"]
+    let checked = try cache_command("p:", args)
+    let tx = CacheTransaction { prefix: "p:", pipe: redis.Pipeline.new() }
+    defer discard_cache_queue(move tx)
+    let queued = try tx.command(args)
+    if i == 0 { return observe(checked == .Ok(["GET", "p:outside", "*"]) && queued.is_ok(), false) }
+    observe(checked == .Err(.InvalidCommand) && queued == .Err(.InvalidCommand) && tx.pipe.is_empty(), true)
+}
+
+priv fn channel_routes_proof(i: u64) -> Observation {
+    let patterns = i % 2 == 1
+    let target = cache_channel_target(redis.Config { limits: redis.Limits { max_aggregate_len: 3 } }, .Some("shop"), "senketsu:a:")
+    let names: Vec<str> = match i / 2 {
+        0 => [], 1 => ["*"], 2 => ["x", "*", "x"], 3 => ["x", "*", "x", "x"], _ => ["a", "aa", "a"],
+    }
+    let routes = try cache_routes(target, names, patterns)
+    if names.is_empty() || names.len() > 3 { return observe(routes.err() == .Some(.InvalidCommand), true) }
+    let .Ok(r) = routes else { return .Violation }
+    let expected: Vec<str> = match i / 2 { 1 => ["*"], 2 => ["*", "x"], _ => ["a", "aa"] }
+    if r.patterns != patterns || r.targets.len() != expected.len() { return .Violation }
+    for j in 0..expected.len() {
+        if !std.bytes.eq(r.targets[j], "senketsu:channel:shop:0:senketsu:a:${expected[j]}") { return .Violation }
+    }
+    .Normal
+}
+
+priv fn channel_encoding_proof(i: u64) -> Observation {
+    let raw = ["1", "-1", "128", "256", "32768", "65536", "2147483648", "4294967296", "bad"]
+    let bytes = std.bytes.of_str(raw[i])
+    let m = CacheMessage { channel: "", channel_bytes: [], pattern: .None, pattern_bytes: .None, payload: bytes.clone() }
+    if (try m.decode<i8>()).is_ok() != (i < 2) || (try m.decode<u8>()).is_ok() != (i < 3 && i != 1)
+        || (try m.decode<i16>()).is_ok() != (i < 4) || (try m.decode<u16>()).is_ok() != (i < 5 && i != 1)
+        || (try m.decode<i32>()).is_ok() != (i < 6) || (try m.decode<u32>()).is_ok() != (i < 7 && i != 1)
+        || (try m.decode<f32>()).is_ok() != (i < 8) || (try m.decode<Option<u8>>()).is_ok() != (i < 3 && i != 1)
+        || (try m.decode<redis.Value>()) != .Ok(.Bulk(bytes.clone())) { return .Violation }
+    if i == 0 {
+        let encoded = [(1i8).redis_bytes(), (1u8).redis_bytes(), (1i16).redis_bytes(), (1u16).redis_bytes(),
+            (1i32).redis_bytes(), (1u32).redis_bytes(), (1i64).redis_bytes(), (1u64).redis_bytes(),
+            true.redis_bytes(), (CacheJson { value: 1i64 }).redis_bytes(), bytes.redis_bytes(), raw[0].redis_bytes()]
+        for value in encoded { if value != bytes { return .Violation } }
+        if !std.bytes.eq((2.5f32).redis_bytes(), "2.5") || !std.bytes.eq((2.5f64).redis_bytes(), "2.5") { return .Violation }
+    }
+    observe((try m.decode<CacheJson<i64>>()).is_ok() == (i < 8), i > 0)
+}
+
+priv fn channel_payload_proof(i: u64) -> Observation {
+    let data = ["0", "1", "-3", "18446744073709551615", "18446744073709551616", "2.5", "bad", "", "true", "binary"]
+    let bytes: Vec<u8> = if i == 9 { [0, 255, 13] } else { std.bytes.of_str(data[i]) }
+    let m = CacheMessage { channel: "a", channel_bytes: [97], pattern: .None, pattern_bytes: .None, payload: bytes.clone() }
+    let snapshot = m.clone()
+    let signed: Result<i64, CacheError> = match i { 0 => .Ok(0), 1 => .Ok(1), 2 => .Ok(-3), _ => .Err(.WrongType) }
+    let unsigned: Result<u64, CacheError> = match i { 0 => .Ok(0), 1 => .Ok(1), 3 => .Ok(std.u64.MAX), _ => .Err(.WrongType) }
+    let boolean: Result<bool, CacheError> = match i { 0 => .Ok(false), 1 => .Ok(true), _ => .Err(.WrongType) }
+    if (try m.decode<i64>()) != signed || (try m.decode<u64>()) != unsigned || (try m.decode<bool>()) != boolean { return .Violation }
+    if i == 5 && (try m.decode<f64>()) != .Ok(2.5) { return .Violation }
+    if i >= 6 && (try m.decode<f64>()) != .Err(.WrongType) { return .Violation }
+    let json: Result<bool, CacheError> = if i == 8 { .Ok(true) } else { .Err(.InvalidJson) }
+    let text: Result<str, CacheError> = if i == 9 { .Err(.WrongType) } else { .Ok(data[i].clone()) }
+    observe((try m.decode_json<bool>()) == json && (try m.decode<str>()) == text
+        && (try m.decode<Vec<u8>>()) == .Ok(bytes) && m == snapshot, i >= 4)
+}
+
+@derive(Copy)
+priv enum ChannelProof { Publish, Batch, Watch, Ready, Message, Close }
+
+priv fn channel_proof_write(kind: ChannelProof, i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError, std.sys.IoError } {
+    let target = "senketsu:channel:shop:0:senketsu:a:x"
+    let body = "arg\r\nnext"
+    let publication = redis_frame(["PUBLISH", target.clone(), body.clone()])
+    if kind is .Publish {
+        let answers = [":0", ":1", ":2", ":-1", "+OK", "-NOPERM secret", "-ERR denied", ""]
+        if i == 7 { std.sys.Net.shutdown_write(peer)? } else { redis_reply(peer, answers[i])? }
+        let expected: Result<u64, CacheError> = match i {
+            0 | 1 | 2 => .Ok(i), 3 | 4 => .Err(.WrongType), 5 => .Err(.Unauthorized),
+            6 => .Err(.Server), _ => .Err(.Connection),
+        }
+        let written = try conn.publish("x", body)
+        if written != expected || redis_received(peer)? != publication { return false }
+        if i == 7 { return conn.is_closed() && (try conn.publish("x", "no replay")) == .Err(.Closed) && redis_received(peer)?.is_empty() }
+        redis_reply(peer, ":1")?
+        return conn.publish("x", body)? == 1 && redis_received(peer)? == publication
+    }
+    let start = redis_frame(["MULTI"])
+    let commit = redis_frame(["EXEC"])
+    if kind is .Watch {
+        let watch = redis_frame(["WATCH", "senketsu:a:k"])
+        let unwatch = redis_frame(["UNWATCH"])
+        let expected = ""
+        let response = ""
+        for j in 0..=(i % 3) {
+            expected.push(watch)
+            response.push("+OK\r\n")
+            if j == i % 3 && i >= 3 {
+                expected.push(unwatch)
+                response.push("+OK\r\n")
+                break
+            }
+            expected.push(start)
+            expected.push(redis_frame(["PUBLISH", target.clone(), "$j"]))
+            expected.push(commit)
+            response.push("+OK\r\n+QUEUED\r\n")
+            response.push(if j == i % 3 { "*1\r\n:1\r\n" } else { "*-1\r\n" })
+        }
+        std.sys.Net.send(peer, response)?
+        let attempt: u64 = 0
+        let out = try conn.watch(["k"]) { mut _read, mut pending =>
+            pending.publish("x", attempt)?
+            attempt += 1
+            if i >= 3 && attempt == i % 3 + 1 { fail CacheError.Aborted }
+            attempt
+        }
+        let ok = if i >= 3 { out is .Err(.Aborted) } else { out == .Ok(i % 3 + 1) }
+        return ok && attempt == i % 3 + 1 && redis_received(peer)? == expected
+    }
+    let atomic = i % 2 == 1
+    let mode = i / 2
+    let batch = CacheBatch.new()
+    batch.publish("x", body)
+    batch.command([if mode == 1 { "PUBLISH" } else { "INCR" }, "k"])
+    batch.publish("x", body)
+    if batch.len() != 3 || !redis_received(peer)?.is_empty() { return false }
+    if mode == 1 {
+        let refused = if atomic { (try batch.transaction(mut conn)) == .Err(.InvalidCommand) }
+            else { (try batch.pipeline_exec(mut conn)) == .Err(.Rejected { index: 1, error: .InvalidCommand }) }
+        return refused && redis_received(peer)?.is_empty()
+    }
+    let middle = redis_frame(["INCR", "senketsu:a:k"])
+    let wire = "$publication$middle$publication"
+    let answer = if mode == 2 { "-WRONGTYPE opaque" } else { ":7" }
+    let responses = ":0\r\n$answer\r\n:2"
+    if atomic {
+        redis_reply(peer, "+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n$responses")?
+        let slot: Result<redis.Value, CacheError> = if mode == 2 { .Err(.WrongType) } else { .Ok(.Int(7)) }
+        return batch.transaction(mut conn)? == [.Ok(.Int(0)), slot, .Ok(.Int(2))] && redis_received(peer)? == "$start$wire$commit"
+    }
+    redis_reply(peer, responses)?
+    let out = try batch.pipeline_exec(mut conn)
+    let ok = if mode == 2 { out == .Err(.Server([(1, .WrongType)])) } else { out == .Ok([.Int(0), .Int(7), .Int(2)]) }
+    ok && redis_received(peer)? == wire
+}
+
+priv fn channel_confirmation(push: str, verb: str, target: str, n: u64) -> str {
+    "${push}3\r\n${redis_blob(verb)}\r\n${redis_blob(target)}\r\n:$n\r\n"
+}
+
+priv fn channel_wire_message(push: str, pattern: bool, glob: str, name: str, payload: str) -> str {
+    let header = if pattern { "${push}4\r\n${redis_blob("pmessage")}\r\n${redis_blob(glob)}" }
+        else { "${push}3\r\n${redis_blob("message")}" }
+    "$header\r\n${redis_blob(name)}\r\n${redis_blob(payload)}\r\n"
+}
+
+priv fn channel_proof_read(kind: ChannelProof, i: u64, listener: std.os.Fd, target: CacheSubscriptions) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sim.NetCtrl }
+    fails { CacheError, redis.Error, std.sys.IoError } {
+    let patterns = i % 2 == 1
+    let push = if i / 2 % 2 == 0 { "*" } else { ">" }
+    let mode = i / 4
+    let prefix = "senketsu:channel:shop:0:senketsu:a:"
+    let key = if patterns { "*" } else { "x" }
+    let first = "$prefix$key"
+    let second = "${prefix}z"
+    let names: Vec<str> = if kind is .Ready { ["z", key.clone(), "z"] } else { [key.clone()] }
+    let routes = cache_routes(target, names, patterns)?
+    let client = redis.Client.connect(target.config)?
+    let peer = std.sys.Net.accept(listener) catch { e => { client.close(); fail e } }
+    defer std.sys.Net.close_quiet(move peer)
+    let verb = if patterns { "psubscribe" } else { "subscribe" }
+    let start = channel_confirmation(push, verb, first, 1)
+    if kind is .Ready {
+        defer client.close()
+        let early = channel_wire_message(push, patterns, first, "${prefix}x", "early")
+        let response = match mode {
+            0 => "$start${channel_confirmation(push, verb, second, 2)}",
+            1 => "$start$early${channel_confirmation(push, verb, second, 2)}",
+            2 => "$start${channel_confirmation(push, verb, second, 1)}",
+            3 => "$start${channel_confirmation(push, verb, "foreign", 2)}",
+            4 => "$start-NOPERM hidden\r\n",
+            5 => "$start${channel_confirmation(push, "unsubscribe", second, 2)}",
+            6 => "$start$early$early${channel_confirmation(push, verb, second, 2)}",
+            _ => start.clone(),
+        }
+        std.sys.Net.send(peer, response)?
+        std.sys.Net.shutdown_write(peer)?
+        let confirmed = try confirm_cache_routes(mut client, routes)
+        let wire = redis_frame([if patterns { "PSUBSCRIBE" } else { "SUBSCRIBE" }, first.clone(), second.clone()])
+        let ok = if mode <= 1 { confirmed.is_ok() && client.queued_pushes() == mode }
+            else if mode == 4 { confirmed == .Err(.Unauthorized) }
+            else { confirmed.is_err() }
+        return ok && redis_received(peer)? == wire
+    }
+    {
+        errdefer client.close()
+        std.sys.Net.send(peer, start)?
+        confirm_cache_routes(mut client, routes)?
+    }
+    let sub = CacheSubscription { client: .Some(move client), routes: move routes }
+    defer sub.close()
+    let good = channel_wire_message(push, patterns, first, "${prefix}x", "live")
+    if kind is .Close {
+        if mode == 0 { std.sys.Net.send(peer, good)? }
+        if mode == 1 { std.sys.Net.send(peer, good)?; sub.cancel(); sub.cancel() }
+        if mode == 2 { std.sys.Net.send(peer, "${push}3\r\n")? }
+        std.sys.Net.shutdown_write(peer)?
+        if mode == 0 && sub.next().is_none() { return false }
+        return sub.next().is_none() && sub.next().is_none() && std.sim.NetCtrl.open_socket_count() == 2
+    }
+    let frame = match mode {
+        0 => good.clone(),
+        1 => channel_wire_message(push, patterns, first, "foreign:x", "bad"),
+        2 => channel_wire_message(push, patterns, "${prefix}other", if patterns { "${prefix}x" } else { second.clone() }, "bad"),
+        3 => channel_wire_message(push, !patterns, first, "${prefix}x", "bad"),
+        4 => "${push}1\r\n${redis_blob("message")}\r\n",
+        5 => good.replace("message", "messagx"),
+        6 => good.replace(redis_blob("live"), ":1"),
+        _ => channel_wire_message(push, patterns, "foreign:*", "senketsu:channel:shop:0:senketsu:ab:x", "bad"),
+    }
+    std.sys.Net.send(peer, "$frame$good")?
+    std.sys.Net.shutdown_write(peer)?
+    let received = sub.next()
+    if mode != 0 { return received.is_none() && sub.next().is_none() && std.sim.NetCtrl.open_socket_count() == 2 }
+    let .Some(message) = received else { return false }
+    let attribution: Option<str> = if patterns { .Some("*") } else { .None }
+    message.channel == "x" && message.pattern == attribution && message.payload == std.bytes.of_str("live")
+        && sub.next() == .Some(message)
+}
+
+priv fn channel_proof_exchange(kind: ChannelProof, i: u64) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sim.NetCtrl }
+    fails { CacheError, redis.Error, std.sys.IoError } {
+    let listener = redis_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let cache = Cache { name: "a" }
+    if kind is .Ready | .Message | .Close {
+        let target = cache.pubsub()?.read()
+        target.config.max_queued_pushes = 1
+        target.config.read_timeout_ms = 0
+        return channel_proof_read(kind, i, listener, target)?
+    }
+    let conn = cache.connect()?
+    defer conn.close()
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    channel_proof_write(kind, i, mut conn, peer)?
+}
+
+priv fn channel_proof(kind: ChannelProof, i: u64, adverse: bool) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2")
+        std.sys.Env.Test.set("SENKETSU_REDIS_APP", "shop")
+        let ok = channel_proof_exchange(kind, i) ?? false
+        observe(ok && std.sim.NetCtrl.open_socket_count() == 0, adverse)
+    }
+}
+
+priv fn channel_publish_proof(i: u64) -> Observation { channel_proof(.Publish, i, i >= 3) }
+priv fn channel_batch_proof(i: u64) -> Observation { channel_proof(.Batch, i, i >= 2) }
+priv fn channel_watch_proof(i: u64) -> Observation { channel_proof(.Watch, i, i != 0) }
+priv fn channel_ready_proof(i: u64) -> Observation { channel_proof(.Ready, i, i >= 8) }
+priv fn channel_message_proof(i: u64) -> Observation { channel_proof(.Message, i, i >= 4) }
+priv fn channel_close_proof(i: u64) -> Observation { channel_proof(.Close, i, i >= 4) }
+
+test "proof cache-channel-publish" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-channel-publish", 8, channel_publish_proof)
+        assert_inputs("cache-channel-batch", 6, channel_batch_proof)
+        assert_inputs("cache-channel-watch", 6, channel_watch_proof)
+        assert_inputs("cache-channel-ready", 32, channel_ready_proof)
+        assert_inputs("cache-channel-message", 32, channel_message_proof)
+        assert_inputs("cache-channel-close", 16, channel_close_proof)
+    }
+}
+
+test "proof cache-channel-scope" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-channel-scope", 320, channel_scope_proof)
+        assert_inputs("cache-channel-access", 10, channel_access_proof)
+        assert_inputs("cache-channel-raw", 14, channel_raw_proof)
+        assert_inputs("cache-channel-routes", 10, channel_routes_proof)
+        assert_inputs("cache-channel-encoding", 9, channel_encoding_proof)
+        assert_inputs("cache-channel-payload", 10, channel_payload_proof)
+    }
+}
+
 @derive(Copy, Eq, Hash)
 priv enum RedisSlot { Write, Local, Queue, Unexpected, Runtime }
 @derive(Copy, Eq, Hash)
