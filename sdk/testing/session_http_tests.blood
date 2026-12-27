@@ -1,0 +1,161 @@
+namespace senketsu
+
+priv layer SessionShop(session: SystemSession, billing_port: u16, entered: std.sync.Latch, release: std.sync.Latch): Application
+    needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        let item = req.json<str>() ?? return http.Response.status(400)
+        if service == "orders" {
+            let client = session_plan().system_peer("orders", "billing", billing_port) ?? return http.Response.status(503)
+            let reply = if item == "dropped" {
+                let fresh = Context.start(RequestInfo { service: "orders", method: "POST", pattern: "/cart" }) ??
+                    return http.Response.status(503)
+                client.call<str, str>(mut fresh, "POST", "/charge", item) ?? return http.Response.status(502)
+            } else {
+                client.call<str, str>(mut ctx, "POST", "/charge", item) ?? return http.Response.status(502)
+            }
+            return http.Response.json(200, reply)
+        }
+        let current = session.current(ctx) ?? return http.Response.status(403)
+        entered.count_down()
+        if !release.wait_timeout(std.time.seconds(4)) { return http.Response.status(504) }
+        let db = current.data().open() ?? return http.Response.status(503)
+        defer db.close()
+        let _ = db.exec("UPDATE cart SET item = $1", [pg.Param.text(item)], 0, .None) ?? return http.Response.status(503)
+        let _ = current.publish(charge_subscription().topic, item, ctx.message()) ?? return http.Response.status(503)
+        http.Response.json(200, current.id())
+    }
+}
+
+priv fn serve_session(session: SystemSession, listener: std.os.Fd, target: SystemListener, stop: std.sync.Atomic<bool>,
+    port: u16, entered: std.sync.Latch, release: std.sync.Latch) -> bool
+    needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { SessionShop(session, port, entered, release), Telemetry.Local, SystemTestApp(session, target.clone()) } {
+        http.serve_on(listener, tick_ms: .Some(5), drain_ms: 100) { _ =>
+            if stop.load(.Acquire) { .Stop } else { .Continue }
+        } ?? return false
+    }
+    true
+}
+
+priv fn held_requests(a: SystemTest, b: SystemTest, shared: bool, dropped: bool) -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let own = unsettled(a, std.time.millis(5)) ?? return false
+    if own.deliveries != 0 || own.pending.is_empty() || own.pending[0] != "edge: handling POST /cart" { return false }
+    if shared || !dropped {
+        if own.requests != 2 || own.pending[1] != "billing: handling POST /charge" { return false }
+    } else if own.requests != 1 { return false }
+    if shared {
+        let other = unsettled(b, std.time.millis(5)) ?? return false
+        return other.requests == 2 && other.pending == own.pending
+    }
+    b.settled_with(SettleOptions.new().timeout(std.time.seconds(1))) ?? return false
+    true
+}
+
+priv fn session_flow(mode: SystemData, item: str)
+    needs { std.r#test.Asserts, std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns,
+            std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, std.sys.IoError, std.os.Errno, TestError, InvalidPlan, BucketError, CacheError, CallError, NotSettled } {
+    let shop = Database { name: "shop" }
+    let hub = TestScope.create(shop)?
+    defer hub.close()?
+    let first = TestScope.create(shop)?
+    defer first.close()?
+    let second = TestScope.create(shop)?
+    defer second.close()?
+    hub.load(load_cart)?
+    first.load(load_cart)?
+    second.load(load_cart)?
+    let session = hub.system(session_plan(), mode)?
+    let shared = mode == .Shared
+    let dropped = item == "dropped"
+    let a = session.begin(if shared { .None } else { .Some(first.data()?) })?
+    let b = session.begin(if shared { .None } else { .Some(second.data()?) })?
+    assert a.id() != b.id() && ((a.data().id() == b.data().id()) == shared)
+    let db = hub.data()?.open()?
+    defer db.close()
+    let _ = db.simple_query("CREATE TABLE billing_settings (id integer)")?
+    charge_subscription().register(mut db)?
+    let gateway = http.listen(0)?
+    defer std.sys.Net.close_quiet(move gateway)
+    let billing = http.listen(0)?
+    defer std.sys.Net.close_quiet(move billing)
+    let peer = session_plan().system_peer("frontend", "orders", std.sys.Net.local_port(gateway)?)?
+    let entered = std.sync.Latch.new(1)
+    let release = std.sync.Latch.new(1)
+    let stop = std.sync.Atomic.new(false)
+    let expected = if dropped { "" } else { a.id() }
+    let port = std.sys.Net.local_port(billing)?
+    let served = scope {
+        let edge = fork { serve_session(session, gateway, .Gateway("edge"), stop, port, entered, release) }
+        let service = fork { serve_session(session, billing, .Service("billing"), stop, port, entered, release) }
+        let client = fork { a.call<str, str>(peer, "POST", "/cart", item) ?? "failed" }
+        let observed = entered.wait_timeout(std.time.seconds(4)) && held_requests(a, b, shared, dropped)
+        release.count_down()
+        let reply = client.join_ok()
+        stop.store(true, .Release)
+        let edge_ok = edge.join_ok()
+        let service_ok = service.join_ok()
+        observed && reply == expected && edge_ok && service_ok
+    }
+    assert served
+    if dropped && !shared {
+        a.settled()?
+    } else {
+        assert unsettled(a, std.time.millis(1))?.deliveries == 1
+    }
+    if shared { assert unsettled(b, std.time.millis(1))?.deliveries == 1 } else { b.settled()? }
+    let target = if dropped { hub.data()? } else { a.data() }
+    let target_db = target.open()?
+    defer target_db.close()
+    assert target_db.query("SELECT 1 FROM cart WHERE item = $1", [pg.Param.text(item)], 0, .None)?.rows.len() == 1
+    let cache = target.cache(Cache { name: "cart" })?
+    defer cache.close()
+    let worker_stop = std.sync.Atomic.new(false)
+    let completed = scope {
+        let worker = fork { run_billing(session, worker_stop) }
+        let settled: Option<()> = try a.settled_with(SettleOptions.new().timeout(std.time.seconds(3)))
+        let start = std.sys.Clock.now()
+        while dropped && !shared && (cache.get("charged") ?? .None).is_none() && std.sys.Clock.now() - start < 3_000_000_000 {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        worker_stop.store(true, .Release)
+        worker.join_ok() && settled.is_some()
+    }
+    assert completed && cache.get("charged")? == .Some(item.clone())
+    let own = a.data().cache(Cache { name: "cart" })?
+    defer own.close()
+    let other = b.data().cache(Cache { name: "cart" })?
+    defer other.close()
+    assert own.get("charged")?.is_some() == (!dropped || shared)
+    assert other.get("charged")?.is_some() == shared
+    let detached = std.sync.Latch.new(1)
+    let finish = std.sync.Latch.new(1)
+    let independent = scope {
+        let task = fork { write_later(target, detached, finish) }
+        let idle = detached.wait_timeout(std.time.seconds(3))
+        let result: Option<()> = try a.settled_with(SettleOptions.new().timeout(std.time.seconds(1)))
+        finish.count_down()
+        task.join_ok() && idle && result.is_some()
+    }
+    assert independent && cache.get("later")? == .Some("done")
+}
+
+priv fn write_later(data: TestData, detached: std.sync.Latch, finish: std.sync.Latch) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let cache = data.cache(Cache { name: "cart" }) ?? return false
+    defer cache.close()
+    detached.count_down()
+    finish.wait_timeout(std.time.seconds(3)) && (try cache.set("later", "done", 0)).is_ok()
+}
+
+test "gateway and downstream requests, lost context, retries and detached tasks in isolated and shared suites" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if !test_services_available() { return }
+        for mode in [SystemData.Isolated, SystemData.Shared] {
+            session_flow(mode, "carried")?
+            session_flow(mode, "dropped")?
+        }
+    }
+}

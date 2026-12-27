@@ -1980,3 +1980,409 @@ test "proof cache-fixture-load" {
         assert_rule<FixtureLoadModel, Vec<FixtureLoad>, FixtureLoad>("cache-fixture-load", FixtureLoadModel {})
     }
 }
+
+priv fn model_session(shared: bool) -> SystemSession fails { TestError } {
+    let hub = fixture_data("hub")?
+    let mode = if shared { SystemData.Shared } else { SystemData.Isolated }
+    let session = SystemSession { plan: fixture_plan(), hub: hub.clone(), mode }
+    for id in ["a", "b"] {
+        let data = if shared { hub.clone() } else { fixture_data(id)? }
+        session.tests.push(SystemTest { id: id.clone(), data, hub: hub.clone(), mode })
+    }
+    session
+}
+
+priv fn session_begin_rule(i: u64) -> Observation {
+    let shared = i >= 4
+    let session = model_session(shared) ?? return .Violation
+    let choice = i % 4
+    let data: Option<TestData> = match choice {
+        0 => .None,
+        1 => .Some(session.hub.clone()),
+        2 => .Some(session.tests[0].data()),
+        _ => .Some(fixture_data("fresh") ?? return .Violation),
+    }
+    provide { std.sys.Random.Fixed } {
+        let result: Option<SystemTest> = try session.begin(data)
+        let valid = if shared { choice == 0 } else { choice == 3 }
+        if !valid { return observe(result.is_none() && session.tests.len() == 2, true) }
+        let .Some(current) = result else { return .Violation }
+        let expected = if shared { "hub" } else { "fresh" }
+        observe(session.tests.len() == 3 && current.id.len() == 32 && current.data.id == expected &&
+            current.id != current.data.id && current.hub.id == "hub", false)
+    }
+}
+
+priv layer SessionRequestProbe(session: SystemSession): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let current = request_test(session, req) ?? return http.Response.status(403)
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+            let ctx = Context.start(RequestInfo { service: "web", method: "GET", pattern: "/" }) ??
+                return http.Response.status(503)
+            if !current.id.is_empty() { current.attach(mut ctx) ?? return http.Response.status(503) }
+            let found = session.current(ctx) ?? return http.Response.status(503)
+            http.Response.ok("${found.id}:${found.data.id}")
+        }
+    }
+}
+
+priv fn session_request_rule(i: u64) -> Observation {
+    let shared = i >= 7
+    let session = model_session(shared) ?? return .Violation
+    let kind = i % 7
+    let id = if kind == 1 { "b" } else { "a" }
+    let value = match kind { 3 => "%", 4 => "Ingi", 5 => "IiI", _ => system_field(id) }
+    let header = if kind == 2 { "" } else { "X-Senketsu-Meta-Ctx-Test-Id: $value\r\n" }
+    if kind == 6 { header.push("x-senketsu-meta-ctx-test-id: ImIi\r\n") }
+    provide { SessionRequestProbe(session) } {
+        let reply = http.call(.Get, "/", header)
+        if kind > 2 { return observe(reply.status == 403, true) }
+        let expected = if kind == 2 { ":hub" } else if shared { "$id:hub" } else { "$id:$id" }
+        observe(reply.status == 200 && std.bytes.of_str(expected) == reply.body.as_bytes(), false)
+    }
+}
+
+priv fn session_publish_rule(i: u64) -> Observation {
+    let session = model_session(i >= 6) ?? return .Violation
+    let id = i % 3
+    let current = if id == 2 { session.background() } else { session.tests[id].clone() }
+    let meta = MessageContext {}
+    meta.fields.insert("shop", "yes")
+    if i / 3 % 2 == 1 { meta.fields.insert("test-id", "old") }
+    let outgoing = system_outgoing(current, move meta)
+    let expected: Option<str> = match id { 0 => .Some("ImEi"), 1 => .Some("ImIi"), _ => .None }
+    observe(outgoing.fields.lookup("test-id") == expected && outgoing.fields.lookup("shop") == .Some("yes"), id == 2)
+}
+
+priv fn session_delivery_rule(i: u64) -> Observation {
+    let shared = i >= 6
+    let session = model_session(shared) ?? return .Violation
+    let kind = i % 6
+    let meta = MessageContext {}
+    if kind != 2 { meta.fields.insert("test-id", ["ImEi", "ImIi", "", "Ingi", "%%%", "IiI"][kind].clone()) }
+    let result = try delivery_test(session, meta)
+    if kind > 2 { return observe(result is .Err(.WrongScope), true) }
+    let .Ok(current) = result else { return .Violation }
+    let expected = ["a", "b", ""][kind]
+    let store = if shared || kind == 2 { "hub" } else { expected.clone() }
+    observe(current.id == expected && current.data.id == store, false)
+}
+
+priv fn session_options_rule(i: u64) -> Observation {
+    let durations: Vec<i64> = [-1, 0, 999_999, 1_000_000, 1_999_999, 2_000_000, 5_000_000_000, std.i64.MAX]
+    let expected: Vec<u64> = [1, 1, 1, 1, 1, 2, 5000, 9_223_372_036_854]
+    let initial = SettleOptions.new()
+    let options = initial.timeout(std.time.Duration { ns: durations[i] })
+    let (ms, limit) = settlement_limits(options)
+    let (standard, standard_limit) = settlement_limits(initial)
+    let converted = session_window(9, ms)
+    let answer = if i == 7 { std.i64.MAX } else { 10_000_000_000 + std.num.max<i64>(0, durations[i]) }
+    observe(converted.start_ns == 9 && converted.timeout_ms == expected[i] &&
+        standard == 30_000 && standard_limit.ns == 40_000_000_000 && limit.ns == answer &&
+        session_window(9, 0).timeout_ms == 30_000, i < 3)
+}
+
+test "proof cache-session-begin" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-session-begin", 8, session_begin_rule)
+        assert_inputs("cache-session-request", 14, session_request_rule)
+        assert_inputs("cache-session-publish", 12, session_publish_rule)
+        assert_inputs("cache-session-delivery", 12, session_delivery_rule)
+        assert_inputs("cache-session-options", 8, session_options_rule)
+    }
+}
+
+priv fn session_probe(id: str, reply: Vec<u8>) -> Option<(Option<SystemSnapshot>, str)> {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (conn, server) = sql_connect(reply) ?? return .None
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let result: Option<SystemSnapshot> = try system_snapshot(mut conn, id)
+        .Some((result, sql_sent(server) ?? return .None))
+    }
+}
+
+priv fn session_scope_rule(i: u64) -> Observation {
+    let shared = i >= 3
+    let session = model_session(shared) ?? return .Violation
+    if i % 3 == 2 { return observe((try system_filter_id(session.background())) is .Err(.WrongScope), true) }
+    let current = session.tests[i % 3]
+    let id = system_filter_id(current) ?? return .Violation
+    let expected = if shared { "" } else { current.id() }
+    let encoded = if shared { "IiI" } else if i == 0 { "ImEi" } else { "ImIi" }
+    let reply = fixture_count_reply([.Some(r#"{"closed":false,"requests":[],"channels":[]}"#)], 1)
+    let .Some((.Some(_), wire)) = session_probe(id, reply) else { return .Violation }
+    observe(id == expected && wire.contains(encoded) &&
+        wire.contains(r"$1 = '' OR d.context -> 'fields' ->> 'test-id' = $2 AS selected") &&
+        wire.contains(r"FROM senketsu_test_requests WHERE $1 = '' OR test_id = $1") &&
+        wire.contains("HAVING bool_or(selected)"), shared)
+}
+
+priv fn session_snapshot_rule(i: u64) -> Observation {
+    let good = r#"{"closed":true,"requests":["orders"],"channels":[]}"#
+    let reply: Vec<u8> = []
+    match i {
+        0 => reply = fixture_count_reply([.Some(good.clone())], 1),
+        1 => reply = fixture_count_reply([.Some(good.clone())], 0),
+        2 => reply = fixture_count_reply([.Some(good.clone())], 2),
+        3 => reply = fixture_count_reply([.None], 1),
+        4 => reply = fixture_count_reply([.Some("!")], 1),
+        5 => reply = fixture_count_reply([.Some("{}")], 1),
+        6 => reply = fixture_count_reply([.Some(good.clone()), .None], 1),
+        _ => sql_fail(mut reply, "22012", 'I'),
+    }
+    let .Some((result, _)) = session_probe("", reply) else { return .Violation }
+    if result is .Some(snapshot) {
+        return observe(i == 0 && snapshot.closed && snapshot.requests == ["orders"] && snapshot.channels.is_empty(), false)
+    }
+    observe(i != 0, true)
+}
+
+priv fn session_queue_rule(i: u64) -> Observation {
+    let active = i % 2 == 1
+    let paused = i / 2 % 2 == 1
+    let expired = i / 4 % 2 == 1
+    let terminal = i / 8 % 2 == 1
+    let retry = i / 16 % 2 == 1
+    let pending = !paused && !terminal && (!expired || active)
+    let snapshot = SystemSnapshot { closed: false, requests: [], channels: [] }
+    if pending {
+        snapshot.channels.push(PendingChannel {
+            topic: "placed", subscription: "charge", problem: "",
+            waiting: if !active && !retry { 1 } else { 0 },
+            active: if active { 1 } else { 0 }, channel_active: if active { 1 } else { 0 },
+            retrying: if !active && retry { 1 } else { 0 },
+        })
+    }
+    let reply = fixture_count_reply([.Some(std.json.encode(snapshot))], 1)
+    let .Some((.Some(decoded), wire)) = session_probe("a", reply) else { return .Violation }
+    let window = SettleWindow { start_ns: 0, timeout_ms: 60, quiet_since_ns: .Some(0) }
+    let result: Option<bool> = try decide_snapshot(decoded, mut window, 60_000_000)
+    observe((if pending { result.is_none() } else { result == .Some(true) }) &&
+        wire.contains("JOIN senketsu_subscriptions s ON s.topic = d.topic AND s.name = d.subscription") &&
+        wire.contains("WHERE NOT s.paused") && wire.contains("d.dead_at IS NULL OR d.dead_at > statement_timestamp()") &&
+        wire.contains("d.expires_at IS NULL OR d.expires_at > statement_timestamp()\n                   OR d.lease_until > statement_timestamp()") &&
+        wire.contains("CASE WHEN d.lease_until > statement_timestamp() THEN 'active'") &&
+        wire.contains("WHEN d.attempt > 0 AND d.available_at > statement_timestamp() THEN 'retrying'") &&
+        wire.contains("ELSE 'waiting' END AS state") &&
+        wire.contains("count(*) FILTER (WHERE selected AND state = 'waiting') AS waiting") &&
+        wire.contains("count(*) FILTER (WHERE selected AND state = 'active') AS active") &&
+        wire.contains("count(*) FILTER (WHERE selected AND state = 'retrying') AS retrying"), pending)
+}
+
+priv fn session_service_rule(i: u64) -> Observation {
+    let result = fixture_count_reply([.Some("billing"), .Some("7")], if i == 0 { 0 } else { 1 })
+    if i > 0 { sql_exec_reply(mut result, if i == 1 { "UPDATE 0" } else { "UPDATE 1" }) }
+    if i >= 3 { sql_exec_reply(mut result, "UPDATE 1") }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (db, server) = sql_connect(result) ?? return .Violation
+        defer db.close()
+        defer std.sys.Net.close_quiet(move server)
+        let started = try subscriber_start(mut db, "placed", "charge")
+        let begin = sql_sent(server) ?? return .Violation
+        if !begin.contains(r"WHERE topic = $1 AND subscription = $2 AND NOT closed") ||
+            !begin.contains("generation = s.generation + 1, starting = s.starting + 1, problem = ''") { return .Violation }
+        if i == 0 { return observe(started.is_err(), true) }
+        let .Ok((name, generation)) = started else { return .Violation }
+        if name != "billing" || generation != "7" { return .Violation }
+        let problem = if i == 2 { "failed start" } else { "" }
+        let running = try subscriber_started(mut db, name, generation, problem)
+        let update = sql_sent(server) ?? return .Violation
+        if !update.contains(r"starting = starting - 1, running = running + CASE WHEN $3 = '' THEN 1 ELSE 0 END") ||
+            !update.contains(r"problem = CASE WHEN generation = $2 THEN $3 ELSE problem END") { return .Violation }
+        if i == 1 { return observe(running.is_err(), true) }
+        if i == 2 { return observe(running.is_ok() && update.contains("failed start"), true) }
+        subscriber_stopped(mut db, name, generation, i == 4) ?? return .Violation
+        let stop = sql_sent(server) ?? return .Violation
+        observe(running.is_ok() && stop.contains("running = running - 1") &&
+            stop.contains(r"generation = $2 AND $3::boolean") && stop.contains(if i == 4 { "true" } else { "false" }), i == 4)
+    }
+}
+
+priv fn session_tracking_rule(i: u64) -> Observation {
+    session_tracking_history(i) ?? .Violation
+}
+
+priv fn session_tracking_history(i: u64) -> Observation fails { pg.Error, TestError } {
+    let session = model_session(i >= 4) ?? return .Violation
+    let current = if i >= 4 { session.background() } else { session.tests[0].clone() }
+    let state = i % 4
+    let reply = fixture_count_reply([.Some("79246")], if state == 1 { 0 } else { 1 })
+    if state == 3 { sql_fail(mut reply, "22012", 'I') } else { sql_exec_reply(mut reply, "DELETE 1") }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (db, server) = sql_connect(reply) ?? return .Violation
+        defer db.close()
+        defer std.sys.Net.close_quiet(move server)
+        let entered = false
+        let result: u64 = try {
+            track_session_request(mut db, current, "edge: handling GET /cart") {
+                let before = sql_sent(server) ?? fail pg.Error.Closed
+                entered = before.contains("INSERT INTO senketsu_test_requests(test_id, description)") &&
+                    before.contains("WHERE NOT closed RETURNING id") && !before.contains("DELETE") &&
+                    before.contains("edge: handling GET /cart")
+                if state == 2 { fail TestError.WrongScope }
+            }?
+            0
+        } catch {
+            pg.Error.Config(_) => 1,
+            TestError.WrongScope => 2,
+            pg.Error.Server(_) => 3,
+            _ => ?,
+        }
+        let wire = sql_sent(server) ?? return .Violation
+        if state == 1 { return observe(result == 1 && !entered && !wire.contains("DELETE"), true) }
+        observe(entered && result == state && wire.contains(r"DELETE FROM senketsu_test_requests WHERE id = $1") &&
+            wire.contains("79246"), state != 0)
+    }
+}
+
+test "proof cache-session-scope" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-session-scope", 6, session_scope_rule)
+        assert_inputs("cache-session-snapshot", 8, session_snapshot_rule)
+        assert_inputs("cache-session-queue", 32, session_queue_rule)
+        assert_inputs("cache-session-service", 5, session_service_rule)
+        assert_inputs("cache-session-tracking", 8, session_tracking_rule)
+    }
+}
+
+priv fn session_failure(snapshot: SystemSnapshot, mut window: SettleWindow, now: u64) -> Option<NotSettled>
+    fails { pg.Error } {
+    let _ = decide_snapshot(snapshot, mut window, now) catch {
+        NotSettled { reason, requests, deliveries, pending } => return .Some(NotSettled {
+            reason, requests, deliveries, pending,
+        }),
+        _ => ?,
+    }
+    .None
+}
+
+priv fn model_channel() -> PendingChannel {
+    PendingChannel { topic: "placed", subscription: "charge", waiting: 1, active: 0, retrying: 0,
+        channel_active: 0, problem: "billing is not running: failed" }
+}
+
+priv fn session_stuck_rule(i: u64) -> Observation {
+    let request = i % 2 == 1
+    let running = i / 2 % 2 == 1
+    let starting = i / 4 % 2 == 1
+    let failed = i / 8 % 2 == 1
+    let lease = i / 16 % 2 == 1
+    let other = i / 32
+    let channel = model_channel()
+    if running || starting || !failed { channel.problem = "" }
+    if lease { channel.channel_active = 1 }
+    let snapshot = SystemSnapshot { closed: false, requests: [], channels: [move channel] }
+    if request { snapshot.requests.push("a request") }
+    if other != 0 {
+        let extra = model_channel()
+        extra.subscription = "backup"
+        if other == 2 { extra.problem = "" }
+        snapshot.channels.push(move extra)
+    }
+    let reply = fixture_count_reply([.Some(std.json.encode(snapshot))], 1)
+    let .Some((.Some(decoded), wire)) = session_probe("a", reply) else { return .Violation }
+    let window = session_window(0, 3000)
+    if decide_snapshot(decoded, mut window, 0) ?? true { return .Violation }
+    let result = session_failure(decoded, mut window, 2_000_000_000) ?? return .Violation
+    let stuck = !request && !running && !starting && failed && !lease && other != 2
+    let correct = if stuck { result is .Some(NotSettled { reason: .Stuck, .. }) } else { result.is_none() }
+    observe(correct && wire.contains("s.starting = 0 AND s.running = 0 AND s.problem <> ''") &&
+        wire.contains("count(*) FILTER (WHERE state = 'active') AS channel_active") &&
+        wire.contains("LEFT JOIN senketsu_test_subscribers b USING (topic, subscription)") &&
+        wire.contains("LEFT JOIN senketsu_test_services s ON s.service = b.service"), stuck)
+}
+
+priv fn session_stuck_window_rule(i: u64) -> Observation {
+    let gaps: Vec<u64> = [1_999_999_999, 2_000_000_000, 2_000_000_001]
+    let deadlines: Vec<u64> = [1999, 2000, 3000]
+    let deadline = deadlines[i / 3 % 3]
+    let reset = i / 9
+    let window = session_window(0, deadline)
+    if settle_decision(mut window, 0, true, true, false) != .Wait { return .Violation }
+    if reset != 0 {
+        if settle_decision(mut window, 10_000_000, reset == 1, false, false) != .Wait { return .Violation }
+        if settle_decision(mut window, 20_000_000, true, true, false) != .Wait { return .Violation }
+    }
+    let now = gaps[i % 3] + if reset == 0 { 0 } else { 20_000_000 }
+    let actual = settle_decision(mut window, now, true, true, false)
+    let expected: SettleDecision = if i % 3 != 0 { .Stuck } else if now >= deadline * 1_000_000 { .Deadline } else { .Wait }
+    observe(actual == expected && window.timeout_ms == deadline, actual != .Wait)
+}
+
+priv fn session_close_rule(i: u64) -> Observation {
+    let closed = i >= 6
+    let kind = i % 3
+    let busy = kind != 0
+    let mature = i / 3 % 2 == 1
+    let window = session_window(0, 5000)
+    if settle_decision(mut window, 0, busy, kind == 2, false) != .Wait { return .Violation }
+    let decision = settle_decision(mut window, if mature { 2_000_000_000 } else { 59_000_000 }, busy, kind == 2, closed)
+    let correct = if mature && kind == 0 { decision == .Quiet } else if mature && kind == 2 { decision == .Stuck }
+        else if closed { decision == .Closed } else { decision == .Wait }
+    observe(correct, closed)
+}
+
+priv fn session_counts_rule(i: u64) -> Observation {
+    let first = model_channel()
+    match i {
+        0 => first.waiting = 2,
+        1 => first.waiting = std.i64.MAX - 1,
+        2 => first.waiting = std.i64.MAX,
+        3 => first.waiting = -1,
+        4 => first.active = -1,
+        5 => first.retrying = -1,
+        6 => first.active = 1,
+        7 => first.waiting = 0,
+        _ => first.channel_active = -1,
+    }
+    let snapshot = SystemSnapshot { closed: true, requests: ["read"], channels: [move first, model_channel()] }
+    let window = session_window(0, 0)
+    let failure = try session_failure(snapshot, mut window, 0)
+    if i > 1 { return observe(failure is .Err(.Codec(_)), true) }
+    let .Ok(.Some(detail)) = failure else { return .Violation }
+    let count: i64 = if i == 0 { 3 } else { std.i64.MAX }
+    observe(detail.reason == .Closed && detail.requests == 1 && detail.deliveries == count, false)
+}
+
+priv fn session_diagnostics_rule(i: u64) -> Observation {
+    let snapshot = SystemSnapshot { closed: false, requests: [], channels: [] }
+    if i >= 16 { snapshot.requests.push("edge: handling GET /cart") }
+    let counts = i % 8
+    if counts != 0 {
+        let channel = model_channel()
+        channel.waiting = (counts % 2).to_i64()
+        channel.active = (counts / 2 % 2).to_i64()
+        channel.channel_active = channel.active
+        channel.retrying = (counts / 4).to_i64()
+        if i / 8 % 2 == 0 { channel.problem = "" }
+        snapshot.channels.push(move channel)
+    }
+    let window = session_window(0, 1)
+    let .Some(error) = session_failure(snapshot, mut window, 1_000_000) ?? return .Violation else { return .Violation }
+    let expected = snapshot.requests.clone()
+    let descriptions = ["", "1 waiting", "1 being handled", "1 waiting, 1 being handled", "1 to be retried",
+        "1 waiting, 1 to be retried", "1 being handled, 1 to be retried", "1 waiting, 1 being handled, 1 to be retried"]
+    if counts != 0 {
+        let reason = if i / 8 % 2 == 1 && counts / 2 % 2 == 0 { " (billing is not running: failed)" } else { "" }
+        expected.push("subscription charge of topic placed: ${descriptions[counts]}$reason")
+    }
+    if expected.is_empty() { expected.push("background work started by the test just finished and has not yet settled") }
+    let totals: Vec<i64> = [0, 1, 1, 2, 1, 2, 2, 3]
+    observe(error.reason == .Deadline && error.pending == expected && error.requests == (i / 16).to_i64() &&
+        error.deliveries == totals[counts], counts == 0)
+}
+
+test "proof cache-session-stuck" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-session-stuck", 96, session_stuck_rule)
+        assert_inputs("cache-session-stuck-window", 27, session_stuck_window_rule)
+        assert_inputs("cache-session-close", 12, session_close_rule)
+        assert_inputs("cache-session-counts", 9, session_counts_rule)
+        assert_inputs("cache-session-diagnostics", 32, session_diagnostics_rule)
+    }
+}
