@@ -32,6 +32,14 @@ docker image inspect "$image" | jq -e '.[0].Config | .User=="65532:65532" and
     all(.Env[]; test("^(SENKETSU_SECRET_|SENKETSU_CACHE_|SENKETSU_DB_)") | not)' >/dev/null
 "${stack[@]}" up --no-build -d
 base=http://$("${stack[@]}" port api 9400)
+deadline=$((SECONDS+30))
+until [[ $(curl -qfs --noproxy '*' --max-time 1 "$base/readyz") == ready ]]; do
+    if (( SECONDS >= deadline )) || [[ -z $("${stack[@]}" ps -q api) ]]; then
+        "${stack[@]}" logs --tail 20 api >&2
+        exit 1
+    fi
+    sleep .2
+done
 curl -qfsS --noproxy '*' --max-time 10 --retry 4 --retry-connrefused "$base/hello/Ada" |
     jq -e '.hello=="Ada"' >/dev/null
 [[ $(curl -qsS --noproxy '*' -o /dev/null -w '%{http_code}' "$base/dev/catalog") == 404 ]]
