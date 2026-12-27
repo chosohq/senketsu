@@ -70,6 +70,44 @@ Both public gateways reject client-provided `x-senketsu-meta-ctx-*` fields and a
 
 ## Service clients
 
-Local discovery and explicit clients accept HTTP(S) bases with a path prefix and no trailing slash. With `http://internal:8000/catalog`, `items` and `/items` both call `/catalog/items`. Absolute URL overrides, traversal, userinfo, fragments and redirects are not supported. `Catalog.resolve` still requires a declared edge; the external profile still accepts only the exact loopback provider origin, **without** a path. A manually supplied base never opts in to request-field propagation. For verified mTLS and an explicit peer prefix, see [private calls](../peers/README.md).
+Local discovery and explicit clients accept HTTP(S) bases with a path prefix and no trailing slash. With `http://internal:8000/catalog`, `items` and `/items` both call `/catalog/items`. Absolute URL overrides, traversal, userinfo and fragments in the initial path are rejected. `Catalog.resolve` requires a declared edge. A manually supplied base never opts in to request-field propagation. The external security profile's discovered loopback providers and [verified mTLS peers](../peers/README.md) stay single-hop.
 
-Run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test sdk/routing sdk/gateway_tests.blood sdk/fields_tests.blood sdk/profile_tests.blood --engine native` after `bin/senketsu setup` with Blood 0.0.25 on PATH. These tests use Blood's in-process HTTP dispatcher and wire testkit, controlled clocks and a recording client stub. The commit test also needs `SENKETSU_DB_SDK_TEST` pointing to a disposable PostgreSQL database; `bin/senketsu test` supplies one and checks the write from a separate connection. No cloud account is required.
+Use a single-hop `http.Client` such as `http.ClientFetch` or `http.Client.Reactor`. **Do not stack a redirect or retry layer underneath a service client.** By default a redirect is terminal. Opt in at client construction, not from inbound request data:
+
+```blood
+let catalog = plan.resolve("reports", "catalog")?.with_redirects()?
+let count = catalog.call<str, u64>(mut ctx, "GET", "/count", "")?
+let request = http.ClientRequest.put("items").with_bytes_body([0, 1, 255])
+    .with_timeout(http.ClientTimeout { total_ms: 800 })
+let response = catalog.send(mut ctx, move request)?
+```
+
+`call` decodes a successful JSON response or reports `CallError` (including `.Status(code)` on terminal redirects). `send` takes a Blood request with a **relative** URL and returns the final `http.ClientResponse`, including status, method, URL, headers and bytes. Both apply a maximum five-second total timeout and 1 MiB response budget per hop. `send` can lower these bounds. A transport failure is not a reason to retry.
+
+- As in [Encore.rs](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/sdk/rs/encore/src/clients.rs#L413-L496), follow at most ten redirects (eleven requests). A 301/302 rewrites POST only; 303 rewrites any method except GET and HEAD. A rewrite sends GET without a body or its representation headers. Otherwise 301/302/303 keep the method and body, as do 307/308. Other responses are terminal.
+- Resolve `Location` against the **current URL**, not the configured base. A relative sibling, query replacement, root-relative path, scheme-relative URL or absolute URL can be followed; fragments are not sent. Stop at a missing, empty, duplicate, invalid or unsafe destination, a downgrade, a prefix escape or the hop limit. A redirect cannot expand the configured prefix.
+- `with_redirects(["https://files.example/inbox"])` additionally allows that external origin under `/inbox`. This explicitly authorizes delivery of replayable payloads there, **including writes**. Never include a destination that must not receive the body. Only negotiation and representation headers survive a change of origin, not credentials, custom headers, W3C trace headers or request fields. Coming back to the service restores the active service context, not stripped credentials. This is stricter than Encore's origin-only check and its retention of the baseline `traceparent`.
+- Blood uses the explicit `Context` passed at send time. A sampled raw request to a discovered service uses one child across service hops unless the request already supplies a `traceparent`. Raw requests must leave Host, connection and framing headers to the transport. Never assume tracing authenticates the caller.
+
+### One-shot uploads
+
+Blood 0.0.25's `http.ClientBody` has only buffered variants. `send_stream` writes a real chunked HTTP/1.1 request over `http.Socket`, using `http.HostLookup`, `std.sys.Net`, `Poll`, `Clock`, `Random` and `TlsRoots` (TLS 1.3 for HTTPS; [Blood TLS is unaudited](../../docs/blood.md)). Supply an explicit `http.ClientFetchConfig` for this first connection; its defaults deny cleartext and private addresses. This first write does **not** run through custom `http.Client` middleware. Subsequent bodyless hops use the normal single-hop client. The producer returns `.Ok(.Some(bytes))`, `.Ok(.None)` at EOF, or `.Err(.Transport)` on failure; a blocking producer or resolver cannot be preempted.
+
+```blood
+let chunks = [std.bytes.of_str("one"), std.bytes.of_str("two")]
+let i: u64 = 0
+let response = catalog.send_stream(mut ctx, http.ClientRequest.post("import"), policy) { =>
+    if i == chunks.len() { .Ok(.None) } else {
+        i += 1
+        .Ok(.Some(chunks[i - 1].clone()))
+    }
+}?
+```
+
+Supply an empty request body and no `Expect`. If following would require resending this upload, the original redirect response is returned. A rewrite that discards the upload can proceed without invoking the producer again.
+
+### Propagation without following
+
+`senketsu.Propagate(client, state)` is a native `http.Client` layer. Pass a borrowed `std.sync.Mutex<senketsu.Context>` parameter as `state`; the owner can recover the context with `into_inner()` after the scope. The layer handles individual requests and batches, replacing stale field headers only from a resolved client whose explicit destination and prefix match. Missing or other origins get no injected trace or fields. It passes through the actual response or transport error and **never follows**. As with [PropagateLayer](https://encore.dev/docs/rs/runtime/clients#propagatelayer), custom redirect handling must wrap this layer, not sit beneath it. The outer caller owns destination and credential policy; use the service APIs above for Senketsu's scoped policy.
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test sdk/routing sdk/gateway_tests.blood sdk/fields_tests.blood sdk/profile_tests.blood --engine native` after `bin/senketsu setup` with Blood 0.0.25 on PATH. These tests include two ephemeral loopback listeners, in-process dispatch, controlled clocks and a recording client stub. The commit test also needs `SENKETSU_DB_SDK_TEST` pointing to a disposable PostgreSQL database; `bin/senketsu test` supplies one and checks the write from a separate connection. No cloud account is required.

@@ -1,0 +1,212 @@
+namespace senketsu
+
+priv struct SeenHop {
+    path: str, query: str, method: http.Method, body: Vec<u8>, field: str, parent: str, chunked: bool,
+    credentials: bool, stale: bool, content: bool, accept: bool,
+}
+
+priv fn received_hop(req: http.Request) -> SeenHop {
+    let credentials = false
+    for name in ["authorization", "cookie", "proxy-authorization", "www-authenticate", "x-api-key", "baggage"] {
+        if req.header(name).is_some() { credentials = true }
+    }
+    let content = false
+    for name in ["content-type", "content-encoding", "content-language", "content-location"] {
+        if req.header(name).is_some() { content = true }
+    }
+    SeenHop {
+        method: req.method(), path: std.bytes.to_str(req.path()) ?? "", query: std.bytes.to_str(req.query()) ?? "",
+        body: std.slice.to_vec(req.body_bytes()), field: req.header("x-senketsu-meta-ctx-tenant") ?? "",
+        parent: req.header("traceparent") ?? "", chunked: req.header("transfer-encoding") == .Some("chunked"),
+        stale: req.header("x-encore-meta-ctx-stale").is_some() || req.header("x-senketsu-meta-ctx-other").is_some()
+            || req.header("tracestate").is_some() || req.header("x-senketsu-peer-sha256").is_some(),
+        credentials, content, accept: req.header("accept") == .Some("application/json"),
+    }
+}
+
+priv layer RedirectFixture(log: std.sync.Mutex<Vec<SeenHop>>, home: u16, away: u16): http.App needs { std.sys.Clock } {
+    fn routes(mut _b: http.RouterBuilder) {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let hop = received_hop(req)
+        log.with { mut entries => entries.push(hop.clone()) }
+        if hop.path == "/svc/slow" { std.sys.Clock.sleep(std.time.millis(180)) }
+        let codes: Vec<u16> = [301, 302, 303, 307, 308]
+        for code in codes {
+            if hop.path == "/svc/start/$code" {
+                return http.Response.text(code, "original").with_header("Location", "../done?key=%2F#ignored")
+            }
+        }
+        let destination = match hop.path {
+            "/svc/away" => "//127.0.0.1:$away/inbox/receive"
+            "/inbox/receive" => "http://127.0.0.1:$home/svc/done"
+            "/svc/loop" => "?again"
+            "/svc/escape" => "/svc-other/done"
+            "/svc/invalid" => "http://127.0.0.1:0/invalid"
+            "/svc/delayed" => "slow"
+            "/svc/error" => "/svc/failed"
+            "/svc/failed" => return http.Response.text(503, "unavailable")
+            _ => return http.Response.ok("42")
+        }
+        http.Response.text(307, "original").with_header("Location", destination)
+    }
+}
+
+priv fn redirect_listener(listener: std.os.Fd, log: std.sync.Mutex<Vec<SeenHop>>, home: u16, away: u16, stop: std.sync.Atomic<bool>)
+    -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    provide { RedirectFixture(log, home, away) } {
+        http.serve_on(listener, tick_ms: .Some(5), drain_ms: 100) { _ =>
+            if stop.load(.Acquire) { .Stop } else { .Continue }
+        } ?? return false
+    }
+    true
+}
+
+priv fn recorded_hops(log: std.sync.Mutex<Vec<SeenHop>>) -> Vec<SeenHop> {
+    log.with { mut entries => std.mem.replace(mut entries, []) }
+}
+
+priv fn client_redirects(c: Client, mut ctx: Context, log: std.sync.Mutex<Vec<SeenHop>>)
+    needs { std.r#test.Asserts, std.sys.Clock, http.Client } fails { CallError, http.InvalidHeader, FieldError } {
+    let field: RequestField<str> = RequestField { name: "tenant" }
+    let codes: Vec<u16> = [301, 302, 303, 307, 308]
+    let methods: Vec<http.Method> = [.Post, .Put, .Patch, .Delete, .Options, .Head, .Get]
+    for code in codes {
+        for method in methods {
+            let path = if method == .Put { "start/$code" } else { "/start/$code" }
+            let request = http.ClientRequest.new(method, "$path?old=1")
+            let empty = method == .Head || method == .Get
+            let body: Vec<u8> = if empty { [] } else { [0, 240, 17, 255] }
+            if !empty {
+                request.body = .Bytes { data: body.clone() }
+                request.headers.set("Content-Type", "application/octet-stream")?
+                request.headers.set("Content-Language", "en")?
+                request.headers.set("Content-Location", "/sample")?
+                request.headers.set("Content-Encoding", "identity")?
+            }
+            let answer = c.send(mut ctx, move request)?
+            assert answer.status == 200 && answer.url.ends_with("/svc/done?key=%2F")
+            let hops = recorded_hops(log)
+            assert hops.len() == 2 && hops[0].query == "old=1" && hops[1].query == "key=%2F"
+            assert hops[0].method == method && hops[0].body == body
+            let get = (code == 303 && !empty) || (code < 303 && method == .Post)
+            assert hops[1].method == (if get { .Get } else { method })
+            assert hops[1].content == (!get && !empty)
+            if get { assert hops[1].body.is_empty() } else { assert hops[1].body == body }
+            assert hops[0].parent == hops[1].parent && hops[0].parent != ctx.traceparent()
+            assert hops[0].field == hops[1].field && field.decode(hops[1].field)? == "north"
+        }
+    }
+    let request = http.ClientRequest.put("away").with_text_body("payload")
+    for key in ["Authorization", "Cookie", "Proxy-Authorization", "WWW-Authenticate", "X-Api-Key", "Baggage",
+        "X-Senketsu-Meta-Ctx-Other", "X-Encore-Meta-Ctx-Stale", "Tracestate", "X-Senketsu-Peer-Sha256"] {
+        request.headers.set(key, "synthetic")?
+    }
+    request.headers.set("Accept", "application/json")?
+    let answer = c.send(mut ctx, move request)?
+    assert answer.status == 200
+    let chain = recorded_hops(log)
+    assert chain.len() == 3 && chain[0].credentials && !chain[1].credentials && !chain[2].credentials
+    assert chain[0].parent == chain[2].parent && !chain[0].parent.is_empty() && chain[1].parent.is_empty()
+    assert chain[0].field == chain[2].field && !chain[0].field.is_empty() && chain[1].field.is_empty()
+    for hop in chain { assert !hop.stale && hop.accept && hop.method == .Put && hop.body == std.bytes.of_str("payload") }
+    for path in ["loop", "escape", "invalid"] {
+        let terminal = c.send(mut ctx, http.ClientRequest.get(path))?
+        assert terminal.status == 307 && terminal.body == std.bytes.of_str("original") && terminal.header("location").is_some()
+        assert recorded_hops(log).len() == (if path == "loop" { 11 } else { 1 })
+    }
+    assert (try c.call<str, u64>(mut ctx, "POST", "error", "input")) is .Err(.Status(503))
+    assert c.call<str, u64>(mut ctx, "POST", "start/302", "input")? == 42
+    let retries = recorded_hops(log)
+    assert retries.len() == 4 && retries[1].path == "/svc/failed" && retries[3].method == .Get
+    for path in ["slow", "delayed"] {
+        let timed = http.ClientRequest.get(path).with_timeout(http.ClientTimeout { total_ms: 45 })
+        assert (try c.send(mut ctx, move timed)) is .Err(.Transport)
+        assert c.call<str, u64>(mut ctx, "GET", "done", "")? == 42
+        let timed_hops = recorded_hops(log)
+        assert timed_hops.len() == (if path == "slow" { 2 } else { 3 })
+        assert timed_hops[timed_hops.len() - 2].path == "/svc/slow"
+    }
+}
+
+priv fn upload_redirects(c: Client, mut ctx: Context, log: std.sync.Mutex<Vec<SeenHop>>, policy: http.ClientFetchConfig)
+    needs { std.r#test.Asserts, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { CallError, http.InvalidHeader } {
+    for code in [301u64, 302, 303, 307, 308] {
+        let sent: u64 = 0
+        let request = http.ClientRequest.post("start/$code").with_header("Content-Type", "text/plain")?
+        let answer = c.send_stream(mut ctx, move request, policy) { =>
+            sent += 1
+            if sent == 1 { .Ok(.Some(std.bytes.of_str("one"))) }
+            else if sent == 2 { .Ok(.Some(std.bytes.of_str("two"))) }
+            else { .Ok(.None) }
+        }?
+        let hops = recorded_hops(log)
+        assert sent == 3 && hops[0].chunked && hops[0].body == std.bytes.of_str("onetwo")
+        if code >= 307 {
+            assert hops.len() == 1 && answer.status.to_u64() == code && answer.body == std.bytes.of_str("original")
+            assert answer.header("Location") == .Some("../done?key=%2F#ignored")
+        } else {
+            assert answer.status == 200 && hops.len() == 2
+            assert hops[1].method == .Get && !hops[1].content && !hops[1].chunked && hops[1].body.is_empty()
+        }
+    }
+    let blocked = try c.send_stream(mut ctx, http.ClientRequest.post("start/302"), .{}) { => .Ok(.None) }
+    assert blocked is .Err(.Transport)
+    let failed = try c.send_stream(mut ctx, http.ClientRequest.post("start/302"), policy) { => .Err(.Transport) }
+    assert failed is .Err(.Transport)
+    assert c.call<str, u64>(mut ctx, "GET", "done", "")? == 42
+    assert recorded_hops(log).len() == 1
+}
+
+priv fn layered_redirects(c: Client, state: std.sync.Mutex<Context>, log: std.sync.Mutex<Vec<SeenHop>>)
+    needs { std.r#test.Asserts, http.Client, std.sys.Clock } fails { http.ClientError } {
+    let request = http.ClientRequest.get("${c.origin}/away")
+    provide { Propagate(c, state) } {
+        let terminal = http.Client.execute(request)?
+        assert terminal.status == 307 && terminal.header("Location").is_some()
+        assert recorded_hops(log).len() == 1
+        provide { http.Client.Redirects(http.RedirectConfig {}) } {
+            assert http.Client.execute(request)?.status == 200
+        }
+    }
+    let chain = recorded_hops(log)
+    assert chain.len() == 3 && chain[0].parent != chain[2].parent && chain[1].parent.is_empty()
+    assert chain[0].field == chain[2].field && !chain[0].field.is_empty() && chain[1].field.is_empty()
+    assert state.with { ctx => ctx.trace.spans.len() } == 4
+}
+
+test "real redirect hops preserve only authorized context, stream once, stop and recover" {
+    let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(policy) } {
+        let a = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move a)
+        let b = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move b)
+        let home = std.sys.Net.local_port(a)?
+        let away = std.sys.Net.local_port(b)?
+        let env = std.sys.EnvMap.from([("SENKETSU_SERVICE_CATALOG", "http://127.0.0.1:$home/svc")])?
+        let peer = provide { std.sys.Env.Fixed(move env) } { books_catalog().resolve("reports", "catalog")? }
+        let client = peer.with_redirects(["http://127.0.0.1:$away/inbox"])?
+        let ctx = Context.start(RequestInfo { service: "reports", method: "GET", pattern: "/books" })?
+        let tenant: RequestField<str> = RequestField { name: "tenant" }
+        tenant.set(mut ctx, "north")?
+        let log: std.sync.Mutex<Vec<SeenHop>> = std.sync.Mutex.new([])
+        defer { let _ = log.into_inner() }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let first = fork { redirect_listener(a, log, home, away, stop) }
+            let second = fork { redirect_listener(b, log, home, away, stop) }
+            defer { assert first.join_ok() }
+            defer { assert second.join_ok() }
+            defer stop.store(true, .Release)
+            client_redirects(client, mut ctx, log)?
+            upload_redirects(client, mut ctx, log, policy)?
+            let fresh = Context.start(RequestInfo { service: "reports", method: "GET", pattern: "/books" })?
+            tenant.set(mut fresh, "north")?
+            let state = std.sync.Mutex.new(move fresh)
+            defer { let _ = state.into_inner() }
+            layered_redirects(client, state, log)?
+        }
+    }
+}

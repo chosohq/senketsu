@@ -1603,6 +1603,31 @@ priv fn tool_openapi_context(i: u64) -> Observation {
     }
 }
 
+priv fn tool_openapi_redirect(i: u64) -> Observation {
+    let gateway = tool_bit(i, 1)
+    let follow = tool_bit(i, 2)
+    let env = std.sys.EnvMap.from([("SENKETSU_SERVICE_BOOKS", "http://books"), ("SENKETSU_GATEWAY", "http://edge")]) ?? return .Violation
+    provide { std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let denied = tool_bit(i, 4)
+        let service = tool_resolve(gateway, if denied { "other" } else { "front" }) ?? return observe(denied, true)
+        let peer = if follow { service.with_redirects() ?? return .Violation } else { move service }
+        let ctx = tool_call_context()
+        let tenant: RequestField<str> = RequestField { name: "tenant" }
+        tenant.set(mut ctx, "north") ?? return .Violation
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "next") ?? return .Violation
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Exact { path: "/books" }, 307, move headers, []))
+        http.ClientStubCtrl.on_post("/next", 200, "true")
+        let result = try peer.call<str, bool>(mut ctx, "POST", "/books", "input")
+        let sent = http.ClientStubCtrl.requests()
+        if denied || sent.len() != (if follow { 2 } else { 1 }) { return .Violation }
+        for req in sent {
+            if req.headers.contains("x-senketsu-meta-ctx-tenant") == gateway || !req.headers.contains("traceparent") { return .Violation }
+        }
+        observe(if follow { result is .Ok(true) } else { result is .Err(.Status(307)) }, !follow)
+    }
+}
+
 @derive(http.Query)
 priv struct ToolQuery { q: str }
 
@@ -1744,6 +1769,7 @@ test "proof tools-openapi-document" {
         assert_inputs("tools-openapi-order", 10, tool_public_order)
         assert_inputs("tools-openapi-resolution", 32, tool_openapi_resolution)
         assert_inputs("tools-openapi-context", 4, tool_openapi_context)
+        assert_inputs("tools-openapi-redirect", 8, tool_openapi_redirect)
         assert_inputs("tools-openapi-target", 30, tool_openapi_target)
         assert_inputs("tools-openapi-response", 12, tool_openapi_response)
     }
@@ -2024,6 +2050,36 @@ priv fn tool_graphql_execute(i: u64) -> Observation {
     }
 }
 
+priv fn tool_graphql_redirect(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let c = tool_service_catalog().client("front", "books", "http://books/svc") ?? return .Violation
+        let peer = if i == 0 { move c } else { c.with_redirects() ?? return .Violation }
+        let call = GraphqlCall { timeout_ms: 1800 }
+        let ctx = tool_call_context()
+        if !redirect_reply("http://books/svc/query", 308, "next") { return .Violation }
+        let outcome: http.StubReply = match i {
+            2 => .Err { kind: .Timeout { phase: .Header } }
+            3 => .Err { kind: .Cancelled }
+            4 => .Ok { status: 503 }
+            _ => .Ok { status: 200, body: std.bytes.of_str(r#"{"data":true}"#) }
+        }
+        http.ClientStubCtrl.add_route(http.StubRoute.any(.Exact { path: "/svc/next" }, move outcome))
+        let answer = try call.execute<bool>(peer, mut ctx, "/query", GraphqlDocument { query: "query Q{n}" })
+        let sent = http.ClientStubCtrl.requests()
+        if http.ClientStubCtrl.open_body_count() != 0 { return .Violation }
+        if i == 0 { return observe(sent.len() == 1 && call.response.status == 308 && answer.is_err(), true) }
+        if sent.len() != 2 || sent[1].method != .Post || sent[1].body != sent[0].body || sent[1].timeout.total_ms != 1800
+            || call.response.headers.contains("Location") { return .Violation }
+        let ok = match i {
+            1 => answer is .Ok(true) && call.response.status == 200
+            2 => answer is .Err(e) && e.code == .DeadlineExceeded && call.response.status == 0
+            3 => answer is .Err(e) && e.code == .Canceled && call.response.status == 0
+            _ => answer is .Err(e) && e.code == .Unavailable && call.response.status == 503
+        }
+        observe(ok, i != 1)
+    }
+}
+
 priv fn tool_graphql_dial(i: u64) -> Observation {
     let allow_http = tool_bit(i, 1)
     let clear = tool_bit(i, 2)
@@ -2179,6 +2235,7 @@ test "proof tools-graphql-sources" {
         assert_inputs("tools-graphql-errors", 8, tool_graphql_errors)
         assert_inputs("tools-graphql-status", 32, tool_graphql_status)
         assert_inputs("tools-graphql-execute", 10, tool_graphql_execute)
+        assert_inputs("tools-graphql-redirect", 5, tool_graphql_redirect)
         assert_inputs("tools-graphql-dial", 32, tool_graphql_dial)
         assert_inputs("tools-graphql-control", 32, tool_graphql_control)
         assert_rule<ToolWsModel, ToolWs, ToolWsAction>("tools-graphql-handshake", ToolWsModel { rule: .Handshake })

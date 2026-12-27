@@ -92,19 +92,20 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-openapi-yaml-tree | codegen/openapi/reader/main.blood:9 | Normalize only a single well-formed UTF-8 mapping; reject anchors, aliases, explicit tags and plain merge keys without expanding a graph. |
 | tools-openapi-yaml-keys | codegen/openapi/reader/main.blood:67 | Require string keys or plain decimal status keys 100–599; reject duplicates both by YAML equality and by decoded JSON key, including quoted and plain forms of one status. |
 | tools-openapi-yaml-normalization | codegen/openapi/reader/main.blood:31 | Emit sorted JSON objects, preserving sequence order and distinguishing strings, nulls, booleans and finite numbers before shared validation. Reject non-finite numbers. |
-| tools-openapi-schema | bin/generate.jq:282 | Only supported bounded object models with valid required fields, known acyclic literal local references and supported wire types may generate. |
+| tools-openapi-schema | bin/generate.jq:284 | Only supported bounded object models with valid required fields, known acyclic literal local references and supported wire types may generate. |
 | tools-openapi-identifiers | bin/generate.jq:125 | Reject invalid or reserved generated identifiers and ambiguous operation IDs or parameter bindings. |
 | tools-openapi-signature | bin/generate.jq:131 | Generate only supported methods with bodyless GET or required JSON input, one JSON success response in 200–203 and exact whole-segment path parameters. |
 | tools-openapi-catalog | bin/generate.jq:159 | Every operation must exactly match a unique method and path of the selected catalog service before filtering, with no extra typed passthrough routes. |
 | tools-openapi-exposure | bin/generate.jq:165 | Internal clients contain all documented operations, gateway clients only complete public mappings from the selected surface, and both include only the transitive signature models. |
 | tools-openapi-resolution | bin/generate.jq:214 | Resolve only declared edges using service settings internally or a validated local-profile gateway origin, never an operation-supplied origin. |
 | tools-openapi-context | codegen/testdata/main.blood:6 | Both client forms propagate trace context but only internal calls forward request fields. |
-| tools-openapi-target | bin/generate.jq:224 | Reject empty, dot, separator, control or oversized string segments; percent-encode path and query values and reject targets over 8192 bytes before sending. |
-| tools-openapi-response | codegen/testdata/main.blood:125 | Only successfully decoded 2xx data returns a typed result; redirects and other non-2xx statuses remain errors. |
+| tools-openapi-target | bin/generate.jq:226 | Reject empty, dot, separator, control or oversized string segments; percent-encode path and query values and reject targets over 8192 bytes before sending. |
+| tools-openapi-response | codegen/testdata/main.blood:134 | Only successfully decoded 2xx data returns a typed result; terminal redirects and other non-2xx statuses remain errors. |
+| tools-openapi-redirect | bin/generate.jq:222 | Both generated forms default to one hop. Operator opt-in uses the same service redirect policy without adding grants or granting the gateway request fields. |
 | tools-openapi-annotations | bin/generate.jq:15 | At supported locations admit only empty x-encore objects (unmarked) or one boolean sensitive key, even in unused schemas or hidden operations. |
 | tools-openapi-sensitivity | bin/generate.jq:155 | Resolve endpoint sensitivity from operation, path, then document, preserving explicit false and defaulting to false. |
 | tools-openapi-gateway-map | bin/generate:66 | A public client requires a successful projection of the same plan; no selected service, method or original path can borrow a different mapping. |
-| tools-openapi-order | bin/generate.jq:237 | Resolve placeholders by name in public URL order without changing service argument order, losing a binding or confusing a literal with code. |
+| tools-openapi-order | bin/generate.jq:239 | Resolve placeholders by name in public URL order without changing service argument order, losing a binding or confusing a literal with code. |
 | tools-openapi-projection | bin/generate.jq:175 | Record each occurrence of a schema through object and array edges, masking entire marked nodes without inferring from password or writeOnly; omit sensitive endpoints' shapes and conflicting response shapes. |
 | tools-openapi-policy-bounds | bin/generate.jq:192 | Reject recording generation above 128 endpoints, 128 KiB compact policy, 256 fields per side, depth 16 or 256 bytes per field path. |
 | tools-graphql-documents | codegen/graphql/generate.mjs:391 | Validate bounded local SDL independently without executable definitions and validate the separate operation and fragment documents together against it. |
@@ -124,6 +125,7 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-graphql-errors | sdk/graphql/client.blood:72 | Preserve ordered error entries, joined messages and partial data; take only the first extension code and do not render private details. |
 | tools-graphql-status | sdk/graphql/client.blood:42 | Map the canonical GraphQL codes to HTTP status unless an actual HTTP error status takes precedence. |
 | tools-graphql-execute | sdk/graphql/client.blood:170 | A strict execution returns decoded non-null data or a structured failure, captures response metadata, and resets it on reuse. |
+| tools-graphql-redirect | sdk/graphql/client.blood:178 | Strict HTTP operations honor the peer redirect policy, preserve per-hop options, expose only final response metadata and report timeout or cancellation without retry. |
 | tools-graphql-dial | sdk/graphql/socket.blood:53 | Cleartext and non-global destinations require separate opt-ins; reject malformed addresses and enforce the handshake deadline. |
 | tools-graphql-control | sdk/graphql/subscription.blood:20 | Decode text controls, pong before and after acknowledgement, reject malformed frames and ignore unknown and unrelated operation IDs. |
 | tools-graphql-handshake | sdk/graphql/socket.blood:184 | Require a successful protocol upgrade, init and timely acknowledgement before subscribing once or publishing any items. |
