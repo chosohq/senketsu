@@ -51,7 +51,11 @@ exercise those boundaries.
   failures and competing output creation. It assumes fresh tag nonces, atomic
   no-replace publication and successful cleanup of recorded images. A process
   crash or failed Docker cleanup may leave images behind. The generated local
-  Compose networks are not a production security boundary.
+  Compose networks are not a production security boundary. Mounted images
+  use the same staged publication protocol. File classes and an allowlist of
+  placement fields model the build context; Compose pins stand for digests
+  of the corresponding exported bytes. This does not inspect arbitrary code
+  embedded by an application or prove Docker's layer contents.
 - Pure projections use selected edges from two services, including shared
   writes, separate secret scopes and a read-only user. They compare projected
   rows with independently specified sets. No two-service cutoff theorem or
@@ -151,8 +155,8 @@ DELETE, HEAD and OPTIONS.
 | declaration-policy-verdict | bin/policy.jq:153 | A valid review fails on any deny or pending removal; warnings alone pass and confirmations never override a deny. |
 | declaration-policy-failure | policy/README.md:15 | Invalid invocation, compilation or input must fail without a decision report, distinct from a reported denial. |
 | declaration-policy-offline | policy/README.md:3 | Reviewing permissions or confirming a removal must not deploy, start services, alter IAM or delete data. |
-| declaration-package-input | bin/package:50 | Each required packaging input must be one duplicate-free JSON document no larger than 1 MiB. |
-| declaration-package-mode | bin/package:29 | Only development or preview is accepted; cloud mappings are optional for plan and explicit-entry builds, required for permissions and forbidden for the library demo. |
+| declaration-package-input | bin/package:54 | Each required packaging input must be one duplicate-free JSON document no larger than 1 MiB. |
+| declaration-package-mode | bin/package:33 | Only development or preview is accepted; cloud mappings are optional for plan and explicit-entry builds, required for permissions and forbidden for the library demo. |
 | declaration-package-catalog | bin/package.jq:27 | Packaging validates the app slug, service components and calls, resource names, keys, owners, topic references and explicit use edges, excluding PostgreSQL template names. |
 | declaration-package-owner | bin/package.jq:43 | In addition to scoped secret and config resolution, only the owning service may consume a subscription or run a cron job. |
 | declaration-package-placement | bin/package.jq:72 | The closed topology must place each declared service exactly once in a nonempty, slug-named group. |
@@ -172,22 +176,26 @@ DELETE, HEAD and OPTIONS.
 | declaration-package-provider-id | bin/package.jq:109 | Cloud plans require a supported bindings map and a valid target-specific identifier for each granted bridge resource. |
 | declaration-package-provider-scope | bin/package.jq:107 | Only used bucket, topic, subscription and secret identifiers enter each cloud bridge map; local maps stay empty. |
 | declaration-package-output | tests/workloads.sh:133 | Plans expose binding identifiers and variable names, not environment values, unrelated provider entries or sensitive resource details. |
-| declaration-package-build | bin/package:84 | Without explicit entries only the exact library catalog, reader edge and catalog.index worker with page size 1–100 and nonreserved workload names may be built. |
-| declaration-package-directory | bin/package:72 | Packaging must not reuse an existing output path or symlink. |
-| declaration-package-artifacts | bin/package:110 | Each image gets only its workload runtime plan and only a catalog host gets migration SQL; build contexts exclude checkout files and runtime credentials. |
+| declaration-package-build | bin/package:88 | Without explicit entries only the exact library catalog, reader edge and catalog.index worker with page size 1–100 and nonreserved workload names may be built. |
+| declaration-package-directory | bin/package:76 | Packaging must not reuse an existing output path or symlink. |
+| declaration-package-artifacts | bin/package:114 | Each image gets only its workload runtime plan and only a catalog host gets migration SQL; build contexts exclude checkout files and runtime credentials. |
 | declaration-package-network | deploy/workloads/compose.jq:27 | Only the reader edge publishes a loopback port and split readers receive neither the private SQL network nor the database binding. |
 | declaration-package-migration | deploy/workloads/compose.jq:15 | Among application tasks only migration receives the database administrator binding; serving, scheduling and indexing use the restricted role. |
-| declaration-image-entry-map | bin/package:77 | Explicit entry maps must supply exactly one entry per planned workload, no extra keys and at most 128 workloads. |
-| declaration-image-entry-name | bin/package:78 | An entry must be a string of at most 192 characters with at least two dot-separated ASCII identifier components. |
+| declaration-image-entry-map | bin/package:81 | Explicit entry maps must supply exactly one entry per planned workload, no extra keys and at most 128 workloads. |
+| declaration-image-entry-name | bin/package:82 | An entry must be a string of at most 192 characters with at least two dot-separated ASCII identifier components. |
 | declaration-image-environment | bin/package-images:4 | Native builds must strip managed database, cache and secret variables before invoking the build tools. |
-| declaration-image-compilation | bin/package-images:28 | Each distinct entry must compile successfully under the locked generic-CPU build before use and may be reused only for that same entry within one build. |
-| declaration-image-context | bin/package-images:34 | Every workload must receive its selected executable and its own runtime projection, not another group's files, checkout contents or launch credentials. |
-| declaration-image-locks | bin/package-images:39 | Initial private data directories contain lock files in both namespaces for precisely the workload's granted buckets. |
-| declaration-image-index | bin/package-images:43 | Every workload maps to its entry and its own application and group specific local tag even when entries are shared. |
-| declaration-image-publish | bin/package-images:48 | Native image output can appear only after every image, index and Compose plan succeeds, and publication cannot replace a competing output path. |
-| declaration-image-cleanup | bin/package-images:15 | A failed or interrupted native build must clean its private stage and request removal only of its recorded images. |
-| declaration-image-runtime | deploy/workloads/Blood.Dockerfile:7 | Native images run as the nonroot user with a read-only packaged runtime file selected by SENKETSU_RUNTIME. |
+| declaration-image-compilation | bin/package-images:37 | Each distinct entry must compile successfully under the locked generic-CPU build before use and may be reused only for that same entry within one build. |
+| declaration-image-context | bin/package-images:44 | Every workload must receive its selected executable and its own runtime projection (exported in both modes), not another group's files, checkout contents or launch credentials. |
+| declaration-image-locks | bin/package-images:64 | Initial private data directories contain lock files in both namespaces for precisely the workload's granted buckets. |
+| declaration-image-index | bin/package-images:68 | Every workload maps to its entry and its own application and group specific local tag even when entries are shared. |
+| declaration-image-publish | bin/package-images:73 | Native image output can appear only after every image, index and Compose plan succeeds, and publication cannot replace a competing output path. |
+| declaration-image-cleanup | bin/package-images:16 | A failed or interrupted native build must clean its private stage and request removal only of its recorded images. |
+| declaration-image-runtime | deploy/workloads/Blood.Dockerfile:14 | Default native images run as the nonroot user with a read-only packaged runtime file selected by SENKETSU_RUNTIME. |
+| declaration-image-mount-mode | bin/package:29 | Only explicit entry builds can opt into mounted bindings, with or without a supported provider pair. |
+| declaration-image-mount-context | deploy/workloads/Blood.Dockerfile:8 | Mounted contexts include the program, initial data, launcher and static placement, never runtime JSON, its digest, checkout sources or launch credentials. |
+| declaration-image-placement | bin/package-images:54 | Only the application and group, hosted service names, calls and uses, and hosted gateway and worker names enter the placement descriptor. |
+| declaration-image-mount-compose | deploy/workloads/runtime.jq:27 | Mounted Compose services select their own exported file read-only without creating a missing host path and pass its matching checksum, never baking the pin into an image. |
 | declaration-image-links | deploy/workloads/runtime.jq:6 | Each distinct direct cross-workload pair shares exactly one internal link and no unrelated workload joins it. |
 | declaration-image-exposure | deploy/workloads/runtime.jq:24 | Only gateway workloads may publish an ephemeral loopback port; other workload host networks must be internal. |
-| declaration-image-peers | deploy/workloads/runtime.jq:23 | Local Compose sets port 9400, all-interface binding and development off, adding only declared remote peer URLs to that environment. |
+| declaration-image-peers | deploy/workloads/runtime.jq:23 | Local Compose sets port 9400, all-interface binding and development off, adding only declared remote peer URLs and, for mounted deployments, the runtime checksum. |
 | declaration-image-confinement | deploy/workloads/runtime.jq:18 | Local Compose uses only the indexed local image with no pulling, all capabilities dropped, no new privileges and a read-only root filesystem. |
