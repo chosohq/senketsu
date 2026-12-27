@@ -97,7 +97,7 @@ func (groups actionMap) compile() (map[operation]permission, error) {
 				if kind == "bucket" && action == "create" {
 					op.action, mode = "put", createOnly
 				}
-				if !actions[kind][op.action] || grants[op] != denied {
+				if !op.supported() || grants[op] != denied {
 					return nil, errors.New("invalid or duplicate grant")
 				}
 				grants[op] = mode
@@ -107,10 +107,13 @@ func (groups actionMap) compile() (map[operation]permission, error) {
 	return grants, nil
 }
 
+func (op operation) supported() bool {
+	return actions[op.kind][op.action] || (op.kind == "bucket" && bucketScopes[op.action])
+}
+
 func (b Bindings) target(op operation) string {
 	target := b[op.kind][op.name]
-	if !actions[op.kind][op.action] ||
-		((op.action == "sign-download" || op.action == "sign-upload") && b[op.action][op.name] != target) {
+	if !op.supported() || (bucketScopes[op.action] && b[op.action][op.name] != target) {
 		return ""
 	}
 	return target

@@ -48,7 +48,12 @@ internal periods. A secret name matches `[A-Za-z_][A-Za-z0-9_]{0,62}`.
 - `bucket.put(key, bytes, if_absent)` accepts up to **4 MiB**. Omit the last
   argument for overwrite, or pass `true` for create-only (`.Exists` on
   conflict). `get(key)` returns a `Vec<u8>` with the same limit;
-  `delete(key)` removes the object. No ranges, versions, metadata or streaming.
+  `delete(key)` removes the live object. `put_stream(key, size, if_absent) { ... }`
+  accepts a chunk producer for the **same** put operation. Return
+  `Option<Vec<u8>>`, one nonempty chunk at a time, then `.None`. The SDK
+  buffers the declared size (at most 4 MiB) and sends one request only after
+  exact completion. Short, excess or empty chunks fail with `.Invalid`;
+  producer errors propagate without dispatch. This is not streaming transport.
 - `bucket.list(prefix, cursor, limit)` returns a `CloudPage` with `items`
   (`key`, `size` in bytes) and `cursor`. Defaults: `""`, `""`, `100`.
   Pass the opaque cursor with the same prefix until it is empty. Limits are
@@ -60,6 +65,69 @@ internal periods. A secret name matches `[A-Za-z_][A-Za-z0-9_]{0,62}`.
   as `std.Redacted<str>`; `get_bytes()` returns `std.Redacted<Vec<u8>>`.
   Limit: **64 KiB**. Expose the value only at the point of use. Redaction
   protects display, not copies in process memory.
+
+## Object attributes, conditions and versions
+
+These operations are **off by default**, including in binding-only mode.
+For each action, the operator must add a [matching bridge binding](../../providers/bridge/README.md#optional-object-operations)
+and, when using role grants, the exact action in the role's bucket grant.
+Existing `get`, `put`, `create`, `delete` and `list` permissions do **not**
+enable these operations. Use version IDs and revisions returned for the
+same provider, bucket and key. Treat keys, metadata, tokens and cursors as
+sensitive; do not put them in diagnostics or use metadata for secrets.
+
+```blood
+let files = senketsu.CloudBucket { name: "files" }
+let headers = senketsu.CloudHeaders { content_type: "text/plain", cache_control: "private" }
+headers.metadata.insert("owner", "billing")
+let first = files.put_with_attrs("daily/42", b"abcdef", headers, true)?
+let middle = files.get_range("daily/42", 1, 3)?
+let info = files.attrs("daily/42")?
+let edited = files.replace_metadata_if_match("daily/42", Map.new(), first.revision)?
+let latest = files.put_if_match("daily/42", b"updated", first.revision, headers)?
+```
+
+`middle` is `bcd`. The metadata replacement clears the **entire** custom
+map, not the content or its type. It does not advance `revision`; changing
+the bytes invalidates the old comparison. `revision` is a content condition,
+not a unique write ID. It uses the provider's ETag on S3 and generation on
+Cloud Storage, **not** a local bucket token or Cloud Storage metageneration.
+Identical data can reuse an S3 ETag. A concurrent metadata edit can be
+overwritten by another writer with the same content revision on S3. See
+[S3 restrictions](../../providers/bridge/awsprovider/README.md#object-conditions)
+and [Cloud Storage behavior](../../providers/bridge/gcpprovider/README.md#object-conditions).
+
+| `CloudBucket` operation | Required action | Behavior |
+| --- | --- | --- |
+| `attrs(key)`, `exists(key)` | `attrs` | Metadata only. `exists` returns false only on `.NotFound`; in particular `.Forbidden` is not absence. |
+| `attrs_version(key, version)` | `attrs-version` | Metadata of the exact version. |
+| `get_range(key, offset, length)`, `get_suffix(key, length)` | `get-range` | Byte offsets start at zero. Ends beyond EOF are clipped. Empty or unsatisfiable selections fail. |
+| `get_version(key, version)`, `get_version_range(key, version, offset, length)`, `get_version_suffix(key, version, length)` | `get-version` | Read exact historical bytes, never fall back to the live key. |
+| `list_versions(prefix, cursor, limit)` | `list-versions` | Same defaults and limits as `list`. `CloudVersionPage.items` contains `key`, `size`, `version` and `delete_marker`. Resume with `page.cursor` and the same prefix. S3 markers have zero size and no body. Page order is not a timeline. |
+| `delete_version(key, version)` | `delete-version` | Permanently removes that version. Removing an S3 marker can expose older data. |
+| `put_with_attrs(key, bytes, headers, true)` | `create-with-attrs` | Atomic create-only upload, `.Exists` on failed create precondition. |
+| `put_with_attrs(key, bytes, headers)` | `put-with-attrs` | Unconditional replacement, including metadata. |
+| `put_if_match(key, bytes, revision, headers)` | `put-if-match` | Replace if the live content revision matches. Omitted headers use defaults, not the old headers. |
+| `replace_metadata_if_match(key, metadata, revision)` | `replace-metadata-if-match` | Replace the custom map on matching live content. An empty map clears it. |
+| `delete_if_match(key, revision)` | `delete-if-match` | Conditionally delete the live key, not a specific archive. |
+
+`CloudObjectAttrs` contains `key`, total `size`, `modified` (Unix seconds),
+`content_type`, `cache_control`, `metadata`, `version` and `revision`. Writes
+above, except deletes, return `CloudRevision { revision, version }` from the
+mutation itself, without a follow-up lookup of the live key. S3 can return
+an empty `version` on unversioned buckets. Historical availability depends
+on provider versioning and retention; the SDK does not configure either.
+
+`CloudHeaders` defaults to `application/octet-stream`, an empty cache
+directive and empty `Map<str, str>`. Use at most 32 metadata pairs and 2,048
+bytes of keys plus values. Names match `[a-z]([a-z0-9-]{0,61}[a-z0-9])?`.
+Header values, including metadata values, use printable ASCII up to 512 bytes
+each, without outer spaces. Range lengths are 1–4,194,304 bytes; the exclusive
+end must fit a signed 64-bit integer. Full reads and writes retain the 4 MiB
+limit. Ignored or inconsistent provider ranges fail rather than returning a
+different part of the object.
+
+## Messages
 
 For a type `Order` deriving `std.Json`, publish to a topic and poll a
 separately bound subscription. `process_order` below is application code
@@ -96,9 +164,12 @@ Signing is off by default. In the bridge's **operator-controlled bindings** add 
 
 ## Failures and tests
 
-HTTP 200 must contain the bridge JSON envelope. Statuses 400, 403, 404, 409
-and 503 become `.Invalid`, `.Forbidden`, `.NotFound`, `.Exists` and
-`.Unavailable` respectively, except for `pull()` above. Transport failures
+HTTP 200 must contain the bridge JSON envelope. Statuses 400, 403, 404, 409,
+412 and 503 become `.Invalid`, `.Forbidden`, `.NotFound`, `.Exists`,
+`.PreconditionFailed` and `.Unavailable` respectively, except for `pull()`
+above. A stale or missing content match is `.PreconditionFailed`, not
+`.Exists`. An unavailable response after a write can mean the mutation
+succeeded; inspect state instead of automatically replaying it. Transport failures
 also return `.Unavailable`. Other statuses and malformed envelopes return
 `.BadResponse`. Local validation may return `.InvalidName`, `.Invalid`,
 `.TooLarge` or `.InvalidEncoding`. Errors contain no response body, receipt

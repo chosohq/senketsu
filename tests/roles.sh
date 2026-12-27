@@ -26,6 +26,8 @@ printf 'synthetic' >"$tmp/key"
 jq -n '{
     secret:{ReportsKey:"fixture-secret"}, bucket:{invoices:"fixture-bucket"},
     "sign-download":{invoices:"fixture-bucket"}, "sign-upload":{invoices:"fixture-bucket"},
+    attrs:{invoices:"fixture-bucket"}, "get-version":{invoices:"fixture-bucket"},
+    "put-if-match":{invoices:"fixture-bucket"}, "delete-version":{invoices:"fixture-bucket"},
     topic:{"order-placed":"fixture-topic"}, subscription:{"issue-receipt":"fixture-subscription"}
 }' >"$tmp/bindings.json"
 start() {
@@ -93,6 +95,10 @@ post "$worker" 404 subscription/issue-receipt/pull '{}'
 for container in "$api" "$worker"; do
     post "$container" 403 bucket/invoices/list '{}'
     post "$container" 403 bucket/invoices/delete "$key"
+    post "$container" 403 bucket/invoices/attrs "$key"
+    post "$container" 403 bucket/invoices/get-version '{"key":"1.json","version":"v1"}'
+    post "$container" 403 bucket/invoices/delete-version '{"key":"1.json","version":"v1"}'
+    post "$container" 403 bucket/invoices/put-if-match '{"key":"1.json","if_match":"s3:abc","headers":{"content_type":"text/plain","metadata":{}},"data":"YQ=="}'
     for direction in download upload; do
         post "$container" 403 "bucket/invoices/sign-$direction" '{"key":"1.json","ttl_seconds":60}'
     done

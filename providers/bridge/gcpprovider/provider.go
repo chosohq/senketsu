@@ -24,7 +24,7 @@ import (
 
 const (
 	universe   = "googleapis.com"
-	maxObject  = 4 << 20
+	maxObject  = contract.MaxObjectBytes
 	maxMessage = 256 << 10
 	maxSecret  = 64 << 10
 	maxToken   = 16 << 10
@@ -167,7 +167,7 @@ func cloudError(err error) error {
 	var apiErr *googleapi.Error
 	if errors.As(err, &apiErr) {
 		switch apiErr.Code {
-		case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusRequestedRangeNotSatisfiable:
 			return contract.ErrInvalid
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return contract.ErrForbidden

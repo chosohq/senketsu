@@ -1,0 +1,160 @@
+namespace senketsu
+
+priv const CLOUD_OBJECT_REPLY: str = r#"{"data":"","id":"","token":"","cursor":"","items":[],"written":{"revision":"s3:abc","version":"v2"}}"#
+priv const CLOUD_OBJECT_INFO: str = r#"{"data":"","id":"","token":"","cursor":"","items":[],"attrs":{"key":"a/b","size":6,"modified":42,"revision":"s3:abc","version":"v1","content_type":"text/plain","cache_control":"private","metadata":{"owner":"team"}}}"#
+
+test "cloud attribute and existence reads are metadata only and preserve failure categories" {
+    provide { http.Client.Stub(.empty()) } {
+        let files = CloudBucket { name: "files" }
+        http.ClientStubCtrl.on_post("/v1/bucket/files/attrs", 200, CLOUD_OBJECT_INFO)
+        http.ClientStubCtrl.on_post("/v1/bucket/files/attrs-version", 200, CLOUD_OBJECT_INFO)
+        assert files.exists("a/b")?
+        let info = files.attrs("a/b")?
+        assert info.version == "v1" && info.revision == "s3:abc"
+        let archived = files.attrs_version("a/b", info.version)?
+        assert archived.size == 6 && archived.modified == 42
+        assert archived.content_type == "text/plain" && archived.cache_control == "private"
+        assert archived.metadata.lookup("owner") == .Some("team")
+        cloud_expect(0, "bucket/files/attrs", r#"{"key":"a/b"}"#)
+        cloud_expect(2, "bucket/files/attrs-version", r#"{"key":"a/b","version":"v1"}"#)
+        assert (try files.attrs_version("a/b", "v2")) is .Err(.BadResponse)
+        assert (try files.attrs("other")) is .Err(.BadResponse)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/bucket/files/attrs", 404, "")
+        assert !files.exists("a/b")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/bucket/files/attrs", 403, "private diagnostic")
+        assert (try files.exists("a/b")) is .Err(.Forbidden)
+    }
+}
+
+test "cloud ranged reads use bounded byte selections and never fall back to a current version" {
+    provide { http.Client.Stub(.empty()) } {
+        let files = CloudBucket { name: "files" }
+        let part = r#"{"data":"YmNk","id":"","token":"","cursor":"","items":[]}"#
+        http.ClientStubCtrl.on_post("/v1/bucket/files/get-range", 200, part)
+        http.ClientStubCtrl.on_post("/v1/bucket/files/get-version", 200, part)
+        assert files.get_range("k", 1, 3)? == std.bytes.of_str("bcd")
+        assert files.get_suffix("k", 3)?.len() == 3
+        assert files.get_version_range("k", "v+/=", 1, 3)?.len() == 3
+        assert files.get_version("k", "v+/=")?.len() == 3
+        assert files.get_version_suffix("k", "v+/=", 3)?.len() == 3
+        cloud_expect(0, "bucket/files/get-range", r#"{"key":"k","range":{"offset":1,"length":3,"suffix":false}}"#)
+        cloud_expect(1, "bucket/files/get-range", r#"{"key":"k","range":{"offset":0,"length":3,"suffix":true}}"#)
+        cloud_expect(2, "bucket/files/get-version", r#"{"key":"k","version":"v+/=","range":{"offset":1,"length":3,"suffix":false}}"#)
+        cloud_expect(3, "bucket/files/get-version", r#"{"key":"k","version":"v+/="}"#)
+        assert (try files.get_range("k", 1, 2)) is .Err(.TooLarge)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/bucket/files/get-range", 200, CLOUD_OK)
+        assert (try files.get_range("k", 1, 3)) is .Err(.BadResponse)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "cloud history distinguishes S3 markers and sends exact version deletes" {
+    provide { http.Client.Stub(.empty()) } {
+        let files = CloudBucket { name: "files" }
+        let body = r#"{"data":"","id":"","token":"","cursor":"","items":[],"history":{"items":[{"key":"p/a","size":6,"version":"v1","delete_marker":false},{"key":"p/a","size":0,"version":"v2","delete_marker":true}],"cursor":"next=="}}"#
+        http.ClientStubCtrl.on_post("/v1/bucket/files/list-versions", 200, body)
+        http.ClientStubCtrl.on_post("/v1/bucket/files/delete-version", 200, CLOUD_OK)
+        let page = files.list_versions("p/", "prev", 2)?
+        assert page.cursor == "next==" && page.items.len() == 2
+        assert !page.items[0].delete_marker && page.items[1].delete_marker
+        files.delete_version("p/a", page.items[0].version)?
+        cloud_expect(0, "bucket/files/list-versions", r#"{"prefix":"p/","cursor":"prev","limit":2}"#)
+        cloud_expect(1, "bucket/files/delete-version", r#"{"key":"p/a","version":"v1"}"#)
+        assert (try files.list_versions("other/")) is .Err(.BadResponse)
+        assert (try files.list_versions("", "", 1)) is .Err(.BadResponse)
+        assert (try files.list_versions("p/", "next==")) is .Err(.BadResponse)
+    }
+}
+
+test "cloud write actions isolate create, replace, metadata and delete conditions" {
+    provide { http.Client.Stub(.empty()) } {
+        let files = CloudBucket { name: "files" }
+        for action in ["create-with-attrs", "put-with-attrs", "replace-metadata-if-match"] {
+            http.ClientStubCtrl.on_post("/v1/bucket/files/$action", 200, CLOUD_OBJECT_REPLY)
+        }
+        http.ClientStubCtrl.on_post("/v1/bucket/files/put-if-match", 200,
+            r#"{"data":"","id":"","token":"","cursor":"","items":[],"written":{"revision":"gcs:88","version":"88"}}"#)
+        http.ClientStubCtrl.on_post("/v1/bucket/files/delete-if-match", 200, CLOUD_OK)
+        let headers = CloudHeaders { content_type: "text/plain", cache_control: "private" }
+        headers.metadata.insert("owner", "team")
+        let created = files.put_with_attrs("k", b"abcdef", headers, true)?
+        let edited = files.replace_metadata_if_match("k", Map.new(), created.revision)?
+        assert edited.revision == created.revision && edited.version == "v2"
+        let replaced = files.put_if_match("k", b"x", "gcs:87")?
+        assert replaced.revision == "gcs:88" && replaced.version == "88"
+        files.delete_if_match("k", replaced.revision)?
+        let _ = files.put_with_attrs("k", b"", headers)?
+        cloud_expect(0, "bucket/files/create-with-attrs", r#"{"key":"k","data":"YWJjZGVm","if_absent":true,"headers":{"content_type":"text/plain","cache_control":"private","metadata":{"owner":"team"}}}"#)
+        cloud_expect(1, "bucket/files/replace-metadata-if-match", r#"{"key":"k","if_match":"s3:abc","headers":{"content_type":"","cache_control":"","metadata":{}}}"#)
+        cloud_expect(2, "bucket/files/put-if-match", r#"{"key":"k","data":"eA==","if_absent":false,"if_match":"gcs:87","headers":{"content_type":"application/octet-stream","cache_control":"","metadata":{}}}"#)
+        cloud_expect(3, "bucket/files/delete-if-match", r#"{"key":"k","if_match":"gcs:88"}"#)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/bucket/files/put-if-match", 412, "private diagnostic")
+        let .Err(err) = try files.put_if_match("k", b"x", "gcs:87") else { assert false; return }
+        assert err == .PreconditionFailed && !std.text.show(err).contains("private")
+        assert http.ClientStubCtrl.request_count() == 6
+    }
+}
+
+test "cloud object requests reject invalid controls and overflow before dispatch" {
+    provide { http.Client.Stub(.empty()) } {
+        let files = CloudBucket { name: "files" }
+        for rev in ["", "gcs:0", "gcs:-1", "gcs:01", "gcs:9223372036854775808", "s3:", "s3:*", "s3:a,b", "s3:a\nb", "other"] {
+            assert (try files.put_if_match("k", b"", rev)) is .Err(.Invalid)
+            assert (try files.delete_if_match("k", rev)) is .Err(.Invalid)
+        }
+        for v in ["", "*", "bad version", "x?".repeat(1024), "x\n"] {
+            assert (try files.get_version("k", v)) is .Err(.Invalid)
+            assert (try files.attrs_version("k", v)) is .Err(.Invalid)
+            assert (try files.delete_version("k", v)) is .Err(.Invalid)
+        }
+        assert (try files.get_range("k", 1, 0)) is .Err(.Invalid)
+        assert (try files.get_range("k", std.u64.MAX, 1)) is .Err(.Invalid)
+        assert (try files.get_suffix("k", 4_194_305)) is .Err(.Invalid)
+        assert (try files.list_versions("../")) is .Err(.Invalid)
+        assert (try files.list_versions("", "", 0)) is .Err(.Invalid)
+        let headers = CloudHeaders { cache_control: "bad\r\nHeader: value" }
+        assert (try files.put_with_attrs("k", b"", headers)) is .Err(.Invalid)
+        headers.metadata.insert("bad key", "value")
+        assert (try files.replace_metadata_if_match("k", headers.metadata, "s3:abc")) is .Err(.Invalid)
+        assert (try files.put_if_match("k", Vec.filled<u8>(4_194_305, 0), "s3:abc")) is .Err(.TooLarge)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+@derive(Copy)
+priv struct CloudInputInterrupted {}
+
+test "cloud chunk producers publish exactly one complete conditional write or nothing" {
+    provide { http.Client.Stub(.empty()) } {
+        let files = CloudBucket { name: "files" }
+        let calls: u64 = 0
+        let interrupted = try {
+            files.put_stream("k", 6, true) {
+                calls += 1
+                if calls == 1 { .Some(std.bytes.of_str("abc")) } else { fail CloudInputInterrupted {} }
+            }?
+            false
+        } catch {
+            CloudInputInterrupted {} => true,
+            _ => ?,
+        }
+        assert interrupted && calls == 2
+        assert (try files.put_stream("k", 1, true) { .None }) is .Err(.Invalid)
+        assert (try files.put_stream("k", 1, true) { .Some([]) }) is .Err(.Invalid)
+        assert (try files.put_stream("k", 1, true) { .Some([1, 2]) }) is .Err(.Invalid)
+        assert (try files.put_stream("k", std.u64.MAX, true) { .None }) is .Err(.TooLarge)
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_post("/v1/bucket/files/put", 200, CLOUD_OK)
+        let chunks: Vec<Vec<u8>> = [std.bytes.of_str("def"), std.bytes.of_str("abc")]
+        files.put_stream("k", 6, true) {
+            assert http.ClientStubCtrl.request_count() == 0
+            if chunks.is_empty() { .None } else { .Some(chunks.pop()?) }
+        }?
+        assert http.ClientStubCtrl.request_count() == 1
+        cloud_expect(0, "bucket/files/put", r#"{"key":"k","data":"YWJjZGVm","if_absent":true}"#)
+    }
+}

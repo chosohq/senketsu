@@ -1,3 +1,5 @@
+include "object-scopes";
+
 def require(ok; message): if ok then . else error("package: " + message) end;
 def only($fields): type == "object" and (keys - $fields == []);
 def distinct: length == (unique | length);
@@ -105,7 +107,11 @@ def provider_map($grants):
   else reduce ($grants[] | select(.kind | bridge_kind)) as $grant ({};
     $providers[0][$grant.kind][$grant.name] as $id
     | require($id | provider_id($grant.kind); "missing or invalid provider identifier")
-    | .[$grant.kind][$grant.name] = $id)
+    | .[$grant.kind][$grant.name] = $id
+    | if $grant.kind == "bucket" then
+        reduce (object_scopes | to_entries[] | select(.value == $grant.action) | .key) as $op (.;
+          if $providers[0][$op][$grant.name] == $id then .[$op][$grant.name] = $id else . end)
+      else . end)
   end;
 
 def workload($c; $t; $meta; $placement; $workers; $group):
@@ -143,8 +149,12 @@ def plan:
   | ($topology[0] | validate_topology($c)) as $t
   | if $target != "self-hosted" then
       require(($providers | length) == 1 and
-        ($providers[0] | only(["bucket","topic","subscription","secret","cache","database","dead_letter"]));
+        ($providers[0] | only(["bucket","topic","subscription","secret","cache","database","dead_letter"] + (object_scopes|keys)));
         "expected one provider bindings map")
+      | require(all($providers[0] | to_entries[] | select(.key as $k | object_scopes | has($k));
+          .value | type=="object" and all(to_entries[];
+            (.value | provider_id("bucket")) and .value == $providers[0].bucket[.key]));
+          "object operations require matching bucket identifiers")
       | require([$c.resources[] | select(.kind == "secret") | .name] | distinct;
           "the cloud bridge cannot disambiguate service-scoped secrets")
     else . end
