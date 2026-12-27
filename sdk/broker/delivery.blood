@@ -147,7 +147,8 @@ priv fn broker_extend(mut db: pg.Conn, r: BrokerReceipt) -> bool
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     db.exec(r"
         WITH deadline AS MATERIALIZED (
-            SELECT least(renew_until, clock_timestamp() + $5::bigint * interval '1 millisecond') AS until_at
+            SELECT lease_until AS previous_until,
+                   least(renew_until, clock_timestamp() + $5::bigint * interval '1 millisecond') AS until_at
             FROM senketsu_deliveries
             WHERE topic = $1 AND subscription = $2 AND message_id = $3 AND lease_token = $4
             FOR UPDATE SKIP LOCKED
@@ -157,23 +158,35 @@ priv fn broker_extend(mut db: pg.Conn, r: BrokerReceipt) -> bool
             lease_until = until_at, dead_at = CASE WHEN dead_at IS NOT NULL THEN until_at END
         FROM deadline
         WHERE topic = $1 AND subscription = $2 AND message_id = $3 AND lease_token = $4
-          AND lease_until > clock_timestamp() AND until_at > lease_until",
+          AND previous_until > clock_timestamp() AND until_at > previous_until",
         [
             pg.Param.text(r.topic), pg.Param.text(r.subscription), pg.Param.text("${r.id}"),
             pg.Param.text("${r.token}"), pg.Param.text("${r.lease_ms}")
         ], 0, .None)? == 1
 }
 
+priv fn broker_resolution() -> str {
+    r"
+        WITH locked AS MATERIALIZED (
+            SELECT lease_until FROM senketsu_deliveries
+            WHERE topic = $1 AND subscription = $2 AND message_id = $3 AND lease_token = $4
+              AND lease_until > clock_timestamp()
+            FOR UPDATE
+        ), live AS (
+            SELECT FROM locked WHERE lease_until > clock_timestamp()
+        )"
+}
+
 pub fn Delivery.ack<T>(msg: Delivery<T>, mut db: pg.Conn) -> bool
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let r = msg.receipt
     let params = [pg.Param.text(r.topic), pg.Param.text(r.subscription), pg.Param.text("${r.id}"), pg.Param.text("${r.token}")]
+    let sql = broker_resolution()
     if r.confirmed {
-        let count = db.exec(r"
-            WITH removed AS (
+        sql.push(r", removed AS (
                 DELETE FROM senketsu_deliveries
                 WHERE topic = $1 AND subscription = $2 AND message_id = $3
-                  AND lease_token = $4 AND lease_until > clock_timestamp()
+                  AND lease_token = $4 AND EXISTS (SELECT FROM live)
                 RETURNING topic, subscription, message_id, lease_token
             ), pruned AS (
                 DELETE FROM senketsu_confirmed_acks WHERE ctid IN (
@@ -182,7 +195,8 @@ pub fn Delivery.ack<T>(msg: Delivery<T>, mut db: pg.Conn) -> bool
                 )
             )
             INSERT INTO senketsu_confirmed_acks(topic, subscription, message_id, lease_token)
-            SELECT topic, subscription, message_id, lease_token FROM removed", params, 0, .None)?
+            SELECT topic, subscription, message_id, lease_token FROM removed")
+        let count = db.exec(sql, params, 0, .None)?
         if count == 1 { return true }
         let result = db.query(r"
             SELECT 1 FROM senketsu_confirmed_acks
@@ -190,12 +204,11 @@ pub fn Delivery.ack<T>(msg: Delivery<T>, mut db: pg.Conn) -> bool
               AND expires_at > statement_timestamp()", params, 0, .None)?
         return result.rows.len() == 1
     }
-    db.exec(r"
+    sql.push(r"
         DELETE FROM senketsu_deliveries
         WHERE topic = $1 AND subscription = $2 AND message_id = $3
-          AND lease_token = $4 AND lease_until > clock_timestamp()",
-        params, 0, .None
-    )? == 1
+          AND lease_token = $4 AND EXISTS (SELECT FROM live)")
+    db.exec(sql, params, 0, .None)? == 1
 }
 
 pub fn Delivery.retry<T>(msg: Delivery<T>, mut db: pg.Conn, reason: str) -> bool
@@ -206,13 +219,15 @@ pub fn Delivery.retry<T>(msg: Delivery<T>, mut db: pg.Conn, reason: str) -> bool
 priv fn broker_retry(mut db: pg.Conn, r: BrokerReceipt, reason: str) -> bool
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let code = if (try broker_check_name(reason, false)).is_ok() { reason.clone() } else { "handler-error" }
-    db.exec(r"
+    let sql = broker_resolution()
+    sql.push(r"
         UPDATE senketsu_deliveries SET
             available_at = clock_timestamp() + (available_at - lease_until),
             dead_at = CASE WHEN dead_at IS NOT NULL THEN clock_timestamp() END,
             reason = $5, lease_token = NULL, lease_until = NULL
         WHERE topic = $1 AND subscription = $2 AND message_id = $3
-          AND lease_token = $4 AND lease_until > clock_timestamp()",
+          AND lease_token = $4 AND EXISTS (SELECT FROM live)")
+    db.exec(sql,
         [
             pg.Param.text(r.topic), pg.Param.text(r.subscription), pg.Param.text("${r.id}"),
             pg.Param.text("${r.token}"), pg.Param.text(code)

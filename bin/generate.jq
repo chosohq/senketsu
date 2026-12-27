@@ -36,7 +36,7 @@ def routes:
                   (optional("public"; false) | type == "boolean"); "invalid catalog route")) as $route
       | "\($route.method) \($route.path)" as $key
       | check(has($key) | not; "duplicate catalog route: \($key)")
-      | .[$key] = ($route.public == true));
+      | .[$key] = true);
 
 def scalar:
   object_with(["type","format","description","x-encore","writeOnly"]; "scalar schema")
@@ -157,10 +157,20 @@ def operations($models; $routes; $root):
      | (.key | ascii_upcase) as $method
      | "\($method) \($path)" as $key
      | check($routes | has($key); "undeclared catalog route: \($key)")
-     | try (.value | operation($models; $path; $method; $inherited; $sensitive) | .public = $routes[$key])
+     | try (.value | operation($models; $path; $method; $inherited; $sensitive))
        catch error("\($key): \(.)")]
   | check(length == (unique_by(.name) | length); "duplicate operationId")
-  | map(select($mode != "gateway" or .public)) | sort_by(.name);
+  | sort_by(.name);
+
+def public_operations($surface):
+  ($surface.routes | map(select(.service == $service)) | INDEX("\(.method) \(.path)")) as $index
+  | map(. as $op | $index["\(.method) \(.path)"] as $row
+      | check($row != null; "missing route projection")
+      | if $row.omitted then
+          "warning: omitted \($service).\($op.name) on \($surface.gateway): no complete public path for \($op.method) \($op.path)\n"
+          | stderr | empty
+        elif $row.public_path == "" then empty
+        else .path = $row.public_path end);
 
 def shape($schemas; $path; $depth):
   check($depth <= 16 and ($path | length <= 256); "recording path limit exceeded")
@@ -199,16 +209,18 @@ def fields($derive; $name):
 
 def client:
   ["pub struct Client {", "    priv peer: senketsu.Client,", "}", "",
-   "pub fn Client.resolve(plan: senketsu.Catalog, caller: str) -> Client",
+   "pub fn Client.resolve(plan: senketsu.Catalog, caller: str, redirects: Option<Vec<str>> = .None) -> Client",
    "    needs { std.sys.Env } fails { senketsu.CallError } {",
    (if $mode == "internal" then
-      "    Client { peer: plan.resolve(caller, \"\($service)\")? }"
+      "    let service = plan.resolve(caller, \"\($service)\")?"
     else
       "    senketsu.validate_security() ?? fail .Configuration",
       "    if senketsu.external_security() { fail .Configuration }",
       "    let origin = std.sys.Env.var(\"SENKETSU_GATEWAY\") ?? fail .Configuration",
-      "    Client { peer: plan.client(caller, \"\($service)\", origin)? }"
-    end), "}"] | join("\n");
+      "    let service = plan.client(caller, \"\($service)\", origin)?"
+    end),
+    "    let peer = if redirects is .Some(allowed) { service.with_redirects(allowed)? } else { move service }",
+    "    Client { peer }", "}"] | join("\n");
 
 def segment:
   ["priv fn segment(mut path: str, value: str) fails { senketsu.CallError } {",
@@ -220,15 +232,21 @@ def segment:
    "    std.url.encode_component(mut path, value)",
    "}"] | join("\n");
 
+def path_literal:
+  if test("[\"$]") then "r#\"\(.)\"#" else @json end;
+
 def path_lines:
-  .params as $params
+  .params as $declared
+  | [.path | match("\\{([A-Za-z][A-Za-z0-9_]*)\\}"; "g").captures[0].string as $name
+     | $declared[] | select(.name == $name)] as $params
+  | check(($params | sort_by(.name)) == ($declared | sort_by(.name)); "invalid public path bindings")
   | (.path | split("\\{[A-Za-z][A-Za-z0-9_]*\\}"; "")) as $parts
-  | "    let path = \"\($parts[0])\"",
+  | "    let path = \($parts[0] | path_literal)",
     (range(0; $params | length) as $i
      | $params[$i] as $param | "path_\($param.name)" as $arg
      | (if $param.type == "str" then "    segment(mut path, \($arg))?"
         else "    path.push(http.format_param(\($arg)))" end),
-       (if $parts[$i+1] != "" then "    path.push(\"\($parts[$i+1])\")" else empty end)),
+       (if $parts[$i+1] != "" then "    path.push(\($parts[$i+1] | path_literal))" else empty end)),
     (if .query != [] then
        (.query[] | select(.type == "str") |
          if .required then "    if query.\(.name).len() > 8192 { fail .Configuration }"
@@ -250,9 +268,11 @@ def method:
       "    client.peer.call<\(.body // "str"), \(.result)>(mut ctx, \"\(.method)\", path, \(if .body then "body" else "\"\"" end))?",
       "}"] | join("\n"));
 
-check(length == 2; "expected a plan and an OpenAPI document")
+check(length >= 2; "expected a plan and an OpenAPI document")
 | check($namespace | split(".") | length > 0 and length <= 8 and all(identifier and test("\\A[a-z]")); "invalid Blood namespace")
 | (.[0] | routes) as $routes
+| check(length == (if $mode == "gateway" then 3 else 2 end); "expected a valid route projection")
+| .[2] as $surface
 | .[1] | annotations | object_with(["openapi","info","paths","components","x-encore"]; "OpenAPI document")
 | check((.openapi | type == "string" and test("\\A3\\.[01]\\.[0-9]+\\z")) and
         (.info.title | type == "string" and length > 0) and (.info.version | type == "string" and length > 0);
@@ -267,7 +287,7 @@ check(length == 2; "expected a plan and an OpenAPI document")
 | ($schemas | map_values(model($schemas))) as $models
 | model_order($models) as $order
 | sensitivity(false) as $root
-| (.paths | operations($models; $routes; $root)) as $ops
+| (.paths | operations($models; $routes; $root) | if $mode == "gateway" then public_operations($surface) else . end) as $ops
 | if $mode == "recording" then $ops | recording($schemas) else
   (reduce ($order | reverse[]) as $name ([$ops[].refs[]] | unique;
      if index($name) != null then . + $models[$name].refs | unique else . end)) as $used

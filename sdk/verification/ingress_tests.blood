@@ -237,6 +237,196 @@ priv fn edge_envelope(i: u64) -> Observation {
         && r.reply.header("X-From") == .Some("sender"), i >= 4)
 }
 
+priv fn edge_named(rules: Vec<GatewayRule>) -> Catalog {
+    let plan = edge_book()
+    plan.gateways = .Some([GatewaySpec { name: "api", expose: rules.clone() }])
+    plan
+}
+
+priv fn edge_selection(i: u64) -> Observation {
+    let plan = edge_book()
+    let specs: Vec<GatewaySpec> = []
+    let count = i / 4
+    if count >= 1 { specs.push(GatewaySpec { name: "api" }) }
+    if count == 2 { specs.push(GatewaySpec { name: "other" }) }
+    plan.gateways = .Some(specs)
+    let parsed = std.json.decode<Catalog>(std.json.encode(plan)) ?? return .Violation
+    let name = ["", "api", "other", "missing"][i % 4]
+    let ok = i == 4 || i == 5 || i == 9 || i == 10
+    let builder = http.RouterBuilder.new()
+    if (try parsed.mount(mut builder)).is_ok() || (try parsed.gateway([])).is_ok() { return .Violation }
+    let expected = if i == 10 { "other" } else { "api" }
+    let result = try parsed.select_gateway(name)
+    let surface = try parsed.gateway_surface(name)
+    if !ok { return observe(result.is_err() && surface.is_err(), true) }
+    let .Ok(table) = result else { return .Violation }
+    let .Ok(view) = surface else { return .Violation }
+    observe(table.name == expected && view.gateway == expected && view.routes.len() == 2
+        && !view.routes.any({ r => !r.public_path.is_empty() }), false)
+}
+
+priv fn edge_declarations(i: u64) -> Observation {
+    let plan = edge_book()
+    let n = i / 2
+    let rule = edge_rule("/item/{id}")
+    let specs: Vec<GatewaySpec> = [GatewaySpec { name: "api", expose: [rule.clone()] }]
+    let target = if n == 2 { "missing" } else { "api" }
+    let path = if n == 3 { "/item/{slug}" } else { "/item/{id}" }
+    let owner: u64 = if n == 4 { 1 } else { 0 }
+    plan.services[owner].expose = [Expose { gateway: target, path }]
+    if n == 1 { specs[0].expose = [] }
+    if n == 5 { specs.push(GatewaySpec { name: "api" }) }
+    if n == 6 { specs.push(GatewaySpec { name: "stock" }) }
+    if n == 7 { specs.push(GatewaySpec { name: "other", expose: [edge_rule("/x", "missing")] }) }
+    if n == 8 { specs.push(GatewaySpec { name: "other", expose: [edge_rule("/item/{slug}", "stock")] }) }
+    if n == 9 { specs.push(GatewaySpec { name: "wrong--name" }) }
+    if n == 10 { specs[0].expose[0].rewrite = "/also/{no}" }
+    if n == 11 { plan.services[0].routes[0].path = "/a/{*tail}/b" }
+    if i % 2 == 1 { let first = plan.services[0].clone(); plan.services[0] = plan.services[1].clone(); plan.services[1] = first }
+    plan.gateways = .Some(specs)
+    let ok = n <= 1 || n == 8
+    let surface = try plan.gateway_surface("api")
+    let table = plan.select_gateway("api") ?? return observe(!ok && surface.is_err(), true)
+    observe(ok && surface.is_ok() && table.routes.len() == 1 && table.routes[0].rule == rule, false)
+}
+
+priv fn edge_surface(i: u64) -> Observation {
+    let plan = edge_book()
+    let legacy = i < 8
+    let owner = if (i & 1) == 0 { "shop" } else { "stock" }
+    if !legacy {
+        plan.gateways = .Some([GatewaySpec { name: "api", expose: [edge_rule("/item/{x}", owner)] }])
+    }
+    let service = if (i & 2) == 0 { "shop" } else { "stock" }
+    let mapping = plan.gateway_surface() ?? return .Violation
+    if mapping.routes.len() != 2 { return .Violation }
+    let verb: http.Method = if service == "shop" { .Get } else { .Post }
+    let path = if (i & 4) == 0 { "/item/7" } else { "/other" }
+    let row = mapping.routes[i / 2 % 2]
+    let visible = if legacy { service == "stock" } else { service == owner }
+    if row.service != service || row.method != http.method_name(verb) || row.path != "/item/{id}" || row.omitted
+        || row.public_path != (if visible { "/item/{id}" } else { "" }) { return .Violation }
+    let r = if legacy { edge_route(move plan, verb, path) } else {
+        let table = plan.select_gateway() ?? return .Violation
+        provide { EdgeBase, std.sys.Clock.Fixed, std.sys.Random.Fixed, EdgeTarget, Telemetry.Local } {
+            edge_explicit_call(move table, verb, path, "", "")
+        }
+    }
+    if path == "/other" { return edge_status(r, 404) }
+    if legacy && !visible { return edge_status(r, 405) }
+    let target = if legacy { "stock" } else { owner.clone() }
+    observe(r.reply.status == 200 && edge_body(r.reply) == "$target ${row.method} /item/7 ", !visible)
+}
+
+priv fn edge_inverse(i: u64) -> Observation {
+    let src = ["/v/{n}/{s}", "/p/{*tail}", "/p/{*tail}", "/p/{*tail}", "/p/{tail}", "/p/{tail}"]
+    let dst = ["/s/{s}/{n}", "/{*tail}", "/{*tail}", "/s/{*tail}", "/s/{*tail}", "/s/{*tail}"]
+    let endpoint = ["/s/{shelf}/{id}", "/s/{shelf}/{id}", "/", "/s/", "/s/{id}", "/s/{shelf}/{id}"]
+    let public = ["/v/{id}/{shelf}", "/p/s/{shelf}/{id}", "/p/", "/p/", "/p/{id}", ""]
+    let targets = ["/s/x%20v/7", "/s/x%20v/7", "/", "/s/", "/s/7"]
+    let n = i / 3
+    let plan = edge_named([edge_rule(src[n], "shop", dst[n])])
+    plan.services[0].routes[0].path = endpoint[n].clone()
+    let surface = plan.gateway_surface() ?? return .Violation
+    if surface.routes.len() != 2 || surface.routes[0].public_path != public[n] { return .Violation }
+    if n == 5 { return observe(surface.routes[0].omitted, true) }
+    let query = ["", "?", "?q=%2f&q=a+b&bare"][i % 3]
+    let path = public[n].replace("{shelf}", "x%20v").replace("{id}", "7")
+    let table = plan.select_gateway() ?? return .Violation
+    provide { EdgeBase, std.sys.Clock.Fixed, std.sys.Random.Fixed, EdgeTarget, Telemetry.Local } {
+        let r = edge_explicit_call(move table, .Get, "$path$query", "", "")
+        observe(edge_body(r.reply) == "shop GET ${targets[n]}$query " && r.traces.len() == 1
+            && r.traces[0].path == src[n] && r.reply.header("X-View") == .Some(dst[n].clone()), false)
+    }
+}
+
+priv fn edge_omissions(i: u64) -> Observation {
+    let rules = [edge_rule("/item/me"), edge_rule("/a/{tenant}/{x}", "shop", "/item/{x}"),
+        edge_rule("/missing"), edge_rule("/item/{*rest}"), edge_rule("/item"), edge_rule("/item/{id}/more")]
+    let n = i / 2
+    let alias = i % 2 != 0
+    let selected: Vec<GatewayRule> = [rules[n].clone()]
+    if alias { selected.push(edge_rule("/z/{id}", "shop", "/item/{id}")) }
+    let surface = edge_named(selected).gateway_surface() ?? return .Violation
+    if surface.routes.len() != 2 { return .Violation }
+    let row = surface.routes[0]
+    let expected = if n == 3 { "/item/{id}" } else if alias { "/z/{id}" } else { "" }
+    let unmatched = n == 2 || n >= 4
+    observe(row.public_path == expected && row.omitted == (n < 2 && !alias)
+        && surface.unmatched.len() == (if unmatched { 1 } else { 0 }), expected.is_empty())
+}
+
+priv fn edge_shadow(i: u64) -> Observation {
+    let n = i / 2
+    let rules: Vec<GatewayRule> = [edge_rule("/{*all}")]
+    let override = [edge_rule("/item/{id}", "stock"), edge_rule("/item/me", "stock"),
+        edge_rule("/item/me"), edge_rule("/other", "stock"), edge_rule("/item/me", "shop", "/misc")]
+    if n < 5 { rules.push(override[n].clone()) }
+    if i % 2 != 0 { rules.push(edge_rule("/safe/{x}", "shop", "/item/{x}")) }
+    let plan = edge_named(rules)
+    if n == 5 { plan.services[0].routes[0].path = "/dev/catalog" }
+    if n == 6 { plan.services[0].routes[0].path = "/item/latest." }
+    if n == 7 { plan.services[0].routes[0].path = "/item/latest" }
+    let surface = plan.gateway_surface() ?? return .Violation
+    let blocked = n == 0 || n == 1 || n == 4 || n == 5 || n == 6
+    let expected = if n == 7 { if i % 2 == 1 { "/safe/latest" } else { "/item/latest" } }
+        else if i % 2 == 1 && n < 5 { "/safe/{id}" } else if !blocked { "/item/{id}" } else { "" }
+    observe(surface.routes.len() == 2 && surface.routes[0].public_path == expected
+        && surface.routes[0].omitted == expected.is_empty(), blocked)
+}
+
+priv fn edge_dev_call(move edge: GatewayPlan, body: str, path: str, extra: str) -> http.Response
+    needs { http.App, std.sys.Clock, std.sys.Random, Application, Telemetry, Inspector, CronReplay, QueueInspector } {
+    let GatewayPlan { router, routes, recording, .. } = move edge
+    let reply = provide { NamedGateway(move router, move routes, move recording) } {
+        provide { GatewayDashboard(edge_assets(), body.clone(), 9400, "") } {
+            http.call(.Get, path, "Host: localhost:9400\r\n$extra")
+        }
+    }
+    if edge_body(http.call(.Get, "/app")) != "app" { return http.Response.status(500) }
+    reply
+}
+
+priv fn edge_selected_dev(i: u64) -> Observation {
+    let plan = edge_named([edge_rule("/v/{key}", "shop", "/item/{key}")])
+    let edge = plan.select_gateway() ?? return .Violation
+    let body = gateway_catalog(move plan, edge)
+    let catalog = std.json.decode<Catalog>(body) ?? return .Violation
+    if !catalog.services[0].routes[0].public || catalog.services[0].routes[0].path != "/v/{id}"
+        || catalog.services[1].routes[0].public { return .Violation }
+    let paths = ["/dev/catalog", "/v/7", "/item/7", "/dev/missing"]
+    let extra = ["", "Origin: https://untrusted", "Sec-Fetch-Site: cross-site"][i / 4]
+    provide { EdgeBase, std.sys.Clock.Fixed, std.sys.Random.Fixed, EdgeTarget, Telemetry.Local, EdgeInspect } {
+        let r = edge_dev_call(move edge, body, paths[i % 4], extra)
+        if i >= 4 { return observe(r.status == 403, true) }
+        if i >= 2 { return observe(r.status == 404, true) }
+        observe(r.status == 200 && edge_body(r) == (if i == 0 { body.clone() } else { "shop GET /item/7 " }), false)
+    }
+}
+
+priv fn edge_selected_admin(i: u64) -> Observation {
+    let catalog = edge_admin_book()
+    let owner = if i % 2 == 0 { "operations" } else { "other" }
+    let rules = [edge_rule("/admin/queue", owner), edge_rule("/admin/{*all}", owner),
+        edge_rule("/other/{x}", owner, "/admin/{x}"), edge_rule("/admin", owner)]
+    catalog.gateways = .Some([GatewaySpec { name: "api", expose: [rules[i / 2].clone()] }])
+    let reject = i % 2 == 0 && i < 6
+    observe((try catalog.validate()).is_ok() && gateway_reaches(catalog, "operations", "/admin/queue") == reject, reject)
+}
+
+test "proof ingress-gateway-selection" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-gateway-selection", 12, edge_selection)
+        assert_inputs("ingress-gateway-declarations", 24, edge_declarations)
+        assert_inputs("ingress-gateway-surface", 16, edge_surface)
+        assert_inputs("ingress-gateway-inverse", 18, edge_inverse)
+        assert_inputs("ingress-gateway-omission", 12, edge_omissions)
+        assert_inputs("ingress-gateway-shadow", 16, edge_shadow)
+        assert_inputs("ingress-gateway-dashboard", 12, edge_selected_dev)
+        assert_inputs("ingress-gateway-admin", 8, edge_selected_admin)
+    }
+}
+
 test "proof ingress-public-mount" {
     provide { std.sys.SystemStdio } {
         assert_inputs("ingress-public-mount", 8, edge_public)
@@ -798,6 +988,326 @@ test "proof ingress-client-context" {
         assert_rule<EdgeClient, EdgeSend, u8>("ingress-client-request", EdgeClient { rule: .Request })
         assert_rule<EdgeClient, EdgeSend, u8>("ingress-client-limits", EdgeClient { rule: .Limits })
         assert_rule<EdgeClient, EdgeSend, u8>("ingress-client-result", EdgeClient { rule: .Result })
+    }
+}
+
+priv fn redirect_policy(i: u64) -> Observation {
+    let base = if i < 6 { "http://127.0.0.1:9001" } else { "https://stock/svc" }
+    let destinations = ["http://elsewhere", "https://elsewhere/svc", "http://elsewhere/", "https://u@elsewhere",
+        "$base/more", "https://elsewhere/../svc"]
+    let provider = i >= 12
+    let env = std.sys.EnvMap.from([("SENKETSU_SERVICE_STOCK", if provider { "http://127.0.0.1:9001" } else { base }),
+        ("SENKETSU_SECURITY_PROFILE", if provider { "external" } else { "local" })]) ?? return .Violation
+    provide { std.sys.Env.Fixed(move env) } {
+        let c = edge_book().resolve("shop", "stock") ?? return .Violation
+        if c.redirects.is_some() { return .Violation }
+        let follow = try c.with_redirects([destinations[i % 6].clone()])
+        let valid = i == 0 || i == 1 || i == 7
+        observe(follow.is_ok() == valid, !valid)
+    }
+}
+
+priv fn redirect_location(i: u64) -> Observation {
+    let refs = ["next", "./b/../next?x=1#part", "?new", "#ignored", "../next", "/svc", "/svc/next", "//STOCK:443/svc/next",
+        "https://other/inbox/a", "/svc-more", "/else", "../../escape", "/svc/%2E%2E/a", "/svc/a%2fb",
+        "https://other/inbox-more", "https://other:444/inbox/a", "https://unlisted/svc", "http://stock/svc",
+        "https://u@stock/svc", "file:/etc", "https://stock:0/svc", "", "a b", "bad\\name", "/svc/%xy", "ignored", "ignored", "ignored"]
+    let targets = ["https://stock/svc/a/next", "https://stock/svc/a/next?x=1", "https://stock/svc/a/start?new",
+        "https://stock/svc/a/start?old", "https://stock/svc/next", "https://stock/svc", "https://stock/svc/next",
+        "https://stock/svc/next", "https://other/inbox/a"]
+    let c = edge_book().client("shop", "stock", "https://stock/svc") ?? return .Violation
+    let peer = c.with_redirects(["https://other/inbox"]) ?? return .Violation
+    let start = "https://stock/svc/a/start?old"
+    let req = http.ClientRequest.get(start)
+    let headers = http.ClientHeaders.new()
+    if i < 26 { headers.set("Location", refs[i]) ?? return .Violation }
+    if i == 25 { headers.append("location", "next") ?? return .Violation }
+    if i == 26 { headers.append_bytes("location", [255]) ?? return .Violation }
+    let changed = advance_hop(peer, mut req, 307, headers, 0, false)
+    if i >= targets.len() { return observe(!changed && req.url == start, true) }
+    observe(changed && req.url == targets[i], false)
+}
+
+priv fn redirect_transition(i: u64, streamed: bool) -> Observation {
+    let methods: Vec<http.Method> = [.Get, .Head, .Post, .Put, .Patch, .Delete, .Options]
+    let codes: Vec<u16> = [301, 302, 303, 307, 308, 300, 304, 305, 200, 500]
+    let method = methods[i % 7]
+    let status = codes[i / 7]
+    let rewrite = (i / 7 < 2 && i % 7 == 2) || (i / 7 == 2 && i % 7 >= 2)
+    let follow = i < 35 && (!streamed || rewrite)
+    let c = edge_book().client("shop", "stock", "http://stock") ?? return .Violation
+    let peer = c.with_redirects() ?? return .Violation
+    let req = http.ClientRequest.new(method, "http://stock/a")
+    if !streamed { req.body = .Bytes { data: [0, 17, 255] } }
+    let fields = ["Content-Type", "Content-Length", "Content-Encoding", "Content-Language", "Content-Location", "Expect", "Trailer", "Transfer-Encoding"]
+    for name in fields { req.headers.set(name, "v") ?? return .Violation }
+    let headers = http.ClientHeaders.new()
+    headers.set("Location", "/b") ?? return .Violation
+    let changed = advance_hop(peer, mut req, status, headers, 0, streamed)
+    if changed != follow || req.url != (if follow { "http://stock/b" } else { "http://stock/a" }) { return .Violation }
+    for name in fields { if req.headers.contains(name) == rewrite { return .Violation } }
+    let kept = req.body is .Bytes { data } && data == [0, 17, 255]
+    let body = if streamed || rewrite { req.body is .Empty } else { kept }
+    observe(body && req.method == (if rewrite { .Get } else { method }), !follow)
+}
+
+priv fn redirect_method(i: u64) -> Observation { redirect_transition(i, false) }
+priv fn redirect_stream(i: u64) -> Observation { redirect_transition(i, true) }
+
+priv fn redirect_raw(i: u64) -> Observation {
+    let headers = ["Accept", "Host", "connection", "Transfer-Encoding", "CONTENT-LENGTH", "Upgrade", "trailer"]
+    let limit = [1u64, 2, 1048577][i / 13]
+    let n = i % 13
+    let method: http.Method = match n { 7 => .Trace, 8 => .Connect, 9 => .Query, _ => .Put }
+    let path = match n { 10 => "//other", 11 => "http://other/path", 12 => "../escape", _ => "ok" }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let c = edge_book().client("shop", "stock", "http://stock/svc") ?? return .Violation
+        let peer = c.with_redirects(["http://other"]) ?? return .Violation
+        let ctx = Context.start(RequestInfo { method: "GET", service: "shop", pattern: "/" }) ?? return .Violation
+        let req = http.ClientRequest.new(method, path).with_max_response_bytes(limit)
+        req.headers.set(headers[n % 7], "v") ?? return .Violation
+        http.ClientStubCtrl.on_put("/svc/ok", 200, "42")
+        let result = try peer.send(mut ctx, move req)
+        let sent = http.ClientStubCtrl.requests()
+        if http.ClientStubCtrl.open_body_count() != 0 { return .Violation }
+        if n != 0 { return observe(result is .Err(.Configuration) && sent.is_empty(), true) }
+        let ok = if limit == 1 { result is .Err(.Transport) } else { result is .Ok(reply) && reply.body == [52, 50] }
+        observe(ok && sent.len() == 1 && sent[0].max_response_bytes == std.num.min<u64>(1048576, limit), limit == 1)
+    }
+}
+
+priv fn redirect_reply(url: str, status: u16, location: str) -> bool needs { http.ClientStubCtrl } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Location", location) ?? return false
+    http.ClientStubCtrl.add_route(http.StubRoute.any(.Url { url: url.clone() },
+        .Ok { status, headers, body: std.bytes.of_str("42") }))
+    true
+}
+
+priv fn redirect_budget(i: u64) -> Observation {
+    let count = i % 12
+    let timeout: u64 = [0u64, 73, 6600][i / 12]
+    let base = "http://stock/svc"
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let c = edge_book().client("shop", "stock", base) ?? return .Violation
+        let peer = c.with_redirects() ?? return .Violation
+        let ctx = Context.start(RequestInfo { method: "GET", service: "shop", pattern: "/" }) ?? return .Violation
+        for n in 0..=count {
+            if !redirect_reply("$base/$n", if n == count { 200 } else { 307 }, "${n + 1}") { return .Violation }
+        }
+        let req = http.ClientRequest.get("/0").with_timeout(http.ClientTimeout { total_ms: timeout }).with_max_response_bytes(24)
+        let reply = peer.send(mut ctx, move req) ?? return .Violation
+        let sent = http.ClientStubCtrl.requests()
+        let last = std.num.min<u64>(count, 10)
+        if sent.len() != last + 1 || http.ClientStubCtrl.open_body_count() != 0 { return .Violation }
+        for n in 0..sent.len() {
+            if sent[n].timeout.total_ms != (if timeout == 73 { 73 } else { 5000 }) || sent[n].max_response_bytes != 24
+                || sent[n].url != "$base/$n" { return .Violation }
+        }
+        observe(reply.status == (if count > 10 { 307 } else { 200 }) && reply.header("location") == .Some("${last + 1}")
+            && reply.url == "$base/$last" && reply.body == std.bytes.of_str("42"), count > 10)
+    }
+}
+
+priv fn redirect_context(i: u64) -> Observation {
+    let base = "http://stock/svc"
+    let external = i % 2 == 1
+    let explicit = i / 2 % 2 == 1
+    let manual = i >= 4
+    let middle = if external { "http://other/step" } else { "$base/step" }
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", base)
+        let c = if manual { edge_book().client("shop", "stock", base) ?? return .Violation }
+            else { edge_book().resolve("shop", "stock") ?? return .Violation }
+        let peer = c.with_redirects(["http://other"]) ?? return .Violation
+        let ctx = Context.start(RequestInfo { method: "GET", service: "shop", pattern: "/" }) ?? return .Violation
+        let tenant: RequestField<str> = RequestField { name: "tenant" }
+        tenant.set(mut ctx, "north") ?? return .Violation
+        let req = http.ClientRequest.put("first").with_text_body("payload")
+        let private = ["Authorization", "Proxy-Authorization", "Cookie", "WWW-Authenticate", "X-Api-Key", "Baggage"]
+        for name in private { req.headers.set(name, "synthetic") ?? return .Violation }
+        for stale in ["x-encore-meta-ctx-extra", "X-Senketsu-Meta-Ctx-Tenant", "x_senketsu_meta_ctx_old"] {
+            req.headers.set(stale, "stale") ?? return .Violation
+        }
+        if explicit { req.headers.set("traceparent", "override") ?? return .Violation }
+        if !redirect_reply("$base/first", 307, middle) || !redirect_reply(middle, 308, "$base/last")
+            || !redirect_reply("$base/last", 200, "ignored") { return .Violation }
+        let reply = peer.send(mut ctx, move req) ?? return .Violation
+        let sent = http.ClientStubCtrl.requests()
+        if sent.len() != 3 || reply.status != 200 { return .Violation }
+        for n in 0..3 {
+            let headers = sent[n].headers
+            let off = external && n == 1
+            if headers.contains("x-encore-meta-ctx-extra") || headers.contains("x_senketsu_meta_ctx_old")
+                || headers.contains("traceparent") == off || !(sent[n].body is .Text { data } && data == "payload") { return .Violation }
+            if explicit && (!external || n == 0) && headers.get("traceparent") != .Some("override") { return .Violation }
+            for name in private { if headers.contains(name) != (!external || n == 0) { return .Violation } }
+            let field = headers.get("x-senketsu-meta-ctx-tenant")
+            if field.is_some() != (!off && !manual) { return .Violation }
+            if field is .Some(value) && (tenant.decode(value) ?? "") != "north" { return .Violation }
+        }
+        observe(ctx.trace.spans.len() == (if explicit || manual { 1 } else { 2 }), external)
+    }
+}
+
+priv fn redirect_recovery(i: u64) -> Observation {
+    let base = "http://stock/svc"
+    provide { std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", base)
+        let c = edge_book().resolve("shop", "stock") ?? return .Violation
+        let peer = c.with_redirects() ?? return .Violation
+        let ctx = Context.start(RequestInfo { method: "GET", service: "shop", pattern: "/" }) ?? return .Violation
+        let parent = ctx.traceparent()
+        if !redirect_reply("$base/start", 302, "end") { return .Violation }
+        let answer: http.StubReply = match i {
+            0 => .Ok { status: 200, body: [52, 50] }
+            1 => .Err { kind: .Timeout { phase: .Header } }
+            2 => .BodyErr { prefix: [52], kind: .Timeout { phase: .Idle } }
+            3 => .Ok { status: 503 }
+            _ => .Ok { status: 200, body: [0] }
+        }
+        http.ClientStubCtrl.add_route(http.StubRoute.any(.Exact { path: "/svc/end" }, move answer))
+        http.ClientStubCtrl.on_get("/svc/recover", 200, "42")
+        let first = try peer.call<str, u64>(mut ctx, "POST", "start", "body")
+        let valid = match i {
+            0 => first is .Ok(42)
+            1 | 2 => first is .Err(.Transport)
+            3 => first is .Err(.Status(503))
+            _ => first is .Err(.InvalidResponse)
+        }
+        let recovered = peer.call<str, u64>(mut ctx, "GET", "recover", "") ?? return .Violation
+        observe(valid && recovered == 42 && http.ClientStubCtrl.request_count() == 3 && http.ClientStubCtrl.open_body_count() == 0
+            && ctx.traceparent() == parent && ctx.trace.spans.len() == 3 && ctx.trace.spans[1].ok == (i == 0) && ctx.trace.spans[2].ok, i != 0)
+    }
+}
+
+priv fn propagate_cases(i: u64, batch: bool) -> Observation {
+    let base = "https://stock/svc"
+    let explicit = i % 2 != 0
+    let sampled = i / 2 % 2 == 0
+    let failing = i >= 4
+    let urls = ["$base/one", "https://other/svc", "https://STOCK:443/svc/two", "https://stock:444/svc", "https://stock/other"]
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", base)
+        let c = edge_book().resolve("shop", "stock") ?? return .Violation
+        let ctx = Context.start(RequestInfo { method: "GET", service: "shop", pattern: "/" }) ?? return .Violation
+        ctx.trace.sampled = sampled
+        let field: RequestField<str> = RequestField { name: "tenant" }
+        field.set(mut ctx, "north") ?? return .Violation
+        let relative = http.ClientRequest.get("/svc/absent").with_header("x-senketsu-meta-ctx-stale", "x") ?? return .Violation
+        let (absent, unused) = propagated(c, mut ctx, relative) ?? return .Violation
+        if unused.is_some() || !absent.headers.is_empty() { return .Violation }
+        let requests: Vec<http.ClientRequest> = []
+        for n in 0..urls.len() {
+            let req = http.ClientRequest.get(urls[n])
+            if explicit { req.headers.set("traceparent", "explicit") ?? return .Violation }
+            req.headers.set("x-senketsu-meta-ctx-stale", "x") ?? return .Violation
+            requests.push(move req)
+            if n == 0 && failing {
+                http.ClientStubCtrl.on_error(.Get, .Url { url: urls[n].clone() }, .Timeout { phase: .Header })
+            } else if !redirect_reply(urls[n], (307 + n).to_u16(), "/svc/not-followed") { return .Violation }
+        }
+        let state = std.sync.Mutex.new(move ctx)
+        let ok = propagation_exchange(c, state, requests, batch, failing)
+        let trace = state.into_inner().finish(200)
+        let child = sampled && !explicit
+        let sent = http.ClientStubCtrl.requests()
+        if !ok || sent.len() != 5 || http.ClientStubCtrl.open_body_count() != 0 || trace.spans.len() != (if child { 3 } else { 1 }) { return .Violation }
+        if child && (trace.spans[1].ok == failing || trace.spans[1].parent != trace.spans[0].id
+            || trace.spans[2].parent != trace.spans[0].id) { return .Violation }
+        for n in 0..5 {
+            let internal = n == 0 || n == 2
+            let headers = sent[n].headers
+            if headers.contains("x-senketsu-meta-ctx-stale") || headers.contains("x-senketsu-meta-ctx-tenant") != internal { return .Violation }
+            if !explicit && headers.contains("traceparent") != internal { return .Violation }
+            if explicit && headers.get("traceparent") != .Some("explicit") { return .Violation }
+        }
+        observe(true, failing)
+    }
+}
+
+priv fn propagation_exchange(c: Client, state: std.sync.Mutex<Context>, requests: [http.ClientRequest], batch: bool, failing: bool)
+    -> bool needs { http.Client, std.sys.Clock } {
+    provide { Propagate(c, state) } {
+        let replies: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        if batch { replies = http.Client.execute_all(requests, 2) }
+        else { for req in requests { replies.push(try http.Client.execute(req)) } }
+        if replies.len() != requests.len() { return false }
+        for i in 0..replies.len() {
+            if failing && i == 0 {
+                if !(replies[i] is .Err(.Request { kind: .Timeout { phase: .Header }, .. })) { return false }
+            } else {
+                let .Ok(reply) = replies[i] else { return false }
+                if reply.status.to_u64() != 307 + i || reply.body != [52, 50] || reply.header("location") != .Some("/svc/not-followed") { return false }
+            }
+        }
+        true
+    }
+}
+
+priv fn propagate_hop(i: u64) -> Observation { propagate_cases(i, false) }
+priv fn propagate_batch(i: u64) -> Observation { propagate_cases(i, true) }
+
+priv fn upload_policy(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = http.listen_on(http.LOOPBACK, 9333) ?? return .Violation
+        defer std.sys.Net.close_quiet(move listener)
+        let policy = http.ClientFetchConfig { allow_http: i % 2 == 1, allow_private_ips: i % 4 >= 2 }
+        let ms = [0u64, 2, 2000, std.u64.MAX][i / 4]
+        let now = std.sys.Clock.now()
+        let deadline = upload_deadline(now, ms, now + 5000000)
+        if deadline != now + (if ms == 2 { 2000000 } else { 5000000 }) { return .Violation }
+        let url = http.parse_url("http://127.0.0.1:9333/svc") ?? return .Violation
+        let socket = upload_socket(url, deadline, policy) ?? return observe(i % 4 != 3, true)
+        socket.close_before(deadline)
+        observe(i % 4 == 3, false)
+    }
+}
+
+priv fn upload_framing(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let listener = http.listen_on(http.LOOPBACK, 9333) ?? return .Violation
+        defer std.sys.Net.close_quiet(move listener)
+        let url = http.parse_url("http://127.0.0.1:9333/svc") ?? return .Violation
+        let deadline = std.sys.Clock.now() + 1000000000
+        let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        let socket = upload_socket(url, deadline, policy) ?? return .Violation
+        defer socket.close_before(deadline)
+        let server = std.sys.Net.accept(listener) ?? return .Violation
+        defer std.sys.Net.close_quiet(move server)
+        let frames = ["Content-Length: 2\r\n\r\n42", "Transfer-Encoding: chunked\r\n\r\n2\r\n42\r\n0\r\n\r\n", "\r\n42",
+            "Content-Length: 20\r\n\r\n", "Content-Length: 3\r\n\r\n421", "Content-Length: 2\r\n\r\n4",
+            "Transfer-Encoding: chunked\r\n\r\n3\r\n421\r\n0\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n2\r\n42",
+            "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n42", "\r\n421"]
+        let interim = if i >= 10 { "HTTP/1.1 103 Early Hints\r\nLink: </asset>\r\n\r\n" } else { "" }
+        let n = i % 10
+        let raw = "${interim}HTTP/1.1 307 Redirect\r\nLocation: next\r\n${frames[n]}"
+        std.sys.Net.send(server, raw) ?? return .Violation
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let rx = std.bytes.Bytes.new()
+        let (status, headers, framing) = upload_head(mut socket, mut rx, n == 3, deadline) ?? return observe(n == 8, true)
+        if status != 307 || headers.get("location") != .Some("next") || n == 8 { return .Violation }
+        let bytes = upload_body(mut socket, mut rx, framing, 2, 0, deadline) ?? return observe(n >= 4, true)
+        observe(n < 4 && (if n == 3 { bytes.is_empty() } else { bytes == [52, 50] }), false)
+    }
+}
+
+test "proof ingress-redirect-policy" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-redirect-policy", 18, redirect_policy)
+        assert_inputs("ingress-redirect-location", 28, redirect_location)
+        assert_inputs("ingress-redirect-method", 70, redirect_method)
+        assert_inputs("ingress-client-raw", 39, redirect_raw)
+        assert_inputs("ingress-redirect-stream", 70, redirect_stream)
+        assert_inputs("ingress-redirect-budget", 36, redirect_budget)
+        assert_inputs("ingress-redirect-context", 8, redirect_context)
+        assert_inputs("ingress-redirect-recovery", 5, redirect_recovery)
+        assert_inputs("ingress-propagate-hop", 8, propagate_hop)
+        assert_inputs("ingress-propagate-batch", 8, propagate_batch)
+        assert_inputs("ingress-upload-policy", 16, upload_policy)
+        assert_inputs("ingress-upload-framing", 20, upload_framing)
     }
 }
 

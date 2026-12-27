@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process"
 import { readFileSync, realpathSync, statSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 import { queueNames } from "./subscriptions.mjs"
+import { select } from "./envset.mjs"
 
 const [compiler, directory, mode, compiled] = process.argv.slice(2)
 const types = {
@@ -13,7 +14,8 @@ const types = {
     delete: "delete delete_if_match delete_if_etag",
     list: "list list_page",
   },
-  Secret: { read: "value optional" },
+  Secret: { read: "value optional read" },
+  OptionalSecret: { read: "value" },
   Topic: { publish: "publish publish_batch publish_ordered" },
   Subscription: { consume: "claim deliver deliver_renewing dead_letters replay release register register_filtered register_expression set_paused inspect" },
   Job: { run: "durable manual" },
@@ -149,9 +151,51 @@ function manifest(root, packages) {
   return { app: doc.app, services, owner, roots }
 }
 
+function secretFields(body, binding, doc) {
+  const {resource, service, type, at} = binding
+  const fields = body.match(/^senketsu\.(\w+)\s*\{([\s\S]*)\}$/)
+  if (!fields || fields[1] !== type) fail(at, "expected a direct literal secret constructor")
+  const options = new Map()
+  const field = /\s*(\w+)\s*:\s*("(?:[^"\\$]|\\["\\])*"|r#"(?:[^"]|"(?!#))*"#|\.\w+|senketsu\.env\.\w+|\[(?:\s*"[a-z0-9_-]+:[a-z0-9_-]*"\s*,?)*\s*\])\s*(?:,|$)/y
+  let pos = 0
+  while (fields[2].slice(pos).trim()) {
+    field.lastIndex = pos
+    const match = field.exec(fields[2])
+    if (!match || options.has(match[1])) fail(at, "expected unique literal secret options")
+    const [, key, raw] = match
+    pos = field.lastIndex
+    if (key === "scope" && [".Shared", ".Global", ".Private"].includes(raw)) options.set(key, raw.slice(1).toLowerCase())
+    else if (key === "tags" && raw.startsWith("[")) options.set(key, JSON.parse(raw.replace(/,\s*\]/, "]")))
+    else if (key === "required_in" && /^senketsu\.env\.(?:PRODUCTION|DEVELOPMENT|PREVIEW|LOCAL|TEST|DEPLOYED|ALL|NONE)$/.test(raw)) {
+      options.set(key, raw.split(".").at(-1).toLowerCase())
+    } else if (["name", "service", "description", "required_in"].includes(key) && (raw[0] === '"' || raw.startsWith('r#"'))) {
+      options.set(key, raw[0] === '"' ? JSON.parse(raw) : raw.slice(3, -2))
+    } else fail(at, "invalid secret option or environment constant")
+  }
+  resource.name = options.get("name")
+  const scope = options.get("scope") ?? "private"
+  if (scope === "private") {
+    if (!service || options.get("service") !== service) fail(at, "secret must belong to the enclosing service")
+  } else {
+    if (options.has("service")) fail(at, "app secrets cannot name a private service")
+    resource.secret_scope = scope
+    resource.service = ""
+  }
+  if (type === "OptionalSecret") resource.required_in = options.get("required_in") ?? "none"
+  else if (options.has("required_in")) fail(at, "required_in requires OptionalSecret")
+  const detail = doc || options.get("description")
+  if (detail) resource.detail = detail
+  const tags = options.get("tags") ?? []
+  if (tags.length > 32 || new Set(tags.map(t => t.split(":")[0])).size !== tags.length ||
+      tags.some(t => !/^(?!encore)[a-z][a-z0-9_-]{0,62}:[a-z0-9_-]{0,63}$/.test(t))) fail(at, "invalid or duplicate secret tag")
+  if (tags.length) resource.secret_tags = tags
+}
+
 function declaration(item, type, source, service, root) {
   const at = location(item)
-  const kind = type === "Job" ? "cron" : type.toLowerCase()
+  const kind = type === "Job" ? "cron" : type === "OptionalSecret" ? "secret" : type.toLowerCase()
+  const doc = []
+  if (kind === "secret") source = source.replace(/^\/\/\/([^\n]*)\n/gm, (_, line) => { doc.push(line.trim()); return "" })
   const fn = item.name.split(".").at(-1)
   const match = source.match(/^(?:namespace [\w.]+;\s*)?(?:(?:pub|priv) )?fn (\w+)\(\)\s*->\s*senketsu\.(\w+)(?:<[\w.]+(?:<u8>)?>)?\s*\{([\s\S]*)\}$/)
   if (item.kind !== "fn" || !match || match[1] !== fn || match[2] !== type) fail(at, "expected a top-level zero-argument resource binding")
@@ -162,6 +206,8 @@ function declaration(item, type, source, service, root) {
   if (type === "Database" && named) {
     resource.name = named[1]
     binding.named = true
+  } else if (kind === "secret") {
+    secretFields(body, binding, doc.join("\n"))
   } else if (!service) {
     fail(at, "resource declaration outside a service")
   } else if (type === "Topic") {
@@ -179,7 +225,7 @@ function declaration(item, type, source, service, root) {
     const fields = body.match(/^senketsu\.(\w+)\s*\{([\s\S]*)\}$/)
     if (!fields || fields[1] !== type) fail(at, "expected a direct literal constructor")
     const options = new Map()
-    const allowed = {Database:["migrations"], Bucket:["versioned", "object_retention"], Secret:["service"], Job:["path", "schedule", "run_in_local"]}
+    const allowed = {Database:["migrations"], Bucket:["versioned", "object_retention"], Job:["path", "schedule", "run_in_local"]}
     const field = /\s*(\w+)\s*:\s*(?:"([a-zA-Z0-9_./* -]+)"|(true|false))\s*(,|$)/y
     let pos = 0
     while (fields[2].slice(pos).trim()) {
@@ -192,7 +238,6 @@ function declaration(item, type, source, service, root) {
       pos = field.lastIndex
     }
     resource.name = options.get("name")
-    if (type === "Secret" && options.get("service") !== service) fail(at, "secret must belong to the enclosing service")
     if (type === "Job") {
       if (!options.get("path")?.startsWith("/") || !options.get("schedule")) fail(at, "expected cron path and schedule")
       resource.detail = options.get("schedule")
@@ -201,6 +246,7 @@ function declaration(item, type, source, service, root) {
       const dir = options.get("migrations")
       if (!within(dir, root) || !statSync(dir, {throwIfNoEntry:false})?.isDirectory() ||
           relative(process.cwd(), realpathSync(dir)) !== dir) fail(at, "expected an existing package migration directory")
+      if (mode === "--locations") resource.migrations = dir
     }
   }
   if (typeof resource.name !== "string") fail(at, "invalid or nonliteral resource name")
@@ -209,7 +255,7 @@ function declaration(item, type, source, service, root) {
 
 function validateName({type, at, resource}) {
   const pattern = {
-    Secret:/^[a-zA-Z_]\w*$/, Database:/^[a-z](?:[a-z0-9_]*[a-z0-9])?$/, Topic:/^[a-z](?:[a-z0-9.-]*[a-z0-9])?$/,
+    Secret:/^[a-zA-Z_]\w*$/, OptionalSecret:/^[a-zA-Z_]\w*$/, Database:/^[a-z](?:[a-z0-9_]*[a-z0-9])?$/, Topic:/^[a-z](?:[a-z0-9.-]*[a-z0-9])?$/,
   }[type] ?? label
   if (resource.name.length > 63 || !pattern.test(resource.name) ||
       (type === "Database" && resource.name.startsWith("senketsu_"))) fail(at, "invalid or nonliteral resource name")
@@ -261,8 +307,14 @@ function analyze() {
     }
     resources.set(id, binding)
   }
+  const optional = [...bindings.values()].filter(b => b.type === "OptionalSecret")
+  const checked = select(compiler, optional.map(b => b.resource.required_in), "local", "local")
+  checked.forEach((match, i) => { if (match === null) fail(optional[i].at, "invalid required_in environment selector") })
   for (const b of bindings.values()) {
     validateName(b)
+    if (b.resource.kind === "secret" && b.resource.service && resources.has(key({...b.resource, service:""}))) {
+      fail(b.at, "secret name has multiple scopes")
+    }
     if (b.named) {
       const target = resources.get(key(b.resource))
       if (!target || target.resource.name !== b.resource.name) fail(b.at, "unresolved named resource")
@@ -279,10 +331,10 @@ function analyze() {
   const recognized = new Set()
   for (const call of calls) {
     if (tests.has(call.name) || bindings.get(call.name)?.topic) continue
-    const service = owner(call)
     const binding = bindings.get(call.target)
     const {kind, name: local, service: owning, detail} = binding.resource
     const name = kind === "subscription" ? queues.get(`${detail}.${local}`) : local
+    const service = owner(call, kind !== "secret")
     const body = expressions(bodies.get(call.name), location(call))
     const namespace = body.match(/^namespace ([\w.]+);/)?.[1]
     const matches = [...body.matchAll(/\b\w+(?:\s*\.\s*\w+)*\b/g)].filter(m => {
@@ -295,10 +347,12 @@ function analyze() {
       const operation = suffix.match(/^\s*\(\s*\)\s*\.\s*(\w+)\s*\(/)?.[1]
       const target = `senketsu.${binding.type}.${operation}`
       const at = sourceLocation(call, body, match.index)
+      if (kind === "secret" && operation === "resource") continue
+      if (!service) fail(at, "resource use outside a service")
       if (!actions.has(target) || !invoked.has(`${call.name}:${target}`)) {
         fail(at, "expected a direct tracked operation; pass a restricted handle instead of the resource")
       }
-      if (["secret", "subscription", "cron"].includes(kind) && service !== owning) fail(at, "wrong service for scoped operation")
+      if (["secret", "subscription", "cron"].includes(kind) && !binding.resource.secret_scope && service !== owning) fail(at, "wrong service for scoped operation")
       recognized.add(`${call.name}:${target}`)
       for (const action of actions.get(target)) {
         const use = {service, kind, name, action}
@@ -339,8 +393,9 @@ function analyze() {
       if (other[field].length !== catalog[field].length) mismatch(path)
     }
     check("services", ({name, calls = []}) => ({name, calls:calls.sort()}), s => roots.get(s.name).at)
-    check("resources", ({kind, name, service, detail}) => ({
+    check("resources", ({kind, name, service, detail, secret_scope, required_in, secret_tags}) => ({
       kind, name, service, detail:["subscription","topic","cron"].includes(kind) ? detail : "",
+      secret_scope:secret_scope ?? "", required_in:required_in ?? null, secret_tags:secret_tags ?? [],
     }), r => resources.get(key(r)).at)
     const use = ({service, kind, name, action}) => ({service, kind, name, action})
     check("uses", use, u => sites.find(site => JSON.stringify(use(site)) === JSON.stringify(u)).at)

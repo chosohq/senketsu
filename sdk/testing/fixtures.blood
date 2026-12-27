@@ -1,0 +1,204 @@
+namespace senketsu
+
+@derive(Copy, Eq, Show)
+pub enum FixtureError {
+    InvalidDeclaration,
+    InvalidDirectory,
+    InvalidSource,
+    UnsafeBinding,
+    Busy,
+    Closed,
+    MissingChoice,
+    LateChoice,
+    Setup,
+    Postgres,
+    Analytics,
+    Redis,
+    Files,
+    Snapshot,
+    Cleanup,
+}
+
+pub struct FixtureApp {
+    pub session: SystemSession,
+    pub current: SystemTest,
+}
+
+pub shareable service FixtureSetup {
+    fn seed(name: str, data: TestData, app: Option<FixtureApp>) fails { FixtureError }
+}
+
+pub struct Fixture {
+    priv steps: Vec<str>,
+    priv module: Option<str> = .None,
+}
+
+pub fn Fixture.new(name: str) -> Fixture {
+    Fixture { steps: [name.clone()] }
+}
+
+pub fn Fixture.extending(parent: Fixture, name: str) -> Fixture {
+    let steps = parent.steps.clone()
+    steps.push(name.clone())
+    Fixture { steps }
+}
+
+pub fn Fixture.declare(module: str, identifier: str,
+    parent: Option<Fixture> = .None, for_module: bool = false) -> Fixture fails { FixtureError } {
+    if !fixture_path(module) || !fixture_identifier(identifier) { fail .InvalidDeclaration }
+    let name = "${module}::$identifier"
+    let fixture = match parent {
+        .Some(base) => Fixture.extending(base, name),
+        .None => Fixture.new(name),
+    }
+    if for_module { fixture.module = .Some(module.clone()) }
+    fixture.validate()?
+    fixture
+}
+
+pub fn Fixture.name(fixture: Fixture) -> str { fixture.steps[fixture.steps.len() - 1].clone() }
+
+priv fn fixture_identifier(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_lower(c) && !(c >= 65 && c <= 90) && c != 95 && !(i > 0 && std.text.is_ascii_digit(c)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fixture_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for part in path.split("::") {
+        if !fixture_identifier(part) { return false }
+    }
+    true
+}
+
+priv fn Fixture.validate(fixture: Fixture) fails { FixtureError } {
+    let names: Set<str> = Set.new()
+    for name in fixture.steps {
+        if name.is_empty() || name.contains("\0") || !names.insert(name.clone()) {
+            fail .InvalidDeclaration
+        }
+    }
+}
+
+pub enum FixtureChoice { Automatic, Manual, Named(Fixture), Empty }
+
+pub struct FixtureModule {
+    priv defaults: Vec<Fixture>,
+}
+
+pub fn FixtureModule.new(fixtures: Vec<Fixture>) -> FixtureModule fails { FixtureError } {
+    let modules: Set<str> = Set.new()
+    for fixture in fixtures {
+        fixture.validate()?
+        if fixture.module is .Some(path) && !modules.insert(path.clone()) { fail .InvalidDeclaration }
+    }
+    FixtureModule { defaults: fixtures.clone() }
+}
+
+pub fn FixtureModule.lookup(registry: FixtureModule, module: str, full: bool = true) -> Option<Fixture>
+    fails { FixtureError } {
+    if !module.is_empty() && !fixture_path(module) { fail .InvalidDeclaration }
+    let longest: Option<Fixture> = .None
+    let length: u64 = 0
+    for fixture in registry.defaults {
+        let .Some(path) = fixture.module else { continue }
+        let prefix = if full { path.clone() } else {
+            let cut = path.find("::") ?? path.len()
+            if cut == path.len() { "" } else { path[cut + 2..path.len()].clone() }
+        }
+        if (prefix.is_empty() || module == prefix || module.starts_with("${prefix}::"))
+            && (longest.is_none() || prefix.len() > length) {
+            longest = .Some(fixture.clone())
+            length = prefix.len()
+        }
+    }
+    longest
+}
+
+priv struct FixtureSelection {
+    required: bool = false,
+    name: str = "",
+    source: str = "",
+    used: bool = false,
+}
+
+priv fn choose_fixture(mut selection: FixtureSelection, name: str, source: str) fails { FixtureError } {
+    if selection.used && selection.name != name { fail .LateChoice }
+    selection.required = false
+    selection.name = name.clone()
+    selection.source = source.clone()
+}
+
+priv fn use_fixture(mut selection: FixtureSelection) fails { FixtureError } {
+    if selection.required { fail .MissingChoice }
+    selection.used = true
+}
+
+pub linear struct FixtureTest {
+    priv gate: std.os.Fd,
+    priv run: FixtureRun,
+    priv selection: FixtureSelection,
+    priv data: Option<TestData> = .None,
+}
+
+pub fn FixtureRun.test(run: FixtureRun, module: str = "", choice: FixtureChoice = .Automatic, full: bool = true)
+    -> FixtureTest
+    needs { FixtureHost, FixtureSetup }
+    fails { FixtureError } {
+    let nearest = run.config.modules.lookup(module, full)?
+    let gate = fixture_enter(run)?
+    let owner = FixtureTest {
+        gate: move gate, run: run.clone(),
+        selection: FixtureSelection { required: nearest.is_some() },
+    }
+    errdefer { let _ = try owner.close() }
+    match choice {
+        .Automatic => { if nearest is .Some(fixture) { owner.load(fixture)? } },
+        .Manual => {},
+        .Named(fixture) => owner.load(fixture)?,
+        .Empty => owner.without_fixture()?,
+    }
+    move owner
+}
+
+pub fn FixtureTest.load(mut owner: FixtureTest, fixture: Fixture)
+    needs { FixtureHost, FixtureSetup }
+    fails { FixtureError } {
+    fixture.validate()?
+    let name = fixture.name()
+    if owner.selection.name == name { return }
+    if owner.selection.used { fail .LateChoice }
+    let parent = ""
+    for step in fixture.steps {
+        parent = fixture_acquire(owner.run, step, parent)?
+    }
+    choose_fixture(mut owner.selection, name, parent)?
+}
+
+pub fn FixtureTest.without_fixture(mut owner: FixtureTest) fails { FixtureError } {
+    choose_fixture(mut owner.selection, "", "")?
+}
+
+pub fn FixtureTest.data(mut owner: FixtureTest) -> TestData
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client }
+    fails { FixtureError } {
+    use_fixture(mut owner.selection)?
+    if owner.data is .Some(data) { return data.clone() }
+    let data = fixture_materialize(owner.run, owner.selection.source, false)?
+    owner.data = .Some(data.clone())
+    data
+}
+
+pub fn FixtureTest.close(move owner: FixtureTest)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client }
+    fails { FixtureError } {
+    let FixtureTest { gate, run, data, .. } = move owner
+    defer std.sys.Fs.close_quiet(move gate)
+    if data is .Some(created) { fixture_discard(run, created.id)? }
+}

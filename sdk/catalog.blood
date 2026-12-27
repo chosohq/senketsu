@@ -17,6 +17,8 @@ pub struct Service {
     pub routes: Vec<Route> = [],
     @std.Json(omit_empty)
     pub recording: Option<RecordingPolicy> = .None,
+    @std.Json(omit_empty)
+    pub expose: Vec<Expose> = [],
 }
 
 @derive(std.Json)
@@ -25,6 +27,14 @@ pub struct Resource {
     pub name: str,
     pub service: str,
     pub detail: str = "",
+    @std.Json(omit_empty)
+    pub secret_scope: str = "",
+    @std.Json(omit_empty)
+    pub required_in: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub secret_tags: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub migrations: str = "",
 }
 
 @derive(std.Json)
@@ -53,6 +63,8 @@ pub struct Catalog {
     pub services: Vec<Service>,
     pub resources: Vec<Resource> = [],
     pub uses: Vec<ResourceUse> = [],
+    @std.Json(omit_empty)
+    pub gateways: Option<Vec<GatewaySpec>> = .None,
 }
 
 @derive(Show)
@@ -120,7 +132,7 @@ pub fn Catalog.validate(c: Catalog) fails { InvalidPlan } {
             if !routes.insert("${s.name} ${r.method} ${r.path}") {
                 fail InvalidPlan { reason: "Duplicate route in ${s.name}: ${r.method} ${r.path}" }
             }
-            if r.public && (r.path == "/healthz" || r.path == "/readyz" || r.path == "/dev" || r.path.starts_with("/dev/") ||
+            if r.public && (reserved_path(r.path) ||
                 !routes.insert("${r.method} ${r.path}")) {
                 fail InvalidPlan { reason: "Duplicate or reserved gateway route: ${r.method} ${r.path}" }
             }
@@ -137,13 +149,20 @@ pub fn Catalog.validate(c: Catalog) fails { InvalidPlan } {
     let resources: Set<str> = Set.new()
     let queues = c.queue_names()
     let consumers = Map.new<str, str>()
+    let private_keys = Set.new<str>()
+    let app_keys = Set.new<str>()
     for r in c.resources {
+        if r.kind == "secret" {
+            validate_secret(r, mut private_keys, mut app_keys)?
+        } else if !r.secret_scope.is_empty() || r.required_in.is_some() || !r.secret_tags.is_empty() {
+            fail InvalidPlan { reason: "Secret options on non-secret resource" }
+        }
         let key = match r.kind {
             "secret" | "config" => "${r.service}:${r.name}"
             "subscription" => queues.lookup("${r.detail}.${r.name}") ?? fail InvalidPlan { reason: "Unknown subscription" }
             _ => r.name.clone()
         }
-        if !names.contains(r.service) || !valid_name(r.name, r.kind)
+        if (r.secret_scope.is_empty() && !names.contains(r.service)) || !valid_name(r.name, r.kind)
             || !resources.insert("${r.kind}:$key") {
             fail InvalidPlan { reason: "Invalid or duplicate ${r.kind} $key for ${r.service}" }
         }
@@ -170,13 +189,17 @@ pub fn Catalog.validate(c: Catalog) fails { InvalidPlan } {
         let scoped = use.kind == "secret" || use.kind == "config"
         let key = if scoped { "${use.service}:${use.name}" } else { use.name.clone() }
         let edge = "${use.service}:${use.kind}:${use.name}:${use.action}"
-        if !names.contains(use.service) || !use.allowed() || !resources.contains("${use.kind}:$key") || !edges.insert(edge.clone()) {
+        let app_key = use.kind == "secret" && app_keys.contains(use.name)
+        if !names.contains(use.service) || !use.allowed() || (!app_key && !resources.contains("${use.kind}:$key")) || !edges.insert(edge.clone()) {
             fail InvalidPlan { reason: "Invalid or duplicate resource use: $edge" }
         }
     }
+    if c.gateways.is_some() || c.services.any({ s => !s.expose.is_empty() }) {
+        validate_gateways(c)?
+    }
     let b = http.RouterBuilder.new()
     try {
-        c.mount(mut b)?
+        mount_public(c, mut b)?
         let _ = b.compile()?
     } catch {
         _ => fail InvalidPlan { reason: "Conflicting or malformed public route patterns" }
@@ -196,11 +219,22 @@ priv fn routing_method(method: str) -> Option<http.Method> {
     }
 }
 
+priv fn public_method(route: Route) -> Option<http.Method> {
+    if route.public { routing_method(route.method) } else { .None }
+}
+
 pub fn Catalog.mount(c: Catalog, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    if c.gateways.is_some() || c.services.any({ s => !s.expose.is_empty() }) {
+        fail http.RouteConflict.InvalidPattern { index: 0, path: "", reason: "Select an explicit gateway" }
+    }
+    mount_public(c, mut b)?
+}
+
+priv fn mount_public(c: Catalog, mut b: http.RouterBuilder) fails { http.RouteConflict } {
     for i in 0..c.services.len() {
         let routes = c.services[i].routes
         for j in 0..routes.len() {
-            if routes[j].public && routing_method(routes[j].method) is .Some(method) {
+            if public_method(routes[j]) is .Some(method) {
                 b.add(method, routes[j].path, (i * 65536 + j).to_u32())?
             }
         }

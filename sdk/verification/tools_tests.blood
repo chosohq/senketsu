@@ -1503,11 +1503,12 @@ priv fn tool_openapi_exposure(i: u64) -> Observation {
     plan.services[1].routes[0].public = tool_bit(i, 1)
     plan.services[1].routes[1].public = tool_bit(i, 2)
     let gateway = tool_bit(i, 4)
+    let surface = plan.gateway_surface() ?? return .Violation
     let methods: Vec<str> = []
     let models: u64 = 0
     for verb in ["GET", "POST"] {
-        for r in plan.services[1].routes {
-            if r.method != verb || r.path != "/books" || (gateway && !r.public) { continue }
+        for r in surface.routes {
+            if r.method != verb || r.path != "/books" || (gateway && r.public_path.is_empty()) { continue }
             methods.push(verb.clone())
             models = models | (if verb == "GET" { 1 } else { 4 })
         }
@@ -1516,6 +1517,42 @@ priv fn tool_openapi_exposure(i: u64) -> Observation {
     let expected = [15u64, 15u64, 15u64, 15u64, 0u64, 11u64, 4u64, 15u64]
     observe(linked == expected[i] && methods.contains("GET") == (i != 4 && i != 6)
         && methods.contains("POST") == (i != 4 && i != 5), gateway && i != 7)
+}
+
+priv fn tool_public_mapping(i: u64) -> Observation {
+    let plan = tool_service_catalog()
+    let service = if tool_bit(i, 1) { "front" } else { "books" }
+    let method = if tool_bit(i, 2) { "PATCH" } else { "GET" }
+    let path = if tool_bit(i, 4) { "/passthrough" } else { "/books" }
+    let selector = if tool_bit(i, 8) { "other" } else { "api" }
+    let rule = GatewayRule { service: "books", path: "/v1", rewrite: "/books" }
+    plan.gateways = .Some([GatewaySpec { name: "api", expose: [rule] }])
+    let surface = plan.gateway_surface(selector) ?? return observe(selector != "api", true)
+    if selector != "api" { return .Violation }
+    let mapped = ""
+    for row in surface.routes {
+        if row.service == service && row.path == path && row.method == method { mapped = row.public_path.clone() }
+    }
+    observe(mapped == (if i == 0 { "/v1" } else { "" }), i != 0)
+}
+
+priv fn tool_public_order(i: u64) -> Observation {
+    let sources = ["/v/{a}/{b}", "/v/{b}/{a}", "/v/{a}", r#"/$key/{b}/{a}"#, "/v/{a}/{b}/{c}"]
+    let plan = tool_service_catalog()
+    let n = i / 2
+    let destination = if i % 2 == 0 { "/s/{a}/{b}" } else { "/s/{b}/{a}" }
+    plan.services[1].routes[0].path = "/s/{shelf}/{id}"
+    plan.gateways = .Some([GatewaySpec { name: "api", expose: [
+        GatewayRule { service: "books", path: sources[n].clone(), rewrite: destination },
+    ] }])
+    let surface = plan.gateway_surface() ?? return observe(n == 2, true)
+    if n == 2 || surface.routes.len() != 3 { return .Violation }
+    let row = surface.routes[0]
+    if n == 4 { return observe(row.omitted && row.public_path.is_empty(), true) }
+    let path = row.public_path.replace("{shelf}", "north").replace("{id}", "42")
+    let args = if (n == 0) == (i % 2 == 0) { "north/42" } else { "42/north" }
+    let prefix = if n == 3 { r#"/$key"# } else { "/v" }
+    observe(row.path == "/s/{shelf}/{id}" && path == "$prefix/$args", false)
 }
 
 priv fn tool_resolve(gateway: bool, caller: str) -> Client needs { std.sys.Env } fails { CallError } {
@@ -1563,6 +1600,31 @@ priv fn tool_openapi_context(i: u64) -> Observation {
         let value = sent[0].headers.get("x-senketsu-meta-ctx-tenant")
         if value is .Some(raw) && (field.decode(raw) ?? "") != "private" { return .Violation }
         observe(parent.starts_with("00-${ctx.id()}-") && value.is_some() == (i == 2), i == 3)
+    }
+}
+
+priv fn tool_openapi_redirect(i: u64) -> Observation {
+    let gateway = tool_bit(i, 1)
+    let follow = tool_bit(i, 2)
+    let env = std.sys.EnvMap.from([("SENKETSU_SERVICE_BOOKS", "http://books"), ("SENKETSU_GATEWAY", "http://edge")]) ?? return .Violation
+    provide { std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let denied = tool_bit(i, 4)
+        let service = tool_resolve(gateway, if denied { "other" } else { "front" }) ?? return observe(denied, true)
+        let peer = if follow { service.with_redirects() ?? return .Violation } else { move service }
+        let ctx = tool_call_context()
+        let tenant: RequestField<str> = RequestField { name: "tenant" }
+        tenant.set(mut ctx, "north") ?? return .Violation
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "next") ?? return .Violation
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Exact { path: "/books" }, 307, move headers, []))
+        http.ClientStubCtrl.on_post("/next", 200, "true")
+        let result = try peer.call<str, bool>(mut ctx, "POST", "/books", "input")
+        let sent = http.ClientStubCtrl.requests()
+        if denied || sent.len() != (if follow { 2 } else { 1 }) { return .Violation }
+        for req in sent {
+            if req.headers.contains("x-senketsu-meta-ctx-tenant") == gateway || !req.headers.contains("traceparent") { return .Violation }
+        }
+        observe(if follow { result is .Ok(true) } else { result is .Err(.Status(307)) }, !follow)
     }
 }
 
@@ -1703,8 +1765,11 @@ test "proof tools-openapi-document" {
         assert_inputs("tools-openapi-signature", 384, tool_openapi_signature)
         assert_inputs("tools-openapi-catalog", 16, tool_openapi_catalog)
         assert_inputs("tools-openapi-exposure", 8, tool_openapi_exposure)
+        assert_inputs("tools-openapi-gateway-map", 16, tool_public_mapping)
+        assert_inputs("tools-openapi-order", 10, tool_public_order)
         assert_inputs("tools-openapi-resolution", 32, tool_openapi_resolution)
         assert_inputs("tools-openapi-context", 4, tool_openapi_context)
+        assert_inputs("tools-openapi-redirect", 8, tool_openapi_redirect)
         assert_inputs("tools-openapi-target", 30, tool_openapi_target)
         assert_inputs("tools-openapi-response", 12, tool_openapi_response)
     }
@@ -1985,6 +2050,36 @@ priv fn tool_graphql_execute(i: u64) -> Observation {
     }
 }
 
+priv fn tool_graphql_redirect(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let c = tool_service_catalog().client("front", "books", "http://books/svc") ?? return .Violation
+        let peer = if i == 0 { move c } else { c.with_redirects() ?? return .Violation }
+        let call = GraphqlCall { timeout_ms: 1800 }
+        let ctx = tool_call_context()
+        if !redirect_reply("http://books/svc/query", 308, "next") { return .Violation }
+        let outcome: http.StubReply = match i {
+            2 => .Err { kind: .Timeout { phase: .Header } }
+            3 => .Err { kind: .Cancelled }
+            4 => .Ok { status: 503 }
+            _ => .Ok { status: 200, body: std.bytes.of_str(r#"{"data":true}"#) }
+        }
+        http.ClientStubCtrl.add_route(http.StubRoute.any(.Exact { path: "/svc/next" }, move outcome))
+        let answer = try call.execute<bool>(peer, mut ctx, "/query", GraphqlDocument { query: "query Q{n}" })
+        let sent = http.ClientStubCtrl.requests()
+        if http.ClientStubCtrl.open_body_count() != 0 { return .Violation }
+        if i == 0 { return observe(sent.len() == 1 && call.response.status == 308 && answer.is_err(), true) }
+        if sent.len() != 2 || sent[1].method != .Post || sent[1].body != sent[0].body || sent[1].timeout.total_ms != 1800
+            || call.response.headers.contains("Location") { return .Violation }
+        let ok = match i {
+            1 => answer is .Ok(true) && call.response.status == 200
+            2 => answer is .Err(e) && e.code == .DeadlineExceeded && call.response.status == 0
+            3 => answer is .Err(e) && e.code == .Canceled && call.response.status == 0
+            _ => answer is .Err(e) && e.code == .Unavailable && call.response.status == 503
+        }
+        observe(ok, i != 1)
+    }
+}
+
 priv fn tool_graphql_dial(i: u64) -> Observation {
     let allow_http = tool_bit(i, 1)
     let clear = tool_bit(i, 2)
@@ -2140,6 +2235,7 @@ test "proof tools-graphql-sources" {
         assert_inputs("tools-graphql-errors", 8, tool_graphql_errors)
         assert_inputs("tools-graphql-status", 32, tool_graphql_status)
         assert_inputs("tools-graphql-execute", 10, tool_graphql_execute)
+        assert_inputs("tools-graphql-redirect", 5, tool_graphql_redirect)
         assert_inputs("tools-graphql-dial", 32, tool_graphql_dial)
         assert_inputs("tools-graphql-control", 32, tool_graphql_control)
         assert_rule<ToolWsModel, ToolWs, ToolWsAction>("tools-graphql-handshake", ToolWsModel { rule: .Handshake })
@@ -2160,6 +2256,204 @@ priv fn tool_grpc_roots(i: u64) -> Observation {
     let regular = name != "link.proto" && name != "pipe.proto"
     let safe = regular && !name.contains("../") && paths.insert(name.clone())
     tool_gate(safe && size <= 4194304 && descriptor <= 4194304 && count <= 256, i == 0)
+}
+
+priv fn tool_grpc_manifest(i: u64) -> Observation {
+    let path = ["proto", "./proto", "", "/other", "../other", "sub/../proto", "c:/other", "sub\\other"][i % 8]
+    let selector = ["omitted", "shop.Books", "", "Books", "shop..Books"][(i / 8) % 5]
+    let mode = i / 40
+    let entries = ["grpc", if mode == 1 { "grpc" } else { "admin" }]
+    let wanted = if mode == 2 { "missing" } else { "grpc" }
+    let names: Set<str> = Set.new()
+    for name in entries {
+        if !names.insert(name.clone()) { return tool_gate(false, i < 16 && i % 8 < 2) }
+    }
+    let relative = !path.is_empty() && !path.starts_with("/") && !path.contains("\\")
+        && !path.contains(":") && !path.split("/").contains("..")
+    let parts = selector.split(".")
+    let selected = selector == "omitted" || (parts.len() > 1 && parts.all { part => !part.is_empty() })
+    tool_gate(names.contains(wanted) && relative && selected && mode != 3, i < 16 && i % 8 < 2)
+}
+
+priv fn tool_grpc_includes(i: u64) -> Observation {
+    let manifest = tool_bit(i, 1)
+    let bundled = tool_bit(i, 2)
+    let local = tool_bit(i, 4)
+    let app = tool_bit(i, 8)
+    let owners: Vec<str> = []
+    if local { owners.push("service") }
+    if app { owners.push("shared") }
+    if owners.is_empty() && manifest && bundled { owners.push("builtin") }
+    let target = if owners.len() == 1 { owners[0].clone() } else { "" }
+    let expected = if i == 3 { "builtin" } else if i >= 4 && i < 8 { "service" }
+        else if i >= 8 && i < 12 { "shared" } else { "" }
+    observe(target == expected, target.is_empty())
+}
+
+priv fn tool_grpc_literals(i: u64) -> Observation {
+    let prefix = i % 4
+    let gap = (i / 4) % 5
+    let part = i / 20
+    let tokens: Vec<str> = []
+    if prefix == 1 || prefix == 2 { tokens.push("BOM") }
+    if prefix == 2 { tokens.push("BOM") }
+    tokens.push("import")
+    if prefix == 3 { tokens.push("BOM") }
+    tokens.push(["common/", "../", "unknown/"][part].clone())
+    tokens.push([" ", "/* note */", "// note\n", ",", "unclosed"][gap].clone())
+    tokens.push("id.proto")
+    let path = ""
+    let accepted = true
+    for j in 0..tokens.len() {
+        let t = tokens[j]
+        if (j == 0 && t == "BOM") || (t is "import" | " " | "/* note */" | "// note\n") { continue }
+        if t is "BOM" | "," | "unclosed" { accepted = false; break }
+        path.push(t)
+    }
+    tool_gate(accepted && path == "common/id.proto", i < 12 && i % 4 < 2)
+}
+
+priv fn tool_grpc_closure(i: u64) -> Observation {
+    let deps: Vec<Vec<u64>> = [[], [], [], [4]]
+    if tool_bit(i, 1) { deps[0].push(1) }
+    if tool_bit(i, 2) { deps[0].push(2) }
+    if tool_bit(i, 4) { deps[1].push(2) }
+    if tool_bit(i, 8) { deps[1].push(4) }
+    if tool_bit(i, 16) { deps[2].push(0) }
+    if tool_bit(i, 32) { deps[1].push(2); deps[1].push(2) }
+    let bridge = i % 2 == 1
+    let types = i % 4 >= 2 || (bridge && i % 8 >= 4)
+    let permitted = !(bridge && (i % 16 >= 8 || i >= 32)) && !(types && i % 32 >= 16)
+    let queue: Vec<u64> = [0]
+    let head: u64 = 0
+    while head < queue.len() {
+        let direct: Set<u64> = Set.new()
+        for d in deps[queue[head]] {
+            if d == 0 || d >= deps.len() || !direct.insert(d) { return tool_gate(false, permitted) }
+            if !queue.contains(d) { queue.push(d) }
+        }
+        head += 1
+    }
+    let expected: u64 = 1 + (if bridge { 1 } else { 0 }) + (if types { 1 } else { 0 })
+    observe(permitted && !queue.contains(3) && queue.len() == expected &&
+        queue.contains(1) == bridge && queue.contains(2) == types, false)
+}
+
+priv fn tool_grpc_visibility(i: u64) -> Observation {
+    let visible = ["service", "bridge"]
+    let owners: Set<str> = Set.new()
+    for name in visible { let _ = owners.insert(name.clone()) }
+    if tool_bit(i, 1) { let _ = owners.insert("types") }
+    if tool_bit(i, 2) && owners.contains("bridge") { let _ = owners.insert("types") }
+    let scopes = if tool_bit(i, 8) { ["p", ""] } else { ["p.M", "p"] }
+    let symbols: Set<str> = Set.new()
+    if tool_bit(i, 4) { let _ = symbols.insert("p.M.B") }
+    if owners.contains("types") { let _ = symbols.insert("p.B"); let _ = symbols.insert("p.B.C") }
+    let resolved = false
+    for scope in scopes {
+        if !symbols.contains("$scope.B") { continue }
+        resolved = symbols.contains("$scope.B.C")
+        break
+    }
+    tool_gate(resolved, i % 4 != 0 && (i < 4 || i >= 8))
+}
+
+priv fn tool_grpc_options(i: u64) -> Observation {
+    let scope = ["file", "rpc", "field"][i % 3]
+    let option = ["go_package", "idempotency_level", "json_name", "(encore.expose)"][(i / 3) % 4]
+    let value = ["string", "NO_SIDE_EFFECTS", ""][(i / 12) % 3]
+    let seen: Set<str> = Set.new()
+    if i >= 36 { let _ = seen.insert(option.clone()) }
+    let valid = match option {
+        "go_package" => scope == "file" && value == "string",
+        "json_name" => scope == "field" && value == "string",
+        "idempotency_level" => scope == "rpc" && value == "NO_SIDE_EFFECTS",
+        _ => false,
+    }
+    tool_gate(valid && seen.insert(option.clone()), i == 0 || i == 8 || i == 16)
+}
+
+priv fn tool_grpc_native(i: u64) -> Observation {
+    let protoc_available = tool_bit(i, 1)
+    let syntax = !tool_bit(i, 2)
+    let resolved = !tool_bit(i, 4)
+    let descriptor = if tool_bit(i, 8) { 4194305u64 } else { 4194304u64 }
+    let native = syntax && resolved && descriptor <= 4194304
+    let methods: Vec<str> = ["Lookup", "Echo"]
+    let canonical = methods.clone()
+    canonical.sort()
+    let files = if native { methods } else { Vec.new<str>() }
+    if !files.is_empty() && (files != ["Lookup", "Echo"] || files == canonical) { return .Violation }
+    observe(native == (i < 2) && files.is_empty() == (i >= 2), !native || (native && !protoc_available))
+}
+
+priv fn tool_grpc_collisions(i: u64) -> Observation {
+    let other = ["other.pb.blood", "books.pb.blood", "books.pb.blood/other.pb.blood", "methods.json/other.pb.blood"][i % 4]
+    let symbols = ["BooksClient", if tool_bit(i, 4) { "BooksClient" } else { "Book" }]
+    let package = if tool_bit(i, 8) { "shop.Book.extension" } else { "shop.models" }
+    let paths = ["books.pb.blood", "books.grpc.blood", "methods.json", other.clone()]
+    let seen: Set<str> = Set.new()
+    for name in symbols {
+        if package.starts_with("shop.$name.") || !seen.insert(name.clone()) { return tool_gate(false, i == 0) }
+    }
+    for path in paths {
+        if !seen.insert(path.clone()) { return tool_gate(false, i == 0) }
+        for parent in paths {
+            if path.starts_with("$parent/") { return tool_gate(false, i == 0) }
+        }
+    }
+    tool_gate(true, i == 0)
+}
+
+priv fn tool_grpc_namespace(i: u64) -> Observation {
+    let package = ["catalog.v1", "grpc.health", "proto", "http.v1", "std", "grpcx"][i % 6]
+    let occupied: Set<str> = Set.new()
+    if tool_bit(i / 6, 1) { let _ = occupied.insert("rpcschema") }
+    if tool_bit(i / 6, 2) { let _ = occupied.insert("rpcschema_") }
+    let prefix = "rpcschema"
+    while occupied.contains(prefix) { prefix.push("_") }
+    let service = "$package.Store"
+    let root = package.split(".")[0].clone()
+    let blood = if root is "grpc" | "proto" | "http" | "std" { "$prefix.$package" } else { package.clone() }
+    let method = "/$service/Read"
+    let isolated = i % 6 != 0 && i % 6 != 5
+    let expected = ["rpcschema", "rpcschema_", "rpcschema", "rpcschema__"][i / 6]
+    observe(method == "/$package.Store/Read" && blood == (if isolated { "$expected.$package" } else { package }),
+        isolated && prefix != "rpcschema")
+}
+
+priv fn tool_grpc_unknown(i: u64) -> Observation {
+    let suffix: Vec<Vec<u8>> = [[], [152, 6, 1], [82, 2, 42, 43], [80, 1, 80, 2], [80, 128], [82, 2, 42], [0]]
+    let wire: Vec<u8> = [8, 42]
+    wire.push_bytes(suffix[i])
+    let unknown = proto.UnknownFields.empty()
+    let reader = proto.Reader.new(wire, proto.Options.standard()) ?? return .Violation
+    let id: u64 = 0
+    while true {
+        let next = reader.next(wire) ?? return tool_gate(false, i < 4)
+        let .Some(field) = next else { break }
+        if field.number() == 1 { id = reader.uint64(wire, field) ?? return .Violation }
+        else { reader.keep_unknown(wire, field, mut unknown) ?? return .Violation }
+    }
+    let writer = proto.Writer.new()
+    writer.uint64(1, id)
+    writer.unknown_fields(unknown)
+    observe(i < 4 && id == 42 && writer.finish() == wire, false)
+}
+
+test "proof tools-grpc-manifest" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-grpc-manifest", 160, tool_grpc_manifest)
+        assert_inputs("tools-grpc-includes", 16, tool_grpc_includes)
+        assert_inputs("tools-grpc-literals", 60, tool_grpc_literals)
+        assert_inputs("tools-grpc-closure", 64, tool_grpc_closure)
+        assert_inputs("tools-grpc-visibility", 16, tool_grpc_visibility)
+        assert_inputs("tools-grpc-options", 72, tool_grpc_options)
+        assert_inputs("tools-grpc-native", 16, tool_grpc_native)
+        assert_inputs("tools-grpc-collisions", 16, tool_grpc_collisions)
+        assert_inputs("tools-grpc-namespace", 24, tool_grpc_namespace)
+        assert_inputs("tools-grpc-unknown", 7, tool_grpc_unknown)
+    }
 }
 
 priv fn tool_rpc_methods(service: str, exposed: str, gateway: bool, imported: bool) -> Option<Vec<str>> {

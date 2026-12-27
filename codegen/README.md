@@ -15,9 +15,22 @@ let query = hello.books.Query_get_book { details: true, tag: .Some("a & b") }
 let book = books.get_book(mut ctx, "fiction", 42, query)?
 ```
 
-Generation requires an exact method and path entry in `SERVICE`'s catalog routes for every operation. Specifying an operation does not publish it. `internal` emits all operations; `gateway` emits only operations marked `public: true`, and only models used by their signatures. Undocumented routes such as `/passthrough` don't get methods. No wildcard matching, rewrites, or inferred exposure. Regenerate after changing routes or schemas.
+Generation requires an exact method and service path entry in `SERVICE`'s catalog routes for every operation. Specifying an operation does not publish it. `internal` emits all operations at their service paths. `gateway` emits only complete public mappings and the models used by their signatures. Undocumented routes such as `/passthrough` don't get methods. Regenerate after changing routes or schemas.
+
+For [named gateways](../sdk/routing/README.md#named-gateways), select the same name as the listener. Omit `--gateway` only if the catalog has one gateway, or for a legacy catalog without `gateways` that uses method-specific `public: true`. A named path publishes all methods, independent of the legacy flags. Point `SENKETSU_GATEWAY` at the selected listener.
+
+```sh
+bin/senketsu generate routes plan.json --gateway api
+bin/senketsu generate gateway plan.json catalog openapi.yaml shop.catalog --gateway api
+```
+
+`routes` writes local inspection JSON, **not a public document**. It includes service names, original methods and paths, `public_path` (empty if not generated), `omitted` and unmatched gateway rules. A hidden route has no public path and `omitted: false`. A partial mapping such as `/books/me` for `/books/{id}`, or `/import/{tenant}` rewritten to `/books` without `tenant`, still forwards but lacks a complete inverse. The client generator warns on stderr and leaves that method out. Unknown services, conflicting claims and unbound rewrite captures fail without source output. An unmatched destination on a service with declared routes warns without blocking forwarding.
+
+The [Blood projection](../sdk/routing/exposure.blood) reverses a full mapping using the operation's own parameter names. Function arguments stay in service path order, even when the public URL swaps them. If several mappings suffice, the first complete candidate in public template sort order wins. Senketsu conservatively omits a candidate overlapping a higher-priority different service or rewrite, rather than generating calls that can land on a different target. See [the Rust guide](https://encore.dev/docs/rs/primitives/apis#generated-gateway-clients), [ENC0068](https://encore.dev/docs/errors/ENC0068) and [v2.0.6 inversion](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_parser/src/expose.rs#L389-L442).
 
 Both clients require a declared caller → service edge. Resolve once under `std.sys.Env`; calls need `http.Client` and `std.sys.Clock`, and fail with `senketsu.CallError`. `internal` uses `Catalog.resolve` (`SENKETSU_SERVICE_BOOK_STORE` here) and forwards request fields. `gateway` is for the **local profile only** and uses `Catalog.client` with the operator-set `SENKETSU_GATEWAY` origin. It forwards trace context but not request fields. No operation accepts a URL or reads a server address from OpenAPI. Don't take origins or caller identities from request input. Use a non-redirecting transport. See [runtime](../docs/runtime.md) for limits and [the loopback example](testdata/main.blood) for local transport wiring.
+
+Both default to one hop. `hello.books.Client.resolve(plan, "shop", .Some([]))?` enables [bounded redirects](../sdk/routing/README.md#service-clients) within the service prefix. A nonempty list explicitly authorizes external destinations to receive the request **body**, not service metadata. For generated GraphQL HTTP calls pass a `senketsu.Client` configured with `with_redirects` instead. This does not affect gRPC or WebSocket handshakes.
 
 ## Input formats
 

@@ -3,6 +3,8 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 
+bash tests/gateways.sh
+
 scratch=$(mktemp -d)
 pids=()
 cleanup() {

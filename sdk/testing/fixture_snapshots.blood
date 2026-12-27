@@ -1,0 +1,115 @@
+namespace senketsu
+
+@derive(std.Json)
+priv struct FixtureSnapshot {
+    name: str,
+    source: str,
+    token: str,
+    buckets: str,
+    redis: bool,
+}
+
+priv fn read_fixture_snapshot(path: str) -> Option<FixtureSnapshot> needs { std.sys.Fs } fails { FixtureError } {
+    let text = fixture_read("$path/ready")?
+    if text.is_empty() { return .None }
+    let snapshot = std.json.decode<FixtureSnapshot>(text) ?? return .None
+    .Some(snapshot)
+}
+
+priv fn fixture_slot(root: str, name: str) -> str {
+    "$root/${std.enc.hex_32(std.hash.blake3(name))}"
+}
+
+priv fn fixture_matches(saved: FixtureSnapshot, name: str, source: str, token: str) -> bool {
+    saved.name == name && saved.source == source && (!saved.redis || token == saved.token)
+}
+
+priv fn fixture_sweep(run: FixtureRun, retain: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client }
+    fails { FixtureError } {
+    let root = run.config.directory
+    let failed = false
+    for entry in std.sys.Fs.list("$root/instances") ?? fail FixtureError.Files {
+        let id = entry.name
+        if !(entry.kind is .Dir) || !fixture_owned(id) { fail .InvalidDirectory }
+        if retain {
+            let path = "$root/instances/$id"
+            if read_fixture_snapshot(path)? is .Some(saved) {
+                let slot = fixture_slot(root, saved.name)
+                if !saved.redis && saved.source == run.source && fixture_read("$slot.current")? == id { continue }
+            }
+        }
+        if (try fixture_discard(run, id)).is_err() { failed = true }
+    }
+    if failed { fail .Cleanup }
+}
+
+priv fn FixtureRun.reusable(run: FixtureRun, name: str, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client }
+    fails { FixtureError } {
+    if !fixture_owned(id) { return false }
+    let path = "${run.config.directory}/instances/$id"
+    let .Some(saved) = read_fixture_snapshot(path)? else { return false }
+    if !fixture_matches(saved, name, run.source, run.token) || fixture_read("$path/lease")? != std.json.encode(fixture_lease(run)) {
+        return false
+    }
+    if saved.redis && !fixture_cache_used(run.redis_config, id)? { return false }
+    if !fixture_templates_exist(run, id)? { return false }
+    let digest = fixture_bucket_files("$path/files") ?? return false
+    digest == saved.buckets
+}
+
+priv fn fixture_seed(run: FixtureRun, name: str, data: TestData)
+    needs { FixtureHost, FixtureSetup } fails { FixtureError } {
+    let .Some(plan) = run.config.system else {
+        FixtureSetup.seed(name, data, .None)?
+        return
+    }
+    let url = "postgres://postgres:${run.postgres.password}@127.0.0.1:${run.postgres.port}/_sdk_test?sslmode=disable"
+    let env = std.sys.EnvMap.from([
+        ("SENKETSU_DB_SDK_TEST", url), ("SENKETSU_CACHE_TEST_REDIS", "redis://127.0.0.1:${run.redis_config.port}/0"),
+    ]) ?? fail .UnsafeBinding
+    let hub = provide { std.sys.Env.Fixed(env) } {
+        TestScope.create(run.config.databases[0]) ?? fail FixtureError.Postgres
+    }
+    defer { hub.close() ?? fail FixtureError.Cleanup }
+    let session = hub.system(plan) ?? fail .Setup
+    let current = session.begin(.Some(data.clone())) ?? fail .Setup
+    let app = FixtureApp { session, current }
+    FixtureSetup.seed(name, data, .Some(app.clone()))?
+    app.current.settled() ?? fail .Setup
+    app.session.shutdown() ?? fail .Setup
+}
+
+priv fn FixtureRun.build(run: FixtureRun, name: str, slot: str, parent: str) -> str
+    needs { FixtureHost, FixtureSetup }
+    fails { FixtureError } {
+    let data = fixture_materialize(run, parent, true)?
+    errdefer { let _ = try fixture_discard(run, data.id) }
+    fixture_seed(run, name, data)?
+    fixture_freeze(run, data)?
+    let path = "${run.config.directory}/instances/${data.id}"
+    let saved = FixtureSnapshot {
+        name: name.clone(), source: run.source.clone(), token: run.token.clone(),
+        buckets: fixture_bucket_files("$path/files")?, redis: fixture_cache_used(run.redis_config, data.id)?,
+    }
+    std.sys.Fs.write_atomic("$path/ready", std.json.encode(saved)) ?? fail .Files
+    std.sys.Fs.write_atomic("$slot.current", data.id) ?? fail .Files
+    data.id.clone()
+}
+
+priv fn fixture_acquire(run: FixtureRun, name: str, parent: str) -> str
+    needs { FixtureHost, FixtureSetup }
+    fails { FixtureError } {
+    let slot = fixture_slot(run.config.directory, name)
+    let failed = fixture_read("$slot.failed")?
+    let lock = fixture_lock("$slot.lock", .Exclusive)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if fixture_read("$slot.failed")? != failed { fail .Setup }
+    let current = fixture_read("$slot.current")?
+    if run.reusable(name, current)? { return current }
+    let attempt = fixture_id()?
+    let result = try run.build(name, slot, parent)
+    if result.is_err() { std.sys.Fs.write_atomic("$slot.failed", attempt) ?? fail .Files }
+    result?
+}

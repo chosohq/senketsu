@@ -1,0 +1,153 @@
+namespace rpcgen
+
+@derive(std.Json)
+priv struct Plan {
+    priv protos: str
+    priv services: Vec<str> = []
+    priv includes: Vec<str> = []
+}
+
+priv fn app_json(s: Source) -> str fails { Invalid } {
+    let bytes = std.bytes.of_str(s.text)
+    let i: u64 = 0
+    let prev: u8 = 0
+    while i < bytes.len() {
+        let next = trivia(s, i, false)?
+        for j in i..next {
+            if bytes[j] != '\n' && bytes[j] != '\r' { bytes[j] = ' ' }
+        }
+        if next == bytes.len() { break }
+        i = next
+        let b = bytes[i]
+        if b == ',' && prev != '[' && prev != '{' && prev != ',' {
+            let after = trivia(s, i + 1, false)?
+            if after < bytes.len() && (bytes[after] == ']' || bytes[after] == '}') { bytes[i] = ' ' }
+        }
+        prev = b
+        i = if b == '"' { quote_end(s, i)? } else { i + 1 }
+    }
+    std.text.from_utf8(bytes) ?? fail Invalid { reason: "invalid UTF-8 in app manifest" }
+}
+
+priv fn object(node: std.json.DocNode, where: str) fails { Invalid } {
+    if !node.is_object() { fail Invalid { reason: "expected $where object" } }
+    let fields = node.fields()
+    let keys: Set<str> = Set.new()
+    while fields.next(node) is .Some(field) {
+        if !keys.insert(field.key_str()) { fail Invalid { reason: "duplicate field in $where" } }
+    }
+}
+
+priv fn read_manifest(path: str) -> Source needs { std.sys.Fs } fails { Invalid } {
+    let text = std.sys.Fs.read_text(path) ?? fail Invalid { reason: "$path: expected UTF-8 manifest" }
+    Source { path: path.clone(), text }
+}
+
+priv fn manifest(s: Source, json: str) -> std.json.Doc from { json } fails { Invalid } {
+    let doc = std.json.Doc.parse_with(json, std.json.ParseOptions { surrogates: .Reject }) catch {
+        err => fail source_error(s, err.offset(), "invalid JSON manifest"),
+    }
+    object(doc.root(), s.path)?
+    if doc.root().get("api") is .Some(api) { object(api, "api")? }
+    doc
+}
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return false }
+    }
+    true
+}
+
+priv fn relative(node: std.json.DocNode) -> str fails { Invalid } {
+    let error = Invalid { reason: "expected a relative protos directory within the manifest root" }
+    let path = node.as_str() ?? fail error
+    if path.is_empty() || path.len() > 1024 || path.starts_with("/") || path.contains("\\") || path.contains(":") {
+        fail error
+    }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { fail error }
+    }
+    if path.split("/").contains("..") { fail error }
+    path
+}
+
+priv fn entry_name(spec: std.json.DocNode, kind: str) -> str fails { Invalid } {
+    if spec.get("name") is .Some(name) { return name.as_str() ?? fail Invalid { reason: "expected API name" } }
+    if kind != "http" { return kind.clone() }
+    let prefix = spec.get("prefix") ?? fail Invalid { reason: "expected HTTP prefix" }
+    let parts = (prefix.as_str() ?? "").split("/")
+    let name = ""
+    for part in parts { if !part.is_empty() { name = part.clone() } }
+    name
+}
+
+priv fn grpc_entry(entry: std.json.DocNode) -> Plan fails { Invalid } {
+    let fields = entry.fields()
+    while fields.next(entry) is .Some(field) {
+        if !(field.key_str() is "type" | "name" | "protos" | "services") {
+            fail Invalid { reason: "unknown field in gRPC spec" }
+        }
+    }
+    let protos = entry.get("protos") ?? fail Invalid { reason: "missing gRPC protos directory" }
+    let plan = Plan { protos: relative(protos)? }
+    if entry.get("services") is .Some(services) {
+        if !services.is_array() || services.len() == 0 || services.len() > 256 {
+            fail Invalid { reason: "services must be a nonempty array of at most 256 names" }
+        }
+        let items = services.elems()
+        while items.next(services) is .Some(item) {
+            let name = item.as_str() ?? ""
+            let parts = name.split(".")
+            if parts.len() < 2 || !parts.all(identifier) {
+                fail Invalid { reason: "expected fully qualified service name" }
+            }
+            plan.services.push(name)
+        }
+    }
+    plan
+}
+
+priv fn plan_for(service: std.json.DocNode, requested: str) -> Plan fails { Invalid } {
+    let api = service.get("api") ?? fail Invalid { reason: "missing service api" }
+    let specs = api.get("specs") ?? fail Invalid { reason: "missing api.specs" }
+    if !specs.is_array() { fail Invalid { reason: "expected api.specs array" } }
+    let names: Set<str> = Set.new()
+    let selected: Option<Plan> = .None
+    let items = specs.elems()
+    while items.next(specs) is .Some(entry) {
+        object(entry, "api.specs entry")?
+        let tag = entry.get("type") ?? fail Invalid { reason: "missing API type" }
+        let kind = tag.as_str() ?? ""
+        if !(kind is "grpc" | "http" | "graphql" | "openapi") { fail Invalid { reason: "unknown API type" } }
+        let name = entry_name(entry, kind)?
+        if !identifier(name) { fail Invalid { reason: "invalid API name" } }
+        if !names.insert(name.clone()) { fail Invalid { reason: "duplicate API name: $name" } }
+        if kind == "grpc" {
+            let plan = grpc_entry(entry)?
+            if requested == name { selected = .Some(move plan) }
+        }
+    }
+    selected ?? fail Invalid { reason: "unknown gRPC API: $requested" }
+}
+
+priv fn resolve_spec(service: str, app: str, api: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError } {
+    let source = read_manifest(service)?
+    let target = manifest(source, source.text)?
+    let plan = plan_for(target.root(), api)?
+    if !app.is_empty() {
+        let root = read_manifest(app)?
+        let json = app_json(root)?
+        let doc = manifest(root, json)?
+        if doc.root().get("api") is .Some(config) {
+            if config.get("protos") is .Some(roots) {
+                if !roots.is_array() { fail Invalid { reason: "expected api.protos array" } }
+                let dirs = roots.elems()
+                while dirs.next(roots) is .Some(dir) { plan.includes.push(relative(dir)?) }
+            }
+        }
+    }
+    std.sys.Stdio.write_out(std.json.encode(plan))?
+}

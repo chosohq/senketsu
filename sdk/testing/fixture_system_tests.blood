@@ -1,0 +1,84 @@
+namespace senketsu
+
+priv fn seed_order(app: FixtureApp, data: TestData)
+    needs { FixtureHost } fails { FixtureError } {
+    let db = data.open() ?? fail .Postgres
+    defer db.close()
+    let _ = db.simple_query("CREATE TABLE cart (item text); INSERT INTO cart VALUES ('before')") ?? fail .Postgres
+    let hub = app.session.background().data().open() ?? fail .Postgres
+    defer hub.close()
+    let _ = hub.simple_query("CREATE TABLE billing_settings(id int)") ?? fail .Postgres
+    charge_subscription().register(mut hub) ?? fail .Postgres
+    let gateway = http.listen(0) ?? fail .Setup
+    defer std.sys.Net.close_quiet(move gateway)
+    let billing = http.listen(0) ?? fail .Setup
+    defer std.sys.Net.close_quiet(move billing)
+    let port = std.sys.Net.local_port(billing) ?? fail .Setup
+    let peer = session_plan().system_peer("frontend", "orders", std.sys.Net.local_port(gateway) ?? fail FixtureError.Setup)
+        ?? fail .Setup
+    let entered = std.sync.Latch.new(1)
+    let release = std.sync.Latch.new(1)
+    let stop = std.sync.Atomic.new(false)
+    let sent = scope {
+        let edge = fork { serve_session(app.session, gateway, .Gateway("edge"), stop, port, entered, release) }
+        let service = fork { serve_session(app.session, billing, .Service("billing"), stop, port, entered, release) }
+        release.count_down()
+        let reply = app.current.call<str, str>(peer, "POST", "/cart", "paid") ?? ""
+        stop.store(true, .Release)
+        let first = edge.join_ok()
+        let second = service.join_ok()
+        first && second && reply == app.current.id()
+    }
+    if !sent { fail .Setup }
+    let worker_stop = std.sync.Atomic.new(false)
+    let ok = scope {
+        let worker = fork { run_billing(app.session, worker_stop) }
+        let done: Option<()> = try app.current.settled_with(SettleOptions.new().timeout(std.time.seconds(5)))
+        worker_stop.store(true, .Release)
+        worker.join_ok() && done.is_some()
+    }
+    if !ok { fail .Setup }
+}
+
+priv layer SeedOrder: FixtureSetup needs { FixtureHost } {
+    fn seed(name: str, data: TestData, system: Option<FixtureApp>) fails { FixtureError } {
+        let .Some(app) = system else { fail .Setup }
+        if name == "closed" {
+            app.session.shutdown() ?? fail .Setup
+            return
+        }
+        seed_order(app, data)?
+    }
+}
+
+@timeout(ms: 60000)
+test "system fixtures require settlement and copy delayed effects from requests and subscribers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSsl, http.LiteralLookup, SeedOrder,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if !test_services_available() { return }
+        let cache = std.r#test.TempDir.new()?
+        defer cache.close()?
+        let suite = FixtureSuite.start(FixtureConfig {
+            directory: cache.path(), sources: ["sdk/testing"], databases: [Database.named("shop")],
+            system: .Some(session_plan()),
+        })?
+        defer suite.close(false)?
+        let run = suite.run()
+        let empty = run.test()?
+        defer empty.close()?
+        assert (try empty.load(Fixture.new("closed"))) is .Err(.Setup)
+        assert std.sys.Fs.list(cache.join("instances")?)?.is_empty()
+        for _ in 0..2 {
+            let owner = run.test("", .Named(Fixture.new("billed")))?
+            defer owner.close()?
+            let data = owner.data()?
+            let db = data.open()?
+            defer db.close()
+            assert db.exec("DELETE FROM cart WHERE item = 'paid'", [], 0, .None)? == 1
+            let result = data.cache(Cache { name: "cart" })?
+            defer result.close()
+            assert result.get("charged")? == .Some("paid")
+            assert result.del("charged")?
+        }
+    }
+}

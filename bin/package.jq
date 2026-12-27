@@ -1,5 +1,6 @@
 include "object-scopes";
 include "subscriptions";
+include "secret-scopes";
 
 def require(ok; message): if ok then . else error("package: " + message) end;
 def only($fields): type == "object" and (keys - $fields == []);
@@ -31,8 +32,8 @@ def validate_catalog:
   | require($names | all(component) and distinct; "invalid or duplicate service")
   | require(all(.services[]; .name as $caller | ({calls: []} + .).calls |
       type == "array" and distinct and index($caller) == null and (. - $names == [])); "invalid service call")
-  | require(all(.resources[]; . as $r | resource_name and (.service | component) and (actions | has($r.kind))
-      and ($names | index($r.service) != null)); "invalid resource")
+  | require((.resources | secret_scopes_valid) and all(.resources[]; . as $r | resource_name and (actions | has($r.kind))
+      and (app_secret or ((.service | component) and ($names | index($r.service) != null)))); "invalid resource")
   | (.resources | subscription_targets) as $targets
   | require([$targets[] | resource_key] | distinct; "duplicate resource")
   | INDEX($targets[]; resource_key) as $resources
@@ -42,7 +43,7 @@ def validate_catalog:
       and (if .kind == "subscription" then (.name | type == "string") else resource_name end)
       and (.service | component) and (.action | type == "string")
       and ($names | index($u.service) != null) and (actions[.kind] | index($u.action) != null)
-      and ($resources[resource_key] != null)
+      and ($resources[resource_key] != null or (.kind == "secret" and $resources["secret:\(.name):"] != null))
       and ((.kind != "cron" and .kind != "subscription") or $resources[resource_key].service == .service));
       "invalid use, action, owner or resource reference")
   | require(.uses | distinct; "duplicate resource use")
@@ -122,7 +123,10 @@ def workload($c; $t; $meta; $placement; $workers; $group):
   | ([$c.services[] | select($placement[.name] == $group) | .calls[]?] | unique) as $calls
   | [$c.uses[] | select($placement[.service] == $group)] as $uses
   | INDEX($uses[] | select(.kind == "database" and .action == "write"); [.service, .name] | @json) as $writers
-  | ($uses | map(if scoped then .scope = .service else . end | del(.service)) | unique) as $grants
+  | INDEX($c.resources[] | select(app_secret); .name) as $app_keys
+  | ($uses + global_reads($c.resources; [$hosted[0]])) as $effective
+  | ($effective | map(if .kind == "secret" and $app_keys[.name] then .scope = ($app_keys[.name] | secret_owner)
+      elif scoped then .scope = .service else . end | del(.service)) | unique) as $grants
   | {
       metadata: ($meta + {workload: $group}),
       hosted_services: $hosted,
@@ -136,8 +140,10 @@ def workload($c; $t; $meta; $placement; $workers; $group):
       workload_grants: $grants,
       provider_bindings: provider_map($grants),
       app_configs: ($t.config | with_entries(select($placement[.key] == $group))),
-      runtime_env: ([$uses[] |
-        if .kind == "secret" and $target == "self-hosted" then "SENKETSU_SECRET_SERVICE_\(.service | env_key)__\(.name)"
+      runtime_env: ([$effective[] |
+        if .kind == "secret" and $target == "self-hosted" then
+          if $app_keys[.name] then "SENKETSU_SECRET_\($app_keys[.name].secret_scope | ascii_upcase)__\(.name)"
+          else "SENKETSU_SECRET_SERVICE_\(.service | env_key)__\(.name)" end
         elif .kind == "database" then
           if $writers[[.service, .name] | @json] then "SENKETSU_DB_\(.name | env_key)"
           else "SENKETSU_DB__READ_\(.name | env_key)" end

@@ -1,0 +1,240 @@
+namespace senketsu
+
+@derive(Eq, std.Show)
+priv enum ClickHouseBinaryError { Incomplete, Invalid(str), TooLarge }
+
+@derive(Copy)
+priv struct ClickHouseBinaryBudget {
+    children: u64 = 65536,
+    labels: u64 = CLICKHOUSE_RESPONSE_LIMIT,
+    wire: u64 = CLICKHOUSE_RESPONSE_LIMIT,
+}
+
+priv fn clickhouse_binary_varint(mut r: std.bytes.Reader) -> u64 fails { ClickHouseBinaryError } {
+    let value: u64 = 0
+    for i in 0..10 {
+        let byte = r.u8() ?? fail .Incomplete
+        if (i == 9 && byte > 1) || (i > 0 && byte == 0) { fail .Invalid("invalid RowBinary varint") }
+        value |= (byte & 127).to_u64() << (i * 7)
+        if byte < 128 { return value }
+    }
+    fail .Invalid("invalid RowBinary varint")
+}
+
+priv fn clickhouse_varint(data: [u8], mut pos: u64) -> u64 fails { ClickHouseBinaryError } {
+    let r = std.bytes.Reader.new(data)
+    r.seek(pos) ?? fail .Incomplete
+    let n = clickhouse_binary_varint(mut r)?
+    pos = r.pos()
+    n
+}
+
+priv fn clickhouse_binary_flag(mut r: std.bytes.Reader) -> bool fails { ClickHouseBinaryError } {
+    let byte = r.u8() ?? fail .Incomplete
+    if byte > 1 { fail .Invalid("invalid RowBinary boolean or null flag") }
+    byte == 1
+}
+
+priv fn clickhouse_binary_number(mut r: std.bytes.Reader, width: u64, signed: bool, scale: u64 = 0)
+    -> str fails { ClickHouseBinaryError } {
+    let bytes = r.take(width) ?? fail .Incomplete
+    let negative = signed && bytes[width - 1] >= 128
+    let limbs: [u64; 5] = [0; 5]
+    let used: u64 = 1
+    let base: u64 = 10_000_000_000_000_000
+    for n in 0..width {
+        let index = width - n - 1
+        let carry = bytes[index].to_u64()
+        if negative {
+            carry = 255 - carry
+            if index == 0 { carry += 1 }
+        }
+        for j in 0..used {
+            let next = limbs[j] * 256 + carry
+            limbs[j] = next % base
+            carry = next / base
+        }
+        if carry > 0 {
+            limbs[used] = carry
+            used += 1
+        }
+    }
+    let digits = ""
+    std.text.push_u64(mut digits, limbs[used - 1])
+    while used > 1 {
+        used -= 1
+        std.text.push_u64_pad_start(mut digits, limbs[used - 1], 16, std.text.Char(48))
+    }
+    let sign = if negative { "-" } else { "" }
+    if scale == 0 { return "$sign$digits" }
+    if digits.len() <= scale { return "${sign}0.${std.text.repeat("0", scale - digits.len())}$digits" }
+    let split = digits.len() - scale
+    "$sign${digits[..split]}.${digits[split..]}"
+}
+
+priv fn ClickHouseBinaryBudget.reserve(mut b: ClickHouseBinaryBudget, count: u64, per_entry: u64 = 1)
+    fails { ClickHouseBinaryError } {
+    if count > b.children / per_entry { fail .TooLarge }
+    b.children -= count * per_entry
+}
+
+priv fn ClickHouseBinaryBudget.label(mut b: ClickHouseBinaryBudget, label: str)
+    -> str fails { ClickHouseBinaryError } {
+    if label.len() > b.labels { fail .TooLarge }
+    b.labels -= label.len()
+    label.clone()
+}
+
+priv fn ClickHouseBinaryBudget.zone(mut b: ClickHouseBinaryBudget, tz: Option<str>)
+    -> Option<str> fails { ClickHouseBinaryError } {
+    if tz is .Some(name) { return .Some(b.label(name)?) }
+    .None
+}
+
+priv fn clickhouse_binary_read(mut r: std.bytes.Reader, ty: ClickHouseType, mut budget: ClickHouseBinaryBudget, depth: u64)
+    -> ClickHouseValue fails { ClickHouseBinaryError } {
+    if depth >= 128 { fail .TooLarge }
+    match ty {
+        .Bool => .Bool(clickhouse_binary_flag(mut r)?),
+        .Int8 => .Int((r.i8() ?? fail .Incomplete).to_i64()),
+        .Int16 => .Int((r.i16_le() ?? fail .Incomplete).to_i64()),
+        .Int32 => .Int((r.i32_le() ?? fail .Incomplete).to_i64()),
+        .Int64 | .Interval => .Int(r.i64_le() ?? fail .Incomplete),
+        .UInt8 => .UInt((r.u8() ?? fail .Incomplete).to_u64()),
+        .UInt16 => .UInt((r.u16_le() ?? fail .Incomplete).to_u64()),
+        .UInt32 => .UInt((r.u32_le() ?? fail .Incomplete).to_u64()),
+        .UInt64 => .UInt(r.u64_le() ?? fail .Incomplete),
+        .Int128 => .Int128(clickhouse_binary_number(mut r, 16, true)?),
+        .UInt128 => .UInt128(clickhouse_binary_number(mut r, 16, false)?),
+        .Int256 => .BigInt(clickhouse_binary_number(mut r, 32, true)?),
+        .UInt256 => .BigInt(clickhouse_binary_number(mut r, 32, false)?),
+        .Float32 => .Float32(std.f32.from_bits(r.u32_le() ?? fail .Incomplete)),
+        .Float64 => .Float64(std.f64.from_bits(r.u64_le() ?? fail .Incomplete)),
+        .BFloat16 => .Float32(std.f32.from_bits((r.u16_le() ?? fail .Incomplete).to_u32() << 16)),
+        .Decimal { precision, scale } => {
+            if precision == 0 || precision > 76 || scale > precision { fail .Invalid("invalid decimal precision or scale") }
+            let width: u64 = if precision <= 9 { 4 } else if precision <= 18 { 8 } else if precision <= 38 { 16 } else { 32 }
+            .Decimal(clickhouse_binary_number(mut r, width, true, scale.to_u64())?)
+        },
+        .String | .Json => {
+            let size = clickhouse_binary_varint(mut r)?
+            if size > budget.wire - r.pos() { fail .TooLarge }
+            let bytes = r.take(size) ?? fail .Incomplete
+            if ty is .String { return .String(bytes.to_vec()) }
+            let cursor = std.json.Cursor.new(bytes)
+            cursor.skip_value() ?? fail .Invalid("invalid RowBinary JSON")
+            if !cursor.at_end() { fail .Invalid("trailing RowBinary JSON data") }
+            .Json(std.text.from_utf8_slice(bytes) ?? fail .Invalid("RowBinary JSON is not UTF-8"))
+        },
+        .FixedString(size) => {
+            if size == 0 { fail .Invalid("invalid FixedString length") }
+            if size > budget.wire - r.pos() { fail .TooLarge }
+            let bytes = r.take(size) ?? fail .Incomplete
+            .String(bytes.to_vec())
+        },
+        .Uuid => {
+            let hi = r.u64_le() ?? fail .Incomplete
+            let lo = r.u64_le() ?? fail .Incomplete
+            .Uuid((std.Uuid { hi, lo }).text())
+        },
+        .Date => .Date((r.u16_le() ?? fail .Incomplete).to_i32()),
+        .Date32 => .Date(r.i32_le() ?? fail .Incomplete),
+        .DateTime(tz) => .DateTime { secs: (r.u32_le() ?? fail .Incomplete).to_i64(), tz: budget.zone(tz)? },
+        .DateTime64(precision, tz) => {
+            if precision > 9 { fail .Invalid("invalid DateTime64 precision") }
+            .DateTime64 { ticks: r.i64_le() ?? fail .Incomplete, precision, tz: budget.zone(tz)? }
+        },
+        .Time => .Time((r.i32_le() ?? fail .Incomplete).to_i64()),
+        .Time64(precision) => {
+            if precision > 9 { fail .Invalid("invalid Time64 precision") }
+            .Time64 { ticks: r.i64_le() ?? fail .Incomplete, precision }
+        },
+        .Enum8(names) => {
+            let code = r.i8() ?? fail .Incomplete
+            for (name, n) in names {
+                if n == code { return .Enum(budget.label(name)?) }
+            }
+            fail .Invalid("unknown Enum8 value $code")
+        },
+        .Enum16(names) => {
+            let code = r.i16_le() ?? fail .Incomplete
+            for (name, n) in names {
+                if n == code { return .Enum(budget.label(name)?) }
+            }
+            fail .Invalid("unknown Enum16 value $code")
+        },
+        .Ipv4 => .Ipv4(std.sys.Ipv4Addr.from_bits(r.u32_le() ?? fail .Incomplete).text()),
+        .Ipv6 => {
+            let bytes = r.take(16) ?? fail .Incomplete
+            let octets: [u8; 16] = [0; 16]
+            for i in 0..16 { octets[i] = bytes[i] }
+            .Ipv6(std.sys.format_ipv6(octets))
+        },
+        .Nullable(inner) => {
+            if clickhouse_binary_flag(mut r)? { return .Null }
+            clickhouse_binary_read(mut r, inner, mut budget, depth + 1)?
+        },
+        .Array(inner) => {
+            let n = clickhouse_binary_varint(mut r)?
+            budget.reserve(n)?
+            let values: Vec<ClickHouseValue> = []
+            for _ in 0..n { values.push(clickhouse_binary_read(mut r, inner, mut budget, depth + 1)?) }
+            .Array(move values)
+        },
+        .Tuple(fields) => {
+            budget.reserve(fields.len())?
+            let values: Vec<ClickHouseValue> = []
+            for i in 0..fields.len() {
+                values.push(clickhouse_binary_read(mut r, fields[i].1, mut budget, depth + 1)?)
+            }
+            .Tuple(move values)
+        },
+        .Map(key_type, value_type) => {
+            let n = clickhouse_binary_varint(mut r)?
+            budget.reserve(n, 2)?
+            let pairs: Vec<(ClickHouseValue, ClickHouseValue)> = []
+            for _ in 0..n {
+                let key = clickhouse_binary_read(mut r, key_type, mut budget, depth + 1)?
+                let value = clickhouse_binary_read(mut r, value_type, mut budget, depth + 1)?
+                pairs.push((move key, move value))
+            }
+            .Map(move pairs)
+        },
+        .Variant(types) => {
+            let tag = r.u8() ?? fail .Incomplete
+            if tag == 255 { return .Null }
+            let .Some(field) = types.get_view(tag.to_u64()) else { fail .Invalid("unknown Variant discriminator $tag") }
+            clickhouse_binary_read(mut r, field, mut budget, depth + 1)?
+        },
+        .Nothing => {
+            r.skip(1) ?? fail .Incomplete
+            .Null
+        },
+        .Unsupported(name) => fail .Invalid("cannot read $name; cast the column or finalize its aggregate state"),
+    }
+}
+
+priv fn clickhouse_budgeted_value(data: [u8], mut pos: u64, ty: ClickHouseType, mut budget: ClickHouseBinaryBudget)
+    -> ClickHouseValue fails { ClickHouseBinaryError } {
+    if pos > data.len() { fail .Incomplete }
+    let limit = std.num.min(data.len() - pos, budget.wire)
+    let r = std.bytes.Reader.new(data[pos..pos + limit])
+    let trial = budget
+    let value = clickhouse_binary_read(mut r, ty, mut trial, 0) catch {
+        ClickHouseBinaryError.Incomplete => {
+            if limit == budget.wire { fail .TooLarge }
+            fail .Incomplete
+        },
+        _ => ?,
+    }
+    trial.wire -= r.pos()
+    budget = trial
+    pos += r.pos()
+    move value
+}
+
+priv fn clickhouse_value(data: [u8], mut pos: u64, ty: ClickHouseType)
+    -> ClickHouseValue fails { ClickHouseBinaryError } {
+    let budget = ClickHouseBinaryBudget {}
+    clickhouse_budgeted_value(data, mut pos, ty, mut budget)?
+}
