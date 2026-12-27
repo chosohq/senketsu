@@ -20,36 +20,24 @@ priv layer NoReplay: CronReplay {
     fn replay(name: str, execution_id: str) -> http.Response { http.Response.status(404) }
 }
 
-pub struct Assets {
-    priv html: str,
-    priv js: str,
-    priv css: str,
-}
-
-pub fn Assets.load(dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    Assets {
-        html: std.sys.Fs.read_text("$dir/index.html")?,
-        js: std.sys.Fs.read_text("$dir/app.js")?,
-        css: std.sys.Fs.read_text("$dir/style.css")?,
-    }
-}
-
 priv const DEV: u32 = 4294901760
+priv const ASSET: u32 = LIVE + 2
 
 pub fn json_response(move body: str) -> http.Response {
     http.Response.ok(move body).with_content_type("application/json")
 }
 
-priv fn dev_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+priv fn dev_routes(mut b: http.RouterBuilder, assets: Assets) fails { http.RouteConflict } {
     b.add(.Get, "/", DEV)?
-    b.add(.Get, "/style.css", DEV + 1)?
-    b.add(.Get, "/app.js", DEV + 2)?
-    b.add(.Get, "/dev/catalog", DEV + 3)?
-    b.add(.Get, "/dev/traces", DEV + 4)?
-    b.add(.Get, "/dev/metrics", DEV + 5)?
-    b.add(.Post, "/dev/db", DEV + 6)?
-    b.add(.Get, "/dev/buckets/{name}", DEV + 7)?
-    b.add(.Post, "/dev/cron/{name}", DEV + 8)?
+    b.add(.Get, "/dev/catalog", DEV + 1)?
+    b.add(.Get, "/dev/traces", DEV + 2)?
+    b.add(.Get, "/dev/metrics", DEV + 3)?
+    b.add(.Post, "/dev/db", DEV + 4)?
+    b.add(.Get, "/dev/buckets/{name}", DEV + 5)?
+    b.add(.Post, "/dev/cron/{name}", DEV + 6)?
+    for i in 0..assets.files.len() {
+        b.add(.Get, assets.files[i].path, ASSET + i.to_u32())?
+    }
 }
 
 priv fn dev_reply(req: http.Request, assets: Assets, catalog: str) -> http.Response needs { Telemetry, Inspector, CronReplay } {
@@ -58,17 +46,15 @@ priv fn dev_reply(req: http.Request, assets: Assets, catalog: str) -> http.Respo
     }
     match req.route_id - DEV {
         0 => http.Response.ok(assets.html.clone()).with_content_type("text/html; charset=utf-8")
-        1 => http.Response.ok(assets.css.clone()).with_content_type("text/css")
-        2 => http.Response.ok(assets.js.clone()).with_content_type("text/javascript")
-        3 => json_response(catalog.clone())
-        4 => json_response(Telemetry.recent())
-        5 => http.Response.ok(Telemetry.metrics())
-        6 => {
+        1 => json_response(catalog.clone())
+        2 => json_response(Telemetry.recent())
+        3 => http.Response.ok(Telemetry.metrics())
+        4 => {
             if req.body_bytes().len() > 65536 { return http.Response.status(413) }
             Inspector.database(std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400))
         }
-        7 => Inspector.bucket(req.param(0) ?? "")
-        8 => {
+        5 => Inspector.bucket(req.param(0) ?? "")
+        6 => {
             let name = req.param(0) ?? ""
             if req.header("X-Senketsu-Cron-Execution") is .Some(id) {
                 if req.body_bytes().len() != 0 || id.is_empty() || id.len() > 128 { return http.Response.status(400) }
@@ -87,7 +73,7 @@ priv fn local_request(req: http.Request, port: u16, preview: str) -> bool {
     let host = req.header("Host") ?? ""
     let local = host == "localhost:$port" || host == "127.0.0.1:$port"
     if !local && (preview.is_empty() || preview != host) { return false }
-    if !preview.is_empty() && req.route_id >= DEV && req.route_id <= DEV + 2 { return true }
+    if !preview.is_empty() && (req.route_id == DEV || (req.route_id >= ASSET && req.route_id != http.NO_ROUTE)) { return true }
     if req.header("Sec-Fetch-Site") is .Some(site) && site != "same-origin" && site != "none" { return false }
     if req.header("Origin") is .Some(origin) {
         return (local && origin == "http://$host") || (!preview.is_empty() && origin == "https://$preview")
@@ -99,7 +85,7 @@ pub layer Dashboard(move assets: Assets, move catalog: str, move port: u16, move
     needs { http.App, Inspector, Telemetry } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        dev_routes(mut b)?
+        dev_routes(mut b, assets)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -111,7 +97,7 @@ priv layer ReplayDashboard(move assets: Assets, move catalog: str, move port: u1
     needs { http.App, Inspector, Telemetry, CronReplay } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
-        dev_routes(mut b)?
+        dev_routes(mut b, assets)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -124,9 +110,12 @@ priv fn dashboard_response(mut req: http.Request, assets: Assets, catalog: str, 
     if !local_request(req, port, preview) { return http.Response.status(403) }
     if http.unmatched_response(req) is .Some(r) { return r }
     if req.route_id < DEV { return http.App.handle(mut req) }
-    dev_reply(req, assets, catalog)
-        .with_header("Cache-Control", "no-store")
-        .with_header("X-Content-Type-Options", "nosniff")
+    let reply = if req.route_id >= ASSET {
+        asset_response(assets, req.route_id - ASSET)
+    } else {
+        dev_reply(req, assets, catalog).with_header("Cache-Control", "no-store")
+    }
+    reply.with_header("X-Content-Type-Options", "nosniff")
         .with_header("Referrer-Policy", "no-referrer")
         .with_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; object-src 'none'; form-action 'none'; frame-ancestors 'none'")
 }

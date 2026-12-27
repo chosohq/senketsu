@@ -1,19 +1,19 @@
-# Senketsu
+# <img src="dashboard/public/_nuxt/favicon.svg" width="32" height="32" alt=""> Senketsu
 
 Declare services and infrastructure in Blood. Run them with local PostgreSQL, Redis, durable messages and object storage. Inspect the resulting application in a browser.
 
-**Experimental, not a production release.** The SDK and example services are native [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). The CLI uses Bash and jq to supervise processes and Docker. The local dashboard uses browser-native HTML, CSS, JS and SVG. The project is independent of Encore, not a drop-in implementation of its managed platform.
+**Experimental, not a production release.** The SDK and example services are native [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). The CLI uses Bash and jq to supervise processes and Docker. Blood serves the local Nuxt and Nuxt UI dashboard as static files alongside the API. The project is independent of Encore, not a drop-in implementation of its managed platform.
 
 ## Run a service
 
-On Linux x86-64 with an AVX2-capable CPU, Clang 16+, OpenSSL 3 development headers (`libssl-dev` on Ubuntu), Bash, curl, jq and `flock`:
+On Linux x86-64 with an AVX2-capable CPU, Clang 16+, OpenSSL 3 development headers (`libssl-dev` on Ubuntu), Bash, curl, jq and `flock`, install [Bun 1.5.0](https://bun.com/docs/installation) for the dashboard build:
 
 ```sh
 bin/senketsu setup
 SENKETSU_ENTRY=hello.main bin/senketsu run
 ```
 
-Open `http://127.0.0.1:9400/hello/Ada` and then `http://127.0.0.1:9400/#traces`. The [hello service](examples/hello/main.blood) needs no database or Docker. Stop with Ctrl+C.
+The first `run` installs the locked dashboard dependencies and generates `dashboard/.output/public`. No separate frontend server runs. Open `http://127.0.0.1:9400/hello/Ada` and then `http://127.0.0.1:9400/#traces`. The [hello service](examples/hello/main.blood) needs no database or Docker. Stop with Ctrl+C.
 
 ## Try all six resources
 
@@ -96,7 +96,7 @@ bash tests/chart.sh
 bash tests/acme.sh
 ```
 
-`test` needs Docker. It checks and lints the workspace, builds the selected entry, disables cached test verdicts, and runs the native suite plus a live HTTP exercise with temporary resources. Running plain `blood test` alone does **not** establish integration coverage.
+`test` needs Docker. It typechecks and generates the dashboard, checks and lints the Blood workspace, builds the selected entry, disables cached test verdicts, and runs the native suite plus a live HTTP exercise with temporary resources. Running plain `blood test` alone does **not** establish integration coverage.
 
 The provider build and tests need Go 1.26+; the deployment tests need current Docker Compose, OpenSSL 3 and curl 7.88+ with OpenSSL. `tests/cloud.sh` includes `tests/external.sh`. These checks use ephemeral databases, certificates, mock cloud transports and a local ACME CA, not cloud accounts or public DNS.
 

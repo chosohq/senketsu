@@ -6,7 +6,9 @@
 
 A service entry has a name, an optional domain, folder and description, the services it calls, and its routes. A resource has a `kind`, `name`, owning `service` and optional `detail`. Subscriptions name their topic in `detail`; jobs use a schedule string. For other resources `detail` is a non-sensitive description. Use the same handles to declare names and do work, as in [the storefront](../examples/storefront/main.blood). The demo runs four logical services in one process. A catalog is not a sandbox.
 
-`configure` returns `None` after printing the validated `plan` and `Some(runtime)` to serve. It resolves `PORT` (default 9400), `SENKETSU_DEV=1` and `SENKETSU_BIND_ALL=1`. Development and binding all interfaces together are refused. Without development mode the dashboard routes and assets are not loaded. `SENKETSU_DASHBOARD` selects an alternative local asset directory.
+`configure` returns `None` after printing the validated `plan` and `Some(runtime)` to serve. It resolves `PORT` (default 9400), `SENKETSU_DEV=1` and `SENKETSU_BIND_ALL=1`. Development and binding all interfaces together are refused. Without development mode the dashboard routes and assets are not loaded.
+
+In development the runtime snapshots the [generated dashboard](../bin/README.md#local-development) from `dashboard/.output/public` or a trusted `SENKETSU_DASHBOARD` directory at startup (32 MiB total, up to 4,096 assets). It mounts `/` and exact static file paths, not a catch-all. Browser hash links stay on `/`; unknown paths still return 404. Fingerprinted Nuxt assets are privately cacheable, while HTML, build metadata and `/dev/*` responses use `no-store`. Keep executable scripts in same-origin files for the dashboard's content security policy. Developer POSTs require `X-Senketsu: dashboard`.
 
 The [external profile](../deploy/secure/README.md) sets `SENKETSU_SECURITY_PROFILE=external`, prevents both developer mode and wildcard binding, and limits discovered peers and the database and cache adapters to dedicated loopback providers. The storefront runs migrations separately under a different PostgreSQL identity in this mode. Use `deploy`, not `run`, for this stack.
 
