@@ -130,6 +130,18 @@ def blocked():
     return query("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'") == "1"
 
 
+def stop_during_write(child, budget_ms):
+    until(blocked)
+    with socket.create_connection(("127.0.0.1", port), timeout=1) as queued:
+        start = time.monotonic()
+        child.terminate()
+        with contextlib.suppress(ConnectionResetError):
+            assert queued.recv(1) == b"", "unexpected response on queued connection"
+    assert refused(), "listener still accepting connections after dropping the queued socket"
+    assert child.poll() is None and time.monotonic() - start < budget_ms / 1000, "intake not fenced during drain"
+    return start
+
+
 def post():
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
     conn.request("POST", "/orders", '{"shopper":"drain","total":11,"currency":"IDR"}',
@@ -153,9 +165,7 @@ with process() as (child, sink):
         assert ready()
         with block("LOCK orders IN ACCESS EXCLUSIVE MODE"):
             active = post()
-            until(blocked)
-            child.terminate()
-            until(refused)
+            stop_during_write(child, 5000)
             child.send_signal(signal.SIGINT)
             early.sendall(b"Connection: close\r\n\r\n")
             assert child.poll() is None and not sink.batches
@@ -213,10 +223,7 @@ with process(budget=300, hold=True) as (child, sink):
     assert request("/orders") == 200
     with block("LOCK orders IN ACCESS EXCLUSIVE MODE"):
         active = post()
-        until(blocked)
-        start = time.monotonic()
-        child.terminate()
-        until(refused)
+        start = stop_during_write(child, 300)
         until(lambda: sink.batches)
         assert child.poll() is None and time.monotonic() - start >= 0.28
         sink.hold.set()
@@ -262,11 +269,10 @@ for budget, success in [(300, False), (5000, True)]:
         until(ready)
         with block("LOCK orders IN ACCESS EXCLUSIVE MODE"):
             active = post()
-            until(blocked)
-            child.terminate()
-            until(refused)
+            start = stop_during_write(child, budget)
             if not success:
                 finish(child, 1, "drain deadline exceeded")
+                assert 0.28 < time.monotonic() - start < 5
         if success:
             with active.getresponse() as response:
                 assert response.status == 201

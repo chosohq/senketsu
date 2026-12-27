@@ -64,9 +64,15 @@ incomplete export. See [OTLP](../sdk/export/README.md) and the
 [loopback fixture](../examples/storefront/testdata/shutdown.blood).
 
 `bin/senketsu test` runs [real process checks](../tests/shutdown.py) with
-disposable PostgreSQL, Redis and an OTLP/HTTP receiver. These are separate
-from the [finite proofs](../sdk/verification/shutdown.md). Keep network and
-SQL operation limits: a process watchdog isn't a per-request deadline.
+disposable PostgreSQL, Redis and an OTLP/HTTP receiver. While a PostgreSQL
+lock blocks the synchronous handler, the test queues a TCP connection before
+SIGTERM. Its closure or reset marks the listener dropping pending connections.
+Only then must a fresh connection get `ECONNREFUSED`, with the process still
+alive and inside its drain budget. A timeout is never evidence of refusal.
+Separately, a request completed on an already accepted socket must get 503
+while the original write commits. These checks complement the
+[finite proofs](../sdk/verification/shutdown.md). Keep network and SQL
+operation limits: a process watchdog isn't a per-request deadline.
 
 ## Encore comparison
 
