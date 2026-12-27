@@ -1,0 +1,201 @@
+namespace senketsu
+
+priv fn admin_fixture() -> Catalog {
+    let plan = Catalog { app: "library", services: [
+        Service { name: "staff", routes: [
+            Route { method: "GET", path: "/admin/books" },
+            Route { method: "POST", path: "/admin/books" },
+            Route { method: "DELETE", path: "/admin/books" },
+            Route { method: "GET", path: "/admin/list", public: true },
+        ] },
+        Service { name: "other" },
+    ] }
+    for name in ["Read", "Write", "Old"] {
+        plan.resources.push(Resource { service: "staff", kind: "secret", name: name.clone() })
+        plan.uses.push(ResourceUse { service: "staff", kind: "secret", name: name.clone(), action: "read" })
+    }
+    plan
+}
+
+priv fn admin_rules() -> Vec<AdminRule> {
+    [
+        AdminRule { method: "GET", path: "/admin/books", action: "list", roles: ["viewer", "editor"] },
+        AdminRule { method: "POST", path: "/admin/books", action: "add", roles: ["editor"] },
+    ]
+}
+
+priv fn admin_accounts() -> Vec<AdminPrincipal> {
+    [
+        AdminPrincipal { name: "reports", role: "viewer", secret: "Read" },
+        AdminPrincipal { name: "indexer", role: "editor", secret: "Write",
+            previous: .Some(RetiringSecret { name: "Old", until: 30 }) },
+    ]
+}
+
+priv fn admin_credentials() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_STAFF__Read", "a".repeat(64))
+    std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_STAFF__Write", "b".repeat(64))
+    std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_STAFF__Old", "c".repeat(64))
+}
+
+priv service AccessProbe {
+    fn calls() -> u64
+    fn log() -> Vec<AdminRecord>
+}
+
+priv layer AccessProbe.Local(enabled: bool): AdminApplication, AdminAudit, AccessProbe {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    let records: std.sync.Mutex<Vec<AdminRecord>> = std.sync.Mutex.new([])
+
+    fn write(record: AdminRecord) -> bool {
+        if !enabled { return false }
+        records.with { mut entries => entries.push(record.clone()) }
+        true
+    }
+
+    fn handle(actor: AdminActor, action: str, body: [u8]) -> http.Response {
+        count.with { mut total => total += 1 }
+        http.Response.ok("${actor.name}:$action")
+    }
+
+    fn calls() -> u64 { count.with { total => total } }
+    fn log() -> Vec<AdminRecord> { records.with { entries => entries.clone() } }
+}
+
+test "admin rules require exact private routes, unique actions and valid role labels" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, OpenSsl } {
+        let plan = admin_fixture()
+        assert (try plan.admin_policy("other", admin_rules(), [])) is .Err(.Rule)
+        assert (try plan.admin_policy("missing", [], [])) is .Err(.Service)
+        let rules = admin_rules()
+        rules[1].action = "list"
+        assert (try plan.admin_policy("staff", rules, [])) is .Err(.Rule)
+        rules[1].action = "add"
+        rules[1].method = "GET"
+        assert (try plan.admin_policy("staff", rules, [])) is .Err(.Rule)
+        for path in ["/admin/list", "/admin/missing"] {
+            rules[1].path = path.clone()
+            assert (try plan.admin_policy("staff", rules, [])) is .Err(.Rule)
+        }
+        for path in ["/admin/{id}", "/admin/*", "/admin/../private", "/dev/catalog", "/readyz"] {
+            plan.services[0].routes[0].path = path.clone()
+            rules[0].path = path.clone()
+            assert (try plan.admin_policy("staff", [rules[0].clone()], [])) is .Err(.Rule)
+        }
+        let invalid_roles: Vec<Vec<str>> = [["viewer", "viewer"], ["*"], ["bad role"]]
+        for roles in invalid_roles {
+            let bad = admin_rules()
+            bad[0].roles = roles.clone()
+            assert (try admin_fixture().admin_policy("staff", bad, [])) is .Err(.Rule)
+        }
+    }
+}
+
+test "admin principals require distinct service-private keys and declared secret reads" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, OpenSsl } {
+        let plan = admin_fixture()
+        let accounts = admin_accounts()
+        std.sys.Env.Test.set("SENKETSU_SECRET_SHARED__Read", "a".repeat(64))
+        std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OTHER__Read", "a".repeat(64))
+        assert (try plan.admin_policy("staff", [], [accounts[0].clone()])) is .Err(.Secret)
+        admin_credentials()
+        let policy = plan.admin_policy("staff", [], accounts)?
+        assert "${policy.keys[0].value}" == "<REDACTED>"
+        for invalid in ["", "short", "A".repeat(64), "g".repeat(64), "b".repeat(64), "c".repeat(64)] {
+            std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_STAFF__Read", invalid)
+            assert (try plan.admin_policy("staff", [], accounts)) is .Err(.Secret)
+        }
+        std.sys.Env.Test.set_bytes("SENKETSU_SECRET_SERVICE_STAFF__Read", b"\xff")?
+        assert (try plan.admin_policy("staff", [], accounts)) is .Err(.Secret)
+        admin_credentials()
+        std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_STAFF__Old", "b".repeat(64))
+        assert (try plan.admin_policy("staff", [], accounts)) is .Err(.Secret)
+        admin_credentials()
+        let deadlines: Vec<i64> = [-1, 0, 86401]
+        for until in deadlines {
+            accounts[1].previous = .Some(RetiringSecret { name: "Old", until })
+            assert (try plan.admin_policy("staff", [], accounts)) is .Err(.Rotation)
+        }
+        accounts[1].name = "reports"
+        assert (try plan.admin_policy("staff", [], accounts)) is .Err(.Principal)
+        plan.uses.clear()
+        assert (try plan.admin_policy("staff", [], admin_accounts())) is .Err(.Secret)
+    }
+}
+
+test "admin access defaults to deny without a role grant or a matching credential" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, OpenSsl, AccessProbe.Local(true) } {
+        admin_credentials()
+        let plan = admin_fixture()
+        let rules = admin_rules()
+        rules[0].roles.clear()
+        let policy = plan.admin_policy("staff", rules, admin_accounts())?
+        let valid = "Authorization: Bearer ${"a".repeat(64)}"
+        provide { AdminRouter(move policy) } {
+            assert http.call(.Get, "/admin/books", valid).status == 403
+            assert http.call(.Post, "/admin/books", "$valid\r\nX-Role: editor").status == 403
+            assert http.call(.Delete, "/admin/books", valid).status == 404
+            assert http.call(.Head, "/admin/books", valid).status == 404
+            for path in ["/admin/list", "/dev/catalog", "/admin/unknown"] {
+                assert http.call(.Get, path, valid).status == 404
+            }
+            for header in ["", "X-Role: editor", "Authorization: Basic ignored",
+                "Authorization: Bearer ${"d".repeat(64)}", "$valid\r\nauthorization: Bearer ignored"] {
+                assert http.call(.Get, "/admin/books", header).status == 401
+            }
+            for extra in ["Origin: https://external.invalid", "Sec-Fetch-Site: same-origin", "X-Senketsu-Meta-Ctx-User: actor"] {
+                assert http.call(.Get, "/admin/books", "$valid\r\n$extra").status == 403
+            }
+        }
+        assert AccessProbe.calls() == 0
+        let empty = plan.admin_policy("staff", admin_rules(), [])?
+        provide { AdminRouter(move empty) } {
+            assert http.call(.Get, "/admin/books", valid).status == 401
+        }
+    }
+}
+
+test "admin rotation expires at the deadline without changing roles or auditing request data" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, OpenSsl, AccessProbe.Local(true) } {
+        admin_credentials()
+        let policy = admin_fixture().admin_policy("staff", admin_rules(), admin_accounts())?
+        let current = "Authorization: Bearer ${"b".repeat(64)}"
+        let old = "Authorization: Bearer ${"c".repeat(64)}"
+        provide { AdminRouter(move policy) } {
+            let reply = http.call(.Post, "/admin/books?secret=hidden", "$old\r\nX-Actor: impostor", "sensitive")
+            assert std.bytes.to_str(reply.body.as_bytes())? == "indexer:add"
+            assert reply.header("Cache-Control") == .Some("no-store")
+            std.sys.Clock.Test.advance(std.time.seconds(29))
+            assert http.call(.Post, "/admin/books", old).status == 200
+            assert http.call(.Post, "/admin/books", current).status == 200
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            assert http.call(.Post, "/admin/books", old).status == 401
+            assert http.call(.Post, "/admin/books", current).status == 200
+            assert http.call(.Get, "/hidden", current).status == 404
+        }
+        assert AccessProbe.calls() == 4
+        let log = AccessProbe.log()
+        assert log.len() == 6
+        assert log[0].decision == "allow" && log[0].actor == "indexer" && log[0].retiring
+        assert log[3].decision == "unauthenticated" && log[3].actor == "" && log[3].role == ""
+        assert log[4].decision == "allow" && log[4].at_ms == 30000 && !log[4].retiring
+        assert log[5].decision == "unmatched" && log[5].action == ""
+        let text = std.json.encode(log)
+        for value in ["impostor", "sensitive", "hidden", "Bearer", "b".repeat(64), "c".repeat(64)] {
+            assert !text.contains(value)
+        }
+    }
+}
+
+test "admin audit failures stop dispatch" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, OpenSsl, AccessProbe.Local(false) } {
+        admin_credentials()
+        let policy = admin_fixture().admin_policy("staff", admin_rules(), admin_accounts())?
+        provide { AdminRouter(move policy) } {
+            let token = "Authorization: Bearer ${"b".repeat(64)}"
+            assert http.call(.Post, "/admin/books", token).status == 503
+            assert http.call(.Post, "/admin/books").status == 503
+        }
+        assert AccessProbe.calls() == 0
+    }
+}

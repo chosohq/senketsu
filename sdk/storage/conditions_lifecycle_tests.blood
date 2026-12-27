@@ -1,0 +1,417 @@
+namespace senketsu
+
+priv const LIFECYCLE_START: i64 = 1_700_000_000_000_000_001
+priv const LIFECYCLE_FUTURE_SECONDS: i64 = std.i64.MAX / 1_000_000_000
+
+priv fn lifecycle_set_created(root: str, bucket: Bucket, key: str, ns: i64 = LIFECYCLE_START)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, bucket_leaf(bucket, key))
+    std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: std.time.Timestamp { ns } })?
+}
+
+test "bucket lifecycle dry run never creates a directory or lock, and fails closed for an unsafe layout" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-lifecycle-empty")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.join("nested/store")?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", root)
+        std.sys.Clock.Test.advance(std.time.seconds(LIFECYCLE_FUTURE_SECONDS))
+        let bucket = Bucket { name: "docs", versioned: true }
+        let rules = bucket.parse_lifecycle(r#"[{"delete_after_days":1,"delete_noncurrent_after_days":2}]"#)?
+        assert bucket.preview_lifecycle(rules)?.report.actions.is_empty()
+        assert !std.sys.Fs.exists(root)?
+        std.sys.Fs.make_dir_all(root)?
+        assert bucket.preview_lifecycle(rules)?.report.actions.is_empty()
+        assert std.sys.Fs.list(root)?.is_empty()
+        let saved = bucket.upload("key", b"body")?
+        let archive = "$root/${bucket_leaf(bucket, "key")}.${saved.revision}"
+        let outside = temp.join("outside")?
+        std.sys.write_text(outside, "safe")?
+        std.sys.Fs.symlink(outside, archive)?
+        assert (try bucket.preview_lifecycle(rules)) is .Err(.Io { .. })
+        assert std.sys.Fs.read_text(outside)? == "safe"
+        std.sys.Fs.remove(archive)?
+        std.sys.Fs.write(archive, std.sys.Fs.read(std.path.join(root, bucket_leaf(bucket, "key")))?)?
+        assert (try bucket.preview_lifecycle(rules)) is .Err(.Corrupt)
+        std.sys.Fs.remove(archive)?
+        std.sys.Fs.remove("$root/docs.lock")?
+        assert (try bucket.preview_lifecycle(rules)) is .Err(.InvalidRoot)
+        assert !std.sys.Fs.exists("$root/docs.lock")?
+    }
+}
+
+test "bucket lifecycle previews are repeatable, prefix scoped and expire at the exact age" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-expire")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "docs" }
+        let other = Bucket { name: "docs-other" }
+        let _ = other.upload("tmp/a", b"untouched")?
+        for key in ["tmp/z", "tmp/a", "tmp", "tmp2/file"] {
+            let saved = bucket.upload(key, b"contents")?
+            assert !std.json.encode(saved).contains("storage_class")
+            assert saved.effective_storage_class() is .Standard
+            lifecycle_set_created(temp.path(), bucket, key)?
+        }
+        let rules = bucket.parse_lifecycle(r#"[{"prefix":"tmp/","delete_after_days":1}]"#)?
+        let live = temp.join(bucket_leaf(bucket, "tmp/a"))?
+        let original = std.sys.Fs.read(live)?
+        assert (try bucket.preview_lifecycle(rules)) is .Err(.InvalidClock)
+        std.sys.Clock.Test.advance(std.time.nanos((LIFECYCLE_START + BUCKET_DAY_NS - 1).to_u64()))
+        let early = bucket.preview_lifecycle(rules)?
+        assert early.report.actions.is_empty()
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert (try bucket.apply_lifecycle(early)) is .Err(.PreconditionFailed)
+        let none = bucket.preview_lifecycle([])?
+        assert bucket.apply_lifecycle(none)?.actions.is_empty()
+        let preview = bucket.preview_lifecycle(rules)?
+        assert preview.report == bucket.preview_lifecycle(rules)?.report
+        let json = std.json.encode(preview.report)
+        assert std.json.decode<LifecycleReport>(json)? == preview.report
+        assert !json.contains("contents") && !json.contains(temp.path())
+        assert preview.report.actions.len() == 2 && preview.report.retained.is_empty()
+        assert preview.report.actions[0].key == "tmp/a" && preview.report.actions[1].key == "tmp/z"
+        assert preview.report.actions[0].kind is .Expire
+        assert (try other.apply_lifecycle(preview)) is .Err(.PreconditionFailed)
+        assert std.sys.Fs.read(live)? == original
+        assert bucket.apply_lifecycle(preview)? == preview.report
+        assert (try bucket.apply_lifecycle(preview)) is .Err(.PreconditionFailed)
+        assert bucket.preview_lifecycle(rules)?.report.actions.is_empty()
+        assert !bucket.exists("tmp/a")? && !bucket.exists("tmp/z")?
+        assert bucket.exists("tmp")? && bucket.exists("tmp2/file")? && other.exists("tmp/a")?
+    }
+}
+
+test "bucket lifecycle storage classes survive metadata and stream writes and never warm on replay" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-tier")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "files", versioned: true, storage_class: .Cold }
+        let key = "reports/file"
+        let stored = bucket.upload_stream("reports/archive", 0, .{}) { .None }?
+        assert stored.effective_storage_class() is .Cold
+        let _ = bucket.upload_with("reports/auto", b"auto", storage_class: .Some(.Auto))?
+        let options = UploadOptions { storage_class: .Some(.Standard), content_type: "text/plain" }
+        let next = true
+        let first = bucket.upload_stream(key, 7, options) {
+            if next { next = false; .Some(std.bytes.of_str("payload")) } else { .None }
+        }?
+        assert first.effective_storage_class() is .Standard
+        for attrs in bucket.list("")? { lifecycle_set_created(temp.path(), bucket, attrs.key)? }
+        let tags: Map<str, str> = Map.new()
+        tags.insert("owner", "billing")
+        let edited = bucket.replace_metadata_if_match(key, tags, first.revision)?
+        let rules = bucket.parse_lifecycle(r#"[{"move_to_infrequent_after_days":30,"move_to_cold_after_days":60},{"prefix":"reports/","move_to_infrequent_after_days":30}]"#)?
+        let automatic = Bucket { name: "files", storage_class: .Auto }
+        assert (try automatic.preview_lifecycle(rules)) is .Err(.InvalidLifecycle)
+        std.sys.Clock.Test.advance(std.time.nanos((LIFECYCLE_START + 30 * BUCKET_DAY_NS).to_u64()))
+        let preview = bucket.preview_lifecycle(rules)?
+        assert preview.report.actions.len() == 1 && preview.report.actions[0].kind is .MoveToInfrequent
+        let _ = bucket.apply_lifecycle(preview)?
+        let current = bucket.attrs(key)?
+        assert current.effective_storage_class() is .Infrequent
+        assert current.revision != edited.revision && current.etag == edited.etag
+        assert current.metadata.get("owner")? == "billing" && current.content_type == "text/plain"
+        assert bucket.attrs_version(key, edited.revision)?.effective_storage_class() is .Standard
+        assert bucket.preview_lifecycle(rules)?.report.actions.is_empty()
+        std.sys.Clock.Test.advance(std.time.seconds(30 * 86400))
+        let cold = bucket.preview_lifecycle(rules)?
+        assert cold.report.actions.len() == 1 && cold.report.actions[0].kind is .MoveToCold
+        let _ = bucket.apply_lifecycle(cold)?
+        let reopened = Bucket { name: "files", versioned: true }
+        assert reopened.attrs(key)?.effective_storage_class() is .Cold
+        assert reopened.attrs_version(key, current.revision)?.effective_storage_class() is .Infrequent
+        assert reopened.download_if_etag(key, first.etag)? == std.bytes.of_str("payload")
+        assert reopened.preview_lifecycle(rules)?.report.actions.is_empty()
+        assert reopened.attrs("reports/auto")?.effective_storage_class() is .Auto
+    }
+}
+
+test "bucket lifecycle live holds require a fresh decision at the deadline, expiry wins and keeps the version" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-expire-held")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "docs", versioned: true, object_retention: true }
+        let until = LIFECYCLE_START / 1_000_000_000 + 32 * 86400
+        let saved = bucket.upload_with("key", b"invoice", retain_until: .Some(until))?
+        lifecycle_set_created(temp.path(), bucket, "key")?
+        let rules = bucket.parse_lifecycle(r#"[{"move_to_infrequent_after_days":30},{"delete_after_days":31}]"#)?
+        std.sys.Clock.Test.advance(std.time.nanos((LIFECYCLE_START + 30 * BUCKET_DAY_NS).to_u64()))
+        let hold = bucket.preview_lifecycle(rules)?
+        assert hold.report.actions.is_empty() && hold.report.retained[0].kind is .MoveToInfrequent
+        let _ = bucket.apply_lifecycle(hold)?
+        assert bucket.attrs("key")?.revision == saved.revision
+        std.sys.Clock.Test.advance(std.time.nanos((2 * BUCKET_DAY_NS - 2).to_u64()))
+        let other = Bucket { name: "docs", versioned: true }
+        let held = other.preview_lifecycle(rules)?
+        assert held.report.actions.is_empty() && held.report.retained[0].kind is .Expire
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert (try bucket.apply_lifecycle(held)) is .Err(.PreconditionFailed)
+        let preview = bucket.preview_lifecycle(rules)?
+        assert preview.report.actions.len() == 1 && preview.report.actions[0].kind is .Expire
+        let _ = bucket.apply_lifecycle(preview)?
+        assert !bucket.exists("key")?
+        assert bucket.attrs_version("key", saved.revision)?.retain_until == .Some(until)
+        assert bucket.download_version("key", saved.revision)? == std.bytes.of_str("invoice")
+    }
+}
+
+test "bucket lifecycle noncurrent age starts at archival, not at upload or logical delete replay" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-noncurrent")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "docs", versioned: true }
+        let first = bucket.upload("key", b"v1")?
+        lifecycle_set_created(temp.path(), bucket, "key")?
+        let second = bucket.upload("key", b"v2")?
+        let leaf = bucket_leaf(bucket, "key")
+        let archived = temp.join("${leaf}.${first.revision}")?
+        let since = std.sys.Fs.lstat(archived)?.changed.ns
+        assert since > LIFECYCLE_START
+        std.sys.Clock.Test.advance(std.time.nanos((since + BUCKET_DAY_NS - 1).to_u64()))
+        let rules = bucket.parse_lifecycle(r#"[{"delete_noncurrent_after_days":1}]"#)?
+        assert bucket.preview_lifecycle(rules)?.report.actions.is_empty()
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        let prune = bucket.preview_lifecycle(rules)?
+        assert prune.report.actions.len() == 1 && prune.report.actions[0].kind is .DeleteNoncurrent
+        assert prune.report.actions[0].revision == first.revision
+        let _ = bucket.apply_lifecycle(prune)?
+        assert (try bucket.attrs_version("key", first.revision)) is .Err(.NotFound)
+        assert bucket.attrs("key")?.revision == second.revision
+        bucket.delete("key")?
+        std.sys.Clock.Test.advance(std.time.seconds(86400))
+        let deleted = bucket.preview_lifecycle(rules)?
+        let _ = bucket.apply_lifecycle(deleted)?
+        assert (try bucket.download_version("key", second.revision)) is .Err(.NotFound)
+        assert bucket.preview_lifecycle(rules)?.report.actions.is_empty()
+    }
+}
+
+priv layer LifecycleArchiveTimes: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        stat.changed = std.time.Timestamp { ns: stat.modified.ns + BUCKET_DAY_NS }
+        stat
+    }
+    ..
+}
+
+test "bucket lifecycle cleanup honors both limits per key and keeps tied newest versions" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-count")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "docs", versioned: true }
+        let rules = bucket.parse_lifecycle(r#"[{"prefix":"tmp/","keep_noncurrent_versions":1},{"prefix":"tmp/","delete_noncurrent_after_days":2}]"#)?
+        let expired: Vec<str> = []
+        let ages: Vec<i64> = [0, 1, 1, 2]
+        for key in ["tmp/b", "tmp/a", "other"] {
+            for day in ages {
+                let saved = bucket.upload(key, "$day")?
+                lifecycle_set_created(temp.path(), bucket, key, LIFECYCLE_START + day * BUCKET_DAY_NS)?
+                if day == 0 { expired.push(saved.revision.clone()) }
+            }
+        }
+        std.sys.Clock.Test.advance(std.time.nanos((LIFECYCLE_START + 3 * BUCKET_DAY_NS).to_u64()))
+        provide { LifecycleArchiveTimes } {
+            let preview = bucket.preview_lifecycle(rules)?
+            assert preview.report.actions.len() == 2
+            assert preview.report.actions[0].revision == expired[1]
+            assert preview.report.actions[1].revision == expired[0]
+            let _ = bucket.apply_lifecycle(preview)?
+            std.sys.Clock.Test.advance(std.time.seconds(86400))
+            assert bucket.preview_lifecycle(rules)?.report.actions.is_empty()
+            assert bucket.download_version("other", expired[2])? == std.bytes.of_str("0")
+            let projected = bucket.parse_lifecycle(r#"[{"prefix":"tmp/a","keep_noncurrent_versions":1,"delete_after_days":2}]"#)?
+            let expire = bucket.preview_lifecycle(projected)?
+            assert expire.report.actions.len() == 3 && expire.report.actions[0].kind is .Expire
+            let _ = bucket.apply_lifecycle(expire)?
+            assert !bucket.exists("tmp/a")?
+            assert bucket.preview_lifecycle(projected)?.report.actions.is_empty()
+        }
+    }
+}
+
+test "bucket lifecycle protects noncurrent object and policy holds against count-only cleanup" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-noncurrent-hold")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "docs", versioned: true, object_retention: true }
+        let until = LIFECYCLE_START / 1_000_000_000 + 4 * 86400
+        for key in ["held", "plain"] {
+            let hold: Option<i64> = if key == "held" { .Some(until) } else { .None }
+            let first = bucket.upload_with(key, b"old", retain_until: hold)?
+            lifecycle_set_created(temp.path(), bucket, key)?
+            let second = bucket.replace_metadata_if_match(key, Map.new(), first.revision)?
+            lifecycle_set_created(temp.path(), bucket, key, LIFECYCLE_START + BUCKET_DAY_NS)?
+            let _ = bucket.replace_metadata_if_match(key, Map.new(), second.revision)?
+        }
+        let rules = bucket.parse_lifecycle(r#"[{"keep_noncurrent_versions":1}]"#)?
+        std.sys.Clock.Test.advance(std.time.nanos((LIFECYCLE_START + 2 * BUCKET_DAY_NS).to_u64()))
+        provide { LifecycleArchiveTimes } {
+            let policy = LifecycleOptions { retention_days: .Some(3) }
+            let protected = bucket.preview_lifecycle(rules, policy)?
+            assert protected.report.actions.is_empty() && protected.report.retained.len() == 2
+            let _ = bucket.apply_lifecycle(protected)?
+            std.sys.Clock.Test.advance(std.time.seconds(86400))
+            let one = bucket.preview_lifecycle(rules, policy)?
+            assert one.report.retained.len() == 1 && one.report.retained[0].key == "held"
+            assert one.report.actions.len() == 1 && one.report.actions[0].key == "plain"
+            let _ = bucket.apply_lifecycle(one)?
+            std.sys.Clock.Test.advance(std.time.seconds(86400))
+            let last = bucket.preview_lifecycle(rules, policy)?
+            assert last.report.actions.len() == 1 && last.report.actions[0].key == "held"
+            let _ = bucket.apply_lifecycle(last)?
+            assert bucket.preview_lifecycle(rules, policy)?.report.actions.is_empty()
+        }
+    }
+}
+
+test "bucket lifecycle rejects changed plans, backward or saturated clocks and corrupt preflight before mutation" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-lifecycle-preflight")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "docs" }
+        let rules = bucket.parse_lifecycle(r#"[{"delete_after_days":1}]"#)?
+        for key in ["a", "b"] {
+            let _ = bucket.upload(key, b"current")?
+            lifecycle_set_created(temp.path(), bucket, key)?
+        }
+        std.sys.Clock.Test.advance(std.time.nanos((LIFECYCLE_START - 1).to_u64()))
+        assert (try bucket.preview_lifecycle(rules)) is .Err(.InvalidClock)
+        std.sys.Clock.Test.advance(std.time.nanos((BUCKET_DAY_NS + 2).to_u64()))
+        let preview = bucket.preview_lifecycle(rules)?
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.nanos((LIFECYCLE_START + BUCKET_DAY_NS).to_u64()))
+        assert (try bucket.apply_lifecycle(preview)) is .Err(.InvalidClock)
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        let forged = bucket.preview_lifecycle(rules)?
+        forged.report.actions.clear()
+        assert (try bucket.apply_lifecycle(forged)) is .Err(.PreconditionFailed)
+        let path = temp.join(bucket_leaf(bucket, "b"))?
+        std.sys.Fs.write(path, [0, 0, 0, 0])?
+        assert (try bucket.apply_lifecycle(preview)) is .Err(.Corrupt)
+        assert bucket.download("a")? == std.bytes.of_str("current")
+        std.sys.Clock.Test.advance(std.time.nanos(std.i64.MAX.to_u64()))
+        assert (try bucket.preview_lifecycle(rules)) is .Err(.InvalidClock)
+    }
+}
+
+test "bucket lifecycle and a revision-conditional writer serialize without deleting a replacement" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-lifecycle-race")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        std.sys.Clock.Test.advance(std.time.seconds(LIFECYCLE_FUTURE_SECONDS))
+        let bucket = Bucket { name: "docs", versioned: true }
+        for n in 0..4 {
+            let key = "report-$n"
+            let saved = bucket.upload(key, b"original")?
+            lifecycle_set_created(temp.path(), bucket, key)?
+            let rule = LifecycleRule { prefix: key.clone(), delete_after_days: .Some(1) }
+            let preview = bucket.preview_lifecycle([rule])?
+            let expired = provide { BucketWriters, BucketRaceFs } {
+                scope {
+                    let expiry = fork { try bucket.apply_lifecycle(preview) }
+                    let writer = fork { try bucket.upload_if_match(key, b"new", saved.revision) }
+                    let left = expiry.join_ok()
+                    let right = writer.join_ok()
+                    assert BucketRace.both_waited()
+                    if left.is_ok() {
+                        assert right is .Err(.PreconditionFailed)
+                        true
+                    } else {
+                        assert left is .Err(.PreconditionFailed) && right.is_ok()
+                        false
+                    }
+                }
+            }
+            if expired { assert !bucket.exists(key)? }
+            else { assert bucket.download(key)? == std.bytes.of_str("new") }
+            assert bucket.download_version(key, saved.revision)? == std.bytes.of_str("original")
+        }
+    }
+}
+
+priv layer LifecycleSyncInterrupted: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.EIO }, "interrupted directory sync")
+    }
+    ..
+}
+
+test "bucket lifecycle interrupted archive and rename never prune the live hard link and retries converge" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-lifecycle-crash")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        std.sys.Clock.Test.advance(std.time.seconds(LIFECYCLE_FUTURE_SECONDS))
+        let bucket = Bucket { name: "docs", versioned: true }
+        let cleanup = bucket.parse_lifecycle(r#"[{"delete_noncurrent_after_days":1}]"#)?
+        let transition = bucket.parse_lifecycle(r#"[{"move_to_cold_after_days":60}]"#)?
+        let expiry = bucket.parse_lifecycle(r#"[{"delete_after_days":61}]"#)?
+        let first = bucket.upload("key", b"important")?
+        lifecycle_set_created(temp.path(), bucket, "key")?
+        let preview = bucket.preview_lifecycle(transition)?
+        provide { BucketRenameInterrupted } {
+            assert (try bucket.apply_lifecycle(preview)) is .Err(.Io { .. })
+        }
+        assert std.sys.Fs.list(temp.path())?.len() == 3
+        assert bucket.attrs("key")?.revision == first.revision
+        assert bucket.preview_lifecycle(cleanup)?.report.actions.is_empty()
+        let _ = bucket.apply_lifecycle(preview)?
+        let moved = bucket.attrs("key")?
+        assert moved.effective_storage_class() is .Cold
+        assert bucket.attrs_version("key", first.revision)?.effective_storage_class() is .Standard
+        let expire = bucket.preview_lifecycle(expiry)?
+        provide { LifecycleSyncInterrupted } {
+            assert (try bucket.apply_lifecycle(expire)) is .Err(.Io { .. })
+        }
+        let prune = bucket.preview_lifecycle(cleanup)?
+        assert prune.report.actions.len() == 1 && prune.report.actions[0].revision == first.revision
+        let _ = bucket.apply_lifecycle(prune)?
+        assert bucket.download("key")? == std.bytes.of_str("important")
+        let _ = bucket.apply_lifecycle(expire)?
+        assert !bucket.exists("key")?
+        assert bucket.download_version("key", moved.revision)? == std.bytes.of_str("important")
+        let last = bucket.preview_lifecycle(cleanup)?
+        provide { LifecycleSyncInterrupted } {
+            assert (try bucket.apply_lifecycle(last)) is .Err(.Io { .. })
+        }
+        assert (try bucket.attrs_version("key", moved.revision)) is .Err(.NotFound)
+        assert bucket.preview_lifecycle(cleanup)?.report.actions.is_empty()
+    }
+}
+
+test "profiled bucket lifecycle transitions and expiry use only the selected local directory" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-lifecycle-profile")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        std.sys.Clock.Test.advance(std.time.seconds(LIFECYCLE_FUTURE_SECONDS))
+        let bucket = Bucket { name: "docs" }
+        let profile = bucket.profiled()
+        let _ = profile.upload("key", b"local")?
+        let expiry = bucket.parse_lifecycle(r#"[{"delete_after_days":1}]"#)?
+        let local = profile.preview_lifecycle(expiry)?
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        let saved = profile.upload("key", b"external")?
+        assert (try bucket.preview_lifecycle(expiry)) is .Err(.SecurityProvider)
+        assert (try profile.apply_lifecycle(local)) is .Err(.PreconditionFailed)
+        let cold = profile.preview_lifecycle([LifecycleRule { move_to_cold_after_days: .Some(1) }])?
+        let _ = profile.apply_lifecycle(cold)?
+        let updated = profile.attrs("key")?
+        assert updated.effective_storage_class() is .Cold && updated.etag == saved.etag
+        let plan = profile.preview_lifecycle(expiry)?
+        let _ = profile.apply_lifecycle(plan)?
+        assert !profile.exists("key")?
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "local")
+        assert bucket.download("key")? == std.bytes.of_str("local")
+    }
+}

@@ -1,0 +1,72 @@
+namespace storefront
+
+fn split_catalog() -> senketsu.Catalog {
+    let plan = catalog()
+    plan.services.push(senketsu.Service {
+        name: "fulfillment", domain: "billing", description: "Claim events and create immutable receipts.",
+    })
+    for i in 0..plan.resources.len() {
+        if plan.resources[i].kind == "subscription" { plan.resources[i].service = "fulfillment" }
+    }
+    for i in 0..plan.uses.len() {
+        let kind = plan.uses[i].kind
+        if kind == "subscription" || kind == "topic" || (kind == "bucket" && plan.uses[i].action == "write") {
+            plan.uses[i].service = "fulfillment"
+        }
+    }
+    for action in ["read", "write"] {
+        plan.uses.push(senketsu.ResourceUse { service: "fulfillment", kind: "database", name: orders_db().name, action: action.clone() })
+    }
+    plan.uses.push(senketsu.ResourceUse { service: "fulfillment", kind: "bucket", name: invoices().name, action: "read" })
+    move plan
+}
+
+fn split_bindings(worker: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !senketsu.external_security() || std.sys.Env.var("SENKETSU_RUNTIME") != .Some("/app/runtime.json") { return false }
+    let w = senketsu.Workload.load(split_catalog(), "/app/runtime.json") ?? return false
+    if worker {
+        return w.metadata.workload == "worker" && w.hosted_services.len() == 1 && w.hosts("fulfillment")
+            && w.hosted_gateways.is_empty() && w.hosted_workers.len() == 1 && w.hosted_workers.contains("fulfillment.issue")
+            && std.sys.Env.var_bytes("SENKETSU_CACHE_SESSIONS").is_none()
+            && std.sys.Env.var_bytes("SENKETSU_SECRET_SERVICE_REPORTS__ReportsKey").is_none()
+    }
+    w.metadata.workload == "api" && w.hosted_services.len() == 4 && !w.hosts("fulfillment")
+        && w.hosted_workers.is_empty() && w.hosted_gateways.len() == 1 && w.hosted_gateways.contains("edge")
+}
+
+fn worker_access(mut conn: pg.Conn) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Poll } {
+    senketsu.verify_database_provider(mut conn) ?? return false
+    let result = conn.query(r"
+        SELECT 1 FROM senketsu_subscriptions
+        WHERE topic = $1 AND name = $2 AND current_user = 'senketsu_worker'
+          AND NOT has_schema_privilege('public', 'CREATE')
+          AND NOT has_database_privilege(current_database(), 'CREATE')
+          AND NOT has_table_privilege('orders', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+          AND NOT has_table_privilege('reports', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+          AND NOT has_table_privilege('senketsu_cron', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+          AND NOT has_table_privilege('senketsu_subscriptions', 'INSERT,UPDATE,DELETE,TRUNCATE')
+          AND NOT has_table_privilege('senketsu_deliveries', 'INSERT,TRUNCATE')
+          AND has_table_privilege('senketsu_deliveries', 'SELECT')
+          AND has_table_privilege('senketsu_deliveries', 'DELETE')
+          AND has_column_privilege('senketsu_deliveries', 'lease_token', 'UPDATE')
+          AND NOT has_column_privilege('senketsu_deliveries', 'payload', 'UPDATE')
+          AND has_sequence_privilege('senketsu_broker_seq', 'USAGE')",
+        [pg.Param.text(placed().name), pg.Param.text(receipts().name)], 0, .None) ?? return false
+    result.rows.len() == 1
+}
+
+fn local_worker() -> u8 needs { senketsu.Telemetry, senketsu.OpenSsl, std.sys.Fs, std.sys.Stdio, std.sys.Env,
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } {
+    let db = orders_db().open() ?? return problem("Worker database unavailable")
+    defer db.close()
+    if !worker_access(mut db) { return problem("Worker requires isolated grants") }
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? return problem("Cannot register worker signals")
+    defer signals.close() ?? ()
+    let delay: u64 = 0
+    loop {
+        let stop = std.sys.Signals.wait(signals, .Some(delay)) ?? return problem("Worker signal failure")
+        if stop.is_some() { return 0 }
+        let handled = issue_receipt(mut db) ?? return problem("Failed to claim or resolve receipt")
+        delay = if handled { 0 } else { 250_000_000 }
+    }
+}

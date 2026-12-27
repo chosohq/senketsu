@@ -1,0 +1,41 @@
+# Provider operation grants
+
+The [storefront example](grants.json) restricts the [loopback bridge](../../providers/bridge/README.md) to the operations used by each Blood process:
+
+| Bridge role | Allowed operations |
+| --- | --- |
+| `api` | Read `ReportsKey` at startup and get objects from `invoices`. The API commits the outbox in PostgreSQL; it never publishes directly to the cloud. |
+| `worker` | Publish to `order-placed`, pull/ack/retry `issue-receipt`, create objects in `invoices` and get existing objects to compare bytes after a conflict. |
+
+Neither role can list, delete, overwrite or sign URLs. Reads apply to the entire bound bucket, not just one order or key prefix. The file is an operator-reviewed allowlist, not an IAM policy or automatic source inference.
+
+## Wiring
+
+Run one bridge alongside each workload **in its own network namespace**. Example environment on the API bridge, in addition to the existing provider target and identity settings:
+
+```sh
+SENKETSU_BINDINGS=/config/bindings.json
+SENKETSU_GRANTS=/config/grants.json
+SENKETSU_PROVIDER_ROLE=api
+```
+
+Mount both files read-only. Use `worker` on the worker bridge. The same grants file works with either role's filtered bindings: only the selected role's resources must be bound. Do not include secret values or credentials. Restart the bridge to change the configuration. Do not set a role on a bridge shared by the API and worker: every caller on that loopback interface has exactly the same access. There is no role header. Use separate provider identities, least-privilege IAM, network isolation and database permissions as well.
+
+Both new variables must be absent for the legacy binding-only mode. An empty, missing or invalid setting in scoped mode fails startup. Both files must be single JSON documents of at most 1 MiB, without duplicate object keys. Scoped bindings cannot alias one physical target under multiple names of the same kind.
+
+## Map format
+
+Each entry is `role → kind → logical name → array of actions`. Only `api` and `worker` are accepted role names. Each role, group and action list must be nonempty. Use exact [logical names](../../sdk/cloud/README.md#operations-and-limits), not physical IDs or patterns. The bridge checks all roles for malformed entries, even when only one role is selected. Unknown kinds, unsupported actions, duplicate grants and missing selected-role bindings are startup errors.
+
+| Kind | Supported grants |
+| --- | --- |
+| `bucket` | `get`, `create`, `put`, `list`, `delete`, `sign-download`, `sign-upload` |
+| `secret` | `get` |
+| `topic` | `publish` |
+| `subscription` | `pull`, `ack`, `retry` |
+
+`create` authorizes the existing `put` endpoint **only** with `if_absent: true`. `put` also authorizes replacement; do not combine it with `create` for the same name. Signing still requires a matching [signing binding](../../sdk/cloud/README.md#signed-links). Editing the map changes the role's access; neither a binding nor a role name alone grants an operation in scoped mode. A denied operation returns HTTP 403 without calling the provider.
+
+## Local verification
+
+Run `bash tests/roles.sh` from the repository root with Go 1.26+, Bash, jq and Linux Docker. It builds the real bridge and the separate test emulator, runs containers with networking disabled, and tests the restrictive map against deliberately broad synthetic bindings. Only denied operations are submitted to the real bridge. The two emulators share a disposable local directory via `FIXTURE_OBJECTS`, read-only for the API and writable for the worker. Use a fresh directory supporting hard links, run both processes as the same UID and mount `/fixture/key` only on the API fixture. Queue state stays in the worker fixture. The real bridge has no emulator or file-storage switch. No cloud IAM, live resource or deployment behavior is verified.

@@ -92,11 +92,11 @@ Use [local inspection](../docs/inspect.md) to query the running process: `trace 
 
 Run `bin/senketsu policy check policy/storefront.json` to check [declared permissions](../policy/README.md). This is an offline review step, not an authorization grant. [OpenAPI generation](../codegen/README.md) writes typed Blood clients to stdout, separately for gateway and internal routes. [GraphQL generation](../codegen/graphql/README.md) validates a schema and named operations, then writes a typed Blood client to a separate source file.
 
-For [unary gRPC](../sdk/grpc/README.md), install `protoc`, run `bin/senketsu generate grpc setup`, then `bin/senketsu generate grpc --protos DIR --out DIR`. The generator and consumer have a separate locked Blood workspace. Exposing methods in a generated client does not configure a public listener.
+For [gRPC](../sdk/grpc/README.md), install `protoc`, run `bin/senketsu generate grpc setup`, then `bin/senketsu generate grpc --protos DIR --out DIR`. Add `--streaming` to opt into server, client and bidirectional streams. The generator and consumer have a separate locked Blood workspace. Exposing methods in a generated client does not configure a public listener.
 
 ## Deployment
 
-`bin/senketsu package plan CATALOG TOPOLOGY development` previews service placement, discovery and permission unions. Use `preview` to apply an explicit overlay. [Packaging examples](../deploy/workloads/README.md) include building and running the two-service library with split or grouped images. `package build` is specific to that example.
+`bin/senketsu package plan CATALOG TOPOLOGY development` previews service placement, discovery and permission unions. Use `preview` to apply an explicit overlay. `package build CATALOG TOPOLOGY development OUTPUT --entries FILE` builds a [native image for each workload](../deploy/workloads/README.md). Without `--entries` it runs the library demonstration. See [isolated storefront roles](../deploy/isolated/README.md) for two independent entries, database grants and provider scopes.
 
 `bin/senketsu provider` builds a static bridge with Go 1.26+ and packages it as `senketsu-provider` (override with `SENKETSU_PROVIDER_IMAGE`). This is not needed for local development or self-hosting.
 

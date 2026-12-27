@@ -1,0 +1,99 @@
+namespace senketsu
+
+pub struct AdminRule {
+    pub method: str,
+    pub path: str,
+    pub action: str,
+    pub roles: Vec<str> = [],
+}
+
+pub struct RetiringSecret {
+    pub name: str,
+    pub until: i64,
+}
+
+pub struct AdminPrincipal {
+    pub name: str,
+    pub role: str,
+    pub secret: str,
+    pub previous: Option<RetiringSecret> = .None,
+}
+
+pub struct AdminActor {
+    pub name: str,
+    pub role: str,
+}
+
+@derive(Copy, Show)
+pub enum AdminError { Catalog, Service, Rule, Principal, Secret, Rotation }
+
+priv struct AdminKey {
+    actor: AdminActor,
+    value: std.Redacted<str>,
+    until: Option<i64>,
+}
+
+pub struct AdminPolicy {
+    priv service: str,
+    priv rules: Vec<AdminRule>,
+    priv keys: Vec<AdminKey> = [],
+}
+
+priv fn AdminRule.validate(rule: AdminRule, owner: Service) fails { AdminError } {
+    if !valid_name(rule.action, "service") || !rule.path.starts_with("/admin/")
+        || rule.path.len() > 512 || !valid_path(rule.path) || rule.roles.len() > 64
+        || !owner.routes.any({ r => !r.public && r.method == rule.method && r.path == rule.path }) {
+        fail .Rule
+    }
+    for part in rule.path[1..].clone().split("/") {
+        if !valid_name(part, "service") { fail .Rule }
+    }
+    let roles = Set.new<str>()
+    for role in rule.roles {
+        if !valid_name(role, "service") || !roles.insert(role.clone()) { fail .Rule }
+    }
+}
+
+priv fn AdminPolicy.add_key(mut policy: AdminPolicy, catalog: Catalog, principal: AdminPrincipal,
+    name: str, until: Option<i64>) needs { std.sys.Env, OpenSsl } fails { AdminError } {
+    if !catalog.has(policy.service, "secret", name) || !catalog.uses.any({ use =>
+        use.service == policy.service && use.kind == "secret" && use.name == name && use.action == "read"
+    }) { fail .Secret }
+    let secret = Secret { service: policy.service.clone(), name: name.clone() }
+    let value = secret.value() ?? fail .Secret
+    if value.expose().len() != 64 || !std.enc.is_lower_hex(value.expose()) { fail .Secret }
+    let candidate = value.expose().to_owned()
+    for key in policy.keys {
+        if secure_equal(key.value, candidate) { fail .Secret }
+    }
+    let actor = AdminActor { name: principal.name.clone(), role: principal.role.clone() }
+    policy.keys.push(AdminKey { actor, value, until })
+}
+
+pub fn Catalog.admin_policy(catalog: Catalog, service: str, rules: [AdminRule], principals: [AdminPrincipal])
+    -> AdminPolicy needs { std.sys.Env, std.sys.Clock, OpenSsl } fails { AdminError } {
+    catalog.validate() ?? fail .Catalog
+    let .Some(owner) = catalog.services.find({ item => item.name == service }) else { fail .Service }
+    if rules.len() > 256 { fail .Rule }
+    if principals.len() > 64 { fail .Principal }
+    let policy = AdminPolicy { service: service.clone(), rules: [] }
+    let actions = Set.new<str>()
+    let routes = Set.new<str>()
+    for rule in rules {
+        rule.validate(owner)?
+        if !actions.insert(rule.action.clone()) || !routes.insert("${rule.method} ${rule.path}") { fail .Rule }
+        policy.rules.push(rule.clone())
+    }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let actors = Set.new<str>()
+    for principal in principals {
+        if !valid_name(principal.name, "service") || !valid_name(principal.role, "service")
+            || !actors.insert(principal.name.clone()) { fail .Principal }
+        policy.add_key(catalog, principal, principal.secret, .None)?
+        if principal.previous is .Some(old) {
+            if now < 0 || old.until <= now || old.until > now + 86400 { fail .Rotation }
+            policy.add_key(catalog, principal, old.name, .Some(old.until))?
+        }
+    }
+    policy
+}

@@ -1,0 +1,248 @@
+namespace senketsu
+
+@derive(Copy, Eq, std.Json)
+pub enum LifecycleActionKind {
+    MoveToInfrequent,
+    MoveToCold,
+    Expire,
+    DeleteNoncurrent,
+}
+
+@derive(Eq, std.Json)
+pub struct LifecycleAction {
+    pub key: str,
+    pub revision: str,
+    pub kind: LifecycleActionKind,
+}
+
+@derive(Eq, std.Json)
+pub struct LifecycleReport {
+    pub actions: Vec<LifecycleAction> = [],
+    pub retained: Vec<LifecycleAction> = [],
+}
+
+pub struct LifecyclePreview {
+    pub report: LifecycleReport,
+    priv root: str,
+    priv bucket: str,
+    priv versioned: bool,
+    priv rules: Vec<LifecycleRule>,
+    priv options: LifecycleOptions,
+    priv observed_ns: i64,
+}
+
+priv struct LifecycleItem {
+    key: str,
+    revision: str,
+    tier: StorageClass,
+    retain_until: i64,
+    created_ns: i64,
+    noncurrent_ns: i64,
+    id: Option<std.sys.FileId>,
+}
+
+priv const BUCKET_DAY_NS: i64 = 86_400_000_000_000
+
+priv fn lifecycle_now() -> i64 needs { std.sys.Clock } fails { BucketError } {
+    let now = bucket_clock_ns()?
+    if now == 0 { fail .InvalidClock }
+    now
+}
+
+priv fn lifecycle_items(root: str, bucket: Bucket, rules: [LifecycleRule], now: i64)
+    -> Vec<LifecycleItem> needs { std.sys.Fs, BucketHashes } fails { BucketError, std.sys.IoError } {
+    let items: Vec<LifecycleItem> = []
+    if rules.is_empty() { return items }
+    let cleanup = false
+    for rule in rules {
+        if rule.keep_noncurrent_versions.is_some() || rule.delete_noncurrent_after_days.is_some() { cleanup = true }
+    }
+    let prefix = "${bucket.name}."
+    for entry in std.sys.Fs.list(root)? {
+        if !entry.name.starts_with(prefix) { continue }
+        let archived = entry.name.contains(".obj.")
+        if archived {
+            if !cleanup { continue }
+        } else if !entry.name.ends_with(".obj") { continue }
+        let (fd, attrs, _) = bucket_open(root, bucket, entry.name)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let matches = for rule in rules {
+            if attrs.key.starts_with(rule.prefix) { break true }
+        } else { false }
+        if !matches { continue }
+        let stat = std.sys.Fs.stat_fd(fd)?
+        let created = stat.modified.ns
+        if created <= 0 || created > now { fail .InvalidClock }
+        if archived && (stat.changed.ns < created || stat.changed.ns > now) { fail .InvalidClock }
+        items.push(LifecycleItem {
+            key: attrs.key.clone(), revision: attrs.revision.clone(), tier: attrs.effective_storage_class(),
+            retain_until: attrs.retain_until ?? 0, created_ns: created,
+            noncurrent_ns: if archived { stat.changed.ns } else { 0 }, id: stat.file_id(),
+        })
+    }
+    items.sort_by { a, b =>
+        if a.key != b.key { a.key.cmp(b.key) }
+        else if a.noncurrent_ns == b.noncurrent_ns { a.revision.cmp(b.revision) }
+        else if a.noncurrent_ns == 0 { .Less }
+        else if b.noncurrent_ns == 0 { .Greater }
+        else { b.noncurrent_ns.cmp(a.noncurrent_ns) }
+    }
+    items
+}
+
+priv fn lifecycle_current(item: LifecycleItem, rules: [LifecycleRule], days: u64) -> Option<LifecycleActionKind> {
+    let action: Option<LifecycleActionKind> = .None
+    for rule in rules {
+        if !item.key.starts_with(rule.prefix) { continue }
+        if days >= (rule.delete_after_days ?? std.u64.MAX) { return .Some(.Expire) }
+        if item.tier is .Auto || item.tier is .Cold { continue }
+        if days >= (rule.move_to_cold_after_days ?? std.u64.MAX) { action = .Some(.MoveToCold) }
+        if action.is_none() && item.tier is .Standard && days >= (rule.move_to_infrequent_after_days ?? std.u64.MAX) {
+            action = .Some(.MoveToInfrequent)
+        }
+    }
+    action
+}
+
+priv fn lifecycle_prune(key: str, rules: [LifecycleRule], days: u64, newer: u64) -> bool {
+    let age: u64 = 0
+    let keep: u64 = 0
+    for rule in rules {
+        if !key.starts_with(rule.prefix) { continue }
+        age = std.num.max(age, rule.delete_noncurrent_after_days ?? 0)
+        keep = std.num.max(keep, rule.keep_noncurrent_versions ?? 0)
+    }
+    (age > 0 || keep > 0) && days >= age && newer >= keep
+}
+
+priv fn lifecycle_report(root: str, bucket: Bucket, rules: [LifecycleRule], options: LifecycleOptions, now: i64)
+    -> LifecycleReport needs { std.sys.Fs, BucketHashes } fails { BucketError, std.sys.IoError } {
+    let report = LifecycleReport {}
+    let key = ""
+    let current = ""
+    let current_id: Option<std.sys.FileId> = .None
+    let count: u64 = 0
+    let newer: u64 = 0
+    let last_ns: i64 = 0
+    for item in lifecycle_items(root, bucket, rules, now)? {
+        if item.key != key {
+            key = item.key.clone()
+            current = ""
+            count = 0
+            last_ns = 0
+        }
+        let days = ((now - item.created_ns) / BUCKET_DAY_NS).to_u64()
+        let kind = if item.noncurrent_ns == 0 {
+            current = item.revision.clone()
+            current_id = item.id
+            let .Some(action) = lifecycle_current(item, rules, days) else { continue }
+            action
+        } else {
+            if item.revision == current {
+                if current_id.is_none() || item.id != current_id { fail .Corrupt }
+                continue
+            }
+            if last_ns != item.noncurrent_ns {
+                last_ns = item.noncurrent_ns
+                newer = count
+            }
+            count += 1
+            let elapsed = ((now - item.noncurrent_ns) / BUCKET_DAY_NS).to_u64()
+            if !lifecycle_prune(key, rules, elapsed, newer) { continue }
+            LifecycleActionKind.DeleteNoncurrent
+        }
+        let action = LifecycleAction { key: key.clone(), revision: item.revision.clone(), kind }
+        let deleting = kind is .Expire || kind is .DeleteNoncurrent
+        if now / 1_000_000_000 < item.retain_until || (deleting && days < (options.retention_days ?? 0)) {
+            report.retained.push(move action)
+        } else {
+            if item.noncurrent_ns == 0 && bucket.versioned { count += 1 }
+            report.actions.push(move action)
+        }
+    }
+    report
+}
+
+priv fn lifecycle_execute(root: str, bucket: Bucket, action: LifecycleAction)
+    needs { std.sys.Fs, BucketHashes } fails { BucketError, std.sys.IoError } {
+    let leaf = bucket_object(bucket, action.key)?
+    let path = std.path.join(root, leaf)
+    if action.kind is .DeleteNoncurrent {
+        bucket_remove(root, "${path}.${action.revision}", false, action.revision)?
+    } else if action.kind is .Expire {
+        bucket_remove(root, path, bucket.versioned, action.revision)?
+    } else {
+        let (fd, attrs, start) = bucket_open(root, bucket, leaf)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if attrs.revision != action.revision { fail .PreconditionFailed }
+        attrs.storage_class = if action.kind is .MoveToCold { .Some(.Cold) } else { .Some(.Infrequent) }
+        let _ = bucket_rewrite_attrs(root, bucket, leaf, fd, start, move attrs)?
+    }
+}
+
+priv fn lifecycle_snapshot(root: str, bucket: Bucket, rules: [LifecycleRule], options: LifecycleOptions)
+    -> (i64, LifecycleReport) needs { std.sys.Fs, std.sys.Clock, BucketHashes } fails { BucketError, std.sys.IoError } {
+    let fd = bucket_lock(root, bucket, .Shared, false) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if std.sys.Fs.exists(root)? {
+                for entry in std.sys.Fs.list(root)? {
+                    if entry.name.starts_with("${bucket.name}.") { fail .InvalidRoot }
+                }
+            }
+            return (lifecycle_now()?, LifecycleReport {})
+        },
+        _ => ?
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let now = lifecycle_now()?
+    (now, lifecycle_report(root, bucket, rules, options, now)?)
+}
+
+priv fn bucket_preview_lifecycle(bucket: Bucket, rules: [LifecycleRule], options: LifecycleOptions)
+    -> LifecyclePreview needs { std.sys.Fs, std.sys.Env, std.sys.Clock, BucketHashes } fails { BucketError } {
+    if !storage_slug(bucket.name) { fail .InvalidName }
+    bucket.validate_lifecycle(rules, options)?
+    try {
+        let root = bucket_root(false)?
+        let (now, report) = lifecycle_snapshot(root, bucket, rules, options)?
+        LifecyclePreview {
+            report, root, bucket: bucket.name.clone(), versioned: bucket.versioned,
+            rules: rules.to_vec(), options, observed_ns: now,
+        }
+    } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
+}
+
+priv fn bucket_apply_lifecycle(bucket: Bucket, preview: LifecyclePreview)
+    -> LifecycleReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, BucketHashes } fails { BucketError } {
+    if preview.bucket != bucket.name || preview.versioned != bucket.versioned { fail .PreconditionFailed }
+    bucket.validate_lifecycle(preview.rules, preview.options)?
+    bucket_access(bucket, .Exclusive) { root =>
+        if preview.root != root { fail BucketError.PreconditionFailed }
+        let now = lifecycle_now()?
+        if now < preview.observed_ns { fail BucketError.InvalidClock }
+        let report = lifecycle_report(root, bucket, preview.rules, preview.options, now)?
+        if report != preview.report { fail BucketError.PreconditionFailed }
+        for action in report.actions { lifecycle_execute(root, bucket, action)? }
+        report
+    } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
+}
+
+pub fn Bucket.preview_lifecycle(bucket: Bucket, rules: [LifecycleRule], options: LifecycleOptions = .{})
+    -> LifecyclePreview needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { BucketError } {
+    provide { LocalBucketHashes } { bucket_preview_lifecycle(bucket, rules, options)? }
+}
+
+pub fn Bucket.apply_lifecycle(bucket: Bucket, preview: LifecyclePreview)
+    -> LifecycleReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { BucketError } {
+    provide { LocalBucketHashes } { bucket_apply_lifecycle(bucket, preview)? }
+}
+
+pub fn ProfiledBucket.preview_lifecycle(bucket: ProfiledBucket, rules: [LifecycleRule], options: LifecycleOptions = .{})
+    -> LifecyclePreview needs { std.sys.Fs, std.sys.Env, std.sys.Clock, OpenSsl } fails { BucketError } {
+    provide { ProfiledBucketHashes } { bucket_preview_lifecycle(bucket.inner, rules, options)? }
+}
+
+pub fn ProfiledBucket.apply_lifecycle(bucket: ProfiledBucket, preview: LifecyclePreview)
+    -> LifecycleReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, OpenSsl } fails { BucketError } {
+    provide { ProfiledBucketHashes } { bucket_apply_lifecycle(bucket.inner, preview)? }
+}
