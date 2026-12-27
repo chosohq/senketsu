@@ -38,6 +38,8 @@ bin/senketsu pubsub history issue-receipt --limit 10
 bin/senketsu pubsub failed issue-receipt
 ```
 
+Every queue command accepts `TOPIC SUBSCRIPTION` or `TOPIC.SUBSCRIPTION`, for example `bin/senketsu pubsub queue order-placed issue-receipt`. Use the full pair when multiple topics have `notify`: `pubsub pause orders.created notify` never pauses `orders.paid.notify`. An ambiguous short name, unknown pair or queue outside the mounted workload's grants is not dispatched. In the dashboard select the row for the intended topic. The inspector callback receives the [same key as the consume grant](../codegen/discovery/README.md#reusing-a-subscription-name); the response reports `topic` and the local `subscription` separately.
+
 - `queue` lists outstanding work in queue position order, not necessarily delivery order. `waiting` includes delayed retries; `active` means the lease is live. `failed` lists dead letters, newest failures first.
 - `history` shows recent changes, newest first. `show SUBSCRIPTION ID` includes the current row, if any, before that message's retained transitions. IDs are decimal **strings** so they round-trip through JSON. Entries contain state, attempt, byte count, timestamp and optional trace ID. They omit bodies, attributes, ordering keys and failure reasons. Trace links require the corresponding trace to still be in memory.
 - `pause` stops new claims after the change commits, not publishing, expiry, already-started claims or in-flight work. It persists through app restarts. `resume` allows claims again.

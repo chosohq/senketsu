@@ -101,7 +101,8 @@ provide { std.sys.Host, std.tasks.PoolTasks, senketsu.OpenSsl, http.LiteralLooku
   copied. Supply ordinary test settings separately; never print the bindings.
 * Use `data.cache(Cache { name: "cart" })` for each logical Redis store.
   The scoped connection supports the normal keyed operations. Redis `COPY`
-  retains the type and expiration; the clock keeps running. Raw clients and
+  retains the type and expiration; the clock keeps running. Live Redis
+  channels are private to each test and aren't snapshotted. Raw clients and
   arbitrary application files outside these bindings are not intercepted.
 * For analytics supply `analytics: [ClickHouse { name: "stats", port,
   migrations: "..." }]` and use `data.clickhouse("stats")?`. The disposable

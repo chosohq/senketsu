@@ -1,0 +1,170 @@
+namespace senketsu
+
+priv struct CacheRoutes {
+    prefix: str,
+    targets: Vec<Vec<u8>>,
+    patterns: bool,
+}
+
+pub linear struct CacheSubscription {
+    priv client: Option<redis.Client>,
+    priv routes: CacheRoutes,
+}
+
+priv fn cache_routes<T: CacheArgument>(target: CacheSubscriptions, names: [T], patterns: bool) -> CacheRoutes
+    fails { CacheError } {
+    let prefix = match target.prefix { .Ok(p) => p.clone(), .Err(e) => fail e }
+    if names.len() == 0 || names.len() > target.config.limits.max_aggregate_len { fail .InvalidCommand }
+    let targets: Vec<Vec<u8>> = Vec.with_capacity(names.len())
+    for name in names { targets.push(cache_channel(prefix, name.redis_bytes())) }
+    targets.sort_unstable_by { a, b => std.bytes.cmp(a, b) }
+    targets.dedup()
+    CacheRoutes { prefix, targets, patterns }
+}
+
+priv fn cache_confirm(frame: redis.Value, kind: str, expected: [u8], count: u64) -> bool {
+    let .Array(parts) | .Push(parts) = frame else { return false }
+    if parts.len() != 3 { return false }
+    let .Bulk(verb) = parts[0] else { return false }
+    let .Bulk(name) = parts[1] else { return false }
+    let .Int(n) = parts[2] else { return false }
+    std.bytes.eq(verb, kind) && std.bytes.eq(name, expected) && n == count.to_i64()
+}
+
+priv fn confirm_cache_routes(mut client: redis.Client, routes: CacheRoutes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    let cmd = if routes.patterns { "PSUBSCRIBE" } else { "SUBSCRIBE" }
+    let kind = if routes.patterns { "psubscribe" } else { "subscribe" }
+    let args: Vec<redis.Arg> = [.Str(cmd)]
+    for target in routes.targets { args.push(.Bytes(target.clone())) }
+    let reply = client.cmd(args) catch { e => fail cache_error(e) }
+    if client.dropped_pushes() != 0 { fail .Connection }
+    if routes.targets.len() == 1 {
+        if !cache_confirm(reply, kind, routes.targets[0], 1) { fail .WrongType }
+        return
+    }
+    let .Array(frames) = move reply else { fail .WrongType }
+    if frames.len() != routes.targets.len() { fail .WrongType }
+    for i in 0..frames.len() {
+        if !cache_confirm(frames[i], kind, routes.targets[i], i + 1) { fail .WrongType }
+    }
+}
+
+priv layer CacheChannelPoll: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>)
+        -> u64 fails { std.sys.IoError } {
+        if std.tasks.scope_cancelled() { fail std.sys.io(.Other { code: std.os.ECANCELED }, "subscription cancelled") }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+priv fn open_subscription(target: CacheSubscriptions, move routes: CacheRoutes) -> CacheSubscription
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { CacheError } {
+    if std.tasks.scope_cancelled() { fail .Closed }
+    let config = target.config.clone()
+    let timeout = std.num.min<u64>(config.read_timeout_ms, std.i64.MAX.to_u64() / 1_000_000)
+    config.read_timeout_ms = 0
+    let client = provide { CacheChannelPoll } {
+        redis.Client.connect(config) catch { e => fail cache_error(e) }
+    }
+    let socket = std.sync.Mutex.new(move client)
+    let result: Result<(), CacheError> = try {
+        with_timeout(std.time.millis(timeout.to_i64())) {
+            socket.with { mut c =>
+                provide { CacheChannelPoll } { try confirm_cache_routes(mut c, routes) }
+            }
+        }
+    } catch { std.tasks.Timeout {} => .Err(.Timeout) }
+    let ready = std.sync.Mutex.into_inner(move socket)
+    errdefer ready.close()
+    if result is .Err(e) { fail e }
+    if std.tasks.scope_cancelled() { fail .Closed }
+    CacheSubscription { client: .Some(move ready), routes: move routes }
+}
+
+pub fn CacheSubscriptions.subscribe<T: CacheArgument>(target: CacheSubscriptions, channels: [T]) -> CacheSubscription
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { CacheError } {
+    open_subscription(target, cache_routes(target, channels, false)?)?
+}
+
+pub fn CacheSubscriptions.psubscribe<T: CacheArgument>(target: CacheSubscriptions, patterns: [T]) -> CacheSubscription
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { CacheError } {
+    open_subscription(target, cache_routes(target, patterns, true)?)?
+}
+
+pub fn CachePubSub.subscribe<T: CacheArgument>(group: CachePubSub, channels: [T]) -> CacheSubscription
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { CacheError } {
+    group.target.subscribe(channels)?
+}
+
+pub fn CachePubSub.psubscribe<T: CacheArgument>(group: CachePubSub, patterns: [T]) -> CacheSubscription
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { CacheError } {
+    group.target.psubscribe(patterns)?
+}
+
+priv fn cache_message(routes: CacheRoutes, move parts: Vec<redis.Value>) -> Option<CacheMessage> {
+    if parts.len() != (if routes.patterns { 4 } else { 3 }) { return .None }
+    let .Some(.Bulk(payload)) = parts.try_pop() else { return .None }
+    let .Some(.Bulk(name)) = parts.try_pop() else { return .None }
+    if !std.bytes.starts_with(name, routes.prefix) { return .None }
+    let pattern_bytes: Option<Vec<u8>> = .None
+    let pattern: Option<str> = .None
+    let channel_bytes = name.slice(routes.prefix.len(), name.len())
+    let target = if routes.patterns {
+        let .Some(.Bulk(glob)) = parts.try_pop() else { return .None }
+        if !std.bytes.starts_with(glob, routes.prefix) { return .None }
+        let bytes = glob.slice(routes.prefix.len(), glob.len())
+        pattern = .Some(std.text.from_utf8_lossy(bytes))
+        pattern_bytes = .Some(move bytes)
+        glob
+    } else { name }
+    let .Some(.Bulk(kind)) = parts.try_pop() else { return .None }
+    if !std.bytes.eq(kind, if routes.patterns { "pmessage" } else { "message" }) { return .None }
+    let i = routes.targets.view_of().partition_point { t => std.bytes.cmp(t, target) is .Less }
+    if i == routes.targets.len() || routes.targets[i] != target { return .None }
+    .Some(CacheMessage { channel: std.text.from_utf8_lossy(channel_bytes), channel_bytes, pattern, pattern_bytes, payload })
+}
+
+priv fn next_cache_message(mut slot: Option<redis.Client>, routes: CacheRoutes) -> Option<CacheMessage>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(client) = move slot else {
+        slot = .None
+        return .None
+    }
+    let message: Option<CacheMessage> = provide { CacheChannelPoll } {
+        if std.tasks.scope_cancelled() { .None }
+        else {
+            match move (try client.next_push()) {
+                .Ok(parts) => cache_message(routes, move parts),
+                .Err(_) => .None,
+            }
+        }
+    }
+    if message.is_none() || std.tasks.scope_cancelled() {
+        client.close()
+        slot = .None
+        return .None
+    }
+    slot = .Some(move client)
+    message
+}
+
+pub fn CacheSubscription.next(mut sub: CacheSubscription) -> Option<CacheMessage>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    next_cache_message(mut sub.client, sub.routes)
+}
+
+pub fn CacheSubscription.cancel(mut sub: CacheSubscription) needs { std.sys.Net, std.sys.Poll } {
+    if move std.mem.replace(mut sub.client, .None) is .Some(client) { client.close() }
+}
+
+pub fn CacheSubscription.close(move sub: CacheSubscription) needs { std.sys.Net, std.sys.Poll } {
+    let CacheSubscription { client, .. } = move sub
+    if move client is .Some(c) { c.close() }
+}

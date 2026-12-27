@@ -26,7 +26,7 @@ export const resourcePage = {
 export const sectionFor = (page: Page) => sections.find(section => section.key === page)!
 export const hash = (page: Page, ...parts: string[]) => `#${[page, ...parts].map(encodeURIComponent).join('/')}`
 export const requestLink = (route: Endpoint) => hash('requests', route.service, route.method, route.path)
-export const resourceLink = (item: Resource) => hash(resourcePage[item.kind], item.name, item.service, item.kind)
+export const resourceLink = (item: Resource) => hash(resourcePage[item.kind], resourceName(item), item.service, item.kind)
 export const resourceDetail = (item: Resource) => item.kind === 'secret' ? 'Value hidden' : item.detail
 
 export function parseHash(fragment: string) {
@@ -63,3 +63,20 @@ export function groupServices(services: Service[], by: GroupBy) {
   }
   return [...groups].sort(([a], [b]) => Number(!a) - Number(!b) || a.localeCompare(b))
 }
+
+export function findResource(items: Resource[], [name, service, kind]: string[]) {
+  const matches = items.filter(r => (!kind || kind === r.kind) && (r.name === name || resourceName(r) === name))
+  if (matches.filter(r => r.kind === 'subscription').length > 1) return
+  const targets = service ? matches.filter(r => service === r.service) : matches
+  return targets.length === 1 ? targets[0] : undefined
+}
+
+export function selectedQueue(items: Resource[], params: string[]) {
+  const selected = findResource(items, params)
+  if (selected?.kind === 'subscription') return selected
+  if (params.length && !selected) return
+  const queues = items.filter(r => r.kind === 'subscription' && (!selected || r.detail === selected.name))
+  return queues.length === 1 ? queues[0] : undefined
+}
+
+export const resourceName = (item: Resource) => item.kind === 'subscription' ? `${item.detail}.${item.name}` : item.name

@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { readFileSync, realpathSync, statSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
+import { queueNames } from "./subscriptions.mjs"
 
 const [compiler, directory, mode, compiled] = process.argv.slice(2)
 const types = {
@@ -235,17 +236,31 @@ function analyze() {
   const text = sources(refs.map(c => c.name))
   const bindings = new Map()
   const resources = new Map()
-  const key = r => `${r.kind}:${r.kind === "secret" ? r.service + ":" : ""}${r.name.replaceAll("_", "-")}`
+  const key = r => {
+    const scope = r.kind === "subscription" ? r.detail : r.kind === "secret" ? r.service : ""
+    return `${r.kind}:${scope}:${r.name.replaceAll("_", "-")}`
+  }
   for (const ref of refs) {
     const binding = declaration(ref, ref.target.split(".")[1], text.get(ref.name), owner(ref, false), root)
     bindings.set(ref.name, binding)
-    if (binding.named) continue
-    const id = key(binding.resource)
-    const prior = resources.get(id)
-    if (prior) fail(binding.at, `duplicate resource, first declared at ${prior.at}`)
-    resources.set(id, binding)
   }
   const calls = callers(bindings.keys(), "all")
+  for (const binding of bindings.values()) {
+    if (binding.named) continue
+    if (binding.topic) {
+      const topics = calls.filter(c => c.name === binding.symbol && bindings.get(c.target)?.type === "Topic")
+      if (topics.length !== 1) fail(binding.at, `unresolved subscription topic: ${binding.topic}`)
+      binding.resource.detail = bindings.get(topics[0].target).resource.name
+    }
+    const id = key(binding.resource)
+    const prior = resources.get(id)
+    if (prior) {
+      const {detail, name} = binding.resource
+      const target = binding.topic ? ` subscription ${detail}.${name}` : ""
+      fail(binding.at, `duplicate resource${target}, first declared at ${prior.at}`)
+    }
+    resources.set(id, binding)
+  }
   for (const b of bindings.values()) {
     validateName(b)
     if (b.named) {
@@ -253,12 +268,8 @@ function analyze() {
       if (!target || target.resource.name !== b.resource.name) fail(b.at, "unresolved named resource")
       b.resource = target.resource
     }
-    if (b.topic) {
-      const edge = calls.find(c => c.name === b.symbol && bindings.get(c.target)?.type === "Topic")
-      if (!edge) fail(b.at, "unresolved subscription topic")
-      b.resource.detail = bindings.get(edge.target).resource.name
-    }
   }
+  const queues = queueNames([...resources.values()].map(b => b.resource))
   const bodies = sources([...calls, ...methods].map(c => c.name))
   const helpers = [...bodies].filter(([name, body]) => !bindings.has(name) && /^(?:namespace [\w.]+;\s*)?(?:priv )?fn /.test(body))
   const tests = new Set(symbols(helpers.map(([name]) => name), "--callers", "--kind", "all")
@@ -270,7 +281,8 @@ function analyze() {
     if (tests.has(call.name) || bindings.get(call.name)?.topic) continue
     const service = owner(call)
     const binding = bindings.get(call.target)
-    const {kind, name, service: owning} = binding.resource
+    const {kind, name: local, service: owning, detail} = binding.resource
+    const name = kind === "subscription" ? queues.get(`${detail}.${local}`) : local
     const body = expressions(bodies.get(call.name), location(call))
     const namespace = body.match(/^namespace ([\w.]+);/)?.[1]
     const matches = [...body.matchAll(/\b\w+(?:\s*\.\s*\w+)*\b/g)].filter(m => {
@@ -291,7 +303,7 @@ function analyze() {
       for (const action of actions.get(target)) {
         const use = {service, kind, name, action}
         uses.set(JSON.stringify(use), use)
-        sites.push({...use, binding:call.target, operation, at})
+        sites.push({...use, ...(kind === "subscription" ? {topic:detail} : {}), binding:call.target, operation, at})
       }
     }
   }
