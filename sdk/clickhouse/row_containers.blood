@@ -1,0 +1,198 @@
+namespace senketsu
+
+pub fn ch_check_record(source: ClickHouseInput, count: u64) fails { ClickHouseFetchError } {
+    match source {
+        .Row(row) => ch_check_shape(row)?,
+        .Value(v) => match v {
+            .Tuple(items) | .Array(items) => {
+                if items.len() != count { fail .Decode("invalid length ${items.len()}, expected $count") }
+            },
+            .Map(_) => {},
+            _ => fail .Decode("expected a tuple or map"),
+        },
+        .Missing => fail .Decode("missing record"),
+    }
+}
+
+priv fn ch_matches(key: str, name: str, alias: str) -> bool {
+    key == name || (!alias.is_empty() && key == alias)
+}
+
+priv fn ch_field(source: ClickHouseInput, name: str, alias: str, slot: u64)
+    -> Option<(view str, view ClickHouseValue)> from { source, name, alias } fails { ClickHouseFetchError } {
+    let found: Option<(view str, view ClickHouseValue)> = .None
+    match source {
+        .Row(row) => {
+            for i in 0..row.columns.len() {
+                if !ch_matches(row.columns[i].name, name, alias) { continue }
+                if found.is_some() { fail .Decode("duplicate field `$name`") }
+                let .Some(value) = row.values.get_view(i) else { fail .Decode("missing column value") }
+                found = .Some((row.columns[i].name, value))
+            }
+        },
+        .Value(v) => match v {
+            .Tuple(items) | .Array(items) => {
+                if items.get_view(slot) is .Some(value) { return .Some((name, value)) }
+            },
+            .Map(entries) => {
+                for entry in entries {
+                    let key = ch_text(entry.0)?
+                    if !ch_matches(key, name, alias) { continue }
+                    if found.is_some() { fail .Decode("duplicate field `$name`") }
+                    found = .Some((if key == name { name } else { alias }, entry.1))
+                }
+            },
+            _ => fail .Decode("expected a tuple or map"),
+        },
+        .Missing => {},
+    }
+    found
+}
+
+pub fn ch_decode_field<T: ClickHouseDecode>(source: ClickHouseInput, name: str, alias: str, slot: u64)
+    -> T from {} fails { ClickHouseFetchError } {
+    let .Some((key, v)) = ch_field(source, name, alias, slot)? else {
+        return T.decode_clickhouse(.Missing) ?? fail .Decode("missing field `$name`")
+    }
+    ch_column<T>(key, v)?
+}
+
+pub fn ch_decode_label(source: ClickHouseInput) -> str fails { ClickHouseFetchError } {
+    let v = ch_scalar(source)?
+    if v is .Json(text) { return ch_decode_label(.Value(ch_read_json(text)?))? }
+    if v is .Map(entries) {
+        if entries.len() != 1 { fail .Decode("expected exactly one variant") }
+        return ch_text(entries[0].0)?
+    }
+    ch_text(v)?
+}
+
+pub fn ch_decode_unit(source: ClickHouseInput) fails { ClickHouseFetchError } {
+    let v = ch_scalar(source)?
+    if v is .Json(text) { return ch_decode_unit(.Value(ch_read_json(text)?))? }
+    if v is .Map(entries) {
+        if entries.len() != 1 || !(entries[0].1 is .Null) { fail .Decode("unexpected variant payload") }
+    }
+}
+
+pub fn ch_decode_unknown() -> ClickHouseFetchError { .Decode("unknown variant") }
+
+pub fn ch_decode_payload<T: ClickHouseDecode>(
+    source: ClickHouseInput, name: str, alias: str, slot: u64, count: u64, positional: bool,
+) -> T from {} fails { ClickHouseFetchError } {
+    let v = ch_scalar(source)?
+    if v is .Json(text) { return ch_decode_payload<T>(.Value(ch_read_json(text)?), name, alias, slot, count, positional)? }
+    let .Map(entries) = v else { fail .Decode("expected variant payload") }
+    if entries.len() != 1 { fail .Decode("expected exactly one variant") }
+    let payload = entries[0].1
+    if positional && count == 1 { return ch_cell<T>(payload)? }
+    let inner = ClickHouseInput.Value(payload)
+    if positional { return ch_tuple_item<T>(inner, slot, count)? }
+    ch_check_record(inner, count)?
+    ch_decode_field<T>(inner, name, alias, slot)?
+}
+
+priv fn ch_tuple_item<T: ClickHouseDecode>(source: ClickHouseInput, slot: u64, count: u64)
+    -> T from {} fails { ClickHouseFetchError } {
+    match source {
+        .Row(row) => {
+            ch_check_shape(row)?
+            if row.len() != count || slot >= row.len() { fail .Decode("invalid length ${row.len()}, expected $count") }
+            ch_column<T>(row.columns[slot].name, row.values[slot])?
+        },
+        .Value(v) => match v {
+            .Array(items) | .Tuple(items) => {
+                if items.len() != count || slot >= items.len() { fail .Decode("invalid length ${items.len()}, expected $count") }
+                ch_cell<T>(items[slot])?
+            },
+            .String(bytes) => {
+                if bytes.len() != count || slot >= bytes.len() { fail .Decode("invalid length ${bytes.len()}, expected $count") }
+                ch_cell<T>(.UInt(bytes[slot].to_u64()))?
+            },
+            _ => fail .Decode("expected a sequence"),
+        },
+        .Missing => fail .Decode("missing tuple"),
+    }
+}
+
+impl<T: ClickHouseDecode> ClickHouseDecode for Vec<T> {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        let out: Vec<T> = []
+        match source {
+            .Row(row) => {
+                ch_check_shape(row)?
+                for i in 0..row.len() { out.push(ch_column<T>(row.columns[i].name, row.values[i])?) }
+            },
+            .Value(v) => match v {
+                .Array(items) | .Tuple(items) => {
+                    for item in items { out.push(ch_cell<T>(item)?) }
+                },
+                .String(bytes) => {
+                    for byte in bytes { out.push(ch_cell<T>(.UInt(byte.to_u64()))?) }
+                },
+                _ => fail .Decode("expected a sequence"),
+            },
+            .Missing => fail .Decode("missing sequence"),
+        }
+        out
+    }
+}
+
+priv fn ch_map_len(source: ClickHouseInput) -> u64 fails { ClickHouseFetchError } {
+    match source {
+        .Row(row) => { ch_check_shape(row)?; row.len() },
+        .Value(v) => {
+            let .Map(entries) = v else { fail .Decode("expected a map") }
+            entries.len()
+        },
+        .Missing => fail .Decode("missing map"),
+    }
+}
+
+priv fn ch_map_item<K: ClickHouseDecode, V: ClickHouseDecode>(source: ClickHouseInput, i: u64)
+    -> (K, V) from {} fails { ClickHouseFetchError } {
+    match source {
+        .Row(row) => {
+            let name = row.columns[i].name
+            (ch_cell<K>(.String(std.bytes.of_str(name)))?, ch_column<V>(name, row.values[i])?)
+        },
+        .Value(v) => {
+            let .Map(entries) = v else { fail .Decode("expected a map") }
+            (ch_cell<K>(entries[i].0)?, ch_cell<V>(entries[i].1)?)
+        },
+        .Missing => fail .Decode("missing map"),
+    }
+}
+
+impl<K: ClickHouseDecode + Eq + Hash, V: ClickHouseDecode> ClickHouseDecode for Map<K, V> {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        let out: Map<K, V> = Map.new()
+        for i in 0..ch_map_len(source)? {
+            let (key, value) = ch_map_item<K, V>(source, i)?
+            out.insert(move key, move value)
+        }
+        out
+    }
+}
+
+impl<K: ClickHouseDecode + Eq + Hash, V: ClickHouseDecode> ClickHouseDecode for std.OrderedMap<K, V> {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        let out: std.OrderedMap<K, V> = std.OrderedMap.new()
+        for i in 0..ch_map_len(source)? {
+            let (key, value) = ch_map_item<K, V>(source, i)?
+            out.insert(move key, move value)
+        }
+        out
+    }
+}
+
+impl<K: ClickHouseDecode + std.Ord, V: ClickHouseDecode> ClickHouseDecode for std.BTreeMap<K, V> {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        let out: std.BTreeMap<K, V> = std.BTreeMap.new()
+        for i in 0..ch_map_len(source)? {
+            let (key, value) = ch_map_item<K, V>(source, i)?
+            out.insert(move key, move value)
+        }
+        out
+    }
+}

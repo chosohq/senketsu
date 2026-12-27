@@ -19,7 +19,7 @@ export function inventory(read = path => readFileSync(path, 'utf8')) {
   const rules = new Map()
   const models = new Map()
   const tests = new Map()
-  const areas = new Set(['boundary', 'broker', 'cache', 'configcli', 'configdeploy', 'configduration', 'configlive', 'configschema',
+  const areas = new Set(['boundary', 'broker', 'cache', 'clickhouse', 'configcli', 'configdeploy', 'configduration', 'configlive', 'configschema',
     'declaration', 'delivery', 'environment', 'fixtures', 'ingress', 'lifecycle',
     'objects', 'permissions', 'release', 'replicas', 'settings', 'shutdown', 'sql', 'storage', 'telemetry', 'tools', 'workloads'])
   for (const file of readdirSync(directory)) {

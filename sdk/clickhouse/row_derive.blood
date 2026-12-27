@@ -1,0 +1,92 @@
+namespace senketsu
+
+priv fn ch_field_name(attrs: Vec<std.meta.AttrArg>, name: str) -> str fails { std.meta.Refused } {
+    std.meta.attr_str(attrs, "rename", name)?
+}
+
+priv fn ch_field_inits(
+    mut b: std.meta.Builder, source: std.meta.Expr, fields: Vec<std.meta.Field>, decode: std.meta.Def, variant: bool,
+) -> Vec<std.meta.FieldInit> fails { std.meta.Refused } {
+    let inits: Vec<std.meta.FieldInit> = []
+    let names: Vec<str> = []
+    let count = std.meta.u64_lit(mut b, fields.len())
+    let positional = std.meta.is_positional(fields)
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let name = ch_field_name(f.attrs, f.name)?
+        let alias = std.meta.attr_str(f.attrs, "alias", "")?
+        if names.contains(name) || (!alias.is_empty() && (alias == name || names.contains(alias))) {
+            fail std.meta.Refused { field: f.name.clone(), reason: "duplicate ClickHouse field name or alias" }
+        }
+        names.push(name.clone())
+        if !alias.is_empty() { names.push(alias.clone()) }
+        let slot = std.meta.u64_lit(mut b, i)
+        let read: std.meta.Expr = if variant {
+            quote { $decode::<$(f.ty)>($source, $name, $alias, $slot, $count, $positional)? }
+        } else {
+            quote { $decode::<$(f.ty)>($source, $name, $alias, $slot)? }
+        }
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: read })
+    }
+    inits
+}
+
+priv fn ch_variant_decoder(
+    s: std.meta.Schema, mut b: std.meta.Builder, source: std.meta.Expr, variants: Vec<std.meta.Variant>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let label = std.meta.declared_use(s, "senketsu.ch_decode_label")?
+    let unknown = std.meta.declared_use(s, "senketsu.ch_decode_unknown")?
+    let unit = std.meta.declared_use(s, "senketsu.ch_decode_unit")?
+    let decode = std.meta.declared_use(s, "senketsu.ch_decode_payload")?
+    let arms: Vec<std.meta.MatchArm> = []
+    let names: Vec<str> = []
+    for v in variants {
+        let name = ch_field_name(v.attrs, v.name)?
+        let alias = std.meta.attr_str(v.attrs, "alias", "")?
+        let body: std.meta.Expr = if v.fields.is_empty() {
+            let make = std.meta.enum_unit(mut b, s.target, v.name)
+            quote { $unit($source)?; $make }
+        } else {
+            let inits = ch_field_inits(mut b, source, v.fields, decode, true)?
+            if std.meta.is_positional(v.fields) {
+                std.meta.positional_variant(mut b, s.target, v.name, inits)
+            } else {
+                std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: inits })
+            }
+        }
+        let labels: Vec<str> = if alias.is_empty() { [name.clone()] } else { [name.clone(), alias.clone()] }
+        for key in labels {
+            if names.contains(key) {
+                fail std.meta.Refused { field: v.name.clone(), reason: "duplicate ClickHouse variant name or alias" }
+            }
+            names.push(key.clone())
+            let pat = std.meta.str_pat(mut b, key)
+            arms.push(std.meta.arm(mut b, pat, body))
+        }
+    }
+    let fallback: std.meta.Expr = quote { fail $unknown() }
+    let other = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, other, fallback))
+    let tag: std.meta.Expr = quote { $label($source)? }
+    std.meta.match_expr(mut b, tag, arms)
+}
+
+@budget(max_steps: 500000)
+pub fn derive_clickhouse(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    let b = std.meta.builder(s)
+    let source = std.meta.param(mut b, 0)
+    let body = match std.meta.def_info(s, s.target).shape {
+        .Struct { fields, .. } => {
+            let decode = std.meta.declared_use(s, "senketsu.ch_decode_field")?
+            let check = std.meta.declared_use(s, "senketsu.ch_check_record")?
+            let count = std.meta.u64_lit(mut b, fields.len())
+            let inits = ch_field_inits(mut b, source, fields, decode, false)?
+            let record = std.meta.quote_record(mut b, s.target, inits)
+            quote { $check($source, $count)?; $record }
+        },
+        .Enum { variants, .. } => ch_variant_decoder(s, mut b, source, variants)?,
+        _ => fail std.meta.Refused { field: "", reason: "ClickHouseDecode expects a struct or enum" },
+    }
+    std.meta.emit_one(b, "decode_clickhouse", .Default, body)
+}

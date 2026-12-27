@@ -1,0 +1,279 @@
+namespace senketsu
+
+@derive(ClickHouseDecode, Eq)
+priv struct ClickHouseEvent {
+    id: u64,
+    @ClickHouseDecode(rename: "kind")
+    label: str,
+    score: Option<i32>,
+}
+
+priv fn clickhouse_disposable(target: str) -> Option<ClickHouse> {
+    let parts = target.split(":")
+    if parts.len() != 3 || parts[1].len() != 12 || !std.enc.is_lower_hex(parts[1]) || parts[2] != "install" { return .None }
+    let port = std.num.parse_u64(parts[0]) ?? return .None
+    if port == 0 || port > 65535 { return .None }
+    .Some(ClickHouse { name: "ch_test_${parts[1]}", port: port.to_u16() })
+}
+
+test "clickhouse fetch disposable reads typed and dynamic zero one many and recovers after bad calls" {
+    provide { std.sys.Host } {
+        let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
+        if target.is_empty() { std.r#test.skip("run bash tests/clickhouse.sh"); return }
+        let .Some(db) = clickhouse_disposable(target) else { assert false; return }
+        assert db.prepare("SELECT concat('ch_test_', hostName())").fetch_one<str>()? == db.name
+        let _ = db.prepare("SELECT 1").query_id("senketsu-unused")
+        let settings = "SELECT toUInt64(getSetting('max_execution_time')), toUInt64(getSetting('readonly'))"
+        assert db.prepare(settings).setting("max_execution_time", "2").fetch_one<(u64, u64)>()? == (2, 2)
+        assert db.prepare(settings).fetch_one<(u64, u64)>()? == (10, 2)
+        let label = "O'Reilly\\n\t猫+&?#%\r\n"
+        let event = ClickHouseEvent { id: 42, label: label.clone(), score: .None }
+        for count in 0..3 {
+            let q = db.prepare("SELECT {label:String} AS kind, number + 42 AS id, NULL::Nullable(Int32) AS score FROM numbers({n:UInt8})")
+                .param("label", label).param("n", "$count")
+            let typed = q.fetch_all<ClickHouseEvent>()?
+            let rows = q.fetch_all<ClickHouseRow>()?
+            assert typed.len() == count && rows.len() == count
+            for i in 0..count {
+                let row = rows[i]
+                assert row.columns()[0].name == "kind" && row.columns()[2].type_name == "Nullable(Int32)"
+                assert row.columns()[2].ty == .Nullable(.Int32) && row.values()[2] == .Null
+                assert row.try_get<u64>(.Index(1))? == 42 + i && row.get<str>(.Name("kind")) == label
+                assert row.deserialize<ClickHouseEvent>()? == typed[i]
+                assert (try row.try_get<str>(.Index(3))) is .Err(.InvalidArgument(_))
+                assert (try row.try_get<u64>(.Name("kind"))) is .Err(.Decode(_))
+            }
+            if count == 0 {
+                assert q.fetch_first<ClickHouseEvent>()?.is_none() && q.fetch_first<ClickHouseRow>()?.is_none()
+                assert q.fetch_optional<ClickHouseEvent>()?.is_none() && q.fetch_optional<ClickHouseRow>()?.is_none()
+                assert (try q.fetch_one<ClickHouseEvent>()) is .Err(.NoRows)
+                assert (try q.fetch_one<ClickHouseRow>()) is .Err(.NoRows)
+            } else {
+                assert q.fetch_first<ClickHouseEvent>()? == .Some(event.clone())
+                assert q.fetch_first<ClickHouseRow>()? == .Some(rows[0].clone())
+                if count == 1 {
+                    assert q.fetch_optional<ClickHouseEvent>()? == .Some(event.clone())
+                    assert q.fetch_optional<ClickHouseRow>()? == .Some(rows[0].clone())
+                    assert q.fetch_one<ClickHouseEvent>()? == event && q.fetch_one<ClickHouseRow>()? == rows[0]
+                } else {
+                    assert (try q.fetch_optional<ClickHouseEvent>()) is .Err(.TooManyRows)
+                    assert (try q.fetch_optional<ClickHouseRow>()) is .Err(.TooManyRows)
+                    assert (try q.fetch_one<ClickHouseEvent>()) is .Err(.TooManyRows)
+                    assert (try q.fetch_one<ClickHouseRow>()) is .Err(.TooManyRows)
+                }
+            }
+        }
+        let q = db.prepare("SELECT number + 255 AS n FROM numbers(2)")
+        assert (try q.fetch_all<u8>()) is .Err(.Decode(_))
+        assert (try q.fetch_one<u8>()) is .Err(.TooManyRows)
+        assert q.fetch_first<u8>()? == .Some(255)
+        assert (try db.prepare("SELECT 1, 2").fetch_one<u8>()) is .Err(.Decode(_))
+        assert (try db.prepare("SELECT 1, 2").fetch_one<(u8,)>()) is .Err(.Decode(_))
+        let pair = db.prepare("SELECT 1, 'two'").fetch_one<(u8, str)>()?
+        assert pair == (1, "two")
+        let .Err(error) = try db.prepare("SELECT * FROM no_such_table").fetch_all<u8>() else { assert false; return }
+        assert error.code() == .Some(60)
+        let .Server { name, message, .. } = error else { assert false; return }
+        assert name == "UNKNOWN_TABLE" && message.starts_with("Code: 60.")
+        assert (try db.prepare("SELECT 1").setting("no_such_setting", "1").fetch_one<u8>()) is .Err(.Server { .. })
+        assert (try db.prepare("CREATE TABLE forbidden (id UInt8) ENGINE = Memory").fetch_all<ClickHouseRow>()) is .Err(.Server { .. })
+        assert db.prepare("SELECT count() FROM system.tables WHERE database=currentDatabase() AND name='forbidden'").fetch_one<u64>()? == 0
+        assert db.prepare("SELECT count() FROM numbers(99)").fetch_one<u64>()? == 99
+    }
+}
+
+priv fn clickhouse_slow(db: ClickHouse, id: str) -> ClickHouseQuery {
+    db.prepare("SELECT number AS id, sleepEachRow(0.1) AS delay, repeat('z', 12000) AS pad FROM numbers(80)")
+        .setting("max_block_size", "1").setting("max_threads", "1").query_id(id)
+}
+
+priv fn clickhouse_read_prefix(db: ClickHouse) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { ClickHouseFetchError } {
+    let rows = clickhouse_slow(db, "senketsu-drop").fetch<ClickHouseRow>()?
+    defer rows.close()
+    if rows.query_id() != "senketsu-drop" || rows.columns().len() != 3 || rows.columns()[0].name != "id"
+        || rows.columns()[0].type_name != "UInt64" || rows.columns()[0].ty != .UInt64 { fail .Decode("wrong metadata") }
+    let first = rows.next()? ?? fail .NoRows
+    let id: str = rows.query_id().to_owned()
+    let active = db.prepare("SELECT count() FROM system.processes WHERE query_id = {id:String} AND is_cancelled = 0")
+        .param("id", id).fetch_one<u64>()?
+    if active != 1 || first.try_get<str>(.Name("pad"))?.len() != 12000 { fail .Decode("not streaming") }
+    first.try_get<u64>(.Index(0))?
+}
+
+test "clickhouse fetch disposable releases in flight reads on early return cancel cardinality and decode" {
+    provide { std.sys.Host } {
+        let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
+        if target.is_empty() { std.r#test.skip("run bash tests/clickhouse.sh"); return }
+        let .Some(db) = clickhouse_disposable(target) else { assert false; return }
+        assert clickhouse_read_prefix(db)? == 0
+        let rows = clickhouse_slow(db, "senketsu-cancel").fetch<ClickHouseRow>()?
+        defer rows.close()
+        assert rows.next()?.is_some()
+        rows.cancel()
+        assert (try rows.next()) is .Err(.Canceled) && rows.next()?.is_none()
+        assert clickhouse_slow(db, "senketsu-first").fetch_first<ClickHouseRow>()?.is_some()
+        assert (try clickhouse_slow(db, "senketsu-many").fetch_optional<ClickHouseRow>()) is .Err(.TooManyRows)
+        assert (try clickhouse_slow(db, "senketsu-decode").fetch_all<u8>()) is .Err(.Decode(_))
+        let events = db.prepare("SELECT number AS id, 'recovered' AS kind, NULL::Nullable(Int32) AS score FROM numbers(3)")
+            .query_id("senketsu-complete").fetch<ClickHouseEvent>()?
+        defer events.close()
+        assert events.query_id() == "senketsu-complete"
+        let summary = ""
+        events.show(mut summary)
+        assert summary.contains("senketsu-complete") && !summary.contains("recovered")
+        for id in 0..3 {
+            let .Some(event) = events.next()? else { assert false; return }
+            assert event.id == id && event.label == "recovered" && event.score.is_none()
+        }
+        assert events.next()?.is_none() && events.next()?.is_none()
+    }
+}
+
+test "clickhouse fetch disposable delivers late server errors and permits projection recovery" {
+    provide { std.sys.Host } {
+        let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
+        if target.is_empty() { std.r#test.skip("run bash tests/clickhouse.sh"); return }
+        let .Some(db) = clickhouse_disposable(target) else { assert false; return }
+        let q = db.prepare("SELECT number, repeat('z', 10240) AS pad, throwIf(number = 60) FROM numbers(70)")
+            .setting("max_block_size", "1").setting("max_threads", "1")
+        let rows = q.fetch<ClickHouseRow>()?
+        defer rows.close()
+        assert !rows.query_id().is_empty()
+        let received: u64 = 0
+        loop {
+            let row = rows.next() catch {
+                error => {
+                    assert error.code() == .Some(395) && received > 0 && received <= 60
+                    let .Server { message, .. } = error else { assert false; break }
+                    assert message.starts_with("Code: 395.") && !message.contains("__exception__")
+                    break
+                },
+            }
+            let .Some(value) = row else { assert false; return }
+            assert value.get<u64>(.Index(0)) == received
+            received += 1
+        }
+        assert rows.next()?.is_none()
+        let typed = db.prepare("SELECT if(number=0, 300, 7) AS n FROM numbers(2)").fetch<u8>()?
+        defer typed.close()
+        let .Err(.Decode(reason)) = try typed.next() else { assert false; return }
+        assert reason.contains("\"n\"") && typed.next()? == .Some(7) && typed.next()?.is_none()
+        let sum: u64 = 0
+        let scan = db.prepare("SELECT number FROM numbers(5)").fetch<u64>()?
+        scan.for_each { n => sum += n; true }?
+        assert sum == 10
+    }
+}
+
+@derive(ClickHouseDecode, Eq, Copy)
+priv enum ClickHouseKind {
+    @ClickHouseDecode(rename: "click")
+    Click,
+    @ClickHouseDecode(rename: "view")
+    View,
+}
+
+@derive(ClickHouseDecode, Copy)
+priv struct ClickHouseDoc { n: u8 }
+
+@derive(ClickHouseDecode)
+priv struct ClickHouseSample {
+    u64_max: u64,
+    int128_min: str,
+    uint256_max: str,
+    price: str,
+    at: str,
+    day: std.time.Date,
+    kind: ClickHouseKind,
+    tags: Vec<Option<u8>>,
+    pair: (str, u64),
+    attrs: Map<str, Vec<f64>>,
+    uuid: std.Uuid,
+    ip: std.sys.Ipv4Addr,
+    v6: std.sys.Ipv6Addr,
+    blob: Vec<u8>,
+    fixed: Vec<u8>,
+    low: str,
+    doc: ClickHouseDoc,
+    bf: f32,
+    point: (f64, f64),
+    iv: i64,
+    variant: u64,
+    ok: bool,
+}
+
+test "clickhouse fetch disposable preserves wire types and rejects unsupported states" {
+    provide { std.sys.Host } {
+        let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
+        if target.is_empty() { std.r#test.skip("run bash tests/clickhouse.sh"); return }
+        let .Some(db) = clickhouse_disposable(target) else { assert false; return }
+        let sql = """
+            SELECT toUInt64('18446744073709551615') AS u64_max,
+                toInt128('-170141183460469231731687303715884105728') AS int128_min,
+                toUInt256('115792089237316195423570985008687907853269984665640564039457584007913129639935') AS uint256_max,
+                toDecimal256('-1.000000000000000000001',21) AS price,
+                toDateTime64('2024-01-02 03:04:05.123456', 6, 'Asia/Tokyo') AS at, toDate32('1900-01-01') AS day,
+                CAST('view' AS Enum8('click'=-2, 'view'=7)) AS kind, [1,NULL,3]::Array(Nullable(UInt8)) AS tags,
+                ('first', 9)::Tuple(label String, id UInt64) AS pair, map('k', [1.5]) AS attrs,
+                toUUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0') AS uuid, toIPv4('10.0.0.1') AS ip, toIPv6('2001:db8::1') AS v6,
+                unhex('ff00') AS blob, toFixedString('ab',4) AS fixed, toLowCardinality('lc') AS low,
+                '{"n":7}'::JSON AS doc, toBFloat16(1.5) AS bf, (1.0,2.0)::Point AS point, toIntervalSecond(30) AS iv,
+                42::Variant(UInt64,String) AS variant, true AS ok
+        """
+        let row = db.prepare(sql).fetch_one<ClickHouseRow>()?
+        assert row.len() == 22 && row.columns()[15].type_name == "LowCardinality(String)" && row.columns()[15].ty == .String
+        assert row.values()[16] == .Json(r#"{"n":7}"#)
+        assert (try row.try_get<str>(.Name("blob"))) is .Err(.Decode(_))
+        let s = row.deserialize<ClickHouseSample>()?
+        assert s.u64_max == std.u64.MAX && s.int128_min == "-170141183460469231731687303715884105728"
+        assert s.uint256_max == "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        assert s.price == "-1.000000000000000000001" && s.at == "2024-01-01T18:04:05.123456Z"
+        assert std.time.format_date(s.day) == "1900-01-01" && s.kind == .View
+        assert s.tags == [.Some(1), .None, .Some(3)] && s.pair == ("first", 9) && s.attrs.get("k")? == [1.5]
+        assert s.uuid.text() == "61f0c404-5cb3-11e7-907b-a6006ad3dba0" && s.ip.text() == "10.0.0.1" && s.v6.text() == "2001:db8::1"
+        assert s.blob == [255, 0] && s.fixed == [97, 98, 0, 0] && s.low == "lc" && s.doc.n == 7
+        assert s.bf == 1.5 && s.point == (1.0, 2.0) && s.iv == 30 && s.variant == 42 && s.ok
+        let times = db.prepare("SELECT CAST('14:00:02' AS Time), CAST('01:23:45.123456' AS Time64(6))")
+            .setting("enable_time_time64_type", "1").fetch_one<ClickHouseRow>()?
+        assert times.values()[0] == .Time(50402) && times.values()[1] == .Time64 { ticks: 5025123456, precision: 6 }
+        for unsupported in ["SELECT 1::Dynamic", "SELECT uniqState(number) FROM numbers(3)"] {
+            assert (try db.prepare(unsupported).fetch_one<ClickHouseRow>()) is .Err(.Decode(_))
+        }
+        assert db.prepare("SELECT NULL::Nullable(UInt64)").fetch_optional<Option<u64>>()? == .Some(.None)
+        assert db.prepare("SELECT number FROM numbers(4096)").fetch_all<u64>()?.len() == 4096
+        assert (try db.prepare("SELECT number FROM numbers(4097)").fetch_all<u64>()).is_err()
+    }
+}
+
+test "clickhouse fetch releases a withheld partial row and recovers from interrupted transport" {
+    provide { std.sys.Host } {
+        let control = std.sys.Env.var("SENKETSU_FETCH_PEER") ?? ""
+        if control.is_empty() {
+            std.r#test.skip("run bash tests/clickhouse.sh")
+            return
+        }
+        let ports = control.split(":")
+        assert ports.len() == 2
+        let db = ClickHouse { name: "fixture", port: std.num.parse_u16(ports[0])? }
+        let down = ClickHouse { name: "fixture", port: std.num.parse_u16(ports[1])? }
+        assert (try down.prepare("SELECT n").fetch_all<u16>()) is .Err(.Unavailable(_))
+        let prefix = db.prepare("SELECT n").query_id("withheld").fetch<u16>()?
+        let sum: u16 = 0
+        prefix.for_each { n => sum += n; n < 2 }?
+        assert sum == 3
+        let interrupted = db.prepare("SELECT n").query_id("broken").fetch<u16>()?
+        defer interrupted.close()
+        assert interrupted.next()? == .Some(1) && interrupted.next()? == .Some(2)
+        let failure = try interrupted.next()
+        assert failure is .Err(.Decode(_)) || failure is .Err(.Unavailable(_))
+        assert interrupted.next()?.is_none()
+        assert (try db.prepare("SELECT n").query_id("oversized").fetch_all<u16>()) is .Err(.TooLarge)
+        let tagged = db.prepare("SELECT n").query_id("tagged").fetch<u16>()?
+        defer tagged.close()
+        assert tagged.next()? == .Some(1)
+        let .Err(.Server { code, name, .. }) = try tagged.next() else { assert false; return }
+        assert code == 395 && name == "THROWN" && tagged.next()?.is_none()
+        assert db.prepare("SELECT n").query_id("recover").fetch_all<u16>()? == [1, 2, 3]
+    }
+}

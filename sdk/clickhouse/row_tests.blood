@@ -1,0 +1,317 @@
+namespace senketsu
+
+priv fn ch_test_row(names: Vec<str>, move values: Vec<ClickHouseValue>) -> ClickHouseRow {
+    let columns: Vec<ClickHouseColumn> = []
+    for name in names { columns.push(ClickHouseColumn { name: name.clone(), type_name: "String", ty: .String }) }
+    ClickHouseRow { columns, values }
+}
+
+priv fn ch_test_cell(move value: ClickHouseValue) -> ClickHouseRow {
+    ch_test_row(["v"], [value])
+}
+
+@derive(ClickHouseDecode)
+priv struct ChTestLabel {
+    @ClickHouseDecode(rename: "display_name", alias: "label")
+    name: str,
+    id: u32,
+    score: Option<f64>,
+}
+
+test "clickhouse row keeps metadata and columns ordered, including after a failed lookup" {
+    let row = ClickHouseRow {
+        columns: [
+            ClickHouseColumn { name: "id", type_name: "UInt64", ty: .UInt64 },
+            ClickHouseColumn { name: "display_name", type_name: "LowCardinality(String)", ty: .String },
+            ClickHouseColumn { name: "score", type_name: "Nullable(Float64)", ty: .Nullable(.Float64) },
+        ],
+        values: [.UInt(1), .String(std.bytes.of_str("ada")), .Null],
+    }
+    assert row.len() == 3 && !row.is_empty()
+    assert row.columns()[1].name == "display_name" && row.columns()[1].type_name == "LowCardinality(String)"
+    assert row.columns()[2].ty == .Nullable(.Float64)
+    assert row.values()[2] == .Null
+    assert row.get<u64>(.Name("id")) == 1
+    assert row.get<str>(.Index(1)) == "ada"
+    assert (try row.try_get<u64>(.Name("ID"))) is .Err(.InvalidArgument(_))
+    assert (try row.try_get<u64>(.Index(3))) is .Err(.InvalidArgument(_))
+    let .Err(.Decode(reason)) = try row.try_get<u64>(.Index(1)) else { assert false; return }
+    assert reason.starts_with("column \"display_name\":")
+    let label = row.deserialize<ChTestLabel>()?
+    assert label.id == 1 && label.name == "ada" && label.score.is_none()
+    let copy = clickhouse_decode_row<ClickHouseRow>(row.clone())?
+    assert copy == row && copy.into_values() == row.values
+    assert clickhouse_decode_row<ChTestLabel>(row.clone())?.name == "ada"
+}
+
+test "clickhouse row structs match aliases by name, tuples by position and scalars by width" {
+    let row = ch_test_row(["id", "label"], [.UInt(3), .String([120])])
+    let (id, name) = row.deserialize<(u32, str)>()?
+    assert id == 3 && name == "x"
+    let label = row.deserialize<ChTestLabel>()?
+    assert label.name == name && label.id == id && label.score.is_none()
+    let map = row.deserialize<Map<str, std.json.Value>>()?
+    assert map.get("id")? == std.json.decode<std.json.Value>("3")?
+    assert map.get("label")? == .Str { value: "x" }
+    assert (try row.deserialize<(u32,)>()) is .Err(.Decode(_))
+    assert (try row.deserialize<(u32, str, str)>()) is .Err(.Decode(_))
+    assert (try row.deserialize<u64>()) is .Err(.Decode(_))
+    assert ch_test_cell(.UInt(42)).deserialize<u64>()? == 42
+    assert ch_test_cell(.Null).deserialize<Option<u64>>()? == .None
+    let duplicates = ch_test_row(["id", "label", "display_name"], [.UInt(1), .String([]), .String([])])
+    assert (try duplicates.deserialize<ChTestLabel>()) is .Err(.Decode(_))
+    let bad_alias = ch_test_row(["id", "label"], [.UInt(1), .String([255])])
+    let .Err(.Decode(message)) = try bad_alias.deserialize<ChTestLabel>() else { assert false; return }
+    assert message.starts_with("column \"label\":")
+    let missing = ch_test_row(["id"], [.UInt(1)])
+    let .Err(.Decode(why)) = try missing.deserialize<ChTestLabel>() else { assert false; return }
+    assert why.contains("missing field `display_name`")
+}
+
+test "clickhouse row exact tuple arity extends through the full sixteen-element serializer range" {
+    let single = ch_test_cell(.UInt(1)).deserialize<(u8,)>()?
+    assert single.0 == 1
+    let names: Vec<str> = []
+    let values: Vec<ClickHouseValue> = []
+    for i in 0..16u64 {
+        names.push("n$i")
+        values.push(.UInt(i))
+    }
+    let row = ch_test_row(names, move values)
+    let tuple = row.deserialize<(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)>()?
+    assert tuple.0 == 0 && tuple.7 == 7 && tuple.15 == 15
+    assert (try row.deserialize<(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8)>()) is .Err(.Decode(_))
+}
+
+test "clickhouse row get asserts on absent and undecodable columns, unlike try_get" {
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let row = ch_test_cell(.UInt(256))
+        std.r#test.expect_trap_kind(.AssertionFailed, { => let _ = row.get<u32>(.Name("unknown")) })
+        std.r#test.expect_trap_kind(.AssertionFailed, { => let _ = row.get<u32>(.Index(1)) })
+        std.r#test.expect_trap_kind(.AssertionFailed, { => let _ = row.get<u8>(.Name("v")) })
+        assert (try row.try_get<u32>(.Name("unknown"))) is .Err(.InvalidArgument(_))
+        assert (try row.try_get<u32>(.Index(1))) is .Err(.InvalidArgument(_))
+        assert (try row.try_get<u8>(.Name("v"))) is .Err(.Decode(_))
+        assert row.get<u32>(.Index(0)) == 256
+    }
+}
+
+@derive(ClickHouseDecode, Eq)
+priv enum ChTestKind {
+    @ClickHouseDecode(rename: "view")
+    View,
+    @ClickHouseDecode(rename: "click")
+    Click,
+    Circle(f64),
+    Point(i32, i32),
+    Named { name: str },
+}
+
+@derive(ClickHouseDecode)
+priv struct ChTestEvent {
+    id: u64,
+    @ClickHouseDecode(rename: "kind_name")
+    kind: ChTestKind,
+    at: std.time.Timestamp,
+    day: std.time.Date,
+    user: std.Uuid,
+    tags: Vec<str>,
+    score: Option<f64>,
+    price: str,
+    ip: std.sys.IpAddr,
+    attrs: Map<str, i32>,
+    pair: (u8, str),
+}
+
+test "clickhouse row matches documented event fields without touching unread binary data" {
+    let uuid = "01234567-89ab-cdef-0123-456789abcdef"
+    let row = ch_test_row(
+        ["kind_name", "at", "day", "user", "tags", "score", "price", "ip", "attrs", "pair", "unread", "id"],
+        [
+            .Enum("view"), .DateTime64 { ticks: 1700000000250, precision: 3, tz: .Some("UTC") },
+            ClickHouseValue.date(std.time.parse_date("2024-02-29")?)?, .Uuid(uuid.clone()),
+            .Array([.String([97]), .String([98])]), .Null, .Decimal("12.30"), .Ipv4("10.0.0.1"),
+            .Map([(.String([120]), .Int(-1))]), .Tuple([.UInt(1), .String(std.bytes.of_str("one"))]),
+            .String([255]), .UInt(7),
+        ],
+    )
+    let event = row.deserialize<ChTestEvent>()?
+    assert event.id == 7 && event.kind == .View
+    assert event.at.ns == 1700000000250000000
+    assert event.day == std.time.parse_date("2024-02-29")? && event.user.text() == uuid
+    assert event.tags == ["a", "b"] && event.score == .None && event.price == "12.30"
+    assert event.ip.text() == "10.0.0.1"
+    assert event.attrs.get("x")? == -1 && event.pair == (1, "one")
+}
+
+@derive(ClickHouseDecode)
+priv struct ChTestPair {
+    amount: u8,
+    text: str,
+}
+
+test "clickhouse row nested tuples, arrays, map keys and missing nullable fields" {
+    let pair = ClickHouseValue.Tuple([.UInt(2), .String([98])])
+    let row = ch_test_row(["a", "b", "c"], [
+        .Array([.Null, pair.clone()]),
+        .Map([(.UInt(2), .String([98])), (.UInt(3), .String([99]))]),
+        .Map([(.String(std.bytes.of_str("text")), .String([98])), (.String(std.bytes.of_str("amount")), .UInt(2))]),
+    ])
+    let results = row.try_get<Vec<Option<ChTestPair>>>(.Index(0))?
+    assert results.len() == 2 && results[0].is_none()
+    let .Some(v) = results[1] else { assert false; return }
+    assert v.amount == 2 && v.text == "b"
+    let map = row.try_get<std.OrderedMap<u32, str>>(.Name("b"))?
+    assert map.get(2)? == "b" && map.get(3)? == "c"
+    let ordered = row.try_get<std.BTreeMap<u32, str>>(.Name("b"))?
+    assert ordered.keys_cloned() == [2, 3] && ordered.get_cloned(2) == .Some("b")
+    assert row.try_get<Map<u8, str>>(.Index(1))?.len() == 2
+    assert row.try_get<ChTestPair>(.Name("c"))?.text == "b"
+    let named = ch_test_cell(pair.clone())
+    assert named.try_get<(u8, str)>(.Index(0))? == (2, "b")
+    assert (try named.try_get<(u8, str, u8)>(.Index(0))) is .Err(.Decode(_))
+    assert (try named.try_get<ChTestLabel>(.Index(0))) is .Err(.Decode(_))
+    assert (try row.try_get<Vec<ChTestPair>>(.Index(0))) is .Err(.Decode(_))
+    assert (try row.try_get<Map<u8, str>>(.Index(2))) is .Err(.Decode(_))
+    let first = ch_test_row(["n", "n"], [.UInt(1), .UInt(2)])
+    assert first.get<u64>(.Name("n")) == 1
+    assert first.deserialize<Map<str, u64>>()?.get("n")? == 2
+}
+
+test "clickhouse row enum labels reject unknown names and decode single-entry variants" {
+    assert ch_test_cell(.Enum("view")).deserialize<ChTestKind>()? == .View
+    assert ch_test_cell(.String(std.bytes.of_str("click"))).deserialize<ChTestKind>()? == .Click
+    assert (try ch_test_cell(.Enum("other")).deserialize<ChTestKind>()) is .Err(.Decode(_))
+    let circle = ClickHouseValue.Map([(.String(std.bytes.of_str("Circle")), .Float64(1.5))])
+    assert ch_test_cell(circle).try_get<ChTestKind>(.Index(0))? == .Circle(1.5)
+    let point = ClickHouseValue.Map([(.String(std.bytes.of_str("Point")), .Tuple([.Int(42), .Int(-1)]))])
+    assert ch_test_cell(point).deserialize<ChTestKind>()? == .Point(42, -1)
+    let named = ch_test_cell(.Json(r#"{"Named":{"name":"blue"}}"#))
+    assert named.try_get<ChTestKind>(.Index(0))? == .Named { name: "blue" }
+    assert named.deserialize<ChTestKind>()? == .Named { name: "blue" }
+    assert ch_test_cell(.Json(r#""view""#)).deserialize<ChTestKind>()? == .View
+    assert (try ch_test_cell(.Map([(.Enum("view"), .UInt(4))])).deserialize<ChTestKind>()) is .Err(.Decode(_))
+}
+
+test "clickhouse row range checks preserve exact scaled and wide numbers" {
+    let max = "340282366920938463463374607431768211455"
+    let row = ch_test_row(["lo", "hi", "wide", "big", "money", "count", "flag"], [
+        .Int(-128), .UInt(std.u64.MAX), .UInt128(max.clone()), .BigInt("-9999999999999999999999999999999999999999"),
+        .Decimal("-1.250"), .Decimal("42"), .Int(1),
+    ])
+    assert row.try_get<i8>(.Name("lo"))? == -128
+    assert (try row.try_get<u8>(.Name("lo"))) is .Err(.Decode(_))
+    assert row.try_get<u64>(.Name("hi"))? == std.u64.MAX
+    assert (try row.try_get<i64>(.Name("hi"))) is .Err(.Decode(_))
+    assert row.try_get<std.bigint.BigInt>(.Name("wide"))?.to_str() == max
+    assert (try row.try_get<u64>(.Name("wide"))) is .Err(.Decode(_))
+    assert row.try_get<str>(.Name("big"))? == "-9999999999999999999999999999999999999999"
+    assert row.try_get<str>(.Name("money"))? == "-1.250"
+    assert row.try_get<std.json.Number>(.Name("money"))?.text == "-1.250"
+    assert row.try_get<f64>(.Name("money"))? == -1.25
+    assert (try row.try_get<i32>(.Name("money"))) is .Err(.Decode(_))
+    assert row.try_get<i16>(.Name("count"))? == 42
+    assert row.try_get<bool>(.Name("flag"))?
+    assert (try ch_test_cell(.Int(2)).deserialize<bool>()) is .Err(.Decode(_))
+    assert ch_test_cell(.UInt(0)).deserialize<bool>()? == false
+    assert ch_test_cell(.Bool(true)).deserialize<bool>()?
+    assert (try ch_test_cell(.UInt(256)).deserialize<u8>()) is .Err(.Decode(_))
+    assert (try ch_test_cell(.UInt(65536)).deserialize<u16>()) is .Err(.Decode(_))
+    assert (try ch_test_cell(.UInt(4294967296)).deserialize<u32>()) is .Err(.Decode(_))
+    assert (try ch_test_cell(.Int(-32769)).deserialize<i16>()) is .Err(.Decode(_))
+    assert (try ch_test_cell(.Int(-2147483649)).deserialize<i32>()) is .Err(.Decode(_))
+    assert ch_test_cell(.Int128("-9223372036854775808")).deserialize<i64>()? == std.i64.MIN
+    assert ch_test_cell(.UInt128("18446744073709551615")).deserialize<u64>()? == std.u64.MAX
+    assert ch_test_cell(.Float32(1.5)).deserialize<f64>()? == 1.5
+    assert ch_test_cell(.Float64(1.5)).deserialize<f32>()? == 1.5
+    assert (try ch_test_cell(.Float64(1e100)).deserialize<f32>()) is .Err(.Decode(_))
+    assert (try ch_test_cell(.Float64(1.0)).deserialize<i32>()) is .Err(.Decode(_))
+    assert ch_test_cell(.Float64(std.f64.NAN)).deserialize<f32>()?.is_nan()
+    assert ch_test_cell(.Float64(-std.f64.INFINITY)).deserialize<str>()? == "-inf"
+    assert ch_test_cell(.Float32(0.0)).deserialize<f64>()? == 0.0
+}
+
+test "clickhouse row UTC timestamps use Euclidean seconds; durations truncate toward zero" {
+    let at = ch_test_cell(.DateTime { secs: 1700000000, tz: .Some("Europe/Stockholm") })
+    assert at.deserialize<str>()? == "2023-11-14T22:13:20Z"
+    assert at.deserialize<i64>()? == 1700000000
+    let before = ch_test_cell(ClickHouseValue.timestamp_micros(-750000))
+    assert before.deserialize<str>()? == "1969-12-31T23:59:59.250Z"
+    assert before.deserialize<std.time.Timestamp>()?.ns == -750000000
+    assert before.deserialize<i32>()? == -1 && before.deserialize<f64>()? == -0.75
+    assert before.values()[0].epoch() == .Some((-1, 250000000))
+    assert before.values()[0].calendar_text() == "1969-12-31 23:59:59.250000"
+    let after = ch_test_cell(ClickHouseValue.timestamp_micros(1700000000000005))
+    assert after.deserialize<str>()? == "2023-11-14T22:13:20.000005Z"
+    assert after.deserialize<f64>()? == 1700000000.000005
+    let min = ch_test_cell(.DateTime64 { ticks: std.i64.MIN, precision: 9, tz: .None })
+    assert min.deserialize<std.time.Timestamp>()?.ns == std.i64.MIN
+    let over = ch_test_cell(.DateTime { secs: std.i64.MAX, tz: .None })
+    assert (try over.deserialize<str>()) is .Err(.Decode(_))
+    let malformed = ch_test_cell(.DateTime64 { ticks: 1, precision: 10, tz: .None })
+    assert (try malformed.deserialize<f64>()) is .Err(.Decode(_))
+    let duration = ch_test_cell(.Time64 { ticks: -1250, precision: 3 })
+    assert duration.deserialize<str>()? == "-00:00:01.250"
+    assert duration.deserialize<i64>()? == -1 && duration.deserialize<f64>()? == -1.25
+    assert ch_test_cell(.Time(360360)).deserialize<str>()? == "100:06:00"
+    assert ch_test_cell(.Date(0)).deserialize<str>()? == "1970-01-01"
+    assert ch_test_cell(.Date(-1)).deserialize<std.time.Date>()? == std.time.parse_date("1969-12-31")?
+    assert ClickHouseValue.as_naive_date(std.i32.MAX).is_none()
+}
+
+@derive(std.Json)
+priv struct ChTestDoc {
+    @std.Json(rename: "a")
+    nums: Vec<u32>,
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+priv struct ChTestDecimal { exact: str }
+
+@derive(ClickHouseDecode)
+priv struct ChTestJson {
+    @ClickHouseDecode(rename: "a")
+    numbers: Vec<u32>,
+}
+
+test "clickhouse row JSON columns retain text, parsed DOM and typed targets" {
+    let text = r#"{"a":[1, 2],"nested":{"str":"x"}}"#
+    let row = ch_test_cell(.Json(text.clone()))
+    assert row.try_get<str>(.Index(0))? == text
+    assert row.try_get<std.json.Value>(.Index(0))? == std.json.decode<std.json.Value>(text)?
+    assert row.try_get<ClickHouseJson<ChTestDoc>>(.Index(0))?.value.nums == [1, 2]
+    assert row.try_get<ChTestJson>(.Index(0))?.numbers == [1, 2]
+    let bad = ch_test_cell(.Json("{"))
+    assert (try bad.try_get<ChTestJson>(.Index(0))) is .Err(.Decode(_))
+    assert (try bad.try_get<std.json.Value>(.Index(0))) is .Err(.Decode(_))
+    assert bad.try_get<str>(.Index(0))? == "{"
+    let trailing = ch_test_cell(.Json(r#"{"a":[]} true"#))
+    assert (try trailing.try_get<ChTestJson>(.Index(0))) is .Err(.Decode(_))
+    let deep = ch_test_cell(.Json("[".repeat(65).concat("0").concat("]".repeat(65))))
+    assert (try deep.try_get<Vec<u8>>(.Index(0))) is .Err(.TooLarge)
+    let adapted = ch_test_row(["a"], [.Array([.UInt(3)])])
+    assert adapted.deserialize<ClickHouseJson<ChTestDoc>>()?.value.nums == [3]
+    let decimal = ch_test_cell(.Decimal("9007199254740993.700"))
+    assert decimal.try_get<ClickHouseJson<ChTestDecimal>>(.Index(0))?.value.exact == "9007199254740993.700"
+}
+
+test "clickhouse row binary, nullable and IP decoding is lossless or explicitly refused" {
+    let row = ch_test_row(["raw", "text", "empty", "ip4", "ip6"], [
+        .String([255, 0]), .String([97, 98, 0]), .Null, .Ipv4("10.0.0.1"), .Ipv6("2001:db8::1"),
+    ])
+    assert row.try_get<Vec<u8>>(.Name("raw"))? == [255, 0]
+    let .Err(.Decode(why)) = try row.try_get<str>(.Name("raw")) else { assert false; return }
+    assert why.contains("not valid UTF-8")
+    assert row.try_get<str>(.Name("text"))? == "ab\x00"
+    assert row.try_get<Vec<u8>>(.Name("text"))? == [97, 98, 0]
+    assert row.try_get<Option<i32>>(.Name("empty"))? == .None
+    assert (try row.try_get<i32>(.Name("empty"))) is .Err(.Decode(_))
+    assert row.try_get<std.sys.Ipv4Addr>(.Name("ip4"))?.text() == "10.0.0.1"
+    assert row.try_get<std.sys.Ipv6Addr>(.Name("ip6"))?.text() == "2001:db8::1"
+    assert (try row.try_get<std.sys.Ipv4Addr>(.Name("ip6"))) is .Err(.Decode(_))
+    assert (try row.try_get<std.Uuid>(.Name("text"))) is .Err(.Decode(_))
+    let malformed = ClickHouseRow { columns: [], values: [.UInt(3)] }
+    assert (try malformed.deserialize<u32>()) is .Err(.Decode(_))
+    assert (try malformed.try_get<u32>(.Index(0))) is .Err(.Decode(_))
+}

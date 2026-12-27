@@ -1,0 +1,159 @@
+namespace senketsu
+
+pub linear struct ClickHouseStream<T> {
+    priv body: http.HttpStream,
+    priv cursor: ClickHouseCursor,
+    priv id: str,
+    priv done: bool = false,
+    priv canceled: bool = false,
+    priv decode: fn(move ClickHouseRow) -> Result<T, ClickHouseFetchError>,
+}
+
+pub fn ClickHouseStream.query_id<T>(s: ClickHouseStream<T>) -> view str from { s } { s.id }
+
+pub fn ClickHouseStream.columns<T>(s: ClickHouseStream<T>) -> [ClickHouseColumn] from { s } {
+    s.cursor.columns.view_of()
+}
+
+pub fn ClickHouseStream.close<T>(move s: ClickHouseStream<T>) needs { std.sys.Net, std.sys.Poll } {
+    let ClickHouseStream { body, .. } = move s
+    provide { http.TlsNone } { body.close() }
+}
+
+pub fn ClickHouseStream.cancel<T>(mut s: ClickHouseStream<T>) needs { std.sys.Net, std.sys.Poll } {
+    if !s.done {
+        provide { http.TlsNone } { s.body.abort() }
+        s.canceled = true
+    }
+}
+
+priv fn clickhouse_fill(mut body: http.HttpStream, mut cursor: ClickHouseCursor)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    provide { http.TlsNone } {
+        let chunk = body.next_chunk() catch {
+            error => {
+                let cause = clickhouse_transport_error(error)
+                if cause is .Canceled || cause is .TooLarge || !cursor.exception { fail cause }
+                clickhouse_finish(mut cursor, true)
+                return
+            },
+        }
+        if chunk is .Some(data) { clickhouse_append(mut cursor, data) } else { clickhouse_finish(mut cursor, false) }
+    }
+}
+
+priv fn clickhouse_open<T>(q: ClickHouseQuery, decode: fn(move ClickHouseRow) -> Result<T, ClickHouseFetchError>)
+    -> ClickHouseStream<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    let request = clickhouse_read_request(q)?
+    provide { http.TlsNone, http.LiteralLookup } {
+        let body = http.HttpStream.open(request, http.StreamConfig {
+            allow_http: true, allow_private_ips: true, read_chunk_bytes: 16384, max_body_bytes: .Some(CLICKHOUSE_RESPONSE_LIMIT),
+        }) catch { error => fail clickhouse_transport_error(error) }
+        errdefer body.close()
+        let status = body.status()
+        let exception = body.header("x-clickhouse-exception-code")
+        if status != 200 || exception.is_some() {
+            let bytes = body.read_all_bytes() catch { error => fail clickhouse_transport_error(error) }
+            fail clickhouse_server_error(status, exception, bytes)
+        }
+        let headers = body.headers()
+        for key in ["x-clickhouse-query-id", "x-clickhouse-format", "x-clickhouse-exception-tag"] {
+            if headers.get_all(key).len() > 1 { fail .Decode("ambiguous ClickHouse headers") }
+        }
+        let id = body.header("x-clickhouse-query-id") ?? fail .Decode("missing query ID")
+        if id.trim().is_empty() || (q.id.is_some() && q.id != .Some(id.clone())) {
+            fail .Decode("invalid query ID")
+        }
+        if body.header("x-clickhouse-format") is .Some(format) {
+            if format != "RowBinaryWithNamesAndTypes" { fail .Decode("unexpected result format") }
+        }
+        let cursor = clickhouse_cursor(body.header("x-clickhouse-exception-tag"))?
+        while !clickhouse_read_header(mut cursor)? { clickhouse_fill(mut body, mut cursor)? }
+        ClickHouseStream { body, cursor, id, decode }
+    }
+}
+
+priv fn ClickHouseStream.read<T>(mut s: ClickHouseStream<T>) -> Option<ClickHouseRow>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    if s.done { return .None }
+    errdefer {
+        provide { http.TlsNone } { s.body.abort() }
+        s.done = true
+    }
+    if s.canceled || std.tasks.scope_cancelled() { fail .Canceled }
+    loop {
+        if clickhouse_read_row(mut s.cursor)? is .Some(row) { return .Some(move row) }
+        if s.cursor.eof {
+            s.done = true
+            return .None
+        }
+        clickhouse_fill(mut s.body, mut s.cursor)?
+    }
+}
+
+pub fn ClickHouseStream.next<T>(mut s: ClickHouseStream<T>) -> Option<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    let .Some(row) = s.read()? else { return .None }
+    let decode = s.decode
+    match decode(move row) {
+        .Ok(value) => .Some(move value),
+        .Err(error) => fail error,
+    }
+}
+
+@inline
+pub fn ClickHouseStream.for_each<T>(move s: ClickHouseStream<T>, visit: |T| -> bool from { visit } fails E)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError, E } {
+    defer s.close()
+    while s.next()? is .Some(row) {
+        if !visit(row)? { break }
+    }
+}
+
+pub fn ClickHouseQuery.fetch<T: ClickHouseDecode>(q: ClickHouseQuery) -> ClickHouseStream<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    clickhouse_open<T>(q, { move row: ClickHouseRow => try clickhouse_decode_row<T>(move row) })?
+}
+
+pub fn ClickHouseQuery.fetch_first<T: ClickHouseDecode>(q: ClickHouseQuery) -> Option<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    let s = q.fetch<T>()?
+    defer s.close()
+    s.next()?
+}
+
+pub fn ClickHouseQuery.fetch_optional<T: ClickHouseDecode>(q: ClickHouseQuery) -> Option<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    let s = q.fetch<T>()?
+    defer s.close()
+    let first = s.next()?
+    if first.is_some() && s.read()?.is_some() { fail .TooManyRows }
+    move first
+}
+
+pub fn ClickHouseQuery.fetch_one<T: ClickHouseDecode>(q: ClickHouseQuery) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    q.fetch_optional<T>()? ?? fail .NoRows
+}
+
+pub fn ClickHouseQuery.fetch_all<T: ClickHouseDecode>(q: ClickHouseQuery) -> Vec<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    let s = q.fetch<T>()?
+    defer s.close()
+    let out: Vec<T> = []
+    while s.next()? is .Some(row) {
+        clickhouse_collection_budget(s.cursor)?
+        out.push(move row)
+    }
+    out
+}
+
+priv fn clickhouse_collection_budget(c: ClickHouseCursor) fails { ClickHouseFetchError } {
+    if c.repeated_bytes > 16 * CLICKHOUSE_RESPONSE_LIMIT { fail .TooLarge }
+}
+
+impl<T> std.Show for ClickHouseStream<T> {
+    fn show(s: Self, mut out: str) {
+        out.push("ClickHouseStream { query_id: ${std.json.encode(s.id)}, columns: ${s.cursor.columns.len()}, rows: ${s.cursor.count} }")
+    }
+}
