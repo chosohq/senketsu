@@ -269,17 +269,24 @@ test "proof broker-filter-registration" {
     }
 }
 
+priv fn broker_string_map(value: std.json.Value) -> bool {
+    let .Object { values, .. } = value else { return false }
+    for i in 0..values.len() { if !(values[i] is .Str { .. }) { return false } }
+    true
+}
+
 priv fn broker_filter_format(i: u64) -> Observation {
-    let shape = i % 7
-    let evaluation = i / 7 % 3
-    let binding = i / 21
+    let shape = i % 9
+    let evaluation = i / 9 % 3
+    let binding = i / 27
     let raw = ["{}", r#"["attrs-v1","path",{}]"#, "false", r#"["attrs-v1","path"]"#,
-        r#"["future","path",{}]"#, r#"["attrs-v1",7,{}]"#, r#"["attrs-v1","path",[]]"#][shape]
+        r#"["future","path",{}]"#, r#"["attrs-v1",7,{}]"#, r#"["attrs-v1","path",[]]"#,
+        r#"{"k":1}"#, r#"["attrs-v1","path",{"v0":null}]"#][shape]
     let filter = std.json.Value.parse_bytes(raw) ?? return .Violation
     let matched: Option<bool> = match filter {
-        .Object { .. } => .Some(true),
+        .Object { .. } if broker_string_map(filter) => .Some(true),
         .List { items } if items.len() == 3 && items[0] is .Str { value } && value == "attrs-v1" &&
-            items[1] is .Str { .. } && items[2].is_object() && evaluation != 2 => .Some(evaluation == 1),
+            items[1] is .Str { .. } && broker_string_map(items[2]) && evaluation != 2 => .Some(evaluation == 1),
         _ => .None,
     }
     let topic = Topic.protobuf<BrokerProtoRecord>("books").exactly_once()
@@ -399,7 +406,7 @@ impl SafetyRule<BrokerPublishState, BrokerPublishAction> for BrokerPublishProof 
 
 test "proof broker-filter-format" {
     provide { std.sys.SystemStdio } {
-        assert_inputs("broker-filter-format", 105, broker_filter_format)
+        assert_inputs("broker-filter-format", 135, broker_filter_format)
         assert_rule<BrokerPublishProof, BrokerPublishState, BrokerPublishAction>("broker-filter-change", BrokerPublishProof.Replace)
         assert_rule<BrokerPublishProof, BrokerPublishState, BrokerPublishAction>("broker-filter-fanout", BrokerPublishProof.Match)
         assert_rule<BrokerPublishProof, BrokerPublishState, BrokerPublishAction>("broker-publish-atomic", BrokerPublishProof.Atomic)
@@ -569,11 +576,17 @@ priv fn broker_journal_local(i: u64) -> Observation {
 }
 
 @derive(Copy)
-priv struct BrokerImage { attempt: u64, lease: u64 = 0, dead: bool = false }
+priv struct BrokerImage { attempt: u64, lease: u64 = 0, dead: bool = false, due: u64 = 0, expires: u64 = 0 }
 
 priv fn broker_event(old: Option<BrokerImage>, next: Option<BrokerImage>, now: u64) -> str {
     let .Some(before) = old else { return "published" }
-    let .Some(after) = next else { return if before.lease > now { "acknowledged" } else { "expired" } }
+    let .Some(after) = next else {
+        if before.lease > now { return "acknowledged" }
+        if before.dead || (before.attempt > 0 && before.due > now && (before.expires == 0 || before.expires > now)) {
+            return "discarded"
+        }
+        return "expired"
+    }
     if after.attempt == 0 && before.attempt > 0 { return "released" }
     if after.attempt > before.attempt { return "claimed" }
     if after.lease == 0 && after.dead { return "failed" }
@@ -586,12 +599,16 @@ priv fn broker_journal_events(i: u64) -> Observation {
     let active = BrokerImage { attempt: 1, lease: 5 }
     let last = BrokerImage { attempt: 2, lease: 6, dead: true }
     let failed = BrokerImage { attempt: 2, dead: true }
+    let delayed = BrokerImage { attempt: 1, due: 9 }
     let before: Vec<Option<BrokerImage>> = [.None, .Some(waiting), .Some(active), .Some(active), .Some(last), .Some(failed),
-        .Some(active), .Some(active), .Some(waiting), .Some(active), .Some(last), .Some(last)]
+        .Some(active), .Some(active), .Some(waiting), .Some(active), .Some(last), .Some(last),
+        .Some(failed), .Some(delayed), .Some(delayed), .Some(BrokerImage { attempt: 1, due: 9, expires: 4 }), .Some(last)]
     let after: Vec<Option<BrokerImage>> = [.Some(waiting), .Some(active), .Some(last), .Some(BrokerImage { attempt: 1 }),
         .Some(failed), .Some(waiting), .None, .None, .None, .Some(BrokerImage { attempt: 1, lease: 8 }),
-        .Some(BrokerImage { attempt: 2, lease: 8, dead: true }), .Some(last)]
-    let expected = ["published", "claimed", "claimed", "retried", "failed", "released", "acknowledged", "expired", "expired", "", "", ""]
+        .Some(BrokerImage { attempt: 2, lease: 8, dead: true }), .Some(last),
+        .None, .None, .Some(waiting), .None, .None]
+    let expected = ["published", "claimed", "claimed", "retried", "failed", "released", "acknowledged", "expired", "expired", "", "", "",
+        "discarded", "discarded", "released", "expired", "acknowledged"]
     let now: u64 = if i == 7 { 5 } else if i == 11 { 6 } else { 4 }
     observe(broker_event(before[i], after[i], now) == expected[i], i >= 7)
 }
@@ -615,7 +632,7 @@ priv fn broker_journal_pruning(i: u64) -> Observation {
 }
 
 @derive(Copy)
-priv enum BrokerReply { Success, NoChange, WriteError, ReadError, Missing, Corrupt, Empty }
+priv enum BrokerReply { Success, NoChange, WriteError, ReadError, Missing, Corrupt, Empty, Woken, Discarded, Invalid }
 priv struct BrokerInspection { status: u16, body: str, wire: str }
 
 priv fn broker_probe(body: str, control: bool, outcome: BrokerReply, entry: str = "") -> Option<BrokerInspection> {
@@ -624,6 +641,10 @@ priv fn broker_probe(body: str, control: bool, outcome: BrokerReply, entry: str 
         let reply: Vec<u8> = []
         if body.contains("pause") || body.contains("resume") || body.contains("release") {
             if outcome is .WriteError { sql_fail(mut reply, "22012", 'I') }
+            else if body.contains("release") {
+                let value = match outcome { .Woken => "woken", .Discarded => "discarded", .Invalid => "invalid", _ => "requeued" }
+                sql_rows(mut reply, "outcome", pg.TEXT, .Some(value), if outcome is .NoChange { 0 } else { 1 }, 'I')
+            }
             else { sql_exec_reply(mut reply, if outcome is .NoChange { "UPDATE 0" } else { "UPDATE 1" }) }
         }
         let item = if outcome is .Empty { "" } else if !entry.is_empty() { entry.clone() } else {
@@ -674,7 +695,7 @@ priv fn broker_journal_metadata(i: u64) -> Observation {
 test "proof broker-journal-local" {
     provide { std.sys.SystemStdio } {
         assert_inputs("broker-journal-local", 4, broker_journal_local)
-        assert_inputs("broker-journal-events", 12, broker_journal_events)
+        assert_inputs("broker-journal-events", 17, broker_journal_events)
         assert_inputs("broker-journal-metadata", 10, broker_journal_metadata)
         assert_inputs("broker-journal-pruning", 8, broker_journal_pruning)
     }
@@ -796,6 +817,68 @@ test "proof broker-queue-request" {
     }
 }
 
+priv fn broker_release_eligibility(i: u64) -> Observation {
+    let times = [0u64, 9, 10, 11]
+    let death = times[i % 4]
+    let lease = times[i / 4 % 4]
+    let available = times[i / 16 % 4]
+    let expires = times[i / 64 % 4]
+    let attempts = i / 256 % 2
+    let retries = i / 512 % 2 != 0
+    let match_binding = i / 1024 == 0
+    let delayed = death == 0 && attempts > 0 && available > 10 && (expires == 0 || expires > 10)
+    let held = match_binding && lease <= 10 && ((death != 0 && death <= 10) || (retries && delayed))
+    let eligible = if i >= 1024 || i / 4 % 4 == 3 { false } else {
+        match i % 4 {
+            1 | 2 => true,
+            0 => i >= 768 && i / 16 % 4 == 3 && (i / 64 % 4 == 0 || i / 64 % 4 == 3),
+            _ => false,
+        }
+    }
+    observe(held == eligible, !eligible)
+}
+
+priv fn broker_release_uncertain(i: u64) -> Observation {
+    let source = [r#"{}"#, r#"{"k":""}"#, r#"{"k":"yes"}"#, r#"{"k":"no"}"#, r#"{"k":3}"#, "[]"][i % 6]
+    let attrs = try std.json.decode<Map<str, str>>(source)
+    let predicate = i / 6 % 5
+    let result: Option<bool> = if attrs is .Ok(values) {
+        match predicate {
+            0 => .Some(true),
+            1 => .Some(values.lookup("k") == .Some("yes")),
+            2 => .Some(values.lookup("k") != .Some("no")),
+            _ => .None,
+        }
+    } else { .None }
+    let requeue = result == .Some(true)
+    let discard = result == .Some(false)
+    let expected = ["yyyy--", "nnyn--", "yyyn--", "------", "------"][predicate].byte(i % 6)
+    observe(requeue == (expected == 'y') && discard == (expected == 'n'), expected == '-')
+}
+
+priv fn broker_release_outcome(i: u64) -> Observation {
+    let reply = [BrokerReply.Success, .Woken, .Discarded, .NoChange, .WriteError, .Invalid][i % 6]
+    let r = broker_probe(r#"{"action":"release","id":"7"}"#, i < 6, reply) ?? return .Violation
+    if i >= 6 { return observe(r.status == 403 && r.wire.is_empty(), true) }
+    for check in ["FOR SHARE", "FOR UPDATE OF d", r"d.topic = $1 AND d.subscription = $2 AND d.message_id = $3",
+        "d.available_at > statement_timestamp()", "d.lease_until <= statement_timestamp()", "d.attempt > 0",
+        "d.expires_at > statement_timestamp()", "d.context::jsonb -> 'attributes'", broker_filter_sql("attrs"),
+        "ELSE d.position END", "ELSE d.expires_at END", "NOT x.matches", "WHERE matches IS NULL"] {
+        if !r.wire.contains(check) { return .Violation }
+    }
+    if i >= 3 { return observe(r.status == (if i == 3 { 409 } else { 503 }) && !r.wire.contains("WITH live AS"), true) }
+    let q = std.json.decode<QueueSnapshot>(r.body) ?? return .Violation
+    observe(r.status == 200 && q.release == ["requeued", "woken", "discarded"][i], i == 2)
+}
+
+test "proof broker-release-eligibility" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("broker-release-eligibility", 2048, broker_release_eligibility)
+        assert_inputs("broker-release-uncertain", 30, broker_release_uncertain)
+        assert_inputs("broker-release-outcome", 12, broker_release_outcome)
+    }
+}
+
 @derive(Copy, Eq, Hash)
 priv struct BrokerLetter {
     id: u64 = 41,
@@ -806,12 +889,17 @@ priv struct BrokerLetter {
     lease: u64 = 8,
     published: u64 = 1,
     key: u64 = 2,
+    available: u64 = 18,
+    failed: bool = true,
 }
 @derive(Eq, Hash)
 priv struct BrokerReleaseState {
     paused: bool,
     original_pause: bool,
     matches: bool,
+    changed: bool = false,
+    retrying: bool,
+    original: BrokerLetter,
     visible: BrokerLetter = BrokerLetter {},
     staged: Option<BrokerLetter> = .None,
     staged_event: bool = false,
@@ -820,42 +908,61 @@ priv struct BrokerReleaseState {
     winner: u64 = 0,
     rolled_back: bool = false,
     rejected: bool = false,
+    discarded: bool = false,
+    excluded_at_commit: bool = false,
+    head_after_restart: u64 = 0,
 }
 @derive(Copy)
-priv enum BrokerRelease { Request(u64), Commit, Abort }
+priv enum BrokerRelease { Request(u64), Commit, Abort, ChangeFilter, Restart }
 @derive(Copy)
-priv enum BrokerReleaseProof { Atomic, Paused }
+priv enum BrokerReleaseProof { Atomic, Paused, Filter, Order, Reset }
 
 impl SafetyRule<BrokerReleaseState, BrokerRelease> for BrokerReleaseProof {
     fn init(_m: Self, mut out: Vec<BrokerReleaseState>) {
         for paused in [true, false] {
-            for matches in [true, false] { out.push(BrokerReleaseState { paused, original_pause: paused, matches }) }
+            for retrying in [true, false] {
+                let original = if retrying { BrokerLetter { dead: 0, expires: 30 } } else { BrokerLetter {} }
+                out.push(BrokerReleaseState { paused, original_pause: paused, matches: true, retrying, original, visible: original })
+            }
         }
     }
     fn actions(_m: Self, s: BrokerReleaseState, mut out: Vec<BrokerRelease>) {
         for actor in 1..=2 { if actor != s.owner { out.push(.Request(actor)) } }
         if s.owner != 0 { out.push(.Commit); out.push(.Abort) }
+        if s.owner == 0 && !s.changed { out.push(.ChangeFilter) }
+        if s.winner != 0 && s.head_after_restart == 0 { out.push(.Restart) }
     }
     fn step(_m: Self, s: BrokerReleaseState, a: BrokerRelease) -> Option<BrokerReleaseState> {
         let n = s.clone()
         match a {
             .Request(actor) => {
-                if s.owner == 0 && s.visible.dead != 0 && s.visible.dead <= 10 {
+                if s.owner == 0 && !s.discarded && ((s.visible.dead != 0 && s.visible.dead <= 10) ||
+                    (s.visible.dead == 0 && s.visible.attempt > 0 && s.visible.available > 10 && s.visible.expires > 10)) {
                     n.owner = actor
                     let row = s.visible
-                    row.position = if s.rolled_back { 54 } else { 53 }
-                    row.expires = 10 + 30
-                    row.attempt = 0
-                    row.dead = 0
-                    row.lease = 0
-                    n.staged = .Some(row)
-                    let old = BrokerImage { attempt: s.visible.attempt, lease: s.visible.lease, dead: true }
-                    n.staged_event = broker_event(.Some(old), .Some(BrokerImage { attempt: row.attempt }), 10) == "released"
+                    let old = BrokerImage { attempt: row.attempt, lease: row.lease, dead: row.dead != 0, due: row.available, expires: row.expires }
+                    if s.matches {
+                        if row.dead != 0 {
+                            row.position = if s.rolled_back { 54 } else { 53 }
+                            row.expires = 10 + 30
+                        }
+                        row.attempt = 0
+                        row.available = 10
+                        row.dead = 0
+                        row.lease = 0
+                        row.failed = false
+                        n.staged = .Some(row)
+                        n.staged_event = broker_event(.Some(old), .Some(BrokerImage { attempt: row.attempt }), 10) == "released"
+                    } else {
+                        n.staged_event = broker_event(.Some(old), .None, 10) == "discarded"
+                    }
                 } else if s.owner == 0 { n.rejected = true }
             },
             .Commit | .Abort => {
                 if a is .Commit {
                     n.visible = s.staged ?? s.visible
+                    n.discarded = s.staged.is_none()
+                    n.excluded_at_commit = s.changed
                     if s.staged_event { n.events += 1 }
                     n.winner = s.owner
                 } else { n.rolled_back = true }
@@ -863,24 +970,44 @@ impl SafetyRule<BrokerReleaseState, BrokerRelease> for BrokerReleaseProof {
                 n.staged = .None
                 n.staged_event = false
             },
+            .ChangeFilter => { n.changed = true; n.matches = false },
+            .Restart => n.head_after_restart = if s.discarded || s.visible.position > 52 { 52 } else { s.visible.id },
         }
         .Some(move n)
     }
     fn audit(m: Self, s: BrokerReleaseState) -> Observation {
-        if s.paused != s.original_pause || s.staged.is_some() != (s.owner != 0) || s.staged_event != (s.owner != 0) {
+        if s.paused != s.original_pause || s.staged.is_some() != (s.owner != 0 && !s.changed) || s.staged_event != (s.owner != 0) {
             return .Violation
         }
         if s.winner == 0 {
-            if s.visible != (BrokerLetter {}) || s.events != 0 || s.rejected { return .Violation }
+            if s.visible != s.original || s.events != 0 || s.discarded || s.rejected { return .Violation }
             if m is .Atomic && s.rolled_back && s.owner == 0 { return .Adverse }
             return .Pending
         }
         match m {
-            .Atomic => observe(s.owner == 0 && s.events == 1 && s.visible.dead == 0, s.rejected),
+            .Atomic => observe(s.owner == 0 && s.events == 1 && (s.discarded || s.visible.dead == 0), s.rejected),
             .Paused => {
+                if s.discarded || s.retrying { return .Pending }
                 let row = s.visible
                 observe(row.position > 52 && row.id == 41 && row.key == 2 && row.published == 1 && row.expires == 40 &&
-                    row.attempt == 0 && row.lease == 0 && row.dead == 0, s.paused && !s.matches)
+                    row.attempt == 0 && row.lease == 0 && row.dead == 0, s.paused)
+            },
+            .Filter => {
+                if s.discarded != s.excluded_at_commit { return .Violation }
+                if s.discarded { return observe(s.changed && s.events == 1 && s.visible == s.original, true) }
+                observe(s.visible.attempt == 0 && s.visible.dead == 0 && s.events == 1, false)
+            },
+            .Order => {
+                if s.head_after_restart == 0 { return .Pending }
+                let first = s.retrying && !s.discarded
+                observe(s.head_after_restart == (if first { 41 } else { 52 }) &&
+                    (!first || s.visible.position == s.original.position), !first)
+            },
+            .Reset => {
+                if !s.retrying || s.discarded { return .Pending }
+                let row = s.visible
+                observe(row.id == 41 && row.key == 2 && row.published == 1 && row.available == 10 && row.expires == 30 &&
+                    row.attempt == 0 && row.lease == 0 && row.dead == 0 && !row.failed, s.rolled_back)
             },
         }
     }
@@ -890,5 +1017,8 @@ test "proof broker-release-atomic" {
     provide { std.sys.SystemStdio } {
         assert_rule<BrokerReleaseProof, BrokerReleaseState, BrokerRelease>("broker-release-atomic", BrokerReleaseProof.Atomic)
         assert_rule<BrokerReleaseProof, BrokerReleaseState, BrokerRelease>("broker-release-paused", BrokerReleaseProof.Paused)
+        assert_rule<BrokerReleaseProof, BrokerReleaseState, BrokerRelease>("broker-release-filter", BrokerReleaseProof.Filter)
+        assert_rule<BrokerReleaseProof, BrokerReleaseState, BrokerRelease>("broker-release-retry-order", BrokerReleaseProof.Order)
+        assert_rule<BrokerReleaseProof, BrokerReleaseState, BrokerRelease>("broker-release-retry-reset", BrokerReleaseProof.Reset)
     }
 }

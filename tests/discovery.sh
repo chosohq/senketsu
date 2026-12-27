@@ -117,11 +117,13 @@ fn updates() -> senketsu.Topic<Event> { senketsu.Topic.protobuf<Event>("events")
 fn filtered() -> senketsu.Subscription<Event> { updates().subscription("local") }
 fn register(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     filtered().register_expression(mut db, "has(attrs.source)")?
+    let _ = filtered().release(mut db, 1)?
 }
 BLOOD
 discover --locations | jq -e '
   any(.resources[]; .kind == "topic" and .name == "events" and .detail == "protobuf:confirmed")
   and any(.sites[]; .operation == "register_expression" and .name == "local" and .action == "consume")
+  and any(.sites[]; .operation == "release" and .name == "local" and .action == "consume")
 ' >/dev/null
 printf 'Discovery: compiler bindings, reader grants, catalog agreement and rejected aliases passed\n'
 

@@ -1,0 +1,183 @@
+namespace senketsu
+
+test "release wakes a retry in place, preserving retention, pause, message and receipt fencing" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            broker_inspection_schema(mut db)?
+            let topic = Topic.utf8("records").exactly_once()
+            let sub = topic.subscription("archive")
+            sub.policy = .{ max_attempts: 3, retry_ms: 60_000 }
+            sub.register(mut db)?
+            let meta = MessageContext {}
+            meta.attributes.insert("region", "eu")
+            let id = topic.publish_ordered(mut db, "first", "a", meta)?
+            let next = topic.publish_ordered(mut db, "next", "a")?
+            let other = topic.publish_ordered(mut db, "parallel", "b")?
+            let first = broker_read(sub, mut db)?
+            assert first.id == id && sub.release(mut peer, id)? is .Ineligible
+            assert first.retry(mut db, "busy")?
+            let parallel = broker_read(sub, mut peer)?
+            assert parallel.id == other && parallel.ack(mut peer)?
+            assert sub.claim(mut db)?.is_none() && !sub.replay(mut db, id)?
+            let _ = db.simple_query("UPDATE senketsu_deliveries SET available_at = now() WHERE message_id = $id")?
+            assert sub.release(mut peer, id)? is .Ineligible
+            let second = broker_read(sub, mut db)?
+            assert second.attempt == 2 && second.retry(mut db, "busy")?
+            sub.set_paused(mut db, true)?
+            let _ = db.simple_query("UPDATE senketsu_deliveries SET expires_at = published_at + interval '1 day'")?
+            let _ = db.simple_query("BEGIN")?
+            assert sub.release(mut db, id)? is .Woken
+            let delayed = queue_snapshot(sub, mut peer, .{ action: "queue" }, true)?
+            assert delayed.entries[0].state == "delayed" && delayed.entries[0].attempt == 2
+            let _ = db.simple_query("ROLLBACK")?
+            assert sub.release(mut peer, id)? is .Woken
+            assert sub.release(mut db, id)? is .Ineligible && sub.claim(mut db)?.is_none()
+            let rows = db.query(r"
+                SELECT FROM senketsu_deliveries WHERE message_id = $1 AND position = message_id
+                AND expires_at = published_at + interval '1 day' AND attempt = 0 AND reason = ''
+                AND lease_token IS NULL AND lease_until IS NULL AND renew_until IS NULL",
+                [pg.Param.text("$id")], 0, .None)?
+            assert rows.rows.len() == 1
+            sub.register(mut peer)?
+            let q = queue_snapshot(sub, mut db, .{ action: "queue" }, true)?
+            assert q.paused && q.waiting == 2 && q.entries[0].id == "$id" && q.entries[1].id == "$next"
+            sub.set_paused(mut db, false)?
+            let again = broker_read(sub, mut peer)?
+            assert again.id == id && again.attempt == 1 && again.ordering_key == "a"
+            assert again.meta.attributes.get("region")? == "eu" && again.raw_data == first.raw_data
+            assert again.published_ms == first.published_ms && sub.claim(mut db)?.is_none()
+            assert !second.ack(mut db)? && !second.retry(mut db, "late")? && !second.extend(mut db)?
+            assert again.ack(mut db)? && again.ack(mut peer)? && !second.ack(mut peer)?
+            let last = broker_read(sub, mut db)?
+            assert last.id == next && last.ack(mut db)? && sub.claim(mut peer)?.is_none()
+        }?
+    }
+}
+
+test "release applies the current expression to retained letters only in the selected subscription" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            broker_inspection_schema(mut db)?
+            let topic = Topic.raw("records")
+            let sub = topic.subscription("regional")
+            let copy = topic.subscription("copy")
+            sub.policy.max_attempts = 1
+            sub.register(mut db)?
+            copy.register(mut db)?
+            let meta = MessageContext {}
+            meta.attributes.insert("region", "eu-west")
+            let eu = topic.publish_ordered(mut db, [255], "a", meta)?
+            meta.attributes.insert("region", "us")
+            meta.fields.insert("region", "eu-west")
+            let us = topic.publish_ordered(mut db, [254], "a", meta)?
+            let a = broker_read(sub, mut db)?
+            assert a.id == eu && a.retry(mut db, "failed")?
+            let b = broker_read(sub, mut db)?
+            assert b.id == us && b.retry(mut db, "failed")?
+            sub.set_paused(mut db, true)?
+            sub.register_expression(mut peer, "attrs.region.startsWith('eu-') && !has(attrs.test)")?
+            assert sub.dead_letters(mut db, 5)?.len() == 2
+            let _ = db.simple_query("BEGIN")?
+            assert sub.release(mut db, us)? is .Discarded
+            assert sub.dead_letters(mut peer, 5)?.len() == 2
+            let _ = db.simple_query("ROLLBACK")?
+            let body = std.json.encode(QueueRequest { action: "release", id: "$us" })
+            assert sub.inspect(mut peer, body, false).status == 403
+            let response = sub.inspect(mut peer, body, true)
+            let snapshot = std.json.decode<QueueSnapshot>(std.bytes.to_str(response.body.as_bytes())?)?
+            assert response.status == 200 && snapshot.release == "discarded" && snapshot.paused
+            assert snapshot.failed == 1 && snapshot.waiting == 0 && sub.inspect(mut db, body, true).status == 409
+            let history = queue_snapshot(sub, mut db, .{ action: "show", id: "$us" }, false)?
+            assert history.entries.len() == 4 && history.entries[0].state == "discarded"
+            assert history.entries[0].attempt == 1 && history.entries[1].state == "failed"
+            let newer = topic.publish_ordered(mut peer, [253], "a", a.meta)?
+            assert sub.release(mut db, eu)? is .Requeued
+            sub.register(mut peer)?
+            sub.set_paused(mut db, false)?
+            let first = broker_read(sub, mut db)?
+            assert first.id == newer && first.ack(mut db)?
+            let again = broker_read(sub, mut peer)?
+            assert again.id == eu && again.raw_data == a.raw_data && again.attempt == 1 && again.ack(mut peer)?
+            assert sub.claim(mut db)?.is_none()
+            for id in [eu, us, newer] {
+                let untouched = broker_read(copy, mut peer)?
+                assert untouched.id == id && untouched.attempt == 1 && untouched.ack(mut peer)?
+            }
+        }?
+    }
+}
+
+test "release refuses uncertain filters, honors equality and never revives expired backoff" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            broker_inspection_schema(mut db)?
+            let topic = Topic.new<str>("records")
+            let sub = topic.subscription("regional")
+            sub.policy.max_attempts = 1
+            sub.register(mut db)?
+            let id = topic.publish(mut db, "private")?
+            let msg = broker_read(sub, mut peer)?
+            assert msg.retry(mut peer, "failed")?
+            let wrong = topic.subscription("regional")
+            assert wrong.release(mut db, id)? is .Ineligible
+            for bad in [r#"["future"]"#, r#"{"region":1}"#, r#"["attrs-v1","$missing == 1",{}]"#] {
+                let _ = db.exec(r"UPDATE senketsu_subscriptions SET filter_by = $1::jsonb", [pg.Param.text(bad)], 0, .None)?
+                assert (try sub.release(mut peer, id)).is_err()
+                assert sub.dead_letters(mut db, 1)?.len() == 1
+            }
+            let filter = Map.new<str, str>()
+            filter.insert("region", "eu")
+            sub.register_filtered(mut db, filter)?
+            assert !sub.replay(mut peer, id)? && sub.dead_letters(mut db, 1)?.is_empty()
+            sub.policy = .{ retry_ms: 60_000 }
+            sub.register(mut peer)?
+            let backoff = topic.publish(mut db, "private")?
+            let stale = broker_read(sub, mut db)?
+            let _ = db.simple_query("UPDATE senketsu_deliveries SET lease_until = now()")?
+            assert sub.release(mut peer, backoff)? is .Woken && !stale.ack(mut db)?
+            let again = broker_read(sub, mut peer)?
+            assert again.id == backoff && again.attempt == 1 && again.retry(mut peer, "busy")?
+            sub.register_filtered(mut db, filter)?
+            assert sub.release(mut peer, backoff)? is .Discarded
+            sub.register(mut db)?
+            let expired = topic.publish(mut db, "private")?
+            let last = broker_read(sub, mut db)?
+            assert last.retry(mut db, "busy")?
+            let _ = db.simple_query("UPDATE senketsu_deliveries SET expires_at = now()")?
+            assert sub.release(mut peer, expired)? is .Ineligible && sub.claim(mut db)?.is_none()
+            let history = queue_snapshot(sub, mut db, .{ action: "history" }, false)?
+            assert history.entries[0].state == "expired" && history.entries[3].state == "published"
+            assert history.entries[4].id == "$backoff" && history.entries[4].state == "discarded"
+        }?
+    }
+}
+
+test "release serializes with registration and competing callers until transaction end" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            broker_inspection_schema(mut db)?
+            let topic = Topic.utf8("records")
+            let sub = topic.subscription("archive")
+            sub.policy.max_attempts = 1
+            sub.register(mut db)?
+            let id = topic.publish(mut db, "body")?
+            let msg = broker_read(sub, mut db)?
+            assert msg.retry(mut db, "busy")?
+            let _ = peer.simple_query("SET lock_timeout = '50ms'")?
+            let _ = db.simple_query("BEGIN")?
+            sub.register_expression(mut db, "has(attrs.region)")?
+            assert (try sub.release(mut peer, id)) is .Err(.Server(err)) && err.code == "55P03"
+            let _ = db.simple_query("ROLLBACK")?
+            let _ = db.simple_query("BEGIN")?
+            assert sub.release(mut db, id)? is .Requeued
+            assert (try sub.release(mut peer, id)) is .Err(.Server(err)) && err.code == "55P03"
+            assert (try sub.register_expression(mut peer, "has(attrs.region)")) is .Err(.Server(err)) && err.code == "55P03"
+            let _ = db.simple_query("COMMIT")?
+            assert sub.release(mut peer, id)? is .Ineligible
+            let again = broker_read(sub, mut peer)?
+            assert again.id == msg.id && again.attempt == 1 && again.ack(mut db)?
+            let history = queue_snapshot(sub, mut peer, .{ action: "show", id: "$id" }, false)?
+            assert history.entries.len() == 6 && history.entries[2].state == "released"
+        }?
+    }
+}

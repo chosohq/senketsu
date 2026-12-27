@@ -63,7 +63,7 @@ Use `orders.publish(mut db, event)?` for unordered delivery. A nonempty ordering
 
 ### Filters and context
 
-`sub.register_filtered(mut db, filter)?` sets a `Map<str, str>` equality filter. A message must contain **all** the filter entries. Other attributes are allowed; an empty filter matches everything. `register_expression` replaces that map with a checked expression. `register` clears either filter. Changes affect new publishes only, not waiting messages, retries or replays. A topic with subscribers but no matches still returns a message ID. Missing context on legacy deliveries reads as empty context.
+`sub.register_filtered(mut db, filter)?` sets a `Map<str, str>` equality filter. A message must contain **all** the filter entries. Other attributes are allowed; an empty filter matches everything. `register_expression` replaces that map with a checked expression. `register` clears either filter. Changes affect new publishes and [explicit release](#releasing-a-message), not ordinary claims. Registration does not rewrite the backlog. A topic with subscribers but no matches still returns a message ID. Missing context on legacy deliveries reads as empty context.
 
 ```blood
 let meta = ctx.message()
@@ -115,7 +115,7 @@ Set `policy` **before** registering. Defaults are a **30-second lease**, **100 a
 invoices.policy = .{ lease_ms: 15_000, max_attempts: 5, retry_ms: 500, max_retry_ms: 30_000 }
 ```
 
-Retention starts at publication. Claims skip expired waiting messages and clean up to 64 at a time; this is not a timed deletion service. Expiry does not revoke a live lease or purge a dead letter. After the last failure or lease expiry, the key advances. `invoices.dead_letters(mut db, 50)?` lists newest-first metadata (up to 1,000 entries, no payloads). `invoices.replay(mut db, id)?` returns `true` only when it requeues a dead letter, preserving the ID and original publication time and appending it to its key with fresh attempts and retention.
+Retention starts at publication. Claims skip expired waiting messages and clean up to 64 at a time; this is not a timed deletion service. Expiry does not revoke a live lease or purge a dead letter. After the last failure or lease expiry, the key advances. `invoices.dead_letters(mut db, 50)?` lists newest-first metadata (up to 1,000 entries, no payloads).
 
 ### Long-running handlers
 
@@ -144,6 +144,21 @@ On this local backend the broker deletes a delivery and stores its accepted leas
 After `broker_schema`, call `senketsu.broker_inspection_schema(mut db)?` **only on a disposable development database**. It installs a persistent PostgreSQL trigger, not a process-local feature. Never reuse this database for production. The trigger records structural delivery changes in the same transaction and prunes to roughly the last 1,000 event IDs across subscriptions. Rollbacks can leave sequence gaps; locked rows can survive until the next write. Time passing alone doesn't fire a trigger: use live queue and dead-letter views to check lease deadlines.
 
 `sub.set_paused(mut db, true)?` persists the pause in the subscription registration. Re-registering preserves it. Resume with `false`. Pausing doesn't cancel existing leases or extend retention. Scope the `UPDATE` grant accordingly; the isolated deployment roles cannot administer subscriptions. See the [local queue commands](../../docs/inspect.md#pubsub).
+
+### Releasing a message
+
+`invoices.release(mut db, id)?` returns a `senketsu.ReleaseOutcome` for **one** delivery. The operation checks the stored attributes against the current registration in the same statement as the row change. It never publishes a new copy or changes another subscription.
+
+| Outcome | Effect |
+| --- | --- |
+| `.Woken` | End a retry delay without changing position or extending retention. This includes backoff after a lease expires. |
+| `.Requeued` | Return a dead letter at the tail of its key, behind existing work, with fresh retention. |
+| `.Discarded` | The current filter excludes the message. Delete that delivery, without making it claimable or recording an acknowledgement. |
+| `.Ineligible` | No change: no matching binding or held delivery, including a live lease, expired nonterminal message or retry already due. |
+
+Both successful returns to the queue reset the attempt count and clear stale lease and failure state, preserving the ID, key, payload, context and publication time. Neither resumes a paused subscription. An unrecognized filter format or indeterminate match fails without changing the row. The older `invoices.replay(mut db, id)?` is **dead-letter only** and returns `true` only for `.Requeued`; `false` can now mean a filter discard, not just ineligibility. Use `release` to distinguish the results. Neither operation rechecks a later filter edit on ordinary claim.
+
+Use a queue administrator connection, not a split worker. Release and replay lock the binding `FOR SHARE` (PostgreSQL requires `UPDATE` privilege on at least one subscription column), lock the delivery, and serialize dead-letter tail insertion with same-key publishers. They need delivery `SELECT`, `UPDATE`, `DELETE` and broker sequence usage. The caller's transaction, if any, owns locks and the decision until commit or rollback. Keep it short.
 
 ## Tests
 
