@@ -421,11 +421,14 @@ priv fn edge_edit(req: http.Request, mut ctx: Context, reply: http.Response, nam
     ctx.trace.spans[0].detail.push(if edge_public_view(req) { name.clone() } else { "!" })
     let prior = reply.header("X-Stack") ?? ""
     let edit = req.header("X-Edit-$name") ?? ""
-    if edit == "1" { return .Some(HookHeader { name: "x-tRaCe-ID", value: "fake" }) }
-    if edit == "2" { return .Some(HookHeader { name: "X-Stack", value: "bad\r\n" }) }
-    if edit == "4" { return .Some(HookHeader { name: "X-Senketsu-Meta-Ctx-user", value: "fake" }) }
-    if edit == "5" { return .Some(HookHeader { name: "x-ENCORE-ID", value: "fake" }) }
-    if edit == "6" { return .Some(HookHeader { name: "Access-Control-Allow-Origin", value: "*" }) }
+    if edit == "observe" { return .None }
+    if edit == "trace" { return .Some(HookHeader { name: "x-tRaCe-ID", value: "fake" }) }
+    if edit == "invalid" { return .Some(HookHeader { name: "X-Stack", value: "bad\r\n" }) }
+    if edit == "context" { return .Some(HookHeader { name: "X-Senketsu-Meta-Ctx-user", value: "fake" }) }
+    if edit == "encore" { return .Some(HookHeader { name: "x-ENCORE-ID", value: "fake" }) }
+    if edit == "alias" { return .Some(HookHeader { name: "X-Encore_Meta", value: "fake" }) }
+    if edit == "cors" { return .Some(HookHeader { name: "Access-Control-Allow-Origin", value: "*" }) }
+    if edit == "framing" { return .Some(HookHeader { name: "Content-Length", value: "999" }) }
     .Some(HookHeader { name: "X-Stack", value: "$prior$name" })
 }
 
@@ -433,8 +436,15 @@ priv fn edge_unwind_a(_service: str, req: http.Request, mut ctx: Context, reply:
     edge_edit(req, mut ctx, reply, "a")
 }
 
-priv fn edge_unwind_b(_service: str, req: http.Request, mut ctx: Context, reply: http.Response) -> Option<HookHeader> {
-    edge_edit(req, mut ctx, reply, "b")
+priv fn edge_unwind_b(_service: str, req: http.Request, mut ctx: Context, reply: http.Response)
+    -> Result<Option<HookHeader>, ResponseHookError> {
+    let edit = edge_edit(req, mut ctx, reply, "b")
+    match req.header("X-Edit-b") ?? "" {
+        "failed" => .Err(.Failed)
+        "unavailable" => .Err(.Unavailable)
+        "timeout" => .Err(.TimedOut)
+        _ => .Ok(edit)
+    }
 }
 
 priv layer EdgeWork: Application needs { std.sys.Clock.TestControl } {
@@ -444,13 +454,14 @@ priv layer EdgeWork: Application needs { std.sys.Clock.TestControl } {
             return http.Response.status(400)
         }
         ctx.trace.spans[0].detail.push("T")
-        if req.header("X-Edit-b") == .Some("3") { std.sys.Clock.Test.set_step(std.time.seconds(5)) }
-        http.Response.ok("done")
+        if req.header("X-Edit-b") == .Some("late") { std.sys.Clock.Test.set_step(std.time.seconds(5)) }
+        let code: u16 = match req.header("X-Status") ?? "" { "201" => 201, "409" => 409, _ => 200 }
+        http.Response.text(code, "done").with_header("X-Target", "original")
     }
 }
 
 @derive(Copy)
-priv enum EdgeInvariant { Order, Unwind, Failure, Deadline, Annotation, Restore, Trace }
+priv enum EdgeInvariant { Order, Unwind, Failure, Deadline, Annotation, Callback, Preserve, Diagnostic, Restore, Trace }
 @derive(Copy)
 priv struct EdgeChain { rule: EdgeInvariant }
 
@@ -461,12 +472,14 @@ priv struct EdgeRun {
     code: u16 = 0,
     a: u8 = 0,
     b: u8 = 0,
-    inner: u8 = 0,
-    outer: u8 = 0,
+    target: u16,
+    discard: bool,
+    inner: str = "",
+    outer: str = "",
 }
 
 priv fn edge_replay(s: EdgeRun) -> EdgeResult {
-    let h = "X-A: ${s.a}\r\nX-B: ${s.b}\r\nX-Edit-b: ${s.inner}\r\nX-Edit-a: ${s.outer}"
+    let h = "X-A: ${s.a}\r\nX-B: ${s.b}\r\nX-Edit-b: ${s.inner}\r\nX-Edit-a: ${s.outer}\r\nX-Status: ${s.target}"
     let req = edge_request(.Post, "/old/a%40?secret", h) ?? return edge_reject(400)
     req.pattern = "/old/{id}"
     req.param_count = 1
@@ -474,22 +487,40 @@ priv fn edge_replay(s: EdgeRun) -> EdgeResult {
     let dest = Rewrite { pattern: "/new/{id}", parts: [.Literal("new"), .Param(0)] }
     let hooks: Vec<GatewayHook> = [
         GatewayHook { on_request: edge_hook_a, on_response: edge_unwind_a },
-        GatewayHook { on_request: edge_hook_b, on_response: edge_unwind_b },
+        GatewayHook.fallible(edge_hook_b, edge_unwind_b),
     ]
+    hooks[1].on_response = edge_unwind_a
     if s.a == 5 { hooks[0].timeout_ms = 0 }
     if s.b == 4 { hooks[1].timeout_ms = 4999 }
+    if s.inner == "late" { hooks[0].timeout_ms = 5001 }
+    let policy = GatewayPolicy {}
+    if s.discard { policy.response_hooks = .DropFailedEdits }
     provide { std.sys.Clock.Test, std.sys.Random.Fixed, EdgeWork, Telemetry.Local } {
         std.sys.Clock.Test.set_step(std.time.millis(if s.a == 4 { 5000 } else { 4999 }))
-        let r = gateway_call("shop", mut req, dest, GatewayPolicy {}, hooks)
+        let r = gateway_call("shop", mut req, dest, policy, hooks)
         if !edge_public_view(req) { return edge_reject(400) }
         edge_result(move r)
     }
 }
 
+priv fn edge_edit_failure(edit: str) -> u16 {
+    match edit {
+        "" | "set" | "observe" => 0
+        "late" | "timeout" | "unavailable" => 503
+        _ => 500
+    }
+}
+
 impl SafetyRule<EdgeRun, u8> for EdgeChain {
-    fn init(_m: Self, mut out: Vec<EdgeRun>) { out.push(EdgeRun {}) }
+    fn init(_m: Self, mut out: Vec<EdgeRun>) {
+        let targets: Vec<u16> = [200, 201, 409]
+        for target in targets {
+            out.push(EdgeRun { target, discard: false })
+            out.push(EdgeRun { target, discard: true })
+        }
+    }
     fn actions(_m: Self, s: EdgeRun, mut out: Vec<u8>) {
-        let choices: u8 = match s.cursor { 0 => 6, 1 => 5, 2 => 7, 3 => 3, _ => 0 }
+        let choices: u8 = match s.cursor { 0 => 6, 1 => 5, 2 => if s.discard { 13 } else { 12 }, 3 => 4, _ => 0 }
         for i: u8 in 0..choices { out.push(i) }
     }
     fn step(_m: Self, s: EdgeRun, action: u8) -> Option<EdgeRun> {
@@ -501,22 +532,26 @@ impl SafetyRule<EdgeRun, u8> for EdgeChain {
             match action {
                 0 => {
                     next.cursor = s.cursor + 1
-                    if s.cursor == 1 { next.events.push("T"); next.code = 200 }
+                    if s.cursor == 1 { next.events.push("T"); next.code = s.target }
                 }
                 1 => { next.code = 401; if s.cursor == 1 { next.cursor = 3 } }
                 2 => next.code = 500
                 _ => next.code = 503
             }
         } else {
+            let edits = ["set", "trace", "invalid", "observe", "late", "context", "encore", "cors", "framing",
+                "failed", "unavailable", "timeout", "alias"]
+            let edit = edits[action.to_u64()]
+            let failure = edge_edit_failure(edit)
             if s.cursor == 2 {
-                next.inner = action
+                next.inner = edit.clone()
                 next.events.push("b")
-                if action == 0 { next.cursor = 3 }
+                if failure == 0 || s.discard { next.cursor = 3 }
             } else {
-                next.outer = action
+                next.outer = edit.clone()
                 next.events.push("a")
             }
-            if action > 0 { next.code = if action == 3 { 503 } else { 500 } }
+            if failure != 0 && !s.discard { next.code = failure }
         }
         .Some(next)
     }
@@ -528,27 +563,64 @@ impl SafetyRule<EdgeRun, u8> for EdgeChain {
         let events = trace.spans[0].detail
         let status = actual.reply.status
         let edits = actual.reply.header("X-Stack") ?? ""
-        let normal = s.code == 200
+        let normal = s.code == s.target
         let called = s.events.contains("T")
+        let dropped = edge_edit_failure(s.inner) != 0 || edge_edit_failure(s.outer) != 0
         if events != s.events || status != s.code { return .Violation }
         match m.rule {
             .Order => observe(called == (s.a == 0 && s.b == 0), !called)
             .Unwind => {
-                let wanted = if normal { "ba" } else if s.code == 401 && s.b == 1 { "a" } else { "" }
-                observe(edits == wanted, s.code == 401)
+                let wanted: str = ""
+                if normal && s.inner == "set" { wanted.push("b") }
+                if (normal || s.code == 401) && s.outer == "set" { wanted.push("a") }
+                observe(edits == wanted, s.discard && dropped && s.outer == "set")
             }
             .Failure => {
                 let failed = s.a == 2 || s.b == 2 || s.a == 3 || s.b == 3
                 observe(!failed || (!called && !events.contains("a") && !events.contains("b")), failed)
             }
             .Deadline => {
-                let expired = s.a >= 4 || s.b == 4 || s.inner == 3
+                let expired = s.a >= 4 || s.b == 4 || s.inner == "late"
                 let regressed = provide { std.sys.Clock.Fixed } { hook_expired(1, 5000) }
-                observe(regressed && (!expired || (status == 503 && called == (s.inner == 3))), expired)
+                let late = s.inner == "late"
+                let expected: u16 = if late && s.discard { s.target } else { 503 }
+                observe(regressed && (!expired || (status == expected && called == late && !edits.contains("b"))), expired)
             }
             .Annotation => {
-                let bad = s.outer != 0 || (s.inner != 0 && s.inner != 3)
-                observe(!bad || (status == 500 && edits.is_empty()), bad)
+                let bad = edge_edit_failure(s.outer) == 500 || (edge_edit_failure(s.inner) == 500 && s.inner != "failed")
+                for key in ["X-Senketsu-Meta-Ctx-user", "X-Encore-ID", "X-Encore_Meta", "Access-Control-Allow-Origin",
+                    "Content-Length"] {
+                    if actual.reply.header(key).is_some() { return .Violation }
+                }
+                observe(!edits.contains("bad") && (!bad || s.discard || (status == 500 && edits.is_empty())), bad)
+            }
+            .Callback => {
+                let failed = s.inner == "failed" || s.inner == "unavailable" || s.inner == "timeout"
+                let strict = failed && !s.discard
+                observe((!strict || (!events.contains("a") && status == edge_edit_failure(s.inner)))
+                    && (s.inner != "observe" || !edits.contains("b")), strict)
+            }
+            .Preserve => {
+                if !s.discard || !dropped { return .Pending }
+                let body = edge_body(actual.reply)
+                if !called { return observe(status == 401 && body == "B", true) }
+                observe(status == s.target && body == "done" && actual.reply.header("X-Target") == .Some("original"),
+                    edge_edit_failure(s.inner) != 0 && edge_edit_failure(s.outer) != 0)
+            }
+            .Diagnostic => {
+                let count: u64 = 0
+                for edit in [s.inner.clone(), s.outer.clone()] {
+                    if !s.discard || edge_edit_failure(edit) == 0 { continue }
+                    count += 1
+                    let detail = match edit {
+                        "late" | "timeout" => "response hook timed out; edit dropped"
+                        "failed" | "unavailable" => "response hook failed; edit dropped"
+                        _ => "response hook invalid edit dropped"
+                    }
+                    if trace.spans.len() <= count || trace.spans[count].kind != "log"
+                        || trace.spans[count].detail != detail { return .Violation }
+                }
+                observe(trace.spans.len() == count + 1, count > 0)
             }
             .Restore => observe(!events.contains("!"), called && !normal)
             .Trace => observe(trace.id == (actual.reply.header("X-Trace-Id") ?? "") && trace.service == "shop"
@@ -565,6 +637,9 @@ test "proof ingress-hook-order" {
         assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-failure", EdgeChain { rule: .Failure })
         assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-deadline", EdgeChain { rule: .Deadline })
         assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-annotation", EdgeChain { rule: .Annotation })
+        assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-callback", EdgeChain { rule: .Callback })
+        assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-preserve", EdgeChain { rule: .Preserve })
+        assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-diagnostic", EdgeChain { rule: .Diagnostic })
         assert_rule<EdgeChain, EdgeRun, u8>("ingress-rewrite-restore", EdgeChain { rule: .Restore })
         assert_rule<EdgeChain, EdgeRun, u8>("ingress-trace-attribution", EdgeChain { rule: .Trace })
     }

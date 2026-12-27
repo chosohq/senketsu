@@ -1,9 +1,13 @@
 namespace senketsu
 
+@derive(Copy)
+pub enum ResponseHookPolicy { Strict, DropFailedEdits }
+
 pub struct GatewayPolicy {
     pub cors: bool = true,
     pub credentialed_origins: Vec<str> = [],
     pub trusted_origins: Vec<str> = [],
+    pub response_hooks: ResponseHookPolicy = .Strict,
 }
 
 pub enum HookAction {
@@ -19,10 +23,18 @@ pub struct HookHeader {
 }
 
 @derive(Copy)
+pub enum ResponseHookError { Failed, Unavailable, TimedOut }
+
+priv const HOOK_TIMEOUT_MS: u64 = 5000
+
+@derive(Copy)
 pub struct GatewayHook {
     pub on_request: fn(str, http.Request, mut Context) -> HookAction,
     pub on_response: fn(str, http.Request, mut Context, http.Response) -> Option<HookHeader>,
-    pub timeout_ms: u64 = 5000,
+    pub timeout_ms: u64 = HOOK_TIMEOUT_MS,
+    pub try_response: Option<
+        fn(str, http.Request, mut Context, http.Response) -> Result<Option<HookHeader>, ResponseHookError>
+    > = .None,
 }
 
 @derive(Copy)
@@ -89,13 +101,15 @@ priv fn hook_expired(start: u64, timeout_ms: u64) -> bool needs { std.sys.Clock 
     now < start || (now - start) / 1_000_000 >= timeout_ms
 }
 
-priv fn allowed_annotation(header: HookHeader) -> bool {
+priv fn allowed_annotation(header: HookHeader, policy: ResponseHookPolicy) -> bool {
     let name = std.text.ascii_lower_str(header.name)
     name.starts_with("x-") && !name.starts_with("x-trace-") && !name.starts_with("x-senketsu-")
-        && !name.starts_with("x-encore-") && http.is_valid_header(header.name, header.value)
+        && !name.starts_with("x-encore-") && (policy is .Strict || !name.starts_with("x-encore_"))
+        && http.is_valid_header(header.name, header.value)
 }
 
-priv fn run_hooks(service: str, mut req: http.Request, mut ctx: Context, destination: Rewrite, hooks: Vec<GatewayHook>)
+priv fn run_hooks(service: str, mut req: http.Request, mut ctx: Context, destination: Rewrite,
+    hooks: Vec<GatewayHook>, policy: ResponseHookPolicy)
     -> http.Response needs { Application, std.sys.Clock } {
     if hooks.is_empty() { return forward_gateway(service, mut req, mut ctx, destination) }
     let accepted: u64 = 0
@@ -118,21 +132,7 @@ priv fn run_hooks(service: str, mut req: http.Request, mut ctx: Context, destina
         }
     }
     if accepted == hooks.len() { response = forward_gateway(service, mut req, mut ctx, destination) }
-    while accepted > 0 {
-        accepted -= 1
-        let hook = hooks[accepted]
-        let run = hook.on_response
-        let start = std.sys.Clock.now()
-        let edit = run(service, req, mut ctx, response)
-        if hook_expired(start, hook.timeout_ms) { return http.Response.status(503) }
-        if edit is .Some(header) {
-            if !allowed_annotation(header) { return http.Response.status(500) }
-            let change = header.clone()
-            let prior = std.mem.replace(mut response, http.Response.status(500))
-            response = prior.with_header(change.name, change.value)
-        }
-    }
-    response
+    unwind_hooks(service, req, mut ctx, move response, hooks.view_of()[..accepted], policy)
 }
 
 priv fn gateway_call(service: str, mut req: http.Request, destination: Rewrite, policy: GatewayPolicy, hooks: Vec<GatewayHook>)
@@ -157,9 +157,55 @@ priv fn gateway_call(service: str, mut req: http.Request, destination: Rewrite, 
         service: service.clone(), method: http.method_name(req.method()), pattern: req.pattern.clone(),
     }) ?? return http.Response.status(503)
     let id = ctx.id()
-    let response = run_hooks(service, mut req, mut ctx, destination, hooks)
+    let response = run_hooks(service, mut req, mut ctx, destination, hooks, policy.response_hooks)
     let answer = response.with_header("X-Trace-Id", id)
     if cors { req.apply_cors(mut answer, config) }
     Telemetry.record(ctx.finish(answer.status))
     answer
+}
+
+priv fn no_annotation(_service: str, _req: http.Request, mut _ctx: Context, _response: http.Response) -> Option<HookHeader> {
+    .None
+}
+
+pub fn GatewayHook.fallible(
+    on_request: fn(str, http.Request, mut Context) -> HookAction,
+    on_response: fn(str, http.Request, mut Context, http.Response) -> Result<Option<HookHeader>, ResponseHookError>,
+    timeout_ms: u64 = HOOK_TIMEOUT_MS,
+) -> GatewayHook {
+    GatewayHook { on_request, on_response: no_annotation, timeout_ms, try_response: .Some(on_response) }
+}
+
+priv fn unwind_hooks(service: str, req: http.Request, mut ctx: Context, move response: http.Response,
+    hooks: [GatewayHook], policy: ResponseHookPolicy) -> http.Response needs { std.sys.Clock } {
+    let remaining = hooks.len()
+    while remaining > 0 {
+        remaining -= 1
+        let hook = hooks[remaining]
+        let start = std.sys.Clock.now()
+        let edit: Result<Option<HookHeader>, ResponseHookError> = if hook.try_response is .Some(run) {
+            let result = run(service, req, mut ctx, response)
+            if hook_expired(start, hook.timeout_ms) { .Err(.TimedOut) } else { result.clone() }
+        } else {
+            let run = hook.on_response
+            let result = run(service, req, mut ctx, response)
+            if hook_expired(start, hook.timeout_ms) { .Err(.TimedOut) } else { .Ok(result.clone()) }
+        }
+        if edit is .Err(.TimedOut) {
+            if policy is .Strict { return http.Response.status(503) }
+            ctx.log(service, "response hook timed out; edit dropped")
+        } else if edit is .Err(error) {
+            if policy is .Strict { return http.Response.status(if error is .Unavailable { 503 } else { 500 }) }
+            ctx.log(service, "response hook failed; edit dropped")
+        } else if edit is .Ok(.Some(header)) {
+            if !allowed_annotation(header, policy) {
+                if policy is .Strict { return http.Response.status(500) }
+                ctx.log(service, "response hook invalid edit dropped")
+                continue
+            }
+            let prior = std.mem.replace(mut response, http.Response.status(500))
+            response = prior.with_header(header.name, header.value)
+        }
+    }
+    response
 }
