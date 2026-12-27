@@ -21,6 +21,8 @@ This shared module has no providers or managed resources. It checks ownership, r
 
 Use a stable, unique app/environment `prefix` beginning with a lowercase letter and containing lowercase letters, digits and single hyphens. Cloud names are `prefix-kind-name` (`prefix-dlq-name` for dead letters). Resource names accept alphanumerics separated by single `.`, `_` or `-`. Case and separators normalize to lowercase and hyphens; collisions within a kind fail. Full names must fit 63 characters, 40 for caches. The module rejects common reserved names; the provider still checks availability, including globally unique bucket names.
 
+Subscription names do not contain periods. When a name occurs on multiple topics, use `topic.subscription` as the logical grant and binding key. The generated queue and DLQ include both normalized components separated by `--`, for example `shop-dev-subscription-orders-paid--notify`. The ordinary length and collision checks still apply. A unique name retains its previous identifiers. **Adding the first namesake or removing the last one changes addresses and physical names**: review replacements, drain or explicitly migrate existing queues and update bindings and grants before applying any provider plan. No migration or apply is automatic. The local PostgreSQL broker already stores the two components separately and needs no identity migration.
+
 ## What the cloud roots declare
 
 | Catalog kind | AWS | Google Cloud |

@@ -65,19 +65,22 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-fork-independent | tests/namespaces.sh:163 | Writes to a published fork cannot change its source or another fork's database, cache or objects. |
 | tools-fork-rollback | bin/namespace:120 | Publish only after all stages succeed; on ordinary failure roll back only the fork's owned containers, volumes and staged or partially moved files. |
 | tools-smoke | bin/namespace:25 | Smoke sends a single literal-path GET to its ready child on loopback, fails on boot or HTTP errors and stops its own runner on exit. |
-| tools-debug-local | bin/debug:33 | Debug inspection requires loopback development, local self-hosted settings and a valid port, without starting or provisioning an app. |
-| tools-debug-inputs | bin/debug:39 | For read commands accept only valid identifiers, single applicable filters and bounded status, prefix, limit and offset. |
-| tools-debug-sql | bin/debug:112 | The query command submits only a single SELECT of at most 8192 bytes without comment openers, NUL or internal semicolons and exposes no insert. |
+| tools-debug-local | bin/debug:34 | Debug inspection requires loopback development, local self-hosted settings and a valid port, without starting or provisioning an app. |
+| tools-debug-inputs | bin/debug:40 | For read commands accept only valid identifiers, single applicable filters and bounded status, prefix, limit and offset. |
+| tools-debug-sql | bin/debug:120 | The query command submits only a single SELECT of at most 8192 bytes without comment openers, NUL or internal semicolons and exposes no insert. |
 | tools-debug-response | bin/debug.jq:6 | Inspect fixed loopback endpoints without redirects or proxies, fail closed on timeout, non-200, oversized or invalid data and omit raw errors. |
-| tools-debug-trace | bin/debug.jq:28 | Group only identical trace IDs, apply filters to the same segment before limiting whole groups and omit span details. |
-| tools-debug-metric | bin/debug.jq:51 | Reject malformed, nonfinite or duplicate metric series and duplicate labels; lookup returns only the named series. |
-| tools-debug-rows | bin/debug.jq:64 | Return only a successful rectangular table of text or null cells with a consistent total, never a raw database error. |
-| tools-debug-bucket | bin/debug.jq:75 | Filter object keys by literal prefix before paging and return only key, size, content type, ETag and revision. |
-| tools-queue-input | bin/debug:69 | Queue commands require a valid subscription, a canonical positive signed 64-bit ID only for show and release, and bounded limits only on list operations. |
-| tools-queue-projection | bin/debug.jq:82 | Preserve exact decimal ID strings and only structural fields; reject a mismatched subscription, invalid state or oversized page rather than printing raw diagnostics. |
-| tools-queue-selection | dashboard/app/components/PubSubQueue.vue:30 | A stale view response or superseded lookup must not display one message's rows for a different selection. |
-| tools-queue-mutation | dashboard/app/components/PubSubQueue.vue:50 | The UI dispatches a release only after confirming the selected dead letter or delayed retry under local control and never issues a second mutation while the first is pending. |
-| tools-queue-release | bin/debug.jq:85 | Project only a known disposition on release, never one on reads or other controls. Distinguish a discard from both returns to the queue. |
+| tools-debug-trace | bin/debug.jq:29 | Group only identical trace IDs, apply filters to the same segment before limiting whole groups and omit span details. |
+| tools-debug-metric | bin/debug.jq:52 | Reject malformed, nonfinite or duplicate metric series and duplicate labels; lookup returns only the named series. |
+| tools-debug-rows | bin/debug.jq:65 | Return only a successful rectangular table of text or null cells with a consistent total, never a raw database error. |
+| tools-debug-bucket | bin/debug.jq:76 | Filter object keys by literal prefix before paging and return only key, size, content type, ETag and revision. |
+| tools-queue-input | bin/debug:78 | Queue commands require a valid subscription, a canonical positive signed 64-bit ID only for show and release, and bounded limits only on list operations. |
+| tools-queue-selector | bin/debug:75 | The two-argument topic and local name form reaches the same selector as the dotted form. Never interpret a message ID or a limit flag as a subscription name. |
+| tools-queue-projection | bin/debug.jq:83 | Preserve exact decimal ID strings and only structural fields; reject a mismatched subscription, invalid state or oversized page rather than printing raw diagnostics. |
+| tools-queue-identity | bin/debug.jq:86 | The CLI checks both components of a qualified selector against the response, even when the topic contains periods. |
+| tools-queue-links | dashboard/app/utils/catalog.ts:74 | An ambiguous or stale resource link does not open the first queue; an explicit topic opens only its one matching queue. |
+| tools-queue-selection | dashboard/app/components/PubSubQueue.vue:36 | A stale view response or superseded lookup must not display one message's rows for a different selection. |
+| tools-queue-mutation | dashboard/app/components/PubSubQueue.vue:56 | The UI dispatches a release only after confirming the selected dead letter or delayed retry under local control and never issues a second mutation while the first is pending. |
+| tools-queue-release | bin/debug.jq:88 | Project only a known disposition on release, never one on reads or other controls. Distinguish a discard from both returns to the queue. |
 | tools-mcp-local | bin/senketsu:216 | The stdio observer requires local loopback development without preview hosts and a nonprivileged port. |
 | tools-mcp-tools | cli/mcp/observer/main.blood:82 | Only catalog, counters and trace reads may issue fixed loopback GETs; accept no arguments except a nonzero lower-hex trace ID for trace_get. |
 | tools-mcp-projection | cli/mcp/README.md:9 | Project only catalog structure, built-in integer counters, at most 20 recent summaries or matching structural trace links, never payloads or resource values. |

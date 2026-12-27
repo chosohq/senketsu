@@ -41,7 +41,7 @@ IAM or cloud-provider enforcement. See docs/release.md:17 and deploy/isolated/RE
 | workloads-worker-placement | sdk/workloads/bindings.blood:102 | Workers are distinct service.worker pairs with a hosted service and a valid service-style worker name. |
 | workloads-load | sdk/workloads/bindings.blood:109 | Missing, unreadable, malformed or inconsistent bindings fail loading rather than yielding a partial or permissive workload. |
 | workloads-target | sdk/workloads/bindings.blood:117 | The binding must match the resolved deployment target including the self-hosted default; an invalid target fails closed. |
-| workloads-listen-gate | sdk/server.blood:78 | A configured runtime must decode its path and validate the selected binding before exposing the catalog or listening; absent configuration preserves the full plan. |
+| workloads-listen-gate | sdk/server.blood:79 | A configured runtime must decode its path and validate the selected binding before exposing the catalog or listening; absent configuration preserves the full plan. |
 | workloads-route-projection | sdk/workloads/bindings.blood:127 | Restriction removes only unhosted services' routes, preserving hosted routes, service identities, resources and call edges. |
 | workloads-mount-file | sdk/workloads/mount.blood:29 | Launcher inputs must be readable regular files at the fixed paths, not final symlinks, invalid UTF-8, malformed documents or files over 16 MiB. |
 | workloads-mount-pin | sdk/workloads/mount.blood:45 | Only the exact independently pinned bytes can start, including fields outside the SDK projection; a missing or stale digest fails. |
