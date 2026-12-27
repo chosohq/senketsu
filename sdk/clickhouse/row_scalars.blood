@@ -1,0 +1,216 @@
+namespace senketsu
+
+priv fn ch_float_text(n: f64) -> str {
+    if n.is_nan() { return "nan" }
+    if !n.is_finite() { return if n < 0.0 { "-inf" } else { "inf" } }
+    std.json.encode(n)
+}
+
+priv fn ch_text(value: ClickHouseValue) -> str fails { ClickHouseFetchError } {
+    match value {
+        .Bool(v) => if v { "true" } else { "false" },
+        .Int(v) => "$v",
+        .UInt(v) => "$v",
+        .Float32(v) => ch_float_text(v.to_f64()),
+        .Float64(v) => ch_float_text(v),
+        .Int128(s) | .UInt128(s) | .BigInt(s) | .Decimal(s) | .Uuid(s) | .Enum(s) | .Ipv4(s) | .Ipv6(s) | .Json(s) => s.clone(),
+        .String(bytes) => std.bytes.to_str(bytes) ?? fail .Decode("String is not valid UTF-8; read it as Vec<u8>"),
+        .Date(days) => match ClickHouseValue.as_naive_date(days) {
+            .Some(date) => std.time.format_date(date),
+            .None => "$days",
+        },
+        .DateTime { .. } | .DateTime64 { .. } => ch_timestamp(value, false)?,
+        .Time(secs) => ch_duration(secs, 0)?,
+        .Time64 { ticks, precision } => ch_duration(ticks, precision)?,
+        .Null | .Array(_) | .Tuple(_) | .Map(_) => fail .Decode("expected a scalar string"),
+    }
+}
+
+impl ClickHouseDecode for str {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_text(ch_scalar(source)?)?
+    }
+
+    fn decode_clickhouse_json(text: str) -> Self fails { ClickHouseFetchError } { text.clone() }
+}
+
+impl ClickHouseDecode for std.Uuid {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        std.Uuid.parse(ch_text(ch_scalar(source)?)?) ?? fail .Decode("expected a UUID")
+    }
+}
+
+impl ClickHouseDecode for std.sys.IpAddr {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        std.sys.IpAddr.parse(ch_text(ch_scalar(source)?)?) ?? fail .Decode("expected an IP address")
+    }
+}
+
+impl ClickHouseDecode for std.sys.Ipv4Addr {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        std.sys.Ipv4Addr.parse(ch_text(ch_scalar(source)?)?) ?? fail .Decode("expected an IPv4 address")
+    }
+}
+
+impl ClickHouseDecode for std.sys.Ipv6Addr {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        std.sys.Ipv6Addr.parse(ch_text(ch_scalar(source)?)?) ?? fail .Decode("expected an IPv6 address")
+    }
+}
+
+impl ClickHouseDecode for bool {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        match ch_scalar(source)? {
+            .Bool(b) => b,
+            .UInt(n) if n <= 1 => n == 1,
+            .Int(n) if n == 0 || n == 1 => n == 1,
+            .Json(s) => std.json.decode<bool>(s) ?? fail .Decode("expected a JSON boolean"),
+            _ => fail .Decode("expected Bool, zero or one"),
+        }
+    }
+}
+
+priv fn ch_whole_seconds(v: ClickHouseValue) -> i64 fails { ClickHouseFetchError } {
+    match v {
+        .Time(secs) => secs,
+        .Time64 { ticks, precision } => {
+            let .Some(scale) = ch_tick_scale(precision) else { fail .Decode("invalid time precision") }
+            ticks / scale
+        },
+        .DateTime { .. } | .DateTime64 { .. } => {
+            let .Some((seconds, _)) = v.epoch() else { fail .Decode("invalid timestamp precision") }
+            seconds
+        },
+        _ => fail .Decode("expected a whole number"),
+    }
+}
+
+priv fn ch_signed(source: ClickHouseInput, low: i64, high: i64) -> i64 fails { ClickHouseFetchError } {
+    let v = ch_scalar(source)?
+    let n = match v {
+        .Int(i) => i,
+        .UInt(u) => {
+            if u > std.i64.MAX.to_u64() { fail .Decode("integer out of range") }
+            u.to_i64()
+        },
+        .Int128(s) | .UInt128(s) | .BigInt(s) | .Decimal(s) =>
+            std.num.parse_i64(s) ?? fail .Decode("expected an in-range whole number"),
+        .Date(d) => d.to_i64(),
+        .Json(s) => std.json.decode<i64>(s) ?? fail .Decode("expected an integer"),
+        _ => ch_whole_seconds(v)?,
+    }
+    if n < low || n > high { fail .Decode("integer out of range") }
+    n
+}
+
+priv fn ch_unsigned(source: ClickHouseInput, high: u64) -> u64 fails { ClickHouseFetchError } {
+    let n = match ch_scalar(source)? {
+        .UInt(u) => u,
+        .Int128(s) | .UInt128(s) | .BigInt(s) | .Decimal(s) =>
+            std.num.parse_u64(s) ?? fail .Decode("expected an in-range unsigned whole number"),
+        .Json(s) => std.json.decode<u64>(s) ?? fail .Decode("expected an unsigned integer"),
+        _ => ch_signed(source, 0, std.i64.MAX)?.to_u64(),
+    }
+    if n > high { fail .Decode("integer out of range") }
+    n
+}
+
+impl ClickHouseDecode for std.bigint.BigInt {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        match ch_scalar(source)? {
+            .UInt(u) => std.bigint.BigInt.from_u64(u),
+            .Int128(s) | .UInt128(s) | .BigInt(s) | .Decimal(s) => {
+                if s.len() > 79 { fail .Decode("integer outside ClickHouse range") }
+                std.bigint.BigInt.parse(s) ?? fail .Decode("expected a whole number")
+            },
+            _ => std.bigint.BigInt.from_i64(ch_signed(source, std.i64.MIN, std.i64.MAX)?),
+        }
+    }
+}
+
+impl ClickHouseDecode for i64 {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_signed(source, std.i64.MIN, std.i64.MAX)?
+    }
+}
+
+impl ClickHouseDecode for i32 {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_signed(source, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32()
+    }
+}
+
+impl ClickHouseDecode for i16 {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_signed(source, std.i16.MIN.to_i64(), std.i16.MAX.to_i64())?.to_i16()
+    }
+}
+
+impl ClickHouseDecode for i8 {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_signed(source, std.i8.MIN.to_i64(), std.i8.MAX.to_i64())?.to_i8()
+    }
+}
+
+impl ClickHouseDecode for u64 {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_unsigned(source, std.u64.MAX)?
+    }
+}
+
+impl ClickHouseDecode for u32 {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_unsigned(source, std.u32.MAX.to_u64())?.to_u32()
+    }
+}
+
+impl ClickHouseDecode for u16 {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_unsigned(source, std.u16.MAX.to_u64())?.to_u16()
+    }
+}
+
+impl ClickHouseDecode for u8 {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_unsigned(source, std.u8.MAX.to_u64())?.to_u8()
+    }
+}
+
+priv fn ch_float(v: ClickHouseValue) -> f64 fails { ClickHouseFetchError } {
+    match v {
+        .Float32(n) => n.to_f64(),
+        .Float64(n) => n,
+        .Int(n) | .Time(n) => n.to_f64(),
+        .UInt(n) => n.to_f64(),
+        .Int128(s) | .UInt128(s) | .BigInt(s) | .Decimal(s) => {
+            let n = std.num.parse_f64(s) ?? fail .Decode("expected a number")
+            if !n.is_finite() { fail .Decode("number out of range") }
+            n
+        },
+        .DateTime { .. } | .DateTime64 { .. } => {
+            let .Some((secs, nanos)) = v.epoch() else { fail .Decode("invalid timestamp precision") }
+            secs.to_f64() + nanos.to_f64() / 1000000000.0
+        },
+        .Time64 { ticks, precision } => {
+            let .Some(scale) = ch_tick_scale(precision) else { fail .Decode("invalid time precision") }
+            ticks.to_f64() / scale.to_f64()
+        },
+        .Json(s) => std.json.decode<f64>(s) ?? fail .Decode("expected a JSON number"),
+        _ => fail .Decode("expected a number"),
+    }
+}
+
+impl ClickHouseDecode for f64 {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_float(ch_scalar(source)?)?
+    }
+}
+
+impl ClickHouseDecode for f32 {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        let n = ch_float(ch_scalar(source)?)?
+        let small = n.to_f32()
+        if n.is_finite() && !small.is_finite() { fail .Decode("float out of range") }
+        small
+    }
+}

@@ -1,0 +1,1175 @@
+namespace senketsu
+
+priv struct ChExchange {
+    opened: u64 = 0,
+    sent: str = "",
+    read: u64 = 0,
+}
+
+priv shareable service ChProbe {
+    fn exchange() -> ChExchange
+    fn open()
+    fn send(data: str)
+    fn receive(n: u64)
+}
+
+priv layer ChLog: ChProbe {
+    let log: Mutex<ChExchange> = Mutex.new(ChExchange {})
+    fn exchange() -> ChExchange { log.with { x => x.clone() } }
+    fn open() { log.with { mut x => x.opened += 1 } }
+    fn send(data: str) { log.with { mut x => x.sent.push(data) } }
+    fn receive(n: u64) { log.with { mut x => x.read += n } }
+}
+
+priv layer ChPeer(reply: Vec<u8>, step: u64): std.sys.Net needs { std.sys.Net, ChProbe } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        ChProbe.open()
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(addr, timeout)?
+        errdefer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        std.sys.Net.close_quiet(move server)
+        move client
+    }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        ChProbe.send(std.text.from_utf8_lossy(tx.view_range(from, tx.len())))
+        tx.len() - from
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        let start = ChProbe.exchange().read
+        let n = std.num.min(reply.len() - start, std.num.min(step, limit))
+        into.push_bytes(reply.view_range(start, start + n))
+        ChProbe.receive(n)
+        n
+    }
+    ..
+}
+
+priv const CH_FRAME: str = "\x01\x01n\x06UInt16"
+
+priv fn ch_reply(payload: str, headers: str = "X-ClickHouse-Query-Id: ch\r\n", status: u16 = 200, extra: u64 = 0) -> Vec<u8> {
+    std.bytes.of_str("HTTP/1.1 $status fixture\r\n${headers}Content-Length: ${payload.len() + extra}\r\n\r\n$payload")
+}
+
+@derive(Copy)
+priv enum ChReadCheck { Request, Head, Eof, Close, Cancel, Projection, First, Optional, One, All }
+
+priv fn ch_observe(check: ChReadCheck, i: u64) -> Observation {
+    let count = i % 4
+    let payload = "$CH_FRAME${"\x07\0".repeat(count)}"
+    let extra: u64 = 0
+    let headers = "X-ClickHouse-Query-Id: ch\r\n"
+    let status: u16 = 200
+    let step: u64 = 1
+    match check {
+        .Head => {
+            payload = "${CH_FRAME}\x07\0"
+            match i {
+                0 => {},
+                1 => headers.push("X-ClickHouse-Format: RowBinaryWithNamesAndTypes\r\n"),
+                2 => headers = "",
+                3 => headers = "X-ClickHouse-Query-Id: \r\n",
+                4 => headers = "X-ClickHouse-Query-Id: wrong\r\n",
+                5 => headers.push("X-ClickHouse-Format: JSON\r\n"),
+                6 => headers.push("X-ClickHouse-Exception-Code: 60\r\n"),
+                7 => status = 307,
+                8 => status = 503,
+                9 => headers.push("X-ClickHouse-Query-Id: wrong\r\n"),
+                10 => headers.push("X-ClickHouse-Format: RowBinaryWithNamesAndTypes\r\nX-ClickHouse-Format: JSON\r\n"),
+                _ => headers.push("X-ClickHouse-Exception-Tag: a\r\nX-ClickHouse-Exception-Tag: b\r\n"),
+            }
+        },
+        .Eof => {
+            payload = "${CH_FRAME}\x07\0"
+            if i == 1 { payload.push("\x01") }
+            if i == 2 { extra = 1 }
+            if i == 3 { payload = "\x01\x01n" }
+        },
+        .Cancel | .Close => {
+            payload = "${CH_FRAME}\x07\0\x08\0\x09\0"
+            if check is .Close && i == 3 { extra = 1 }
+            if check is .Close && i == 4 { payload = "\x01\x01n\x04oops" }
+            if check is .Close && i == 5 { payload = "${CH_FRAME}\x01" }
+        },
+        .Projection => {
+            payload = if i == 0 { "${CH_FRAME}\x07\0" } else { "${CH_FRAME}\0\x01\x07\0" }
+        },
+        .Request => payload = "${CH_FRAME}\x07\0",
+        _ => {
+            if i / 4 == 1 { step = 4096 }
+            if i / 4 == 2 { payload.push("\0\x01") }
+            if i / 4 == 3 { payload.push("\x01") }
+        },
+    }
+    let reply = ch_reply(payload, headers, status, extra)
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, ChLog } {
+        let observation = ch_peer_check(check, i, reply, step)
+        if std.sim.NetCtrl.open_socket_count() != 0 { return .Violation }
+        if ChProbe.exchange().opened != (if check is .Request && i > 0 { 0 } else { 1 }) { return .Violation }
+        observation
+    }
+}
+
+priv fn ch_peer_check(check: ChReadCheck, i: u64, reply: Vec<u8>, step: u64) -> Observation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ChProbe } {
+    provide { ChPeer(reply, step) } {
+        ch_operation(check, i, reply.len()) ?? .Violation
+    }
+}
+
+priv fn ch_operation(check: ChReadCheck, i: u64, size: u64) -> Observation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ChProbe } fails { ClickHouseFetchError } {
+    let db = ClickHouse { name: "analytics" }
+    if check is .Request {
+        if i == 1 { db.port = 0 }
+        if i == 2 { db.name = "db&user=x" }
+        let request = db.prepare("SELECT {x:String}").query_id("ch").param("x", "a&\tb")
+        if i == 3 { request = request.param("x", "second") }
+        if i == 4 { request = request.query_id("bad\nid") }
+        if i == 5 { request = request.param("user&quota", "one") }
+        if i == 6 { request = db.prepare(" ") }
+        if i == 7 { request = db.prepare("a".repeat(262145)) }
+        if i == 8 { request = request.param("z", "x".repeat(8192)) }
+        if ChProbe.exchange().opened != 0 { return .Violation }
+        let answer = try request.fetch_one<u8>()
+        let wire = ChProbe.exchange().sent
+        if i > 0 { return observe(answer.is_err() && wire.is_empty(), true) }
+        return observe(answer == .Ok(7) && wire.starts_with("POST /?database=analytics&")
+            && wire.contains("param_x=a%26%5Ctb") && wire.ends_with("SELECT {x:String}"), false)
+    }
+    let q = db.prepare("SELECT n").query_id("ch")
+    let n = i % 4
+    let tail = i / 4
+    match check {
+        .Head => {
+            let answer = try q.fetch_one<u8>()
+            if i < 2 { return observe(answer == .Ok(7), false) }
+            observe(if i < 6 || i >= 9 { answer is .Err(.Decode(_)) } else { answer is .Err(.Server { .. }) }, true)
+        },
+        .Eof => {
+            if i == 3 { return observe((try q.fetch_all<u8>()) is .Err(.Decode(_)), true) }
+            let s = q.fetch<u8>()?
+            defer s.close()
+            if s.next()? != .Some(7) { return .Violation }
+            let end = try s.next()
+            observe((if i == 0 { end == .Ok(.None) } else { end.is_err() }) && s.next()?.is_none(), i > 0)
+        },
+        .Cancel => {
+            let s = q.fetch<u8>()?
+            defer s.close()
+            for _ in 0..i { let _ = s.next()? }
+            let wire = ChProbe.exchange().sent
+            if !wire.contains("&cancel_http_readonly_queries_on_client_close=1") || !wire.contains("&readonly=2") {
+                return .Violation
+            }
+            if i == 3 { return observe(s.next()?.is_none(), false) }
+            s.cancel()
+            s.cancel()
+            observe((try s.next()) is .Err(.Canceled) && s.next()?.is_none() && ChProbe.exchange().read < size, true)
+        },
+        .Close => {
+            if i >= 3 { return observe((try q.fetch_all<u8>()).is_err(), true) }
+            let s = q.fetch<u8>()?
+            if i == 1 { s.close(); return observe(ChProbe.exchange().read == size - 6, true) }
+            let sum: u64 = 0
+            s.for_each { v => sum += v.to_u64(); i == 0 }?
+            observe(if i == 0 { sum == 24 } else { sum == 7 && ChProbe.exchange().read == size - 4 }, i > 0)
+        },
+        .Projection => {
+            if i == 2 { return observe((try q.fetch_all<u8>()) is .Err(.Decode(_)) && ChProbe.exchange().read == size - 2, true) }
+            let s = q.fetch<u8>()?
+            defer s.close()
+            if i > 0 && !((try s.next()) is .Err(.Decode(_))) { return .Violation }
+            observe(s.next()? == .Some(7) && s.next()?.is_none(), i > 0)
+        },
+        .First => {
+            let result = try q.fetch_first<u8>()
+            observe(if n > 0 {
+                result == .Ok(.Some(7)) && (tail == 1 || ChProbe.exchange().read == size - (n - 1) * 2 - (if tail == 2 { 2 } else if tail == 3 { 1 } else { 0 }))
+            } else if tail < 2 { result == .Ok(.None) } else { result is .Err(.Decode(_)) }, n == 0)
+        },
+        .One | .Optional => {
+            let required = check is .One
+            let result: Result<Option<u8>, ClickHouseFetchError> = if required {
+                match try q.fetch_one<u8>() { .Ok(v) => .Ok(.Some(v)), .Err(e) => .Err(e) }
+            } else { try q.fetch_optional<u8>() }
+            observe(if n == 0 && tail >= 2 { result is .Err(.Decode(_)) }
+                else if n == 0 { if required { result is .Err(.NoRows) } else { result == .Ok(.None) } }
+                else if n > 1 || tail == 2 { result is .Err(.TooManyRows) }
+                else if tail == 3 { result is .Err(.Decode(_)) }
+                else { result == .Ok(.Some(7)) }, result.is_err() || n == 0)
+        },
+        .All => {
+            let result = try q.fetch_all<u8>()
+            if tail >= 2 { return observe(result is .Err(.Decode(_)), true) }
+            observe(result == .Ok(Vec.filled<u8>(n, 7)), false)
+        },
+        .Request => .Violation,
+    }
+}
+
+priv fn ch_settings(i: u64) -> Observation {
+    let db = ClickHouse { name: "db" }
+    let names = ["max_threads", "max_execution_time", "unknown_setting", "readonly", "session_id", "param_x", "role",
+        "quota_key", "database", "query_id", "http_response_buffer_size", "cancel_http_readonly_queries_on_client_close",
+        "wait_end_of_query", "default_format", "max_result_rows", "max_result_bytes", "result_overflow_mode", "user",
+        "password", "profile", "query", "replace_running_query", "Readonly", "name=x"]
+    let name = names[i / 3]
+    let q = db.prepare("SELECT 1").setting(name, ["2", "0", "3&readonly=0"][i % 3])
+    let result = try clickhouse_read_request(q)
+    if i / 3 > 2 || i == 4 || i == 5 { return observe(result is .Err(.InvalidArgument(_)), true) }
+    let .Ok(r) = result else { return .Violation }
+    observe(!r.url.contains("&readonly=0") && r.url.ends_with("&readonly=2") && r.url.contains("&$name="), false)
+}
+
+priv fn ch_isolation(i: u64) -> Observation {
+    let db = ClickHouse { name: "analytics" }
+    let sql = "SELECT {x:String}"
+    let first = db.prepare(sql).setting("max_execution_time", "3").query_id("local").param("x", "one")
+    let second = db.prepare(sql).param("x", "two")
+    if i == 1 { first = first.setting("readonly", "0") }
+    if i == 2 { first = first.param("x", "again") }
+    if i == 3 { first = first.query_id("") }
+    let a = try clickhouse_read_request(first)
+    let b = clickhouse_read_request(second) ?? return .Violation
+    if !b.url.ends_with("&max_execution_time=10&readonly=2&param_x=two") || b.url.contains("&query_id=") { return .Violation }
+    if i > 0 { return observe(a is .Err(.InvalidArgument(_)), true) }
+    let .Ok(req) = a else { return .Violation }
+    observe(req.url.ends_with("&query_id=local&max_execution_time=3&readonly=2&param_x=one"), false)
+}
+
+priv fn ch_bounds(i: u64) -> Observation {
+    let db = ClickHouse { name: "db" }
+    let q = db.prepare("SELECT n").setting("max_execution_time", ["1", "10", "11", "0"][i % 4])
+    let request = try clickhouse_read_request(q)
+    if i % 4 > 1 { return observe(request is .Err(.InvalidArgument(_)), true) }
+    let .Ok(r) = request else { return .Violation }
+    let cursor = clickhouse_cursor(.None) ?? return .Violation
+    clickhouse_append(mut cursor, "${CH_FRAME}\0\0")
+    if !(clickhouse_read_header(mut cursor) ?? false) { return .Violation }
+    cursor.count = 4095 + i / 4
+    let result = try clickhouse_read_row(mut cursor)
+    observe(r.timeout.total_ms == 15000 && r.max_response_bytes == 1048576 && r.url.contains("max_result_rows=4096")
+        && r.url.contains("max_result_bytes=1048576") && r.url.contains("result_overflow_mode=throw")
+        && (if i < 4 { result is .Ok(.Some(_)) } else { result is .Err(.TooLarge) }), i >= 4)
+}
+
+priv fn ch_header(i: u64) -> Observation {
+    let examples = [CH_FRAME, "\x02\x01a\x01b\x05UInt8\x06String", "", "\0", "\x01\x01a", "\x01\x01a\x01?"]
+    let data: Vec<u8> = if i % 7 == 6 { [129, 32] } else { std.bytes.of_str(examples[i % 7]) }
+    if i >= 7 && !data.is_empty() { data[data.len() - 1] = 255 }
+    let c = clickhouse_cursor(.None) ?? return .Violation
+    clickhouse_append(mut c, data)
+    clickhouse_finish(mut c, false)
+    let result = try clickhouse_read_header(mut c)
+    if i > 1 { return observe(result.is_err(), true) }
+    observe(result == .Ok(true) && c.pos == data.len() && c.columns.len() == i + 1
+        && (if i == 0 { c.columns[0].ty == .UInt16 } else { c.columns[0].name == "a" && c.columns[1].ty == .String }), false)
+}
+
+priv fn ch_incremental(i: u64) -> Observation {
+    let data = "${CH_FRAME}\x01\0\x02\0\x03\0"
+    let c = clickhouse_cursor(.None) ?? return .Violation
+    let available: u64 = if i > CH_FRAME.len() { (i - CH_FRAME.len()) / 2 } else { 0 }
+    for part in 0..2 {
+        if part == 0 { clickhouse_append(mut c, data[0..i]) } else { clickhouse_append(mut c, data[i..]) }
+        if c.columns.is_empty() && !(clickhouse_read_header(mut c) ?? return .Violation) {
+            if part != 0 || i >= CH_FRAME.len() { return .Violation }
+            continue
+        }
+        while (clickhouse_read_row(mut c) ?? return .Violation) is .Some(row) {
+            if row.values[0] != .UInt(c.count) { return .Violation }
+        }
+        if part == 0 && c.count != available { return .Violation }
+    }
+    observe(c.count == 3 && c.pos == c.ready, i < data.len())
+}
+
+priv fn ch_late(i: u64) -> Observation {
+    let tagged = i % 2 == 0
+    let marker = if tagged { "\r\n__exception__\r\ntag\r\n" } else { "__exception__\r\n" }
+    let data = "${CH_FRAME}\x07\0${marker}Code: 395. DB::Exception: x (THROWN)\n"
+    let split = std.num.min(i / 2, data.len())
+    let c = clickhouse_cursor(if tagged { .Some("tag") } else { .None }) ?? return .Violation
+    for part in 0..2 {
+        if part == 0 { clickhouse_append(mut c, data[0..split]) } else { clickhouse_append(mut c, data[split..]) }
+        if c.columns.is_empty() && !(clickhouse_read_header(mut c) ?? return .Violation) { continue }
+        while (clickhouse_read_row(mut c) ?? return .Violation) is .Some(row) {
+            if c.count > 1 || row.values[0] != .UInt(7) { return .Violation }
+        }
+    }
+    clickhouse_finish(mut c, !tagged)
+    let .Err(e) = try clickhouse_read_row(mut c) else { return .Violation }
+    observe(c.count == 1 && e.code() == .Some(395) && e is .Server { name, .. } && name == "THROWN", split < data.len())
+}
+
+priv fn ch_error(i: u64) -> Observation {
+    if i == 3 { return observe(ClickHouseFetchError.NoRows.code().is_none(), true) }
+    let raw = if i == 2 { "" } else { "__exception__\r\ntag\r\nCode: 60. DB::Exception: X (UNKNOWN_TABLE)\n24 tag\r\n__exception__\r\n" }
+    let e = clickhouse_server_error(404, if i == 1 { .Some("27") } else { .None }, raw)
+    let .Server { name, message, .. } = e else { return .Violation }
+    observe(e.code() == .Some([60i32, 27, 0][i]) && (if i == 2 { name.is_empty() && message.contains("404") }
+        else { name == "UNKNOWN_TABLE" && message == "Code: 60. DB::Exception: X (UNKNOWN_TABLE)" }), i > 0)
+}
+
+priv fn ch_collection(i: u64) -> Observation {
+    let c = clickhouse_cursor(.None) ?? return .Violation
+    c.columns = [ClickHouseColumn { name: "kind", type_name: "Enum8('a'=1)", ty: .Enum8([("a", 1)]) }]
+    c.header_size = 20
+    c.repeated_bytes = 16777216 - 22 + i
+    clickhouse_append(mut c, [1])
+    let .Some(_) = clickhouse_read_row(mut c) ?? return .Violation else { return .Violation }
+    let result = try clickhouse_collection_budget(c)
+    observe(c.repeated_bytes == 16777215 + i && (if i < 2 { result.is_ok() } else { result is .Err(.TooLarge) }), i >= 2)
+}
+
+priv fn ch_split(i: u64) -> Observation {
+    let c = clickhouse_cursor(.None) ?? return .Violation
+    let header = "\x02\x01a\x01b\x05UInt8\x06String"
+    let text = "__exception__\r\nCode: 7"
+    let data = "\x07\x16$text"
+    clickhouse_append(mut c, header)
+    if !(clickhouse_read_header(mut c) ?? return .Violation) { return .Violation }
+    clickhouse_append(mut c, data[0..i])
+    let head = clickhouse_read_row(mut c) ?? return .Violation
+    if head.is_some() != (i == data.len()) { return .Violation }
+    if head.is_none() {
+        clickhouse_append(mut c, data[i..])
+        head = clickhouse_read_row(mut c) ?? return .Violation
+    }
+    let .Some(row) = head else { return .Violation }
+    observe(c.count == 1 && row.values == [.UInt(7), .String(std.bytes.of_str(text))], i < data.len())
+}
+
+priv fn ch_transport(i: u64) -> Observation {
+    let error: http.ClientError = if i < 3 {
+        .Request { method: .Post, url: "private", kind: match i {
+            0 => .Timeout { phase: .Idle }, 1 => .Connect { detail: "private" }, _ => .Cancelled,
+        } }
+    } else {
+        .Response { method: .Post, url: "private", status: 200, headers: http.ClientHeaders.new(), body: [],
+            kind: if i == 3 { .BodyTooLarge { seen: 1048577, max: 1048576 } } else { .Malformed { detail: "private" } } }
+    }
+    let cause = clickhouse_transport_error(error)
+    observe(!std.text.show(cause).contains("private") && cause.code().is_none() && (match i {
+        0 | 1 => cause is .Unavailable(_), 2 => cause is .Canceled, 3 => cause is .TooLarge, _ => cause is .Decode(_),
+    }), i >= 2)
+}
+
+test "proof clickhouse-request" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("clickhouse-request", 9, { i => ch_observe(.Request, i) })
+        assert_inputs("clickhouse-settings", 72, ch_settings)
+        assert_inputs("clickhouse-isolation", 4, ch_isolation)
+        assert_inputs("clickhouse-bounds", 8, ch_bounds)
+        assert_inputs("clickhouse-head", 12, { i => ch_observe(.Head, i) })
+        assert_inputs("clickhouse-header", 14, ch_header)
+        assert_inputs("clickhouse-incremental", 17, ch_incremental)
+        assert_inputs("clickhouse-eof", 4, { i => ch_observe(.Eof, i) })
+        assert_inputs("clickhouse-exception", 160, ch_late)
+        assert_inputs("clickhouse-error", 4, ch_error)
+        assert_inputs("clickhouse-transport", 5, ch_transport)
+        assert_inputs("clickhouse-split", 25, ch_split)
+    }
+}
+
+test "proof clickhouse-cancel" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("clickhouse-cancel", 4, { i => ch_observe(.Cancel, i) })
+        assert_inputs("clickhouse-close", 6, { i => ch_observe(.Close, i) })
+        assert_inputs("clickhouse-projection", 3, { i => ch_observe(.Projection, i) })
+        assert_inputs("clickhouse-first", 16, { i => ch_observe(.First, i) })
+        assert_inputs("clickhouse-optional", 16, { i => ch_observe(.Optional, i) })
+        assert_inputs("clickhouse-one", 16, { i => ch_observe(.One, i) })
+        assert_inputs("clickhouse-all", 16, { i => ch_observe(.All, i) })
+        assert_inputs("clickhouse-collection", 3, ch_collection)
+    }
+}
+
+priv fn ch_type_rejection(name: str) -> Observation {
+    observe((try ClickHouseType.parse(name)) is .Err(.Decode(_)), true)
+}
+
+priv fn ch_type_name(i: u64) -> Observation {
+    if i < 3 {
+        let name = "UInt8${" ".repeat(1048570 + i)}"
+        if i == 2 { return ch_type_rejection(name) }
+        return observe((try ClickHouseType.parse(name)) is .Ok(.UInt8), false)
+    }
+    let name = ["UInt8", " \t\rUInt8\n\x0c", "UInt8()", "UInt8 String", "UInt8)", "UInt8\0", "UInt8é", "uint8", "", " ", "名"][i - 3]
+    if i >= 5 { return ch_type_rejection(name) }
+    observe((try ClickHouseType.parse(name)) is .Ok(.UInt8), false)
+}
+
+priv fn ch_type_scalar(i: u64) -> Observation {
+    let examples = clickhouse_scalar_examples()
+    let example = examples[i / 2]
+    if i % 2 == 0 {
+        let ty = ClickHouseType.parse(example.0) ?? return .Violation
+        return observe(ty == example.1 && ty.display() == example.0, false)
+    }
+    let name = std.text.ascii_lower_str(example.0)
+    if !name.contains("(") { return ch_type_rejection(name) }
+    let ty = ClickHouseType.parse(name) ?? return .Violation
+    observe(ty == .Unsupported(move name), true)
+}
+
+priv fn ch_type_depth(i: u64) -> Observation {
+    let wrapper = ["Array(", "Nullable(", "Variant(String, ", "Map(String, ", "Tuple(a ", "Nested(n ", "LowCardinality(", "SimpleAggregateFunction(max, "][i / 4]
+    let depth = [1u64, 127, 128, 129][i % 4]
+    let name = "${wrapper.repeat(depth)}UInt8${")".repeat(depth)}"
+    if depth < 128 { return observe((try ClickHouseType.parse(name)).is_ok(), false) }
+    let .Err(.Decode(reason)) = try ClickHouseType.parse(name) else { return .Violation }
+    observe(reason.contains("nested more than 128"), true)
+}
+
+priv fn ch_type_number(i: u64) -> Observation {
+    let site = i / 20
+    let values = [-32769i64, -32768, -129, -128, -1, 0, 1, 127, 128, 255, 256, 32767, 32768, std.i64.MAX]
+    let pos = i % 20
+    let malformed = pos >= values.len()
+    let n: i64 = if malformed { 0 } else { values[pos] }
+    let arg = if malformed {
+        ["", "+1", "--1", "1.0", "9223372036854775808", "-9223372036854775809"][pos - values.len()].clone()
+    } else { "$n" }
+    let prefix = ["Decimal(", "Decimal(10,", "Decimal64(", "Time64(", "DateTime64(", "Enum8('x'=", "Enum16('x'=", "FixedString("][site]
+    let name = "$prefix$arg)"
+    let fits = match site {
+        5 => n >= -128 && n <= 127,
+        6 => n >= -32768 && n <= 32767,
+        7 => n >= 0,
+        _ => n >= 0 && n <= 255,
+    }
+    if malformed || !fits { return ch_type_rejection(name) }
+    let expected: ClickHouseType = match site {
+        0 => .Decimal { precision: n.to_u8(), scale: 0 },
+        1 => .Decimal { precision: 10, scale: n.to_u8() },
+        2 => .Decimal { precision: 18, scale: n.to_u8() },
+        3 => .Time64(n.to_u8()),
+        4 => .DateTime64(n.to_u8(), .None),
+        5 => .Enum8([("x", n.to_i8())]),
+        6 => .Enum16([("x", n.to_i16())]),
+        _ => .FixedString(n.to_u64()),
+    }
+    let ty = ClickHouseType.parse(name) ?? return .Violation
+    observe(ty == expected, false)
+}
+
+priv fn ch_type_quotes(i: u64) -> Observation {
+    let site = i / 6
+    let quote = ["'", "'", "\"", "`"][site]
+    let escaped = match i % 6 {
+        0 => "é$quote${quote}b$quote",
+        1 => "é\\${quote}b$quote",
+        2 => "é\\n\\t$quote",
+        3 => "é",
+        4 => "é$quote$quote",
+        _ => "é\\",
+    }
+    let token = "$quote$escaped"
+    let name = match site {
+        0 => "DateTime($token)",
+        1 => "Enum8($token = 1)",
+        _ => "Tuple($token UInt8)",
+    }
+    if i % 6 > 2 { return ch_type_rejection(name) }
+    let decoded = if i % 6 == 2 { "é\n\t" } else { "é${quote}b" }
+    let expected: ClickHouseType = match site {
+        0 => .DateTime(.Some(move decoded)),
+        1 => .Enum8([(move decoded, 1)]),
+        _ => .Tuple([(.Some(move decoded), .UInt8)]),
+    }
+    let ty = ClickHouseType.parse(name) ?? return .Violation
+    observe(ty == expected, false)
+}
+
+priv fn ch_type_alias(i: u64) -> Observation {
+    let names = ["Boolean", "IntervalSecond", "Decimal32(2)", "Decimal64(2)", "Decimal128(2)", "Decimal256(2)",
+        "Point", "LineString", "Ring", "MultiLineString", "Polygon", "MultiPolygon", "Object('json')", "JSON(n Tuple(Int8))",
+        "Nested(id UInt64)", "LowCardinality(String)", "SimpleAggregateFunction(quantiles(0.5,0.9), String)",
+        "Unknown", "Decimal64", "Object", "Nested", "LowCardinality", "SimpleAggregateFunction"]
+    if i >= 17 { return ch_type_rejection(names[i]) }
+    let point = ClickHouseType.Tuple([(.None, .Float64), (.None, .Float64)])
+    let expected: ClickHouseType = match i {
+        0 => .Bool,
+        1 => .Interval,
+        2 | 3 | 4 | 5 => .Decimal { precision: [9u8, 18, 38, 76][i - 2], scale: 2 },
+        6 => point,
+        7 | 8 => .Array(move point),
+        9 | 10 => .Array(.Array(move point)),
+        11 => .Array(.Array(.Array(move point))),
+        12 | 13 => .Json,
+        14 => .Array(.Tuple([(.Some("id"), .UInt64)])),
+        _ => .String,
+    }
+    let ty = ClickHouseType.parse(names[i]) ?? return .Violation
+    observe(ty == expected, false)
+}
+
+priv fn ch_type_nullable(i: u64) -> Observation {
+    let arg = ["Int8", "Nullable(Int8)", "Array(Nullable(Int8))", "Nullable(Nothing)"][i % 4]
+    let name = match i / 4 {
+        0 => arg.clone(),
+        1 => "LowCardinality($arg)",
+        2 => "SimpleAggregateFunction(any, $arg)",
+        _ => "Map(String, $arg)",
+    }
+    let wanted = i / 4 != 3 && i % 2 == 1
+    let ty = ClickHouseType.parse(name) ?? return .Violation
+    observe(ty.is_nullable() == wanted, !wanted)
+}
+
+priv fn ch_type_structure(i: u64) -> Observation {
+    let names = ["Map(Int8, String)", "Tuple(id UInt64, name String)", "Tuple(UInt64, String)", "Variant(String, Int8)",
+        "Variant(Int8, String)", "Map()", "Map(Int8)", "Map(Int8,)", "Map(Int8,String,Bool)", "Tuple()",
+        "Tuple(id UInt64,)", "Tuple(a String b Int8)", "Variant()", "Variant(,Bool)", "Variant(Bool,)", "Array(UInt8"]
+    if i >= 5 { return ch_type_rejection(names[i]) }
+    let expected: ClickHouseType = match i {
+        0 => .Map(.Int8, .String),
+        1 => .Tuple([(.Some("id"), .UInt64), (.Some("name"), .String)]),
+        2 => .Tuple([(.None, .UInt64), (.None, .String)]),
+        3 => .Variant([.String, .Int8]),
+        _ => .Variant([.Int8, .String]),
+    }
+    let ty = ClickHouseType.parse(names[i]) ?? return .Violation
+    observe(ty == expected, false)
+}
+
+priv fn ch_type_opaque(i: u64) -> Observation {
+    let name = ["Dynamic", "AggregateFunction (sum, UInt8)", "Future(f(')', '('), `))`)", "Dynamic(x=1)",
+        "JSON(meta String)", "Object(')')", "AggregateFunction(sum, UInt8", "Future(f())x", "Dynamic(x))",
+        "JSON(meta Tuple(Int8)", "Object('x)", "Future(`x)", "Future(\"x)", "Future"][i]
+    if i >= 6 { return ch_type_rejection(name) }
+    let ty = ClickHouseType.parse(" $name ") ?? return .Violation
+    if i < 4 { return observe(ty == .Unsupported(name.clone()), false) }
+    observe(ty is .Json, false)
+}
+
+priv fn ch_type_display(i: u64) -> Observation {
+    let examples = [
+        ("Boolean", "Bool"), ("Decimal128(7)", "Decimal(38, 7)"), ("IntervalDay", "Int64"),
+        ("Map( Date ,Array(Int8))", "Map(Date, Array(Int8))"),
+        ("Nested(a Date)", "Array(Tuple(a Date))"),
+        ("Variant(Boolean, UUID)", "Variant(Bool, UUID)"),
+        ("Enum16('a''b'=-7)", r"Enum16('a\'b' = -7)"),
+        ("DateTime64(2,'a''b')", r"DateTime64(2, 'a\'b')"),
+        ("Dynamic", "Dynamic"), ("Future( x, y )", "Future( x, y )"),
+    ]
+    let ty = ClickHouseType.parse(examples[i].0) ?? return .Violation
+    observe(ty.display() == examples[i].1, i >= 8)
+}
+
+test "proof clickhouse-types-name" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("clickhouse-types-name", 14, ch_type_name)
+        assert_inputs("clickhouse-types-scalar", clickhouse_scalar_examples().len() * 2, ch_type_scalar)
+        assert_inputs("clickhouse-types-depth", 32, ch_type_depth)
+        assert_inputs("clickhouse-types-number", 160, ch_type_number)
+        assert_inputs("clickhouse-types-quotes", 24, ch_type_quotes)
+        assert_inputs("clickhouse-types-alias", 23, ch_type_alias)
+        assert_inputs("clickhouse-types-nullable", 16, ch_type_nullable)
+        assert_inputs("clickhouse-types-structure", 16, ch_type_structure)
+        assert_inputs("clickhouse-types-opaque", 14, ch_type_opaque)
+        assert_inputs("clickhouse-types-display", 10, ch_type_display)
+    }
+}
+
+priv fn ch_binary_case(ty: ClickHouseType, wire: [u8], expected: ClickHouseValue, short: bool = false) -> Observation {
+    let pos: u64 = 0
+    if short {
+        let got = try clickhouse_value(wire[..wire.len() - 1], mut pos, ty)
+        return observe((got is .Err(.Incomplete)) && pos == 0, true)
+    }
+    let got = clickhouse_value(wire, mut pos, ty) ?? return .Violation
+    observe(got == expected && pos == wire.len(), false)
+}
+
+priv fn ch_binary_invalid(ty: ClickHouseType, wire: [u8]) -> Observation {
+    let pos: u64 = 0
+    let got = try clickhouse_value(wire, mut pos, ty)
+    observe((got is .Err(.Invalid(_))) && pos == 0, true)
+}
+
+priv fn ch_binary_varint(i: u64) -> Observation {
+    let groups = i / 256
+    let last = i % 256
+    let wire = Vec.filled<u8>(groups + 1, 129)
+    wire.push(last.to_u8())
+    let pos: u64 = 1
+    let got = try clickhouse_varint(wire, mut pos)
+    if (last == 0 && groups > 0) || (groups == 9 && last > 1) {
+        return observe((got is .Err(.Invalid(_))) && pos == 1, true)
+    }
+    if last > 127 { return observe((got is .Err(.Incomplete)) && pos == 1, true) }
+    let expected = last
+    for _ in 0..groups { expected = expected * 128 + 1 }
+    observe(got == .Ok(expected) && pos == wire.len(), false)
+}
+
+priv fn ch_binary_integer(i: u64) -> Observation {
+    let types: Vec<ClickHouseType> = [.UInt8, .UInt16, .UInt32, .UInt64, .Int8, .Int16, .Int32, .Int64, .Interval]
+    let widths = [1u64, 2, 4, 8, 1, 2, 4, 8, 8]
+    let index = i / 512
+    let high = i % 256
+    let width = widths[index]
+    let factor = 1u64 << ((width - 1) * 8)
+    let wire = Vec.filled<u8>(width - 1, 0)
+    wire.push(high.to_u8())
+    let signed = if high < 128 { high.to_i64() } else { high.to_i64() - 256 }
+    let expected: ClickHouseValue = if index < 4 { .UInt(high * factor) } else { .Int(signed * factor.to_i64()) }
+    ch_binary_case(types[index], wire, expected, i % 512 >= 256)
+}
+
+priv fn ch_binary_wide(i: u64) -> Observation {
+    let min128 = Vec.filled<u8>(15, 0)
+    min128.push(128)
+    let min256 = Vec.filled<u8>(31, 0)
+    min256.push(128)
+    let short = i >= 6
+    match i % 6 {
+        0 => ch_binary_case(.Int128, min128, .Int128("-170141183460469231731687303715884105728"), short),
+        1 => ch_binary_case(.UInt128, Vec.filled<u8>(16, 255), .UInt128("340282366920938463463374607431768211455"), short),
+        2 => ch_binary_case(.Int256, min256, .BigInt("-57896044618658097711785492504343953926634992332820282019728792003956564819968"), short),
+        3 => ch_binary_case(.UInt256, Vec.filled<u8>(32, 255), .BigInt("115792089237316195423570985008687907853269984665640564039457584007913129639935"), short),
+        4 => ch_binary_case(.Int256, Vec.filled<u8>(32, 255), .BigInt("-1"), short),
+        _ => ch_binary_case(.Int128, Vec.filled<u8>(16, 0), .Int128("0"), short),
+    }
+}
+
+priv fn ch_binary_decimal(i: u64) -> Observation {
+    let precisions = [0u8, 1, 9, 10, 18, 19, 38, 39, 76, 77]
+    let widths = [4u64, 4, 4, 8, 8, 16, 16, 32, 32, 32]
+    let precision = precisions[i / 12]
+    let scale: u8 = match i / 3 % 4 { 0 => 0, 1 => 1, 2 => precision, _ => precision + 1 }
+    let ty: ClickHouseType = .Decimal { precision, scale }
+    let wire = Vec.filled<u8>(widths[i / 12], if i % 3 == 0 { 255 } else { 0 })
+    wire[0] = match i % 3 { 0 => 251, 1 => 0, _ => 7 }
+    if precision == 0 || precision == 77 || scale > precision { return ch_binary_invalid(ty, wire) }
+    let sign = if i % 3 == 0 { "-" } else { "" }
+    let digit = match i % 3 { 0 => "5", 1 => "0", _ => "7" }
+    let prefix = if scale == 0 { "" } else { "0.${"0".repeat(scale.to_u64() - 1)}" }
+    ch_binary_case(ty, wire, .Decimal("$sign$prefix$digit"))
+}
+
+priv fn ch_binary_float(i: u64) -> Observation {
+    let classes = [0u64, 0x8000, 1, 0x3fc0, 0x7f80, 0xff80, 0x7fc1]
+    let bits = classes[i % 7]
+    let wire = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    match i / 7 {
+        0 => {
+            wire.push_u16_le(bits.to_u16())
+            let .Ok(.Float32(f)) = try clickhouse_value(wire, mut pos, .BFloat16) else { return .Violation }
+            observe(f.to_bits().to_u64() == bits * 65536 && pos == 2, i % 7 >= 4)
+        },
+        1 => {
+            wire.push_u32_le(((bits << 16) | 0x1234).to_u32())
+            let .Ok(.Float32(f)) = try clickhouse_value(wire, mut pos, .Float32) else { return .Violation }
+            observe(f.to_bits().to_u64() == bits * 65536 + 0x1234 && pos == 4, i % 7 >= 4)
+        },
+        _ => {
+            let high = [0u64, 0x8000, 1, 0x3ff8, 0x7ff0, 0xfff0, 0x7ff8]
+            let pattern = (high[i % 7] << 48) | 0x12345678
+            wire.push_u64_le(pattern)
+            let .Ok(.Float64(f)) = try clickhouse_value(wire, mut pos, .Float64) else { return .Violation }
+            observe(f.to_bits() == pattern && pos == 8, i % 7 >= 4)
+        },
+    }
+}
+
+priv fn ch_binary_bytes(i: u64) -> Observation {
+    let byte = (i % 256).to_u8()
+    let wire: Vec<u8> = [3, byte, 255, 0]
+    let expected: ClickHouseValue = .String([byte, 255, 0])
+    if i < 512 { return ch_binary_case(.String, wire, expected, i >= 256) }
+    ch_binary_case(.FixedString(3), wire.view_of()[1..], expected, i >= 768)
+}
+
+priv fn ch_binary_json(i: u64) -> Observation {
+    let texts = [" null ", "{\"é\":1.2300}", "[true,9007199254740993]", "", "{", "{} []", "[1,]"]
+    if i == 7 { return ch_binary_invalid(.Json, b"\x03\"\xff\"") }
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(texts[i].len().to_u8())
+    wire.push_str(texts[i])
+    if i >= 3 { return ch_binary_invalid(.Json, wire) }
+    ch_binary_case(.Json, wire, .Json(texts[i].clone()))
+}
+
+priv fn ch_binary_time(i: u64) -> Observation {
+    let p = (i % 11).to_u8()
+    let tz: Option<str> = if i < 66 { .None } else { .Some("Asia/Tokyo") }
+    let ticks = Vec.filled<u8>(8, 255)
+    match i / 11 % 6 {
+        0 => ch_binary_case(.Date, ticks.view_of()[..2], .Date(65535), p == 10),
+        1 => ch_binary_case(.Date32, ticks.view_of()[..4], .Date(-1), p == 10),
+        2 => ch_binary_case(.DateTime(tz.clone()), ticks.view_of()[..4], .DateTime { secs: 4294967295, tz }, p == 10),
+        3 => {
+            if p == 10 { return ch_binary_invalid(.DateTime64(p, tz), ticks) }
+            ch_binary_case(.DateTime64(p, tz.clone()), ticks, .DateTime64 { ticks: -1, precision: p, tz })
+        },
+        4 => ch_binary_case(.Time, ticks.view_of()[..4], .Time(-1), p == 10),
+        _ => {
+            if p == 10 { return ch_binary_invalid(.Time64(p), ticks) }
+            ch_binary_case(.Time64(p), ticks, .Time64 { ticks: -1, precision: p })
+        },
+    }
+}
+
+priv fn ch_binary_address(i: u64) -> Observation {
+    let wire: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    match i % 3 {
+        0 => ch_binary_case(.Uuid, wire, .Uuid("08070605-0403-0201-100f-0e0d0c0b0a09"), i >= 3),
+        1 => ch_binary_case(.Ipv4, wire.view_of()[..4], .Ipv4("4.3.2.1"), i >= 3),
+        _ => ch_binary_case(.Ipv6, wire, .Ipv6("102:304:506:708:90a:b0c:d0e:f10"), i >= 3),
+    }
+}
+
+priv fn ch_binary_flags(i: u64) -> Observation {
+    let tag = (i % 256).to_u8()
+    let wire: Vec<u8> = [tag, 17]
+    let flag = wire.view_of()[..1]
+    if i >= 512 { return ch_binary_case(.Nothing, flag, .Null) }
+    let ty: ClickHouseType = if i < 256 { .Bool } else { .Nullable(.UInt8) }
+    if tag > 1 { return ch_binary_invalid(ty, wire) }
+    if i < 256 { return ch_binary_case(ty, flag, .Bool(tag == 1)) }
+    if tag == 1 { return ch_binary_case(ty, flag, .Null) }
+    ch_binary_case(ty, wire, .UInt(17))
+}
+
+priv fn ch_binary_enum(i: u64) -> Observation {
+    let wire = std.bytes.Bytes.new()
+    if i < 256 {
+        let ty: ClickHouseType = .Enum8([("left", -128), ("right", 127)])
+        wire.push_byte(i.to_u8())
+        if i == 128 { return ch_binary_case(ty, wire, .Enum("left")) }
+        if i == 127 { return ch_binary_case(ty, wire, .Enum("right")) }
+        return ch_binary_invalid(ty, wire)
+    }
+    let ty: ClickHouseType = .Enum16([("low", -32768), ("high", 32767)])
+    let codes = [0u16, 32767, 32768, 65535]
+    wire.push_u16_le(codes[i - 256])
+    if i == 257 { return ch_binary_case(ty, wire, .Enum("high")) }
+    if i == 258 { return ch_binary_case(ty, wire, .Enum("low")) }
+    ch_binary_invalid(ty, wire)
+}
+
+priv fn ch_binary_variant(i: u64) -> Observation {
+    let ty: ClickHouseType = .Variant([.Int8, .UInt8, .Unsupported("Dynamic")])
+    let wire: Vec<u8> = [i.to_u8(), 255]
+    match i {
+        0 => ch_binary_case(ty, wire, .Int(-1)),
+        1 => ch_binary_case(ty, wire, .UInt(255)),
+        255 => ch_binary_case(ty, wire.view_of()[..1], .Null),
+        _ => ch_binary_invalid(ty, wire),
+    }
+}
+
+priv fn ch_binary_composite(i: u64) -> Observation {
+    let ty: ClickHouseType = .Tuple([(.Some("k"), .UInt8), (.None, .Map(.UInt8, .Array(.Nullable(.Int16))))])
+    let wire: Vec<u8> = [42, 3, 2, 4, 2, 1, 0, 255, 255, 4, 0, 42]
+    let pos: u64 = 1
+    let got = try clickhouse_value(wire.view_of()[..i + 1], mut pos, ty)
+    if i < 10 { return observe((got is .Err(.Incomplete)) && pos == 1, true) }
+    let expected: ClickHouseValue = .Tuple([.UInt(3), .Map([(.UInt(4), .Array([.Null, .Int(-1)])), (.UInt(4), .Array([]))])])
+    observe(got == .Ok(expected) && pos == 11, false)
+}
+
+priv fn ch_binary_limits(i: u64) -> Observation {
+    let over = i % 2 == 1
+    let pos: u64 = 0
+    let got = match i / 2 {
+        0 => {
+            let width: u64 = if over { 1048577 } else { 1048576 }
+            let wire = Vec.filled<u8>(width, 0)
+            try clickhouse_value(wire, mut pos, .FixedString(width))
+        },
+        1 => {
+            let wire: Vec<u8> = [1, if over { 128 } else { 255 }, if over { 128 } else { 255 }, if over { 4 } else { 3 }]
+            try clickhouse_value(wire, mut pos, .Array(.Array(.Tuple([]))))
+        },
+        2 => {
+            let wire: Vec<u8> = [if over { 129 } else { 128 }, 128, 2]
+            try clickhouse_value(wire, mut pos, .Map(.Tuple([]), .Tuple([])))
+        },
+        3 => {
+            let width: u64 = if over { 524289 } else { 524288 }
+            let wire: Vec<u8> = [2, 0, 0]
+            try clickhouse_value(wire, mut pos, .Array(.Enum8([("x".repeat(width), 0)])))
+        },
+        _ => {
+            let levels: u64 = if over { 128 } else { 127 }
+            let ty: ClickHouseType = .UInt8
+            for _ in 0..levels { ty = .Array(move ty) }
+            let wire = Vec.filled<u8>(levels + 1, 1)
+            try clickhouse_value(wire, mut pos, ty)
+        },
+    }
+    if over { return observe((got is .Err(.TooLarge)) && pos == 0, true) }
+    let sizes = [1048576u64, 4, 3, 3, 128]
+    observe(got.is_ok() && pos == sizes[i / 2], false)
+}
+
+priv fn ch_binary_commit(i: u64) -> Observation {
+    let mode = i % 5
+    let budget = ClickHouseBinaryBudget { wire: 5, children: 3, labels: 6 }
+    let step: u64 = if mode < 3 { mode } else { 1 }
+    match i / 5 {
+        0 => budget.wire = 4 + step,
+        1 => budget.children = 2 + step,
+        _ => budget.labels = 5 + step,
+    }
+    let ty: ClickHouseType = .Array(.Enum8([("ok", 1)]))
+    let wire: Vec<u8> = [1, 1, 2, 1, if mode == 4 { 0 } else { 1 }]
+    let pos: u64 = 0
+    let first = clickhouse_budgeted_value(wire, mut pos, ty, mut budget) ?? return .Violation
+    if pos != 2 || first != .Array([.Enum("ok")]) { return .Violation }
+    let before = budget
+    let end: u64 = if mode == 3 { 4 } else { 5 }
+    let got = try clickhouse_budgeted_value(wire.view_of()[..end], mut pos, ty, mut budget)
+    if mode == 1 || mode == 2 {
+        return observe(got == .Ok(.Array([.Enum("ok"), .Enum("ok")])) && pos == 5 &&
+            budget.wire + 3 == before.wire && budget.children + 2 == before.children && budget.labels + 4 == before.labels, false)
+    }
+    let rejected = match mode {
+        0 => got is .Err(.TooLarge),
+        3 => got is .Err(.Incomplete),
+        _ => got is .Err(.Invalid(_)),
+    }
+    observe(rejected && pos == 2 && budget.wire == before.wire &&
+        budget.children == before.children && budget.labels == before.labels, true)
+}
+
+test "proof clickhouse-binary-varint" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("clickhouse-binary-varint", 2560, ch_binary_varint)
+        assert_inputs("clickhouse-binary-integer", 4608, ch_binary_integer)
+        assert_inputs("clickhouse-binary-wide", 12, ch_binary_wide)
+        assert_inputs("clickhouse-binary-decimal", 120, ch_binary_decimal)
+        assert_inputs("clickhouse-binary-float", 21, ch_binary_float)
+        assert_inputs("clickhouse-binary-bytes", 1024, ch_binary_bytes)
+        assert_inputs("clickhouse-binary-json", 8, ch_binary_json)
+        assert_inputs("clickhouse-binary-time", 132, ch_binary_time)
+        assert_inputs("clickhouse-binary-address", 6, ch_binary_address)
+        assert_inputs("clickhouse-binary-flags", 768, ch_binary_flags)
+        assert_inputs("clickhouse-binary-enum", 260, ch_binary_enum)
+        assert_inputs("clickhouse-binary-variant", 256, ch_binary_variant)
+        assert_inputs("clickhouse-binary-composite", 12, ch_binary_composite)
+        assert_inputs("clickhouse-binary-limits", 10, ch_binary_limits)
+        assert_inputs("clickhouse-binary-commit", 15, ch_binary_commit)
+    }
+}
+
+priv fn ch_proof_row(names: Vec<str>, move values: Vec<ClickHouseValue>) -> ClickHouseRow {
+    let columns: Vec<ClickHouseColumn> = []
+    for name in names { columns.push(ClickHouseColumn { name: name.clone(), type_name: "UInt64", ty: .UInt64 }) }
+    ClickHouseRow { columns, values }
+}
+
+priv fn ch_proof_cell(move value: ClickHouseValue) -> ClickHouseRow {
+    ch_proof_row(["value"], [value])
+}
+
+priv fn ch_row_metadata(i: u64) -> Observation {
+    let row = ClickHouseRow { columns: [], values: [] }
+    if i % 4 >= 1 {
+        row.columns.push(ClickHouseColumn { name: "id", type_name: "UInt64", ty: .UInt64 })
+        row.values.push(.UInt(11))
+    }
+    if i % 4 >= 2 {
+        row.columns.push(ClickHouseColumn { name: "user", type_name: "LowCardinality(String)", ty: .String })
+        row.values.push(.String([97]))
+    }
+    if i % 4 >= 3 {
+        row.columns.push(ClickHouseColumn { name: "note", type_name: "Nullable(String)", ty: .Nullable(.String) })
+        row.values.push(.Null)
+    }
+    if i >= 4 {
+        row.values.push(.Null)
+        return observe((try row.deserialize<ClickHouseRow>()) is .Err(.Decode(_)), true)
+    }
+    let raw = row.deserialize<ClickHouseRow>() ?? return .Violation
+    if raw.len() != i || raw.is_empty() != (i == 0) || raw.columns().len() != i { return .Violation }
+    for j in 0..i {
+        if raw.columns()[j] != row.columns[j] || raw.values()[j] != row.values[j] { return .Violation }
+    }
+    observe(raw.into_values() == row.values, false)
+}
+
+priv fn ch_row_lookup(i: u64) -> Observation {
+    let row = ch_proof_row(["id", "score", "id"], [.UInt(7), .Null, .UInt(9)])
+    let key: ClickHouseColumnIndex = match i {
+        0 => .Name("id"),
+        1 => .Index(0),
+        2 => .Index(2),
+        3 => .Name("score"),
+        4 => .Index(1),
+        5 => .Name("ID"),
+        6 => .Index(3),
+        _ => .Index(std.u64.MAX),
+    }
+    let result = try row.try_get<u64>(key)
+    if i < 3 {
+        let expected: u64 = if i == 2 { 9 } else { 7 }
+        return observe(result == .Ok(expected) && row.get<u64>(key) == expected, false)
+    }
+    if i <= 4 { return observe(result is .Err(.Decode(s)) && s.contains("\"score\""), true) }
+    observe(result is .Err(.InvalidArgument(_)), true)
+}
+
+priv fn ch_row_targets(i: u64) -> Observation {
+    let values: Vec<ClickHouseValue> = [.UInt(7), .Int(255), .Null, .Int(-1), .UInt(256), .String([49])]
+    let row = ch_proof_cell(values[i].clone())
+    let raw = clickhouse_decode_row<ClickHouseRow>(row.clone()) ?? return .Violation
+    let typed = try clickhouse_decode_row<u8>(row.clone())
+    if raw != row || typed != (try raw.deserialize<u8>()) { return .Violation }
+    if i < 2 { return observe(typed == .Ok(if i == 0 { 7 } else { 255 }), false) }
+    observe(typed is .Err(.Decode(_)), true)
+}
+
+@derive(Copy, ClickHouseDecode)
+priv struct ChProofFields {
+    @ClickHouseDecode(rename: "uid", alias: "id")
+    key: u8,
+    score: u8,
+}
+
+priv fn ch_row_fields(i: u64) -> Observation {
+    let key = if i % 2 == 0 { "uid" } else { "id" }
+    let row = match i / 2 {
+        0 => ch_proof_row([key.clone(), "score"], [.UInt(7), .UInt(2)]),
+        1 => ch_proof_row(["score", key.clone(), "extra"], [.UInt(2), .UInt(7), .String([255])]),
+        2 => ch_proof_row([key.clone()], [.UInt(7)]),
+        3 => ch_proof_row([key.clone(), "score", "id"], [.UInt(7), .UInt(2), .UInt(9)]),
+        _ => ch_proof_row([key.clone(), "score"], [.UInt(7), .UInt(256)]),
+    }
+    let result = try row.deserialize<ChProofFields>()
+    if i < 4 { return observe(result is .Ok(pair) && pair.key == 7 && pair.score == 2, false) }
+    observe(result is .Err(.Decode(_)), true)
+}
+
+priv fn ch_row_shape(i: u64) -> Observation {
+    let row = match i {
+        0 => ch_proof_row([], []),
+        1 => ch_proof_cell(.UInt(17)),
+        2 => ch_proof_row(["a", "b"], [.UInt(17), .UInt(23)]),
+        _ => ch_proof_row(["a", "b", "c"], [.UInt(17), .UInt(23), .UInt(34)]),
+    }
+    let map = row.deserialize<Map<str, u8>>() ?? return .Violation
+    if map.len() != i { return .Violation }
+    if i >= 2 && (map.lookup("a") != .Some(17) || map.lookup("b") != .Some(23)) { return .Violation }
+    let tuple = try row.deserialize<(u8, u8)>()
+    let scalar = try row.deserialize<u8>()
+    let tuple_ok = if i == 2 { tuple == .Ok((17, 23)) } else { tuple is .Err(.Decode(_)) }
+    let scalar_ok = if i == 1 { scalar == .Ok(17) } else { scalar is .Err(.Decode(_)) }
+    observe(tuple_ok && scalar_ok, i == 0 || i == 3)
+}
+
+test "proof clickhouse-row-metadata" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("clickhouse-row-metadata", 8, ch_row_metadata)
+        assert_inputs("clickhouse-row-lookup", 8, ch_row_lookup)
+        assert_inputs("clickhouse-row-targets", 6, ch_row_targets)
+        assert_inputs("clickhouse-row-fields", 10, ch_row_fields)
+        assert_inputs("clickhouse-row-shape", 4, ch_row_shape)
+    }
+}
+
+priv fn ch_row_integer(i: u64) -> Observation {
+    let points = [-129i64, -128, -1, 0, 1, 127, 128, 255, 256]
+    let n = points[i % 9]
+    let row = if i < 9 { ch_proof_cell(.Int(n)) } else { ch_proof_cell(.Int128("$n")) }
+    let signed = try row.deserialize<i8>()
+    let unsigned = try row.deserialize<u8>()
+    let s_ok = if n >= -128 && n <= 127 { signed == .Ok(n.to_i8()) } else { signed is .Err(.Decode(_)) }
+    let u_ok = if n >= 0 && n <= 255 { unsigned == .Ok(n.to_u8()) } else { unsigned is .Err(.Decode(_)) }
+    observe(s_ok && u_ok, n < 0 || n > 127)
+}
+
+priv fn ch_row_exact(i: u64) -> Observation {
+    let texts = ["42", "-1", "-1.250", "18446744073709551615", "18446744073709551616", "340282366920938463463374607431768211455"]
+    let s = texts[i]
+    let row = if i < 3 { ch_proof_cell(.Decimal(s.clone())) } else { ch_proof_cell(.BigInt(s.clone())) }
+    if (row.deserialize<str>() ?? return .Violation) != s { return .Violation }
+    let n = row.deserialize<std.json.Number>() ?? return .Violation
+    if n.text != s { return .Violation }
+    let whole = try row.deserialize<u64>()
+    if i == 0 || i == 3 { return observe(whole == .Ok(if i == 0 { 42 } else { std.u64.MAX }), false) }
+    if i == 2 && (row.deserialize<f64>() ?? return .Violation) != -1.25 { return .Violation }
+    if i >= 4 && (row.deserialize<std.bigint.BigInt>() ?? return .Violation).to_str() != s { return .Violation }
+    observe(whole is .Err(.Decode(_)), true)
+}
+
+priv fn ch_row_numeric(i: u64) -> Observation {
+    let values: Vec<ClickHouseValue> = [.Bool(true), .Int(0), .UInt(1), .UInt(2), .Int(-1), .Float32(1.5), .Float64(1e100)]
+    let row = ch_proof_cell(values[i].clone())
+    let flag = try row.deserialize<bool>()
+    let number = try row.deserialize<f32>()
+    if i < 3 { return observe(flag == .Ok(i != 1), false) }
+    if !(flag is .Err(.Decode(_))) { return .Violation }
+    if i == 5 { return observe(number == .Ok(1.5), false) }
+    if i == 6 { return observe(number is .Err(.Decode(_)), true) }
+    observe(number == .Ok(if i == 3 { 2.0 } else { -1.0 }), true)
+}
+
+priv fn ch_row_binary(i: u64) -> Observation {
+    let samples: Vec<Vec<u8>> = [[], [97, 0], [195, 169], [255], [0, 192, 128], [226, 130]]
+    let row = ch_proof_cell(.String(samples[i].clone()))
+    let bytes = row.try_get<Vec<u8>>(.Index(0)) ?? return .Violation
+    if bytes != samples[i] { return .Violation }
+    let text = try row.try_get<str>(.Name("value"))
+    if i < 3 { return observe(text is .Ok(s) && std.bytes.of_str(s) == bytes, false) }
+    observe(text is .Err(.Decode(_)), true)
+}
+
+priv fn ch_row_nullable(i: u64) -> Observation {
+    let a: ClickHouseValue = if i % 2 == 0 { .UInt(1) } else { .Null }
+    let b: ClickHouseValue = if i < 2 { .UInt(2) } else { .Null }
+    let row = ch_proof_cell(.Array([a, b]))
+    let optional = row.try_get<Vec<Option<i32>>>(.Index(0)) ?? return .Violation
+    if optional.len() != 2 || optional[0] != (if i % 2 == 0 { .Some(1) } else { .None }) { return .Violation }
+    if optional[1] != (if i < 2 { .Some(2) } else { .None }) { return .Violation }
+    let required = try row.try_get<Vec<i32>>(.Index(0))
+    if i == 0 { return observe(required is .Ok(xs) && xs == [1, 2], false) }
+    observe(required is .Err(.Decode(_)), true)
+}
+
+priv fn ch_row_containers(i: u64) -> Observation {
+    let row = ch_proof_cell(match i {
+        0 => .Tuple([.UInt(7), .UInt(2)]),
+        1 => .Map([(.String(std.bytes.of_str("score")), .UInt(2)), (.String(std.bytes.of_str("uid")), .UInt(7))]),
+        2 => .Tuple([.UInt(7)]),
+        3 => .Map([(.String([120]), .UInt(7))]),
+        4 => .Map([(.UInt(7), .UInt(2))]),
+        _ => .Map([(.Int(-1), .UInt(2))]),
+    })
+    if i >= 4 {
+        let map = try row.try_get<std.BTreeMap<u8, u8>>(.Index(0))
+        if i == 4 { return observe(map is .Ok(m) && m.get_cloned(7) == .Some(2), false) }
+        return observe(map is .Err(.Decode(_)), true)
+    }
+    let record = try row.try_get<ChProofFields>(.Index(0))
+    if i < 2 { return observe(record is .Ok(r) && r.key == 7 && r.score == 2, false) }
+    observe(record is .Err(.Decode(_)), true)
+}
+
+test "proof clickhouse-row-integer" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("clickhouse-row-integer", 18, ch_row_integer)
+        assert_inputs("clickhouse-row-exact", 6, ch_row_exact)
+        assert_inputs("clickhouse-row-numeric", 7, ch_row_numeric)
+        assert_inputs("clickhouse-row-binary", 6, ch_row_binary)
+        assert_inputs("clickhouse-row-nullable", 4, ch_row_nullable)
+        assert_inputs("clickhouse-row-containers", 6, ch_row_containers)
+    }
+}
+
+priv fn ch_row_date(i: u64) -> Observation {
+    let days = [-1i32, 0, 19782, std.i32.MIN, std.i32.MAX]
+    let text = ["1969-12-31", "1970-01-01", "2024-02-29"]
+    let row = ch_proof_cell(.Date(days[i]))
+    let date = try row.deserialize<std.time.Date>()
+    if i >= 3 { return observe(date is .Err(.Decode(_)) && ClickHouseValue.as_naive_date(days[i]).is_none(), true) }
+    let .Ok(d) = date else { return .Violation }
+    observe(std.time.format_date(d) == text[i] && (try ClickHouseValue.date(d)) == .Ok(.Date(days[i]))
+        && (try row.deserialize<str>()) == .Ok(text[i].clone()) && (try row.deserialize<i32>()) == .Ok(days[i]), false)
+}
+
+priv fn ch_row_utc(i: u64) -> Observation {
+    let zone: Option<str> = if i % 2 == 0 { .None } else { .Some("Europe/Stockholm") }
+    let case = i / 2
+    let v: ClickHouseValue = match case {
+        0 => .DateTime { secs: 0, tz: zone.clone() },
+        1 => .DateTime64 { ticks: -750, precision: 3, tz: zone.clone() },
+        2 => .DateTime64 { ticks: 1, precision: 9, tz: zone.clone() },
+        3 => .DateTime64 { ticks: std.i64.MIN, precision: 255, tz: zone.clone() },
+        _ => .DateTime { secs: std.i64.MAX, tz: zone.clone() },
+    }
+    let row = ch_proof_cell(v.clone())
+    if case >= 3 { return observe((try row.deserialize<str>()) is .Err(.Decode(_))
+        && (try row.deserialize<std.time.Timestamp>()) is .Err(.Decode(_)), true) }
+    let seconds = [0i64, -1, 0]
+    let nanos = [0u32, 250000000, 1]
+    let text = ["1970-01-01T00:00:00Z", "1969-12-31T23:59:59.250Z", "1970-01-01T00:00:00.000000001Z"]
+    let floats = [0.0f64, -0.75, 1e-9]
+    observe(v.epoch() == .Some((seconds[case], nanos[case])) && (try row.deserialize<i64>()) == .Ok(seconds[case])
+        && (try row.deserialize<f64>()) == .Ok(floats[case]) && (try row.deserialize<str>()) == .Ok(text[case].clone()), false)
+}
+
+priv fn ch_row_duration(i: u64) -> Observation {
+    let values: Vec<ClickHouseValue> = [
+        .Time(60), .Time64 { ticks: -1250, precision: 3 },
+        .Time64 { ticks: -1, precision: 1 }, .Time64 { ticks: 0, precision: 10 },
+    ]
+    let row = ch_proof_cell(values[i].clone())
+    if i == 3 { return observe((try row.deserialize<i64>()) is .Err(.Decode(_))
+        && (try row.deserialize<str>()) is .Err(.Decode(_)) && (try row.deserialize<f64>()) is .Err(.Decode(_)), true) }
+    let expected = ["00:01:00", "-00:00:01.250", "-00:00:00.1"]
+    let whole = [60i64, -1, 0]
+    let real = [60.0f64, -1.25, -0.1]
+    observe((try row.deserialize<i64>()) == .Ok(whole[i]) && (try row.deserialize<str>()) == .Ok(expected[i].clone())
+        && (try row.deserialize<f64>()) == .Ok(real[i]), false)
+}
+
+@derive(Copy, ClickHouseDecode, Eq)
+priv enum ChProofKind {
+    @ClickHouseDecode(rename: "a")
+    A,
+    B,
+    Count(u8),
+}
+
+priv fn ch_row_enum(i: u64) -> Observation {
+    let values: Vec<ClickHouseValue> = [
+        .Enum("a"), .String([66]), .Map([(.Enum("Count"), .UInt(17))]),
+        .Enum("A"), .Enum("C"), .Map([(.Enum("Count"), .UInt(256))]), .Map([(.Enum("B"), .UInt(0))]),
+    ]
+    let row = ch_proof_cell(values[i].clone())
+    let result = try row.try_get<ChProofKind>(.Index(0))
+    let expected: Vec<ChProofKind> = [.A, .B, .Count(17)]
+    if i < 3 { return observe(result == .Ok(expected[i]), false) }
+    observe(result is .Err(.Decode(_)), true)
+}
+
+@derive(ClickHouseDecode)
+priv struct ChProofDoc { fields: Vec<u8> }
+
+priv fn ch_row_json(i: u64) -> Observation {
+    let sources = [r#"{"fields":[1, 2]}"#, r#"{"fields":[]}"#, r#"{"fields":[256]}"#, "{",
+        r#"{"fields":[]}null"#, "[".repeat(65).concat("0").concat("]".repeat(65))]
+    let row = ch_proof_cell(.Json(sources[i].clone()))
+    if (try row.try_get<str>(.Index(0))) != .Ok(sources[i].clone()) { return .Violation }
+    let parsed = try row.try_get<ChProofDoc>(.Index(0))
+    if i == 5 { return observe(parsed is .Err(.TooLarge), true) }
+    if i >= 2 { return observe(parsed is .Err(.Decode(_)), true) }
+    let .Ok(doc) = parsed else { return .Violation }
+    observe(if i == 0 { doc.fields == [1, 2] } else { doc.fields.is_empty() }, false)
+}
+
+priv fn ch_row_identifiers(i: u64) -> Observation {
+    let text = ["01234567-89ab-cdef-0123-456789abcdef", "10.0.0.1", "2001:db8::1", "bad", "999.0.0.1", "2001:db8:::"]
+    let row = ch_proof_cell(match i % 3 {
+        0 => .Uuid(text[i].clone()),
+        1 => .Ipv4(text[i].clone()),
+        _ => .Ipv6(text[i].clone()),
+    })
+    if (try row.deserialize<str>()) != .Ok(text[i].clone()) { return .Violation }
+    let uuid = try row.deserialize<std.Uuid>()
+    let v4 = try row.deserialize<std.sys.Ipv4Addr>()
+    let v6 = try row.deserialize<std.sys.Ipv6Addr>()
+    let ok_uuid = if i == 0 { uuid is .Ok(v) && v.text() == text[i] } else { uuid is .Err(.Decode(_)) }
+    let ok_v4 = if i == 1 { v4 is .Ok(v) && v.text() == text[i] } else { v4 is .Err(.Decode(_)) }
+    let ok_v6 = if i == 2 { v6 is .Ok(v) && v.text() == text[i] } else { v6 is .Err(.Decode(_)) }
+    observe(ok_uuid && ok_v4 && ok_v6, i >= 3)
+}
+
+test "proof clickhouse-row-date" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("clickhouse-row-date", 5, ch_row_date)
+        assert_inputs("clickhouse-row-utc", 10, ch_row_utc)
+        assert_inputs("clickhouse-row-duration", 4, ch_row_duration)
+        assert_inputs("clickhouse-row-enum", 7, ch_row_enum)
+        assert_inputs("clickhouse-row-json", 6, ch_row_json)
+        assert_inputs("clickhouse-row-identifiers", 6, ch_row_identifiers)
+    }
+}
