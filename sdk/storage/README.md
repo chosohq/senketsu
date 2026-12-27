@@ -13,7 +13,13 @@ let data = bucket.download(saved.key)?
 
 `upload` takes `[u8]`; `download` returns `Vec<u8>`. `attrs(key)` and each entry of `list(prefix)` expose `key`, `size` (bytes), `revision`, `etag`, `content_type`, and `metadata`. Listing is sorted by key; `list("")` returns all live objects. Use `exists(key)` and `delete(key)` to check and remove a key.
 
+`download_range(key, offset, length)` reads up to `length` bytes starting at zero-based `offset`, stopping at EOF. Zero length or a start at or beyond EOF fails with `InvalidRange`. Use `download_range_if_match(key, offset, length, revision)` to reject changes between reads. Partial reads fetch only the header and selected bytes; only full reads verify the whole-object digest.
+
+`list_page(prefix, limit, .None)` returns an `ObjectPage` with `items` and `next_cursor`. Pass `next_cursor` to the next call with the same prefix until it is `None`. The limit is 1–1,000. The cursor is the last returned key, exclusive; it still works if that key is deleted. Each page reflects current storage, not a snapshot across calls.
+
 `upload_if_absent(key, bytes)`, `upload_if_match(key, bytes, revision)`, and `delete_if_match(key, revision)` fail with `BucketError.PreconditionFailed` if the condition is false. For custom attributes, use `upload_with(key, bytes, senketsu.UploadOptions { content_type: "image/png", metadata: tags })`, where `tags` is a `Map<str, str>`. The encoded header is limited to 64 KiB. Set `versioned: true` consistently on a bucket to retain replaced and deleted revisions for `download_version(key, revision)`.
+
+`replace_metadata_if_match(key, tags, revision)` atomically replaces the entire metadata map, returning new attributes. It preserves the content type, bytes and ETag, advances the revision, and fails with `PreconditionFailed` on a missing or changed object. It copies and verifies the body in 64 KiB chunks before publishing.
 
 Bucket names start with a lowercase letter and use up to 63 lowercase letters, digits and dashes. Keys are UTF-8 up to 1,024 bytes; no absolute paths, backslashes, colons, ASCII control characters, or empty, `.` or `..` components. Operations require `std.sys.Fs` and `std.sys.Env` and fail with `BucketError`.
 

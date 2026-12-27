@@ -17,6 +17,8 @@ provide { sql.pg.Pooled(pool) } {
 
 Use `sql.query_one<T>` or `sql.query_as<T>` with `@derive(sql.Row)` for records. For a dedicated `pg.Conn`, use `let conn = db.open()?` and `defer conn.close()`. Use `conn.tx`, `conn.listen` and `conn.notify` directly. For a short transaction on the pool, use `let lease = pool.acquire()?`, `defer pool.release(move lease)` and `lease.conn.tx`. Do not return a listening connection to the pool. The Blood dependencies are `pg`, `sql` and `sql.pg`; Blood 0.0.25's TLS and SCRAM implementations are pre-alpha, not for production.
 
+Pooled connections use a 15-second PostgreSQL statement timeout and a 5-second lock timeout unless the supplied URL sets `options`. These are server-side limits, not network deadlines. Dedicated connections and migrations do not inherit these pool defaults.
+
 ## Migrations
 
 `migrations` is relative to the process working directory unless absolute. Omit it to skip migrations. Name files `2_create_orders.up.sql`, `10_index_orders.up.sql`, etc. Numeric versions must be unique; zero padding is allowed. Down files are ignored. Scripts must be UTF-8, trusted and transaction-safe; omit transaction control and commands such as `CREATE INDEX CONCURRENTLY`.

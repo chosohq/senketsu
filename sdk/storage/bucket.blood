@@ -15,6 +15,12 @@ pub struct ObjectAttrs {
     pub metadata: Map<str, str>,
 }
 
+@derive(std.Json)
+pub struct ObjectPage {
+    pub items: Vec<ObjectAttrs>,
+    pub next_cursor: Option<str>,
+}
+
 pub enum UploadCondition {
     Any,
     Absent,
@@ -34,6 +40,9 @@ pub enum BucketError {
     InvalidKey,
     InvalidMetadata,
     InvalidRevision,
+    InvalidRange,
+    InvalidLimit,
+    InvalidCursor,
     NotFound,
     PreconditionFailed,
     Corrupt,
@@ -45,6 +54,12 @@ priv const OBJECT_HEADER_LIMIT: u64 = 65536
 priv struct BucketRecord {
     attrs: ObjectAttrs,
     bytes: Vec<u8>,
+}
+
+priv enum BucketRead {
+    Header,
+    Full,
+    Range { offset: u64, length: u64, revision: Option<str> },
 }
 
 priv fn storage_key_valid(key: str) -> bool {
@@ -117,13 +132,13 @@ priv fn bucket_valid_digest(digest: str) -> bool {
     digest.len() == 64 && std.enc.is_lower_hex(digest)
 }
 
-priv fn bucket_read(root: str, bucket: Bucket, leaf: str, body: bool)
-    -> BucketRecord needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
+priv fn bucket_open(root: str, bucket: Bucket, leaf: str)
+    -> (std.os.Fd, ObjectAttrs, u64) needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
     let fd = std.sys.Fs.open(std.path.join(root, leaf), .ReadNonBlockNoFollow) catch {
         std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
         e => fail e,
     }
-    defer std.sys.Fs.close_quiet(move fd)
+    errdefer std.sys.Fs.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd)?
     if !(stat.kind is .File) || stat.len < 4 { fail .Corrupt }
     let size = std.bytes.load_u32_le(std.sys.Fs.read_exact_at(fd, 0, 4)?, 0).to_u64()
@@ -141,28 +156,72 @@ priv fn bucket_read(root: str, bucket: Bucket, leaf: str, body: bool)
     }
     let current = bucket_leaf(bucket, attrs.key)
     if leaf != current && leaf != "${current}.${attrs.revision}" { fail .Corrupt }
-    let bytes: Vec<u8> = if body { std.sys.Fs.read_exact_at(fd, 4 + size, attrs.size)? } else { [] }
-    if body && bucket_digest(bytes) != attrs.etag { fail .Corrupt }
+    (fd, attrs, 4 + size)
+}
+
+priv fn bucket_read(root: str, bucket: Bucket, leaf: str, request: BucketRead)
+    -> BucketRecord needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
+    let (fd, attrs, start) = bucket_open(root, bucket, leaf)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes: Vec<u8> = match request {
+        .Header => [],
+        .Full => std.sys.Fs.read_exact_at(fd, start, attrs.size)?,
+        .Range { offset, length, revision } => {
+            if revision is .Some(expected) {
+                if expected != attrs.revision { fail .PreconditionFailed }
+            }
+            if length == 0 || offset >= attrs.size { fail .InvalidRange }
+            let count = std.num.min(length, attrs.size - offset)
+            std.sys.Fs.read_exact_at(fd, start + offset, count)?
+        },
+    }
+    if !(request is .Header) && bytes.len() == attrs.size && bucket_digest(bytes) != attrs.etag {
+        fail .Corrupt
+    }
     BucketRecord { attrs, bytes }
 }
 
-priv fn bucket_write(path: str, attrs: ObjectAttrs, bytes: [u8])
-    needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
+priv fn bucket_stage(path: str, attrs: ObjectAttrs)
+    -> std.sys.AtomicFile needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
     let json = std.json.encode(attrs)
     if json.len() > OBJECT_HEADER_LIMIT { fail .InvalidMetadata }
     let header = std.bytes.Bytes.with_capacity(4 + json.len())
     header.push_u32_le(json.len().to_u32())
     header.push_str(json)
     let staged = std.sys.AtomicFile.create(path, 0o600)?
-    let written = try {
-        staged.write_all(header)?
-        staged.write_all(bytes)?
+    errdefer std.sys.AtomicFile.abort(move staged)
+    staged.write_all(header)?
+    staged
+}
+
+priv fn bucket_stage_bytes(path: str, attrs: ObjectAttrs, bytes: [u8])
+    -> std.sys.AtomicFile needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
+    let staged = bucket_stage(path, attrs)?
+    errdefer std.sys.AtomicFile.abort(move staged)
+    staged.write_all(bytes)?
+    staged
+}
+
+priv fn bucket_stage_copy(path: str, attrs: ObjectAttrs, fd: std.os.Fd, start: u64)
+    -> std.sys.AtomicFile needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
+    let staged = bucket_stage(path, attrs)?
+    errdefer std.sys.AtomicFile.abort(move staged)
+    let hash = std.hash.Blake3.new()
+    let offset: u64 = 0
+    while offset < attrs.size {
+        let count = std.num.min(65536, attrs.size - offset)
+        let part = std.sys.Fs.read_exact_at(fd, start + offset, count)?
+        hash.update(part)
+        staged.write_all(part)?
+        offset += count
     }
-    if written is .Err(error) {
-        std.sys.AtomicFile.abort(move staged)
-        fail error
-    }
-    std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+    if std.enc.hex_str(hash.finish()) != attrs.etag { fail .Corrupt }
+    staged
+}
+
+priv fn bucket_revision(leaf: str, previous: str, etag: str) -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    bucket_digest("$leaf:$previous:$etag:$pid:$nonce")
 }
 
 priv fn bucket_archive(root: str, path: str, revision: str)
@@ -180,7 +239,7 @@ priv fn bucket_archive(root: str, path: str, revision: str)
 priv fn bucket_previous(root: str, bucket: Bucket, leaf: str, condition: UploadCondition)
     -> Option<str> needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
     let previous: Option<str> = try {
-        .Some(bucket_read(root, bucket, leaf, false)?.attrs.revision)
+        .Some(bucket_read(root, bucket, leaf, .Header)?.attrs.revision)
     } catch {
         BucketError.NotFound => .None,
         _ => ?
@@ -205,17 +264,16 @@ pub fn Bucket.upload_with(bucket: Bucket, key: str, bytes: [u8], options: Upload
     let leaf = bucket_leaf(bucket, key)
     bucket_access(bucket, .Exclusive) { root =>
         let previous = bucket_previous(root, bucket, leaf, options.condition)? ?? ""
-        let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
-        let revision = bucket_digest("$leaf:$previous:$etag:$pid:$nonce")
         let attrs = ObjectAttrs {
             key: key.clone(),
             size: bytes.len(),
-            revision,
+            revision: bucket_revision(leaf, previous, etag),
             etag: etag.clone(),
             content_type: options.content_type.clone(),
             metadata: options.metadata.clone(),
         }
-        bucket_write(std.path.join(root, leaf), attrs, bytes)?
+        let staged = bucket_stage_bytes(std.path.join(root, leaf), attrs, bytes)?
+        std.sys.AtomicFile.commit_durable(move staged, .Stable)?
         attrs
     } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
 }
@@ -235,11 +293,32 @@ pub fn Bucket.upload_if_match(bucket: Bucket, key: str, bytes: [u8], revision: s
     bucket.upload_with(key, bytes, condition: .Match { revision: revision.clone() })?
 }
 
+pub fn Bucket.replace_metadata_if_match(bucket: Bucket, key: str, metadata: Map<str, str>, revision: str)
+    -> ObjectAttrs needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
+    if !storage_key_valid(key) { fail .InvalidKey }
+    bucket_access(bucket, .Exclusive) { root =>
+        let leaf = bucket_leaf(bucket, key)
+        let (fd, attrs, start) = bucket_open(root, bucket, leaf) catch {
+            BucketError.NotFound => fail .PreconditionFailed,
+            _ => ?
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        if attrs.revision != revision { fail .PreconditionFailed }
+        let path = std.path.join(root, leaf)
+        if bucket.versioned { bucket_archive(root, path, revision)? }
+        attrs.metadata = metadata.clone()
+        attrs.revision = bucket_revision(leaf, revision, attrs.etag)
+        let staged = bucket_stage_copy(path, attrs, fd, start)?
+        std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+        attrs
+    } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
+}
+
 pub fn Bucket.attrs(bucket: Bucket, key: str)
     -> ObjectAttrs needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
     if !storage_key_valid(key) { fail .InvalidKey }
     bucket_access(bucket, .Shared) { root =>
-        bucket_read(root, bucket, bucket_leaf(bucket, key), false)?.attrs
+        bucket_read(root, bucket, bucket_leaf(bucket, key), .Header)?.attrs
     } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
 }
 
@@ -254,12 +333,27 @@ pub fn Bucket.exists(bucket: Bucket, key: str)
     }
 }
 
-pub fn Bucket.download(bucket: Bucket, key: str)
+priv fn bucket_download(bucket: Bucket, key: str, request: BucketRead)
     -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
     if !storage_key_valid(key) { fail .InvalidKey }
     bucket_access(bucket, .Shared) { root =>
-        bucket_read(root, bucket, bucket_leaf(bucket, key), true)?.bytes
+        bucket_read(root, bucket, bucket_leaf(bucket, key), request)?.bytes
     } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
+}
+
+pub fn Bucket.download(bucket: Bucket, key: str)
+    -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
+    bucket_download(bucket, key, .Full)?
+}
+
+pub fn Bucket.download_range(bucket: Bucket, key: str, offset: u64, length: u64)
+    -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
+    bucket_download(bucket, key, .Range { offset, length, revision: .None })?
+}
+
+pub fn Bucket.download_range_if_match(bucket: Bucket, key: str, offset: u64, length: u64, revision: str)
+    -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
+    bucket_download(bucket, key, .Range { offset, length, revision: .Some(revision.clone()) })?
 }
 
 pub fn Bucket.download_version(bucket: Bucket, key: str, revision: str)
@@ -269,9 +363,9 @@ pub fn Bucket.download_version(bucket: Bucket, key: str, revision: str)
     bucket_access(bucket, .Shared) { root =>
         let leaf = bucket_leaf(bucket, key)
         let record = try {
-            bucket_read(root, bucket, "${leaf}.${revision}", true)?
+            bucket_read(root, bucket, "${leaf}.${revision}", .Full)?
         } catch {
-            BucketError.NotFound => bucket_read(root, bucket, leaf, true)?,
+            BucketError.NotFound => bucket_read(root, bucket, leaf, .Full)?,
             _ => ?
         }
         if record.attrs.revision != revision { fail .NotFound }
@@ -279,19 +373,42 @@ pub fn Bucket.download_version(bucket: Bucket, key: str, revision: str)
     } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
 }
 
-pub fn Bucket.list(bucket: Bucket, prefix: str)
-    -> Vec<ObjectAttrs> needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
+priv fn bucket_page(bucket: Bucket, prefix: str, limit: u64, after: str)
+    -> ObjectPage needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
     bucket_access(bucket, .Shared) { root =>
         let objects: Vec<ObjectAttrs> = []
+        let more = false
         let start = "${bucket.name}."
         for entry in std.sys.Fs.list(root)? {
             if !entry.name.starts_with(start) || !entry.name.ends_with(".obj") { continue }
-            let attrs = bucket_read(root, bucket, entry.name, false)?.attrs
-            if attrs.key.starts_with(prefix) { objects.push(move attrs) }
+            let attrs = bucket_read(root, bucket, entry.name, .Header)?.attrs
+            if !attrs.key.starts_with(prefix) || attrs.key <= after { continue }
+            if limit == 0 {
+                objects.push(move attrs)
+            } else {
+                if objects.len() == limit { more = true }
+                objects.insert_top_k(move attrs, limit) { a, b => a.key < b.key }
+            }
         }
-        objects.sort_by { a, b => a.key.cmp(b.key) }
-        objects
+        if limit == 0 { objects.sort_by { a, b => a.key.cmp(b.key) } }
+        let next_cursor: Option<str> = if more { .Some(objects[limit - 1].key.clone()) } else { .None }
+        ObjectPage { items: objects, next_cursor }
     } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
+}
+
+pub fn Bucket.list(bucket: Bucket, prefix: str)
+    -> Vec<ObjectAttrs> needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
+    bucket_page(bucket, prefix, 0, "")?.items
+}
+
+pub fn Bucket.list_page(bucket: Bucket, prefix: str, limit: u64, cursor: Option<str>)
+    -> ObjectPage needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
+    if limit == 0 || limit > 1000 { fail .InvalidLimit }
+    if cursor is .Some(key) {
+        if !storage_key_valid(key) || !key.starts_with(prefix) { fail .InvalidCursor }
+        return bucket_page(bucket, prefix, limit, key)?
+    }
+    bucket_page(bucket, prefix, limit, "")?
 }
 
 priv fn bucket_delete(bucket: Bucket, key: str, condition: UploadCondition)

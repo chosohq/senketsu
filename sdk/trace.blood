@@ -21,6 +21,7 @@ pub struct Trace {
     pub path: str,
     pub service: str,
     pub started_ms: i64,
+    pub sampled: bool = true,
     pub status: u16 = 0,
     pub duration_us: u64 = 0,
     pub spans: Vec<Span> = [],
@@ -32,6 +33,7 @@ pub struct Context {
     priv active: Vec<u64> = [],
     priv skipped: u64 = 0,
     priv prefix: str,
+    priv fields: Vec<FieldValue> = [],
 }
 
 pub struct RequestInfo {
@@ -49,16 +51,6 @@ pub struct Operation {
     pub detail: str = "",
 }
 
-priv fn valid_parent(s: str) -> bool {
-    if s.len() != 55 || !s.starts_with("00-") || s.byte(35) != 45 || s.byte(52) != 45 {
-        return false
-    }
-    for i in 3..55 {
-        if i != 35 && i != 52 && !std.enc.is_lower_hex_byte(s.byte(i)) { return false }
-    }
-    s[3..35] != "00000000000000000000000000000000" && s[36..52] != "0000000000000000"
-}
-
 priv fn clipped(s: str, limit: u64) -> str {
     if s.len() <= limit { return s.clone() }
     s[..s.floor_char_boundary(limit)].clone()
@@ -68,16 +60,17 @@ pub fn Context.start(request: RequestInfo) -> Context
     needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
     let seed = std.sys.Random.bytes(24)?
     if seed.len() != 24 { fail std.os.Errno { code: std.os.EIO } }
-    let parent = request.parent
-    let internal = valid_parent(parent)
-    let id = if internal { parent[3..35].clone() } else { std.enc.hex_str(seed[..16]) }
+    let parent = std.log.SpanContext.parse_traceparent(request.parent)
+    let id = if parent is .Some(p) { p.trace_id.to_hex() } else { std.enc.hex_str(seed[..16]) }
+    if id == "00000000000000000000000000000000" { fail std.os.Errno { code: std.os.EIO } }
+    let sampled = if parent is .Some(p) { p.is_sampled() } else { true }
     let trace = Trace {
         id, service: clipped(request.service, 63), method: clipped(request.method, 16), path: clipped(request.pattern, 512),
-        started_ms: std.time.wall_ns() / 1_000_000,
+        started_ms: std.time.wall_ns() / 1_000_000, sampled,
     }
     let ctx = Context { trace, start: std.sys.Clock.now(), prefix: std.enc.hex_str(seed[16..23]) }
     ctx.begin(Operation { service: request.service.clone(), kind: "server", name: "${request.method} ${request.pattern}" })
-    if internal { ctx.trace.spans[0].parent = parent[36..52].clone() }
+    if parent is .Some(p) { ctx.trace.spans[0].parent = p.span_id.to_hex() }
     ctx
 }
 
@@ -86,7 +79,8 @@ pub fn Context.id(c: Context) -> str { c.trace.id.clone() }
 pub fn Context.traceparent(c: Context) -> str {
     if c.active.is_empty() { return "" }
     let span = c.trace.spans[c.active[c.active.len() - 1]].id
-    "00-${c.trace.id}-$span-01"
+    let flags = if c.trace.sampled { "01" } else { "00" }
+    "00-${c.trace.id}-$span-$flags"
 }
 
 priv fn elapsed(c: Context) -> u64 needs { std.sys.Clock } {
@@ -102,7 +96,7 @@ pub fn Context.begin(mut c: Context, op: Operation)
         return
     }
     let parent = if c.active.is_empty() { "" } else { c.trace.spans[c.active[c.active.len() - 1]].id.clone() }
-    let suffix = std.enc.hex_str([(index + 1).to_u8()])
+    let suffix = std.text.fmt_hex_u64(index + 1, 2)
     let span = Span {
         id: "${c.prefix}$suffix", parent, service: clipped(op.service, 63), kind: clipped(op.kind, 32),
         name: clipped(op.name, 160), resource: clipped(op.resource, 128), detail: clipped(op.detail, 1024),
@@ -110,6 +104,11 @@ pub fn Context.begin(mut c: Context, op: Operation)
     }
     c.trace.spans.push(move span)
     c.active.push(index)
+}
+
+pub fn Context.log(mut c: Context, service: str, message: str) needs { std.sys.Clock } {
+    c.begin(Operation { service: service.clone(), kind: "log", name: "info", detail: clipped(message, 1024) })
+    c.end(true)
 }
 
 pub fn Context.end(mut c: Context, ok: bool) needs { std.sys.Clock } {
@@ -135,7 +134,7 @@ pub fn Context.finish(move c: Context, status: u16) -> Trace needs { std.sys.Clo
     trace
 }
 
-pub service Telemetry {
+pub shareable service Telemetry {
     fn record(move trace: Trace)
     fn recent() -> str
     fn metrics() -> str

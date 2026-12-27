@@ -1,0 +1,95 @@
+namespace senketsu
+
+priv layer BucketBoundedFs(maximum: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if len > maximum { fail std.sys.io(.Invalid, "read too large") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "bucket ranges read only the requested bytes and guard revision changes" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "media" }
+        let bytes: Vec<u8> = Vec.filled(150000, 0)
+        bytes[100000] = 255
+        bytes[100001] = 128
+        bytes[149999] = 3
+        let saved = bucket.upload("binary", bytes)?
+        provide { BucketBoundedFs(1024) } {
+            assert (try bucket.download("binary")) is .Err(.Io { .. })
+            assert bucket.download_range("binary", 99999, 4)? == [0, 255, 128, 0]
+            assert bucket.download_range_if_match("binary", 149999, std.u64.MAX, saved.revision)? == [3]
+        }
+        assert (try bucket.download_range("binary", 0, 0)) is .Err(.InvalidRange)
+        assert (try bucket.download_range("binary", bytes.len(), 1)) is .Err(.InvalidRange)
+        assert (try bucket.download_range("binary", std.u64.MAX, 1)) is .Err(.InvalidRange)
+        assert (try bucket.download_range("../escape", 0, 1)) is .Err(.InvalidKey)
+        assert (try bucket.download_range("unknown", 0, 1)) is .Err(.NotFound)
+        let _ = bucket.upload("binary", b"")?
+        assert (try bucket.download_range("binary", 0, 1)) is .Err(.InvalidRange)
+        assert (try bucket.download_range_if_match("binary", 0, 1, saved.revision)) is .Err(.PreconditionFailed)
+    }
+}
+
+test "bucket pages are bounded, prefix-filtered and resume after a deleted cursor key" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "photos" }
+        let keys: Vec<str> = ["x/猫", "y/one", "x/2", "x/11", "x/1", "x"]
+        for key in keys { let _ = bucket.upload(key, key)? }
+        let first = bucket.list_page("x/", 2, .None)?
+        assert first.items.len() == 2
+        assert first.items[0].key == "x/1"
+        assert first.items[1].key == "x/11"
+        assert first.next_cursor == .Some("x/11")
+        bucket.delete("x/11")?
+        let _ = bucket.upload("x/0", b"earlier")?
+        let last = bucket.list_page("x/", 2, first.next_cursor)?
+        assert last.items.len() == 2
+        assert last.items[0].key == "x/2"
+        assert last.items[1].key == "x/猫"
+        assert last.next_cursor.is_none()
+        let empty = bucket.list_page("x/", 5, .Some("x/猫"))?
+        assert empty.items.is_empty()
+        assert empty.next_cursor.is_none()
+        assert (try bucket.list_page("x/", 0, .None)) is .Err(.InvalidLimit)
+        assert (try bucket.list_page("x/", 1001, .None)) is .Err(.InvalidLimit)
+        assert (try bucket.list_page("x/", 2, .Some("y/one"))) is .Err(.InvalidCursor)
+        assert (try bucket.list_page("", 2, .Some("../bad"))) is .Err(.InvalidCursor)
+    }
+}
+
+test "bucket metadata replacement streams existing bytes and rejects stale revisions" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-metadata")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "media", versioned: true }
+        let bytes: Vec<u8> = Vec.filled(150000, 255)
+        let original: Map<str, str> = Map.new()
+        original.insert("old", "discarded")
+        let saved = bucket.upload_with("binary", bytes, content_type: "image/png", metadata: original)?
+        let tags: Map<str, str> = Map.new()
+        tags.insert("owner", "billing")
+        provide { BucketBoundedFs(1024) } {
+            assert (try bucket.replace_metadata_if_match("binary", tags, saved.revision)) is .Err(.Io { .. })
+        }
+        assert bucket.attrs("binary")?.revision == saved.revision
+        assert bucket.attrs("binary")?.metadata.contains("old")
+        let updated = provide { BucketBoundedFs(65536) } {
+            bucket.replace_metadata_if_match("binary", tags, saved.revision)?
+        }
+        assert updated.revision != saved.revision
+        assert updated.etag == saved.etag
+        assert updated.size == saved.size
+        assert updated.content_type == "image/png"
+        assert !updated.metadata.contains("old")
+        assert bucket.attrs("binary")?.metadata.get("owner")? == "billing"
+        assert bucket.download("binary")? == bytes
+        assert bucket.download_version("binary", saved.revision)? == bytes
+        assert (try bucket.replace_metadata_if_match("binary", tags, saved.revision)) is .Err(.PreconditionFailed)
+        assert (try bucket.delete_if_match("binary", saved.revision)) is .Err(.PreconditionFailed)
+        assert (try bucket.replace_metadata_if_match("missing", tags, saved.revision)) is .Err(.PreconditionFailed)
+        assert bucket.attrs("binary")?.revision == updated.revision
+    }
+}
