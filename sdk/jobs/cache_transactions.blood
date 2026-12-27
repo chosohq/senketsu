@@ -3,6 +3,7 @@ namespace senketsu
 pub linear struct CacheTransaction {
     priv prefix: str,
     priv pipe: redis.Pipeline,
+    priv channel_prefix: Result<str, CacheError> = .Err(.MissingConfig),
 }
 
 pub fn CacheTransaction.set(mut tx: CacheTransaction, key: str, value: str, ttl_seconds: u64) {
@@ -68,7 +69,7 @@ pub fn CacheTransaction.command(mut tx: CacheTransaction, args: [str]) fails { C
     tx.pipe.cmd_strs(cache_command(tx.prefix, args)?)
 }
 
-priv fn CacheTransaction.discard(move tx: CacheTransaction) {
+priv fn discard_cache_queue(move tx: CacheTransaction) {
     let CacheTransaction { pipe, .. } = move tx
     pipe.discard()
 }
@@ -85,7 +86,7 @@ priv fn CacheConnection.exec(mut conn: CacheConnection, move tx: CacheTransactio
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
 {
     conn.reader.client.multi() catch { e => {
-        tx.discard()
+        discard_cache_queue(move tx)
         fail cache_error(e)
     } }
     errdefer conn.abort()
@@ -102,11 +103,17 @@ pub fn CacheConnection.transaction(mut conn: CacheConnection, commands: Vec<Vec<
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
 {
     if conn.is_closed() { fail .Closed }
-    let tx = CacheTransaction { prefix: conn.reader.prefix.clone(), pipe: redis.Pipeline.new() }
+    let tx = cache_queue(conn)
     {
-        errdefer tx.discard()
+        errdefer discard_cache_queue(move tx)
         for args in commands { tx.command(args)? }
     }
+    run_cache_transaction(mut conn, move tx)?
+}
+
+priv fn run_cache_transaction(mut conn: CacheConnection, move tx: CacheTransaction) -> Vec<Result<redis.Value, CacheError>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
+{
     let .Some(replies) = conn.exec(move tx)? else { fail .TransactionAborted }
     let results: Vec<Result<redis.Value, CacheError>> = Vec.with_capacity(replies.len())
     for reply in move replies {
@@ -130,10 +137,10 @@ pub fn CacheConnection.watch<T>(
     for key in keys { scoped.push("${conn.reader.prefix}$key") }
     for _ in 0..64 {
         conn.reader.client.watch(scoped) catch { e => fail cache_error(e) }
-        let tx = CacheTransaction { prefix: conn.reader.prefix.clone(), pipe: redis.Pipeline.new() }
+        let tx = cache_queue(conn)
         let out: T = {
             errdefer conn.unwatch()
-            errdefer tx.discard()
+            errdefer discard_cache_queue(move tx)
             update(mut conn.reader, mut tx)?
         }
         let response = {
