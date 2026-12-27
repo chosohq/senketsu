@@ -1,0 +1,265 @@
+namespace senketsu
+
+priv fn session_plan() -> Catalog {
+    Catalog {
+        app: "shop",
+        services: [
+            Service { name: "frontend", calls: ["orders"] },
+            Service { name: "orders", calls: ["billing"], routes: [
+                Route { method: "POST", path: "/cart", public: true },
+            ] },
+            Service { name: "billing", routes: [Route { method: "POST", path: "/charge" }] },
+        ],
+        resources: [
+            Resource { kind: "topic", name: "placed", service: "orders" },
+            Resource { kind: "subscription", name: "charge", detail: "placed", service: "billing" },
+        ],
+    }
+}
+
+priv fn charge_subscription() -> Subscription<str> {
+    let sub = Topic.new<str>("placed").subscription("charge")
+    sub.policy = .{ retry_ms: 30, max_attempts: 2 }
+    sub
+}
+
+priv fn unsettled(current: SystemTest, duration: std.time.Duration) -> NotSettled
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, TestError } {
+    current.settled_with(SettleOptions.new().timeout(duration)) catch {
+        NotSettled { reason, requests, deliveries, pending } => {
+            return NotSettled { reason, requests, deliveries, pending }
+        }
+        _ => ?,
+    }
+    fail pg.Error.Codec("unexpected settlement")
+}
+
+test "session timeout conversion, quiet at the deadline, stuck reset, and closure order" {
+    let (standard, limit) = settlement_limits(SettleOptions.new())
+    assert standard == 30_000 && limit.ns == 40_000_000_000
+    assert session_window(7, 0).timeout_ms == 30_000
+    let (immediate, _) = settlement_limits(SettleOptions.new().timeout(std.time.millis(0)))
+    let (short, _) = settlement_limits(SettleOptions.new().timeout(std.time.nanos(999_999)))
+    let (whole, _) = settlement_limits(SettleOptions.new().timeout(std.time.nanos(5_999_999)))
+    assert immediate == 1 && short == 1 && whole == 5
+    let window = session_window(0, 0)
+    assert settle_decision(mut window, 0, true, true, false) == .Wait
+    assert settle_decision(mut window, 1_999_999_999, true, true, false) == .Wait
+    assert settle_decision(mut window, 2_000_000_000, true, false, false) == .Wait
+    assert settle_decision(mut window, 2_100_000_000, true, true, false) == .Wait
+    assert settle_decision(mut window, 4_099_999_999, true, true, false) == .Wait
+    assert settle_decision(mut window, 4_100_000_000, true, true, false) == .Stuck
+    let end = session_window(0, 0)
+    assert settle_decision(mut end, 29_999_999_999, true, false, false) == .Wait
+    assert settle_decision(mut end, 30_000_000_000, true, false, false) == .Deadline
+    let closing = session_window(0, 60)
+    assert settle_decision(mut closing, 0, false, false, false) == .Wait
+    assert settle_decision(mut closing, 60_000_000, false, false, true) == .Quiet
+}
+
+test "one session waits only on its tagged messages, with deadlines and grouped channel diagnostics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !test_services_available() { return }
+        let shop = Database { name: "shop" }
+        let hub = TestScope.create(shop)?
+        defer hub.close()?
+        let first = TestScope.create(shop)?
+        defer first.close()?
+        let second = TestScope.create(shop)?
+        defer second.close()?
+        let session = hub.system(session_plan())?
+        let a = session.begin(.Some(first.data()?))?
+        let b = session.begin(.Some(second.data()?))?
+        let duplicate: Option<SystemTest> = try session.begin(.Some(first.data()?))
+        let invalid: Option<SystemTest> = try session.begin(.Some(hub.data()?))
+        assert duplicate.is_none() && invalid.is_none()
+        let db = hub.data()?.open()?
+        defer db.close()
+        let sub = charge_subscription()
+        sub.policy.retry_ms = 600_000
+        sub.register(mut db)?
+        let _ = b.publish(sub.topic, "other")?
+        let _ = session.background().publish(sub.topic, "shared")?
+        a.settled()?
+        provide { std.sys.Clock.Test } {
+            let timeout = unsettled(a, std.time.nanos(0))?
+            assert timeout.reason == .Deadline && timeout.requests == 0 && timeout.deliveries == 0
+            assert timeout.pending == ["background work started by the test just finished and has not yet settled"]
+            assert std.sys.Clock.Test.reading() == 10_000_000
+        }
+        let _ = a.publish(sub.topic, "delayed")?
+        let _ = a.publish(sub.topic, "active")?
+        let _ = a.publish(sub.topic, "queued")?
+        for _ in 0..2 {
+            let .Some(item) = sub.claim(mut db)? else { assert false; return }
+            assert item.ack(mut db)?
+        }
+        let .Some(delayed) = sub.claim(mut db)? else { assert false; return }
+        assert delayed.retry(mut db, "busy")?
+        let .Some(active) = sub.claim(mut db)? else { assert false; return }
+        let now = unsettled(a, std.time.millis(5))?
+        assert now.requests == 0 && now.deliveries == 3
+        assert now.pending == ["subscription charge of topic placed: 1 waiting, 1 being handled, 1 to be retried"]
+        b.settled()?
+        sub.set_paused(mut db, true)?
+        a.settled()?
+        sub.set_paused(mut db, false)?
+        assert active.ack(mut db)?
+        let _ = db.simple_query("UPDATE senketsu_deliveries SET expires_at = now() WHERE attempt = 0")?
+        assert unsettled(a, std.time.millis(1))?.deliveries == 1
+        let _ = db.simple_query("UPDATE senketsu_deliveries SET available_at = now()")?
+        let .Some(last) = sub.claim(mut db)? else { assert false; return }
+        assert last.attempt == 2
+        let _ = db.simple_query("UPDATE senketsu_deliveries SET expires_at = now()")?
+        assert unsettled(a, std.time.millis(1))?.deliveries == 1
+        assert last.retry(mut db, "final")?
+        a.settled()?
+        session.shutdown()?
+        assert unsettled(a, std.time.seconds(5))?.reason == .Closed
+        assert (try b.publish(sub.topic, "late")).is_err()
+    }
+}
+
+priv fn start_billing(shared: TestData) -> Result<(), ServiceStartError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let db = shared.open() ?? return .Err(ServiceStartError { summary: "database unavailable" })
+    defer db.close()
+    let _ = db.simple_query("SELECT 1 FROM billing_settings") ??
+        return .Err(ServiceStartError { summary: "billing settings unavailable" })
+    .Ok(())
+}
+
+priv fn run_billing(session: SystemSession, stop: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    session.worker(charge_subscription(), stop, { => start_billing(session.background().data()) }) { current, msg =>
+        if msg.attempt == 1 { return false }
+        let cache = current.data().cache(Cache { name: "cart" }) ?? return false
+        defer cache.close()
+        cache.set("charged", msg.data, 0) ?? return false
+        true
+    } ?? return false
+    true
+}
+
+test "failed service starts fail early only with exclusively stuck work and recover on restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !test_services_available() { return }
+        let hub = TestScope.create(Database { name: "shop" })?
+        defer hub.close()?
+        let session = hub.system(session_plan(), .Shared)?
+        let a = session.begin()?
+        let b = session.begin()?
+        let db = a.data().open()?
+        defer db.close()
+        let sub = charge_subscription()
+        sub.register(mut db)?
+        let stop = std.sync.Atomic.new(false)
+        let _ = b.publish(sub.topic, "blue")?
+        let _ = session.background().publish(sub.topic, "background")?
+        assert !run_billing(session, stop)
+        provide { std.sys.Clock.Test } {
+            let early = unsettled(a, std.time.millis(1990))?
+            assert early.reason == .Deadline && early.deliveries == 2
+            assert std.sys.Clock.Test.reading() == 1_990_000_000
+            let stuck = unsettled(a, std.time.seconds(30))?
+            assert stuck.reason == .Stuck && stuck.requests == 0 && stuck.deliveries == 2
+            assert std.sys.Clock.Test.reading() == 3_990_000_000
+            assert stuck.pending == ["subscription charge of topic placed: 2 waiting (billing is not running: billing settings unavailable)"]
+            let mixed = hub.data()?.track() { unsettled(a, std.time.millis(2010))? }?
+            assert mixed.reason == .Deadline && mixed.requests == 1 && mixed.deliveries == 2
+            assert mixed.pending[0] == "a request"
+        }
+        sub.set_paused(mut db, true)?
+        a.settled()?
+        sub.set_paused(mut db, false)?
+        let _ = db.simple_query("CREATE TABLE billing_settings (id integer)")?
+        let ok = scope {
+            let worker = fork { run_billing(session, stop) }
+            let result: Option<()> = try a.settled_with(SettleOptions.new().timeout(std.time.seconds(5)))
+            stop.store(true, .Release)
+            worker.join_ok() && result.is_some()
+        }
+        assert ok
+        let cache = a.data().cache(Cache { name: "cart" })?
+        defer cache.close()
+        assert cache.get("charged")?.is_some()
+        let _ = b.publish(sub.topic, "after-stop")?
+        provide { std.sys.Clock.Test } {
+            let after = unsettled(a, std.time.millis(2010))?
+            assert after.reason == .Deadline
+            assert after.pending == ["subscription charge of topic placed: 1 waiting"]
+        }
+    }
+}
+
+test "startup generations ignore stale problems, live leases and unrelated workers; a failed snapshot is recoverable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !test_services_available() { return }
+        let hub = TestScope.create(Database { name: "shop" })?
+        defer hub.close()?
+        let first = TestScope.create(Database { name: "shop" })?
+        defer first.close()?
+        let session = hub.system(session_plan())?
+        let a = session.begin(.Some(first.data()?))?
+        let db = hub.data()?.open()?
+        defer db.close()
+        let sub = charge_subscription()
+        sub.register(mut db)?
+        let _ = db.simple_query("CREATE TABLE billing_settings (id integer)")?
+        let _ = session.background().publish(sub.topic, "other")?
+        let _ = a.publish(sub.topic, "mine")?
+        let .Some(active) = sub.claim(mut db)? else { assert false; return }
+        let wrong = charge_subscription()
+        wrong.policy.max_attempts = 3
+        let stopped = std.sync.Atomic.new(false)
+        let misconfigured: Option<()> = try session.worker(wrong, stopped, { => .Ok(()) }) { _, _ => false }
+        assert misconfigured.is_none()
+        provide { std.sys.Clock.Test } {
+            let busy = unsettled(a, std.time.millis(2010))?
+            assert busy.reason == .Deadline && busy.pending == ["subscription charge of topic placed: 1 waiting"]
+        }
+        assert active.ack(mut db)?
+        let broken = unsettled(a, std.time.millis(5))?
+        assert broken.pending == ["subscription charge of topic placed: 1 waiting (billing is not running: subscriber configuration failed)"]
+        let (service, older) = subscriber_start(mut db, "placed", "charge")?
+        let (_, current) = subscriber_start(mut db, "placed", "charge")?
+        subscriber_started(mut db, service, current, "")?
+        subscriber_started(mut db, service, older, "previous build")?
+        subscriber_stopped(mut db, service, current, false)?
+        let ready = unsettled(a, std.time.millis(5))?
+        assert ready.pending == ["subscription charge of topic placed: 1 waiting"]
+        let _ = db.simple_query("ALTER TABLE senketsu_test_requests RENAME TO unavailable")?
+        let failed = try { a.settled()?; false } catch {
+            pg.Error.Server(_) => true,
+            _ => ?,
+        }
+        assert failed
+        let _ = db.simple_query("ALTER TABLE unavailable RENAME TO senketsu_test_requests")?
+        let .Some(mine) = sub.claim(mut db)? else { assert false; return }
+        assert mine.ack(mut db)?
+        a.settled()?
+    }
+}
+
+test "an unresponsive session is an I/O failure, not an empty deadline or a successful wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !test_services_available() { return }
+        let hub = TestScope.create(Database { name: "shop" })?
+        defer hub.close()?
+        let session = hub.system(session_plan(), .Shared)?
+        let current = session.begin()?
+        let db = hub.data()?.open()?
+        defer db.close()
+        let _ = db.simple_query(r"
+            ALTER TABLE senketsu_test_session RENAME TO ready;
+            CREATE VIEW senketsu_test_session AS SELECT closed FROM ready, pg_sleep(12)")?
+        let stalled = try { current.settled_with(SettleOptions.new().timeout(std.time.millis(0)))?; false } catch {
+            pg.Error.Io(reason) => reason == "system test session did not answer",
+            _ => ?,
+        }
+        let _ = db.simple_query("DROP VIEW senketsu_test_session; ALTER TABLE ready RENAME TO senketsu_test_session")?
+        assert stalled
+        current.settled()?
+    }
+}

@@ -61,8 +61,8 @@ def preview($target; $role; $workload):
   requested($role; $workload) as $ops
   | require(all($workload.provider_bindings[]; ([.[]]|length)==([.[]]|unique|length));
        "ambiguous physical resource binding")
-  | require(all($ops[] | select(.kind=="bucket" and (.action=="replace-metadata-if-match" or
-        ($target=="aws" and (.action | endswith("-if-match"))))); .name as $bucket
+  | require(all($ops[] | select(.kind=="bucket" and (.action | endswith("-if-match")));
+      .name as $bucket
       | any($ops[]; .kind=="bucket" and .name==$bucket and (.action|IN("get","attrs","get-range"))));
       "conditional object operation requires a live read grant")
   | if $target == "aws" then

@@ -98,4 +98,16 @@ mv "$work/base" "$work/aws"
 jq '.uses|=map(select(.action!="list"))' "$work/catalog" >"$work/restricted"
 mv "$work/restricted" "$work/catalog"
 preview aws "$grants" | jq -e 'all(.roles.api.policy.Statement[]; .Action != "s3:ListBucket")' >/dev/null
+jq '.uses += [{service:"fulfillment",kind:"bucket",name:"invoices",action:"delete"}]' "$work/catalog" >"$work/deletion"
+mv "$work/deletion" "$work/catalog"
+for target in aws gcp; do
+    for change in '["put-if-match","delete"]' '["delete-if-match"]'; do
+        jq ".worker.bucket.invoices=$change" "$grants" >"$work/no-read"
+        reject "$target" "$work/no-read"
+        jq '.worker.bucket.invoices+=["get-version"]' "$work/no-read" >"$work/archive"
+        reject "$target" "$work/archive"
+        jq '.worker.bucket.invoices+=["get"]' "$work/no-read" >"$work/live"
+        preview "$target" "$work/live" >/dev/null
+    done
+done
 printf 'Offline IAM: resource scoping, conditional puts, bridge roles and denied privilege increases passed\n'
