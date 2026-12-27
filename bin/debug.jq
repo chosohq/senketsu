@@ -8,6 +8,7 @@ def response:
   elif endswith("000") then fail("cannot read the local dashboard; check bin/senketsu run and PORT")
   elif $command == "pubsub" and endswith("409") then fail("only dead letters or retries still in backoff can be released")
   elif $command == "pubsub" and endswith("403") then fail("queue control requires an unproxied local development app")
+  elif $command == "pubsub" and endswith("404") then fail("unknown queue or message; use TOPIC.SUBSCRIPTION for shared names")
   elif endswith("200") | not then fail("local dashboard request failed; check PORT and the resource name")
   elif test("\\x00") then invalid
   else .[:-3] end;
@@ -80,7 +81,9 @@ def bucket:
   end;
 
 def pubsub:
-  if .subscription == $name and (.topic | test("\\A[a-z][a-z0-9.-]{0,62}\\z"))
+  if (.subscription | test("\\A[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\z"))
+    and (.topic | test("\\A[a-z]([a-z0-9.-]{0,61}[a-z0-9])?\\z"))
+    and (.subscription == $name or "\(.topic).\(.subscription)" == $name)
     and all(.paused,.can_control; type=="boolean") and all(.waiting,.active,.failed; number)
     and (if $action == "release" then (.release | IN("woken","requeued","discarded")) else has("release") | not end)
     and (.entries | type=="array" and length <= $limit and all(.[];

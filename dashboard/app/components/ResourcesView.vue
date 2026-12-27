@@ -3,11 +3,9 @@ import type { Catalog } from '~/types'
 import type { Section } from '~/utils/catalog'
 const { section, catalog, params } = defineProps<{ section: Section, catalog: Catalog, params: string[] }>()
 const items = catalog.resources.filter(item => resourcePage[item.kind] === section.key)
-const selected = items.find(r => r.name === params[0] && (!params[1] || params[1] === r.service) && (!params[2] || params[2] === r.kind))
+const selected = findResource(items, params)
   ?? (section.key === 'buckets' ? items[0] : undefined)
-const subscription = section.key === 'pubsub'
-  ? selected?.kind === 'subscription' ? selected : items.find(r => r.kind === 'subscription' && (!selected || r.detail === selected.name))
-  : undefined
+const subscription = section.key === 'pubsub' ? selectedQueue(items, params) : undefined
 const toast = useToast()
 const { error, pending, run } = useTask(async (signal, name: string) => {
   await dev(`cron/${encodeURIComponent(name)}`, signal, {})
@@ -20,7 +18,7 @@ const { error, pending, run } = useTask(async (signal, name: string) => {
   <StateMessage v-if="!items.length" text="No resources of this type declared." :icon="section.icon" />
   <section v-else class="panel divided">
     <div v-for="item in items" :key="resourceLink(item)" class="entry" :class="{ selected: (selected ?? subscription) === item }">
-      <a class="inline-row hover:underline" :href="resourceLink(item)">
+      <a class="inline-row hover:underline" :href="resourceLink(item)" :aria-label="resourceName(item)">
         <UIcon :name="section.icon" class="muted" />{{ item.name }}
       </a>
       <span v-if="section.key === 'pubsub'" class="badge">{{ item.kind }}</span>
@@ -33,7 +31,8 @@ const { error, pending, run } = useTask(async (signal, name: string) => {
   </section>
   <StateMessage v-if="error" :error />
   <BucketObjects v-if="selected?.kind === 'bucket'" :name="selected.name" />
-  <PubSubQueue v-else-if="subscription" :name="subscription.name" />
+  <PubSubQueue v-else-if="subscription" :name="subscription.name" :topic="subscription.detail" />
+  <StateMessage v-else-if="section.key === 'pubsub' && !selected && items.length" text="Choose a subscription by topic to inspect its queue." />
   <dl v-else-if="selected" class="panel facts divided">
     <div><dt>Name</dt><dd>{{ selected.name }}</dd></div>
     <div><dt>Kind</dt><dd>{{ selected.kind }}</dd></div>

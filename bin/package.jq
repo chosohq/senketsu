@@ -1,4 +1,5 @@
 include "object-scopes";
+include "subscriptions";
 
 def require(ok; message): if ok then . else error("package: " + message) end;
 def only($fields): type == "object" and (keys - $fields == []);
@@ -32,11 +33,13 @@ def validate_catalog:
       type == "array" and distinct and index($caller) == null and (. - $names == [])); "invalid service call")
   | require(all(.resources[]; . as $r | resource_name and (.service | component) and (actions | has($r.kind))
       and ($names | index($r.service) != null)); "invalid resource")
-  | require([.resources[] | resource_key] | distinct; "duplicate resource")
-  | INDEX(.resources[]; resource_key) as $resources
-  | require(all(.resources[] | select(.kind == "subscription");
+  | (.resources | subscription_targets) as $targets
+  | require([$targets[] | resource_key] | distinct; "duplicate resource")
+  | INDEX($targets[]; resource_key) as $resources
+  | require(all($targets[] | select(.kind == "subscription");
       .detail as $topic | ($topic | type == "string") and ($resources["topic:\($topic):"] != null)); "subscription without a topic")
-  | require(all(.uses[]; . as $u | only(["service", "kind", "name", "action"]) and resource_name
+  | require(all(.uses[]; . as $u | only(["service", "kind", "name", "action"])
+      and (if .kind == "subscription" then (.name | type == "string") else resource_name end)
       and (.service | component) and (.action | type == "string")
       and ($names | index($u.service) != null) and (actions[.kind] | index($u.action) != null)
       and ($resources[resource_key] != null)
@@ -157,6 +160,8 @@ def plan:
           "object operations require matching bucket identifiers")
       | require([$c.resources[] | select(.kind == "secret") | .name] | distinct;
           "the cloud bridge cannot disambiguate service-scoped secrets")
+      | require([$c.uses[] | select(.kind == "subscription") | $providers[0].subscription[.name]] | distinct;
+          "ambiguous physical subscription binding")
     else . end
   | {app: $c.app, target: $target, environment:
       (if $environment == "preview" then {name: $t.preview.name, type: "ephemeral"}

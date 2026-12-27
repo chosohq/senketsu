@@ -31,6 +31,8 @@ The release file path is retained; publish subsequent descriptors atomically at 
 - Optional object operations require explicit matching action bindings. For a split worker, e.g. `scopes: {"worker":{"put-if-match":{"invoices":"demo-bucket"}}}` supplements its strict base map; the ID must equal the bound bucket. Also request the operation in `grants` and supply all declared rights. A conditional write or delete needs a live read grant on both providers. GCS replacement additionally needs delete. A scope is not a grant.
 - The gate records each cloud principal on its bridge as a label. Configure and isolate the **real** identities separately. Compose cannot split a VM's ambient metadata credentials. The grant diff compares workload unions, bridge operations and the exact projected provider actions/conditions, **not** runtime IAM evaluation, policy overrides or SQL memberships. Check installed privileges separately.
 
+For a subscription name shared across topics, use the [qualified consume keys](../codegen/discovery/README.md#reusing-a-subscription-name) in both grants and bindings. Protected split storefront releases still require the original API map and worker resources. The worker can include additional declared messaging bindings and must use `order-placed.issue-receipt` if `issue-receipt` repeats. Its image must address those queues with the [matching topic](../sdk/cloud/README.md#messages). Unprotected split releases retain the fixed map. A physical queue that keeps the same topic, local name and identifier is not a removal merely because its selector changes. Confirm removals by the **prior** selector. A changed physical queue, retarget, grant or principal invalidates the reviewed plan.
+
 ## Preview, decide, execute
 
 ```sh

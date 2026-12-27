@@ -40,6 +40,7 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | --- | --- | --- |
 | delivery-broker-schema | sdk/broker/schema.blood:5 | Serialized, repeated broker setup preserves existing registrations, queued deliveries, sequence progress and confirmations. |
 | delivery-broker-identity | sdk/broker/schema.blood:32 | Each delivery belongs to a registered topic and subscription and is unique there by message ID. |
+| delivery-queue-scope | sdk/broker/dead_letters.blood:67 | Claims, replay and confirmed acknowledgements use the original topic and local name separately, even for identical subscription names and message IDs. |
 | delivery-legacy-upgrade | sdk/broker/README.md:19 | Legacy topics default to JSON and ordinary acknowledgements, retaining queued bytes without retroactive expiry or a fabricated policy. |
 | delivery-binding-names | sdk/broker/README.md:17 | Broker names use 1–63 lowercase ASCII letters, digits or hyphens, starting with a letter and ending alphanumeric, with internal periods allowed only in topics. |
 | delivery-policy-defaults | sdk/broker/topic.blood:11 | A new subscription defaults to 100 attempts, 30-second leases, 10-second to 10-minute backoff and seven days of retention. |

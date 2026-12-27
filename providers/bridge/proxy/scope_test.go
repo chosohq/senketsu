@@ -112,6 +112,54 @@ func TestStrictBindingMaps(t *testing.T) {
 	}
 }
 
+func TestSubscriptionIdentity(t *testing.T) {
+	for _, body := range []string{
+		`{"subscription":{"orders.created.notify":"one","notify":"two"}}`,
+		`{"subscription":{"orders.created.notify":"one","orders.paid.notify":"one"}}`,
+		`{"subscription":{"orders..notify":"one"}}`,
+		`{"subscription":{"orders.created.":"one"}}`,
+		`{"subscription":{"orders.created.Bad":"one"}}`,
+	} {
+		if _, err := Load(document(t, body)); err == nil {
+			t.Fatal("invalid or ambiguous subscription accepted")
+		}
+	}
+	b, err := Load(document(t, `{"subscription":{"orders.created.notify":"created-queue","orders.paid.notify":"paid-queue"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants := document(t, `{"api":{"subscription":{"orders.paid.notify":["pull"]}},"worker":{"subscription":{"orders.created.notify":["pull","ack","retry"]}}}`)
+	for _, tc := range []struct{ role, allowed, denied, queue string }{
+		{"api", "orders.paid.notify", "orders.created.notify", "paid-queue"},
+		{"worker", "orders.created.notify", "orders.paid.notify", "created-queue"},
+	} {
+		scope, err := b.Restrict(grants, tc.role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		h := scope.Handler(stub(func(_ context.Context, kind, target, action string, req contract.Request) (contract.Response, error) {
+			if kind != "subscription" || target != tc.queue {
+				t.Fatalf("wrong target for %s: %s", tc.role, target)
+			}
+			count++
+			return contract.Response{}, nil
+		}))
+		for _, name := range []string{"notify", tc.denied, tc.allowed} {
+			for action, body := range map[string]string{"pull": `{}`, "ack": `{"token":"a"}`, "retry": `{"token":"b"}`} {
+				w := call(h, "/v1/subscription/"+name+"/"+action, body, nil)
+				allowed := name == tc.allowed && (action == "pull" || tc.role == "worker")
+				if (allowed && w.Code != 200) || (!allowed && w.Code != 403) {
+					t.Fatalf("%s %s %s: %d", tc.role, name, action, w.Code)
+				}
+			}
+		}
+		if (tc.role == "worker" && count != 3) || (tc.role == "api" && count != 1) {
+			t.Fatal("unexpected provider calls")
+		}
+	}
+}
+
 func TestEnvironmentRequiresBothSettings(t *testing.T) {
 	t.Setenv("SENKETSU_BINDINGS", document(t, `{"bucket":{"books":"public"}}`))
 	const role, grants = "SENKETSU_PROVIDER_ROLE", "SENKETSU_GRANTS"

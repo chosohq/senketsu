@@ -1,0 +1,161 @@
+namespace senketsu
+
+pub struct CacheSubscriptions {
+    priv config: redis.Config,
+    priv prefix: Result<str, CacheError>,
+}
+
+pub struct CachePubSub {
+    priv target: CacheSubscriptions,
+    priv replica: Option<redis.Config>,
+}
+
+priv fn cache_channel_target(config: redis.Config, app: Option<str>, prefix: str) -> CacheSubscriptions {
+    let scope: Result<str, CacheError> = match app {
+        .Some(name) if valid_name(name, "app") => .Ok("senketsu:channel:$name:${config.db}:$prefix"),
+        .Some(_) => .Err(.InvalidConfig),
+        .None => .Err(.MissingConfig),
+    }
+    CacheSubscriptions { config: config.clone(), prefix: move scope }
+}
+
+priv fn cache_target(cache: Cache) -> CacheSubscriptions needs { std.sys.Env } fails { CacheError } {
+    cache_channel_target(cache_config(cache)?, std.sys.Env.var("SENKETSU_REDIS_APP"), cache_prefix(cache))
+}
+
+pub fn Cache.pubsub(cache: Cache) -> CachePubSub needs { std.sys.Env } fails { CacheError } {
+    let target = cache_target(cache)?
+    if target.prefix is .Err(e) { fail e }
+    let key = "SENKETSU_CACHE__READ_${std.text.ascii_upper_str(cache.name).replace("-", "_")}"
+    let replica: Option<redis.Config> = .None
+    if std.sys.Env.var_bytes(key).is_some() {
+        let reader = cache_url(std.sys.Env.var(key) ?? fail .InvalidConfig)?
+        if reader.db != target.config.db { fail .InvalidConfig }
+        replica = .Some(move reader)
+    }
+    CachePubSub { target: move target, replica }
+}
+
+pub fn CachePubSub.read(group: CachePubSub) -> CacheSubscriptions {
+    let .Some(config) = group.replica else { return group.read_primary() }
+    CacheSubscriptions { config: config.clone(), prefix: group.target.prefix.clone() }
+}
+
+pub fn CachePubSub.read_primary(group: CachePubSub) -> CacheSubscriptions { group.target.clone() }
+
+pub fn CachePool.subscriptions(pool: CachePool) -> CacheSubscriptions { pool.target.clone() }
+
+pub fn CacheRead.subscriptions(reader: CacheRead) -> CacheSubscriptions fails { CacheError } {
+    if reader.client.is_closed() { fail .Closed }
+    reader.subscriptions.clone()
+}
+
+pub fn CacheConnection.subscriptions(conn: CacheConnection) -> CacheSubscriptions fails { CacheError } {
+    if conn.is_closed() { fail .Closed }
+    conn.reader.subscriptions()?
+}
+
+priv fn cache_channel(prefix: str, name: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + name.len())
+    out.push_str(prefix)
+    out.push_bytes(name)
+    out.into_vec()
+}
+
+priv fn cache_publication(scope: Result<str, CacheError>, name: [u8], move payload: Vec<u8>) -> Vec<redis.Arg>
+    fails { CacheError } {
+    let prefix = match scope { .Ok(p) => p, .Err(e) => fail e }
+    [.Str("PUBLISH"), .Bytes(cache_channel(prefix, name)), .Bytes(move payload)]
+}
+
+priv fn send_publication(mut client: redis.Client, args: [redis.Arg]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    let reply = client.cmd(args) catch { e => fail cache_error(e) }
+    let .Int(count) = reply else { fail .WrongType }
+    cache_count(count)?
+}
+
+pub fn CacheConnection.publish<C: CacheArgument, P: CacheArgument>(mut conn: CacheConnection, channel: C, payload: P) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    if conn.is_closed() { fail .Closed }
+    let args = cache_publication(conn.reader.subscriptions.prefix, channel.redis_bytes(), payload.redis_bytes())?
+    send_publication(mut conn.reader.client, args)?
+}
+
+pub fn CachePubSub.publish<C: CacheArgument, P: CacheArgument>(group: CachePubSub, channel: C, payload: P) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CacheError } {
+    let args = cache_publication(group.target.prefix, channel.redis_bytes(), payload.redis_bytes())?
+    let client = redis.Client.connect(group.target.config) catch { e => fail cache_error(e) }
+    defer client.close()
+    send_publication(mut client, args)?
+}
+
+priv fn cache_queue(conn: CacheConnection) -> CacheTransaction {
+    CacheTransaction {
+        prefix: conn.reader.prefix.clone(), pipe: redis.Pipeline.new(),
+        channel_prefix: conn.reader.subscriptions.prefix.clone(),
+    }
+}
+
+pub fn CacheTransaction.publish<C: CacheArgument, P: CacheArgument>(mut tx: CacheTransaction, channel: C, payload: P)
+    fails { CacheError } {
+    tx.pipe.cmd(cache_publication(tx.channel_prefix, channel.redis_bytes(), payload.redis_bytes())?)
+}
+
+priv enum CacheOperation {
+    Command(Vec<str>),
+    Publish(Vec<u8>, Vec<u8>),
+}
+
+pub struct CacheBatch {
+    priv operations: Vec<CacheOperation> = [],
+}
+
+pub fn CacheBatch.new() -> CacheBatch { CacheBatch {} }
+
+pub fn CacheBatch.command(mut batch: CacheBatch, args: [str]) {
+    batch.operations.push(.Command(args.to_vec()))
+}
+
+pub fn CacheBatch.publish<C: CacheArgument, P: CacheArgument>(mut batch: CacheBatch, channel: C, payload: P) {
+    batch.operations.push(.Publish(channel.redis_bytes(), payload.redis_bytes()))
+}
+
+pub fn CacheBatch.len(batch: CacheBatch) -> u64 { batch.operations.len() }
+
+pub fn CacheBatch.is_empty(batch: CacheBatch) -> bool { batch.operations.is_empty() }
+
+priv fn CacheBatch.prepare(move batch: CacheBatch, conn: CacheConnection) -> CacheTransaction fails { CachePipelineError } {
+    if conn.is_closed() { fail .Transport(.Closed) }
+    let tx = cache_queue(conn)
+    errdefer discard_cache_queue(move tx)
+    let index: u64 = 0
+    for op in move batch.operations {
+        match move op {
+            .Command(args) => tx.command(args) catch { e => fail .Rejected { index, error: e } },
+            .Publish(name, payload) => {
+                let command = cache_publication(tx.channel_prefix, name, move payload) catch {
+                    e => fail .Rejected { index, error: e }
+                }
+                tx.pipe.cmd(command)
+            },
+        }
+        index += 1
+    }
+    move tx
+}
+
+pub fn CacheBatch.pipeline_exec(move batch: CacheBatch, mut conn: CacheConnection) -> Vec<redis.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CachePipelineError } {
+    let CacheTransaction { pipe, .. } = batch.prepare(conn)?
+    run_cache_pipeline(mut conn, move pipe)?
+}
+
+pub fn CacheBatch.transaction(move batch: CacheBatch, mut conn: CacheConnection) -> Vec<Result<redis.Value, CacheError>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    let tx = batch.prepare(conn) catch { error => fail match error {
+        .Transport(e) | .Rejected { error: e, .. } => e,
+        .Server(_) => CacheError.Server,
+    } }
+    run_cache_transaction(mut conn, move tx)?
+}

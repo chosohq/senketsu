@@ -6,11 +6,11 @@ type Change = 'pause' | 'resume' | 'release'
 type Entry = { id: string, state: string, attempt: number, at_ms: number, bytes: number, trace_id: string }
 type Snapshot = {
   paused: boolean, can_control: boolean, waiting: number, active: number, failed: number,
-  topic: string, entries: Entry[],
+  topic: string, subscription: string, entries: Entry[],
   release?: 'woken' | 'requeued' | 'discarded',
 }
 
-const { name } = defineProps<{ name: string }>()
+const { name, topic } = defineProps<{ name: string, topic: string }>()
 const tabs = [
   { label: 'History', value: 'history' }, { label: 'Queue', value: 'queue' }, { label: 'Dead letters', value: 'failed' },
 ]
@@ -20,12 +20,18 @@ const confirm = ref('')
 const now = ref(Date.now())
 const visibility = useDocumentVisibility()
 const toast = useToast()
-const path = `pubsub/${encodeURIComponent(name)}`
+const target = `${topic}.${name}`
+const path = `pubsub/${encodeURIComponent(target)}`
+async function inspect(signal: AbortSignal, action: View | 'show' | Change, id: string) {
+  const snapshot = await dev<Snapshot>(path, signal, { action, id })
+  if (snapshot.topic !== topic || snapshot.subscription !== name) throw new Error('Queue identity mismatch')
+  return snapshot
+}
 const { data, pending, error, run } = useTask(async (signal, tab: View, id: string) => {
-  const snapshot = await dev<Snapshot>(path, signal, { action: id ? 'show' : tab, id })
+  const snapshot = await inspect(signal, id ? 'show' : tab, id)
   return { ...snapshot, tab, id }
 })
-const mutation = useTask((signal, action: Change, id: string) => dev<Snapshot>(path, signal, { action, id }))
+const mutation = useTask((signal, action: Change, id: string) => inspect(signal, action, id))
 const changing = mutation.pending
 const rows = computed(() => data.value?.tab === view.value && data.value.id === message.value ? data.value.entries : [])
 function releasable(row: Entry) {
@@ -79,7 +85,7 @@ useIntervalFn(() => {
   <section class="panel divided">
     <div class="panel-head">
       <div class="row">
-        <h2>{{ name }}</h2>
+        <h2>{{ target }}</h2>
         <span v-if="data" class="badge dot" :class="{ paused: data.paused }">{{ data.paused ? 'Paused' : 'Active' }}</span>
       </div>
       <div class="toolbar">
@@ -142,7 +148,7 @@ useIntervalFn(() => {
         </table>
       </div>
     </div>
-    <LazyUModal v-if="selected" open :title="`Release message ${confirm}?`"
+    <LazyUModal v-if="selected" open :title="`Release message ${confirm} on ${target}?`"
       :description="`${releaseSummary} If the current filter excludes this message, it will be discarded instead.`"
       @update:open="confirm = ''">
       <template #footer>
