@@ -237,6 +237,195 @@ priv fn edge_envelope(i: u64) -> Observation {
         && r.reply.header("X-From") == .Some("sender"), i >= 4)
 }
 
+priv fn edge_named(rules: Vec<GatewayRule>) -> Catalog {
+    let plan = edge_book()
+    plan.gateways = .Some([GatewaySpec { name: "api", expose: rules.clone() }])
+    plan
+}
+
+priv fn edge_selection(i: u64) -> Observation {
+    let plan = edge_book()
+    let specs: Vec<GatewaySpec> = []
+    let count = i / 4
+    if count >= 1 { specs.push(GatewaySpec { name: "api" }) }
+    if count == 2 { specs.push(GatewaySpec { name: "other" }) }
+    plan.gateways = .Some(specs)
+    let parsed = std.json.decode<Catalog>(std.json.encode(plan)) ?? return .Violation
+    let name = ["", "api", "other", "missing"][i % 4]
+    let ok = i == 4 || i == 5 || i == 9 || i == 10
+    let builder = http.RouterBuilder.new()
+    if (try parsed.mount(mut builder)).is_ok() || (try parsed.gateway([])).is_ok() { return .Violation }
+    let expected = if i == 10 { "other" } else { "api" }
+    let result = try parsed.select_gateway(name)
+    let surface = try parsed.gateway_surface(name)
+    if !ok { return observe(result.is_err() && surface.is_err(), true) }
+    let .Ok(table) = result else { return .Violation }
+    let .Ok(view) = surface else { return .Violation }
+    observe(table.name == expected && view.gateway == expected && view.routes.len() == 2
+        && !view.routes.any({ r => !r.public_path.is_empty() }), false)
+}
+
+priv fn edge_declarations(i: u64) -> Observation {
+    let plan = edge_book()
+    let n = i / 2
+    let rule = edge_rule("/item/{id}")
+    let specs: Vec<GatewaySpec> = [GatewaySpec { name: "api", expose: [rule.clone()] }]
+    let target = if n == 2 { "missing" } else { "api" }
+    let path = if n == 3 { "/item/{slug}" } else { "/item/{id}" }
+    let owner: u64 = if n == 4 { 1 } else { 0 }
+    plan.services[owner].expose = [Expose { gateway: target, path }]
+    if n == 1 { specs[0].expose = [] }
+    if n == 5 { specs.push(GatewaySpec { name: "api" }) }
+    if n == 6 { specs.push(GatewaySpec { name: "stock" }) }
+    if n == 7 { specs.push(GatewaySpec { name: "other", expose: [edge_rule("/x", "missing")] }) }
+    if n == 8 { specs.push(GatewaySpec { name: "other", expose: [edge_rule("/item/{slug}", "stock")] }) }
+    if n == 9 { specs.push(GatewaySpec { name: "wrong--name" }) }
+    if n == 10 { specs[0].expose[0].rewrite = "/also/{no}" }
+    if n == 11 { plan.services[0].routes[0].path = "/a/{*tail}/b" }
+    if i % 2 == 1 { let first = plan.services[0].clone(); plan.services[0] = plan.services[1].clone(); plan.services[1] = first }
+    plan.gateways = .Some(specs)
+    let ok = n <= 1 || n == 8
+    let surface = try plan.gateway_surface("api")
+    let table = plan.select_gateway("api") ?? return observe(!ok && surface.is_err(), true)
+    observe(ok && surface.is_ok() && table.routes.len() == 1 && table.routes[0].rule == rule, false)
+}
+
+priv fn edge_surface(i: u64) -> Observation {
+    let plan = edge_book()
+    let legacy = i < 8
+    let owner = if (i & 1) == 0 { "shop" } else { "stock" }
+    if !legacy {
+        plan.gateways = .Some([GatewaySpec { name: "api", expose: [edge_rule("/item/{x}", owner)] }])
+    }
+    let service = if (i & 2) == 0 { "shop" } else { "stock" }
+    let mapping = plan.gateway_surface() ?? return .Violation
+    if mapping.routes.len() != 2 { return .Violation }
+    let verb: http.Method = if service == "shop" { .Get } else { .Post }
+    let path = if (i & 4) == 0 { "/item/7" } else { "/other" }
+    let row = mapping.routes[i / 2 % 2]
+    let visible = if legacy { service == "stock" } else { service == owner }
+    if row.service != service || row.method != http.method_name(verb) || row.path != "/item/{id}" || row.omitted
+        || row.public_path != (if visible { "/item/{id}" } else { "" }) { return .Violation }
+    let r = if legacy { edge_route(move plan, verb, path) } else {
+        let table = plan.select_gateway() ?? return .Violation
+        provide { EdgeBase, std.sys.Clock.Fixed, std.sys.Random.Fixed, EdgeTarget, Telemetry.Local } {
+            edge_explicit_call(move table, verb, path, "", "")
+        }
+    }
+    if path == "/other" { return edge_status(r, 404) }
+    if legacy && !visible { return edge_status(r, 405) }
+    let target = if legacy { "stock" } else { owner.clone() }
+    observe(r.reply.status == 200 && edge_body(r.reply) == "$target ${row.method} /item/7 ", !visible)
+}
+
+priv fn edge_inverse(i: u64) -> Observation {
+    let src = ["/v/{n}/{s}", "/p/{*tail}", "/p/{*tail}", "/p/{*tail}", "/p/{tail}", "/p/{tail}"]
+    let dst = ["/s/{s}/{n}", "/{*tail}", "/{*tail}", "/s/{*tail}", "/s/{*tail}", "/s/{*tail}"]
+    let endpoint = ["/s/{shelf}/{id}", "/s/{shelf}/{id}", "/", "/s/", "/s/{id}", "/s/{shelf}/{id}"]
+    let public = ["/v/{id}/{shelf}", "/p/s/{shelf}/{id}", "/p/", "/p/", "/p/{id}", ""]
+    let targets = ["/s/x%20v/7", "/s/x%20v/7", "/", "/s/", "/s/7"]
+    let n = i / 3
+    let plan = edge_named([edge_rule(src[n], "shop", dst[n])])
+    plan.services[0].routes[0].path = endpoint[n].clone()
+    let surface = plan.gateway_surface() ?? return .Violation
+    if surface.routes.len() != 2 || surface.routes[0].public_path != public[n] { return .Violation }
+    if n == 5 { return observe(surface.routes[0].omitted, true) }
+    let query = ["", "?", "?q=%2f&q=a+b&bare"][i % 3]
+    let path = public[n].replace("{shelf}", "x%20v").replace("{id}", "7")
+    let table = plan.select_gateway() ?? return .Violation
+    provide { EdgeBase, std.sys.Clock.Fixed, std.sys.Random.Fixed, EdgeTarget, Telemetry.Local } {
+        let r = edge_explicit_call(move table, .Get, "$path$query", "", "")
+        observe(edge_body(r.reply) == "shop GET ${targets[n]}$query " && r.traces.len() == 1
+            && r.traces[0].path == src[n] && r.reply.header("X-View") == .Some(dst[n].clone()), false)
+    }
+}
+
+priv fn edge_omissions(i: u64) -> Observation {
+    let rules = [edge_rule("/item/me"), edge_rule("/a/{tenant}/{x}", "shop", "/item/{x}"),
+        edge_rule("/missing"), edge_rule("/item/{*rest}"), edge_rule("/item"), edge_rule("/item/{id}/more")]
+    let n = i / 2
+    let alias = i % 2 != 0
+    let selected: Vec<GatewayRule> = [rules[n].clone()]
+    if alias { selected.push(edge_rule("/z/{id}", "shop", "/item/{id}")) }
+    let surface = edge_named(selected).gateway_surface() ?? return .Violation
+    if surface.routes.len() != 2 { return .Violation }
+    let row = surface.routes[0]
+    let expected = if n == 3 { "/item/{id}" } else if alias { "/z/{id}" } else { "" }
+    let unmatched = n == 2 || n >= 4
+    observe(row.public_path == expected && row.omitted == (n < 2 && !alias)
+        && surface.unmatched.len() == (if unmatched { 1 } else { 0 }), expected.is_empty())
+}
+
+priv fn edge_shadow(i: u64) -> Observation {
+    let n = i / 2
+    let rules: Vec<GatewayRule> = [edge_rule("/{*all}")]
+    let override = [edge_rule("/item/{id}", "stock"), edge_rule("/item/me", "stock"),
+        edge_rule("/item/me"), edge_rule("/other", "stock"), edge_rule("/item/me", "shop", "/misc")]
+    if n < 5 { rules.push(override[n].clone()) }
+    if i % 2 != 0 { rules.push(edge_rule("/safe/{x}", "shop", "/item/{x}")) }
+    let plan = edge_named(rules)
+    if n == 5 { plan.services[0].routes[0].path = "/dev/catalog" }
+    if n == 6 { plan.services[0].routes[0].path = "/item/latest." }
+    if n == 7 { plan.services[0].routes[0].path = "/item/latest" }
+    let surface = plan.gateway_surface() ?? return .Violation
+    let blocked = n == 0 || n == 1 || n == 4 || n == 5 || n == 6
+    let expected = if n == 7 { if i % 2 == 1 { "/safe/latest" } else { "/item/latest" } }
+        else if i % 2 == 1 && n < 5 { "/safe/{id}" } else if !blocked { "/item/{id}" } else { "" }
+    observe(surface.routes.len() == 2 && surface.routes[0].public_path == expected
+        && surface.routes[0].omitted == expected.is_empty(), blocked)
+}
+
+priv fn edge_dev_call(move edge: GatewayPlan, body: str, path: str, extra: str) -> http.Response
+    needs { http.App, std.sys.Clock, std.sys.Random, Application, Telemetry, Inspector, CronReplay, QueueInspector } {
+    let reply = provide { Gateway.Explicit(move edge) } {
+        provide { GatewayDashboard(edge_assets(), body.clone(), 9400, "") } {
+            http.call(.Get, path, "Host: localhost:9400\r\n$extra")
+        }
+    }
+    if edge_body(http.call(.Get, "/app")) != "app" { return http.Response.status(500) }
+    reply
+}
+
+priv fn edge_selected_dev(i: u64) -> Observation {
+    let plan = edge_named([edge_rule("/v/{key}", "shop", "/item/{key}")])
+    let edge = plan.select_gateway() ?? return .Violation
+    let body = gateway_catalog(move plan, edge)
+    let catalog = std.json.decode<Catalog>(body) ?? return .Violation
+    if !catalog.services[0].routes[0].public || catalog.services[0].routes[0].path != "/v/{id}"
+        || catalog.services[1].routes[0].public { return .Violation }
+    let paths = ["/dev/catalog", "/v/7", "/item/7", "/dev/missing"]
+    let extra = ["", "Origin: https://untrusted", "Sec-Fetch-Site: cross-site"][i / 4]
+    provide { EdgeBase, std.sys.Clock.Fixed, std.sys.Random.Fixed, EdgeTarget, Telemetry.Local, EdgeInspect } {
+        let r = edge_dev_call(move edge, body, paths[i % 4], extra)
+        if i >= 4 { return observe(r.status == 403, true) }
+        if i >= 2 { return observe(r.status == 404, true) }
+        observe(r.status == 200 && edge_body(r) == (if i == 0 { body.clone() } else { "shop GET /item/7 " }), false)
+    }
+}
+
+priv fn edge_selected_admin(i: u64) -> Observation {
+    let catalog = edge_admin_book()
+    let owner = if i % 2 == 0 { "operations" } else { "other" }
+    let rules = [edge_rule("/admin/queue", owner), edge_rule("/admin/{*all}", owner),
+        edge_rule("/other/{x}", owner, "/admin/{x}"), edge_rule("/admin", owner)]
+    catalog.gateways = .Some([GatewaySpec { name: "api", expose: [rules[i / 2].clone()] }])
+    let reject = i % 2 == 0 && i < 6
+    observe((try catalog.validate()).is_ok() && gateway_reaches(catalog, "operations", "/admin/queue") == reject, reject)
+}
+
+test "proof ingress-gateway-selection" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-gateway-selection", 12, edge_selection)
+        assert_inputs("ingress-gateway-declarations", 24, edge_declarations)
+        assert_inputs("ingress-gateway-surface", 16, edge_surface)
+        assert_inputs("ingress-gateway-inverse", 18, edge_inverse)
+        assert_inputs("ingress-gateway-omission", 12, edge_omissions)
+        assert_inputs("ingress-gateway-shadow", 16, edge_shadow)
+        assert_inputs("ingress-gateway-dashboard", 12, edge_selected_dev)
+        assert_inputs("ingress-gateway-admin", 8, edge_selected_admin)
+    }
+}
+
 test "proof ingress-public-mount" {
     provide { std.sys.SystemStdio } {
         assert_inputs("ingress-public-mount", 8, edge_public)
