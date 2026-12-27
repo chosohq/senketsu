@@ -1,0 +1,186 @@
+namespace hello
+
+priv fn options(name: str) -> senketsu.GraphqlCall {
+    let call = senketsu.GraphqlCall { allow_http: true, allow_private_ips: true }
+    assert (try call.headers.set("x-case", name)).is_ok()
+    call
+}
+
+priv fn variables() -> hello.feed.OnTickVariables {
+    hello.feed.OnTickVariables { user_id: "42" }
+}
+
+priv fn raw(query: str) -> senketsu.GraphqlDocument {
+    senketsu.GraphqlDocument { query: query.clone() }
+}
+
+priv fn http_calls(peer: senketsu.Client, mut ctx: senketsu.Context)
+    needs { http.Client, std.sys.Clock } fails { senketsu.GraphqlCallError, std.json.Bad } {
+    let call = options("query")
+    let ready = hello.feed.execute_ready(peer, mut ctx, mut call)?
+    assert ready.ready && call.response.status == 200
+    assert call.response.headers.get_all("set-cookie").len() == 2
+    call = options("mutation")
+    let saved = hello.feed.execute_save(peer, mut ctx, mut call, hello.feed.SaveVariables { id: "42" })?
+    assert saved.save
+    call = options("raw-query")
+    let doc = raw("query A{ready} query B{flag:ready}")
+    doc.operation_name = .Some("B")
+    let result = hello.raw.execute<std.json.Value>(peer, mut ctx, mut call, move doc)?
+    assert result.encode() == r#"{"flag":true}"#
+    call = options("raw-mutation")
+    let mutation = raw(r#"mutation Save($id: ID!){save(id:$id)}"#)
+    mutation.variables = std.json.Value.parse(r#"{"id":"42"}"#)?
+    let applied = hello.raw.execute<hello.feed.SaveData>(peer, mut ctx, mut call, move mutation)?
+    assert applied.save
+    for name in ["partial", "unknown", "status", "plain-error", "empty", "invalid"] {
+        call = options(name)
+        let response = try hello.feed.execute_ready(peer, mut ctx, mut call)
+        let .Err(e) = response else { assert false; return }
+        assert !call.response.headers.contains("set-cookie")
+        assert !std.text.show(e).contains("private")
+        if name == "partial" || name == "status" || name == "unknown" {
+            assert e.graphql_errors.len() == 2 && e.partial_data.encode() == r#"{"ready":true}"#
+            assert e.message == "private; more" && e.graphql_errors[0].encode().contains("opaque")
+            if name == "unknown" { assert e.code is .Unknown && e.status == 500 }
+            else { assert e.code is .NotFound && e.status == (if name == "status" { 429 } else { 404 }) }
+            assert call.response.status == (if name == "status" { 429 } else { 200 })
+        } else {
+            assert e.graphql_errors.is_empty()
+            if name == "plain-error" { assert e.code is .Aborted && e.status == 502 }
+            else if name == "empty" { assert e.code is .Unknown }
+            else { assert e.code is .Internal }
+        }
+    }
+    let invalid = raw("query Ready { ready }")
+    invalid.variables = .Bool { value: true }
+    assert (try hello.raw.execute<std.json.Value>(peer, mut ctx, mut call, move invalid)) is .Err(e) && e.code is .InvalidArgument
+    assert call.response.status == 0
+}
+
+priv fn watch(peer: senketsu.Client, mut ctx: senketsu.Context, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { senketsu.GraphqlCallError } {
+    let call = options(name)
+    let count = hello.feed.call_on_tick<i32>(peer, mut ctx, mut call, variables()) { stream =>
+        if name == "iter" {
+            let seen: i32 = 0
+            for item in stream.items() {
+                let .Ok(value) = item else { assert false; return 0 }
+                seen += 1
+                assert value.update.count == seen
+            }
+            return seen
+        }
+        let .Ok(.Some(a)) = try stream.message() else { assert false; return 0 }
+        assert a.update.id == "42" && a.update.note.is_none() && a.update.count == 1
+        let .Some(.Ok(b)) = stream.next() else { assert false; return 0 }
+        assert b.update.note == .Some("ready") && b.update.count == 2
+        assert (try stream.message()) is .Ok(.None)
+        assert stream.next().is_none()
+        b.update.count
+    }?
+    assert count == 2
+    assert call.response.status == 101 && call.response.headers.get("x-gql-sub") == .Some("ok")
+}
+
+priv fn sessions(peer: senketsu.Client, mut ctx: senketsu.Context)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { senketsu.GraphqlCallError } {
+    let call = senketsu.GraphqlCall {}
+    for allow in [false, true] {
+        call.allow_http = allow
+        let refused = try hello.feed.call_on_tick<()>(peer, mut ctx, mut call, variables()) { _stream => assert false }
+        assert refused is .Err(e) && e.code is .PermissionDenied && call.response.status == 0
+    }
+    watch(peer, mut ctx, "normal")?
+    watch(peer, mut ctx, "iter")?
+    call = options("raw")
+    let first = hello.raw.subscribe<std.json.Value, Result<Option<std.json.Value>, senketsu.GraphqlCallError>>(
+        peer, mut ctx, mut call, raw("subscription { tick(userID:\"raw\") { count } }")
+    ) { stream => try stream.message() }?
+    assert first is .Ok(.Some(value)) && value.encode() == r#"{"tick":{"count":5}}"#
+    for name in ["close", "drop", "backpressure", "silent", "blocked"] {
+        call = options(name)
+        hello.feed.call_on_tick<()>(peer, mut ctx, mut call, variables()) { stream =>
+            if name == "blocked" {
+                scope {
+                    let reader = fork { try stream.message() }
+                    assert (try std.tasks.sleep(std.time.millis(50))).is_ok()
+                    stream.close()
+                    assert reader.join_ok() is .Ok(.None)
+                }
+                return
+            }
+            if name != "silent" { assert (try stream.message()) is .Ok(.Some(_)) }
+            if name == "backpressure" { assert (try std.tasks.sleep(std.time.millis(100))).is_ok() }
+            if name == "close" {
+                stream.close()
+                stream.close()
+                assert stream.next().is_none()
+            }
+        }?
+    }
+    for name in ["malformed", "bad-data", "bad-frame", "lost", "denied", "ws-partial", "missing", "abnormal", "normal-close"] {
+        call = options(name)
+        hello.feed.call_on_tick<()>(peer, mut ctx, mut call, variables()) { stream =>
+            let result = try stream.message()
+            assert stream.next().is_none()
+            if name == "normal-close" { assert result is .Ok(.None); return }
+            let .Err(e) = result else { assert false; return }
+            if name == "denied" || name == "ws-partial" {
+                assert e.status == 403 && e.code is .PermissionDenied && e.graphql_errors.len() == 2
+                assert e.message == "denied; later"
+                assert e.graphql_errors[0].encode().contains("locations")
+                assert e.partial_data.is_null() == (name == "denied")
+            } else {
+                assert e.status == 0 && e.graphql_errors.is_empty()
+                if name == "malformed" || name == "bad-data" { assert e.code is .Internal }
+                else if name == "missing" { assert e.code is .Unknown }
+                else { assert e.code is .Unavailable }
+                if name == "abnormal" { assert e.close_code == .Some(4403) && e.message == "private" }
+            }
+        }?
+    }
+    for name in ["no-protocol", "wrong-protocol", "bad-ack", "timeout", "upgrade-timeout", "rejected", "ack-close"] {
+        call = options(name)
+        if name == "timeout" || name == "upgrade-timeout" { call.timeout_ms = 250 }
+        let response = try hello.feed.call_on_tick<()>(peer, mut ctx, mut call, variables()) { _stream => assert false }
+        let .Err(e) = response else { assert false; return }
+        if name == "timeout" || name == "upgrade-timeout" { assert e.code is .DeadlineExceeded }
+        else if name == "rejected" { assert e.code is .Unauthenticated && e.status == 401 && e.message == "token expired" }
+        else if name == "bad-ack" { assert e.code is .Internal }
+        else { assert e.code is .Unavailable }
+        if name == "upgrade-timeout" { assert call.response.status == 0 }
+        else if name == "rejected" { assert call.response.status == 401 }
+        else { assert call.response.status == 101 }
+    }
+    watch(peer, mut ctx, "recovered")?
+}
+
+pub fn main() fails { senketsu.GraphqlCallError, senketsu.CallError, std.os.Errno, std.json.Bad,
+    senketsu.FieldError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let plan = senketsu.Catalog { app: "sample", services: [
+            senketsu.Service { name: "api", calls: ["users", "secure"] },
+            senketsu.Service { name: "users" }, senketsu.Service { name: "secure" },
+        ] }
+        let peer = plan.resolve("api", "users")?
+        let secure = plan.resolve("api", "secure")?
+        let ctx = senketsu.Context.start(senketsu.RequestInfo { service: "api", method: "GET", pattern: "/" })?
+        let tenant = senketsu.RequestField<str> { name: "tenant" }
+        tenant.set(mut ctx, "test")?
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            http_calls(peer, mut ctx)?
+            let wrong = senketsu.GraphqlCall {}
+            let denied = try hello.raw.execute<std.json.Value>(secure, mut ctx, mut wrong, raw("query { ready }"))
+            assert denied is .Err(e) && e.code is .PermissionDenied
+        }
+        sessions(peer, mut ctx)?
+        provide { std.sys.TlsRoots.Test } {
+            let pem = std.sys.Fs.read("ca.pem")?
+            std.sys.TlsRoots.Test.set_pem(pem)
+            watch(secure, mut ctx, "tls")?
+        }
+    }
+}

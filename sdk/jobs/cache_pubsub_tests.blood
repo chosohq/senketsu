@@ -1,0 +1,347 @@
+namespace senketsu
+
+priv fn channel_env(cache: Cache, url: str, app: str) -> std.sys.EnvMap {
+    std.sys.EnvMap.from([(cache.env_key(), url.clone()), ("SENKETSU_REDIS_APP", app.clone())]) ?? std.sys.EnvMap.empty()
+}
+
+priv fn channel_group(cache: Cache, url: str, app: str) -> CachePubSub fails { CacheError } {
+    provide { std.sys.Env.Fixed(channel_env(cache, url, app)) } { cache.pubsub()? }
+}
+
+priv fn channel_clients(mut admin: redis.Client, name: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let list = admin.cmd_strs(["CLIENT", "LIST"])?.into_str()?
+    let ids: Vec<str> = []
+    for line in list.lines() {
+        if !line.contains(" name=$name ") { continue }
+        for field in line.split(" ") {
+            if field.starts_with("id=") { ids.push(field[3..field.len()].clone()) }
+        }
+    }
+    ids
+}
+
+priv fn channel_drained(mut admin: redis.Client, name: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    for _ in 0..100 {
+        if channel_clients(mut admin, name)?.is_empty() { return true }
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "Redis channels: an idle subscriber outlives request deadlines; cancellation, drop and remote EOF retire sockets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (cache, channel) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let group = channel_group(cache, url, "lifecycle")?
+        let admin = redis.Client.connect(group.target.config)?
+        defer admin.close()
+        let reader = group.read()
+        let name = "sub-${std.sys.Clock.wall().ns}"
+        reader.config.client_name = name.clone()
+        reader.config.read_timeout_ms = 250
+        {
+            let sub = reader.subscribe([channel.clone()])?
+            defer sub.close()
+            assert channel_clients(mut admin, name)?.len() == 1
+            let ended = std.sync.WaitFlag.new()
+            defer ended.close()
+            scope {
+                let sender = fork {
+                    if ended.wait_cancel(.Some(325_000_000)) { 0 }
+                    else { group.publish(channel, "after idle") ?? 0 }
+                }
+                let message = sub.next()
+                ended.notify_all()
+                assert sender.join_ok() == 1
+                let .Some(msg) = message else { fail CacheError.Closed }
+                assert msg.decode<str>()? == "after idle"
+            }
+        }
+        assert channel_drained(mut admin, name)? && group.publish(channel, "after drop")? == 0
+        {
+            let sub = reader.psubscribe(["*"])?
+            defer sub.close()
+            let ids = channel_clients(mut admin, name)?
+            assert ids.len() == 1
+            assert admin.cmd_strs(["CLIENT", "KILL", "ID", ids[0].clone()])? == .Int(1)
+            assert sub.next().is_none() && sub.next().is_none()
+        }
+        let held = Mutex.new(reader.subscribe([channel.clone()])?)
+        let timed_out = try {
+            with_timeout(std.time.millis(75)) {
+                let _ = held.with { mut sub => sub.next() }
+            }
+            false
+        } catch { std.tasks.Timeout {} => true }
+        let cancelled = Mutex.into_inner(move held)
+        defer cancelled.close()
+        assert timed_out && channel_drained(mut admin, name)?
+        assert cancelled.next().is_none()
+        assert group.publish(channel, "after cancel")? == 0
+        let fresh = reader.subscribe([channel.clone()])?
+        defer fresh.close()
+        assert group.publish(channel, "fresh")? == 1
+        let .Some(message) = fresh.next() else { fail CacheError.Closed }
+        assert message.decode<str>()? == "fresh"
+        fresh.cancel()
+        fresh.cancel()
+        assert fresh.next().is_none() && channel_drained(mut admin, name)?
+    }
+}
+
+test "Redis channels: read routing, role selection, closed scopes and raw verbs remain fail-closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (cache, channel) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let name = "reader-${std.sys.Clock.wall().ns}"
+        let separator = if url.contains("?") { "&" } else { "?" }
+        let env = channel_env(cache, url, "routing").set("SENKETSU_CACHE__READ_TEST_REDIS", "$url${separator}client_name=$name")?
+        let group = provide { std.sys.Env.Fixed(env) } { cache.pubsub()? }
+        let admin = redis.Client.connect(group.target.config)?
+        defer admin.close()
+        let on_primary = group.read_primary().subscribe([channel.clone()])?
+        defer on_primary.close()
+        assert channel_clients(mut admin, name)?.is_empty()
+        let on_reader = group.read().psubscribe(["*"])?
+        defer on_reader.close()
+        assert channel_clients(mut admin, name)?.len() == 1
+        assert group.clone().publish(channel, "both")? == 2
+        assert on_primary.next().is_some() && on_reader.next().is_some()
+        let no_names: Vec<str> = []
+        if move (try group.read().subscribe(no_names)) is .Ok(invalid) { invalid.close(); assert false }
+        assert channel_clients(mut admin, name)?.len() == 1
+        let unbound = provide { std.sys.Env.Fixed(channel_env(cache, url, "bad*app")) } { cache.connect()? }
+        defer unbound.close()
+        assert (try unbound.publish(channel, "unsafe")) == .Err(.InvalidConfig)
+        assert unbound.command(["PING"])? == .SimpleString("PONG")
+        let conn = provide { std.sys.Env.Fixed(channel_env(cache, url, "routing")) } { cache.connect()? }
+        defer conn.close()
+        for name in ["publish", "PSUBSCRIBE", "sUbScRiBe", "SPUBLISH", "SUBSCRIBE", "SSUBSCRIBE", "PUBSUB",
+                "PUNSUBSCRIBE", "UNSUBSCRIBE", "SUNSUBSCRIBE", "BLPOP"] {
+            let args: Vec<str> = [name.clone(), channel.clone(), "0"]
+            assert (try conn.command(args)) == .Err(.InvalidCommand)
+            assert (try conn.pipeline_exec([args.clone()])) == .Err(.Rejected { index: 0, error: .InvalidCommand })
+            assert conn.pipeline([args.clone()])? == [.Err(.InvalidCommand)]
+            assert (try conn.transaction([args.clone()])) == .Err(.InvalidCommand)
+            let attempt = try conn.watch([channel.clone()]) { mut _read, mut tx =>
+                tx.publish(channel, "must not send")?
+                tx.command(args)?
+            }
+            assert attempt is .Err(.InvalidCommand)
+        }
+        assert conn.publish(channel, "safe")? == 2
+        let .Some(message) = on_reader.next() else { fail CacheError.Closed }
+        assert message.decode<str>()? == "safe"
+    }
+}
+
+test "Redis channels: refused handshake and missing confirmation release the dedicated connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (cache, channel) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let group = channel_group(cache, url, "recovery")?
+        let denied = group.read()
+        denied.config.username = "unconfigured-${std.sys.Clock.wall().ns}"
+        denied.config.password = "unused"
+        match move (try denied.psubscribe(["*"])) {
+            .Ok(sub) => { sub.close(); assert false },
+            .Err(e) => assert e == .Unauthorized,
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let stalled = group.read()
+        stalled.config = redis.Config { protocol: .Resp2, port: std.sys.Net.local_port(listener)?, read_timeout_ms: 100 }
+        match move (try stalled.subscribe([channel.clone()])) {
+            .Ok(sub) => { sub.close(); assert false },
+            .Err(e) => assert e == .Timeout,
+        }
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let data = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(peer, mut data, 1024)? > 0 {}
+        assert data.to_str()?.contains("SUBSCRIBE")
+        let sub = group.subscribe([channel.clone()])?
+        defer sub.close()
+        assert group.publish(channel, "recovered")? == 1
+        let .Some(msg) = sub.next() else { fail CacheError.Closed }
+        assert msg.decode<str>()? == "recovered"
+    }
+}
+
+test "Redis channels: subscribe from a read handle, exact and glob attribution, bytes and recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (cache, channel) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let group = channel_group(cache, url, "chat")?
+        assert group.publish(channel, "past")? == 0
+        let reader = group.read()
+        let exact = reader.subscribe([channel.clone(), "other", channel.clone()])?
+        defer exact.close()
+        let patterns = reader.clone().psubscribe(["counter:*", "room:?"])?
+        defer patterns.close()
+        assert group.publish(channel, "123")? == 2
+        let .Some(a) = exact.next() else { fail CacheError.Closed }
+        assert a.channel == channel && a.pattern.is_none()
+        let .Some(b) = patterns.next() else { fail CacheError.Closed }
+        assert b.channel == channel && b.pattern == .Some("counter:*")
+        assert b == b.clone() && b.payload == std.bytes.of_str("123")
+        assert b.decode<u64>()? == 123 && b.decode<i64>()? == 123
+        assert b.decode<str>()? == "123" && b.decode<f64>()? == 123.0
+        let bytes: Vec<u8> = [0, 255, 13, 10]
+        assert group.publish("room:1", bytes)? == 1
+        let .Some(c) = patterns.next() else { fail CacheError.Closed }
+        assert c.channel == "room:1" && c.pattern == .Some("room:?")
+        assert c.decode<Vec<u8>>()? == bytes
+        assert (try c.decode<i64>()) == .Err(.WrongType)
+        assert (try c.decode<str>()) == .Err(.WrongType)
+        assert group.publish("room:2", true)? == 1
+        let .Some(d) = patterns.next() else { fail CacheError.Closed }
+        assert d.decode<bool>()?
+        let typed = CacheJson { value: CacheTestProfile { name: "room", visits: 42 } }
+        assert group.publish("room:3", typed)? == 1
+        let .Some(json) = patterns.next() else { fail CacheError.Closed }
+        assert json.decode<CacheJson<CacheTestProfile>>()?.value == typed.value
+        assert json.decode_json<CacheTestProfile>()? == typed.value
+        assert json.decode<redis.Value>()? == .Bulk(json.payload.clone())
+        assert json.decode<Option<str>>()? == .Some(std.json.encode(typed.value))
+    }
+}
+
+test "Redis channels: 130 names ready at return, binary targets, overlapping patterns and literal wildcards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (cache, _) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let group = channel_group(cache, url, "many")?
+        let channels: Vec<str> = []
+        for i in 0..130 { channels.push("ch$i") }
+        let sub = group.subscribe(channels)?
+        defer sub.close()
+        for name in ["ch0", "ch64", "ch129"] {
+            assert group.publish(name, name)? == 1
+            let .Some(msg) = sub.next() else { fail CacheError.Closed }
+            assert msg.channel == name && msg.decode<str>()? == name
+        }
+        let glob = group.psubscribe(["ab*", "a?c", "a[bd]c", "ab*"])?
+        defer glob.close()
+        let literal = group.read_primary().subscribe(["ab*"])?
+        defer literal.close()
+        assert group.publish("xyz", "ignored")? == 0
+        assert group.publish("abc", "match")? == 3
+        let seen: Vec<str> = []
+        for _ in 0..3 {
+            let .Some(msg) = glob.next() else { fail CacheError.Closed }
+            assert msg.channel == "abc"
+            seen.push(msg.pattern ?? fail CacheError.WrongType)
+        }
+        assert seen.contains("ab*") && seen.contains("a?c") && seen.contains("a[bd]c")
+        assert group.publish("ab*", "")? == 2
+        let .Some(msg) = literal.next() else { fail CacheError.Closed }
+        assert msg.channel == "ab*" && msg.payload.is_empty()
+        let name: Vec<u8> = [98, 255, 0, 97]
+        let pattern: Vec<u8> = [98, 255, 42]
+        let binary = group.psubscribe([pattern.clone()])?
+        defer binary.close()
+        assert group.publish(name, name)? == 1
+        let .Some(received) = binary.next() else { fail CacheError.Closed }
+        assert received.channel_bytes == name && received.pattern_bytes == .Some(pattern)
+        assert received.payload == name && received.channel == std.text.from_utf8_lossy(name)
+    }
+}
+
+test "Redis channels: cache, application, test scope and SELECT do not share wildcard routes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (cache, _) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let group = channel_group(cache, url, "shop")?
+        let other = channel_group(Cache { name: "test-redis-2" }, url, "shop")?
+        let sibling = channel_group(cache, url, "shop-2")?
+        let pattern = group.read().psubscribe(["*"])?
+        defer pattern.close()
+        let physical = "senketsu:channel:shop:0:senketsu:test-redis:room"
+        assert other.publish("room", "other-cache")? == 0
+        assert sibling.publish("room", "other-app")? == 0
+        assert other.publish(physical, "other-cache")? == 0
+        assert sibling.publish(physical, "other-app")? == 0
+        let raw = redis.Client.connect(group.target.config)?
+        defer raw.close()
+        assert raw.publish("room", "no prefix")? == 0
+        let db = channel_group(cache, url.replace("/0", "/1"), "shop")?
+        assert db.publish("room", "other-db")? == 0
+        assert group.publish(physical, "local")? == 1
+        let .Some(msg) = pattern.next() else { fail CacheError.Closed }
+        assert msg.channel == physical && msg.pattern == .Some("*") && msg.decode<str>()? == "local"
+        let one = TestData { id: "skt_aa", database: Database { name: "sdk_test" },
+            env: channel_env(cache, url, "shop"), redis_config: group.target.config.clone() }
+        let two = one.clone()
+        two.id = "skt_bb"
+        let a = one.cache(cache)?
+        defer a.close()
+        let b = two.cache(cache)?
+        defer b.close()
+        let listener = a.subscriptions()?.psubscribe(["*"])?
+        defer listener.close()
+        assert b.publish("room", "peer")? == 0
+        assert a.publish("room", "fixture")? == 1
+        let .Some(fixture) = listener.next() else { fail CacheError.Closed }
+        assert fixture.channel == "room" && fixture.decode<str>()? == "fixture"
+    }
+}
+
+test "Redis channels: strict typed pipeline, transaction and WATCH commit only the winning publication" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (cache, channel) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let pool = provide { std.sys.Env.Fixed(channel_env(cache, url, "queue")) } { cache.pool(1)? }
+        defer pool.close()
+        let peer = provide { std.sys.Env.Fixed(channel_env(cache, url, "queue")) } { cache.connect()? }
+        defer peer.close()
+        let lease = pool.acquire()?
+        defer lease.release()
+        let id = lease.conn.command(["CLIENT", "ID"])?
+        let pipe = CacheBatch.new()
+        assert pipe.is_empty()
+        pipe.command(["SET", channel.clone(), "1"])
+        pipe.publish(channel, "first")
+        pipe.command(["INCR", channel.clone()])
+        assert pipe.len() == 3
+        let sub = lease.conn.subscriptions()?.subscribe([channel.clone()])?
+        defer sub.close()
+        assert (try pipe.pipeline_exec(mut lease.conn)) == .Ok([.SimpleString("OK"), .Int(1), .Int(2)])
+        let rejected = CacheBatch.new()
+        rejected.publish(channel, "not sent")
+        rejected.command(["SUBSCRIBE", "room"])
+        assert (try rejected.pipeline_exec(mut lease.conn)) == .Err(.Rejected { index: 1, error: .InvalidCommand })
+        let aborted = CacheBatch.new()
+        aborted.publish(channel, "discarded")
+        aborted.command(["PSUBSCRIBE", "*"])
+        assert (try aborted.transaction(mut lease.conn)) == .Err(.InvalidCommand)
+        let failed = CacheBatch.new()
+        failed.command(["LLEN", channel.clone()])
+        failed.publish(channel, "after error")
+        assert (try failed.pipeline_exec(mut lease.conn)) == .Err(.Server([(0, .WrongType)]))
+        let tx = CacheBatch.new()
+        let bytes: Vec<u8> = [0, 255, 0]
+        tx.publish(channel, bytes)
+        tx.command(["LLEN", channel.clone()])
+        tx.publish(channel, "after tx error")
+        assert tx.transaction(mut lease.conn)? == [.Ok(.Int(1)), .Err(.WrongType), .Ok(.Int(1))]
+        let attempts: u64 = 0
+        lease.conn.watch([channel.clone()]) { mut read, mut pending =>
+            attempts += 1
+            let _ = read.subscriptions()?
+            pending.publish(channel, attempts)?
+            if attempts == 1 { let _ = peer.incr(channel, 1)? }
+        }?
+        assert attempts == 2
+        assert lease.conn.publish(channel, "end")? == 1
+        for expected in [std.bytes.of_str("first"), std.bytes.of_str("after error"), bytes,
+                std.bytes.of_str("after tx error"), std.bytes.of_str("2"), std.bytes.of_str("end")] {
+            let .Some(msg) = sub.next() else { fail CacheError.Closed }
+            assert msg.channel == channel && msg.payload == expected
+        }
+        assert lease.conn.command(["CLIENT", "ID"])? == id && peer.del(channel)?
+        assert pool.stats().in_use == 1
+    }
+}
