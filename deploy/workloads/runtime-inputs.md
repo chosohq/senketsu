@@ -114,6 +114,10 @@ restrict the compiled catalog before listening. Services, workers, gateway
 names and access are checked against the static image projection. Alternative
 formats cannot supply extra grants. The launcher derives the native child
 environment, including `SENKETSU_RUNTIME_SCOPE`; never set that key yourself.
+The runner's [Redis channel identity](../../sdk/jobs/REDIS.md)
+`SENKETSU_REDIS_APP` is preserved, never replaced with a deployment name or
+opaque ID. For same-named subscriptions on multiple topics, the image and
+catalog must agree on each full `topic.subscription` target and its owner.
 `deployment.gateways` gives origins and the canonical URL, and
 `deployment.app_configs` contains the supplied JSON values by service and name.
 See the [library entry](app/main.blood) for a database-backed HTTP example.
