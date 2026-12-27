@@ -1,0 +1,342 @@
+namespace senketsu
+
+priv const CLICKHOUSE_TYPE_DEPTH: u64 = 128
+
+@derive(Copy)
+priv struct ClickHouseTypeParser {
+    input: view str,
+    pos: u64 = 0,
+}
+
+pub fn ClickHouseType.parse(name: str) -> ClickHouseType fails { ClickHouseFetchError } {
+    if name.len() > CLICKHOUSE_RESPONSE_LIMIT { fail .Decode("ClickHouse type name exceeds $CLICKHOUSE_RESPONSE_LIMIT bytes") }
+    let parser = ClickHouseTypeParser { input: name }
+    let ty = parser.read_type(0)?
+    parser.space()
+    if parser.pos != name.len() { fail parser.invalid("unexpected trailing input") }
+    ty
+}
+
+pub fn ClickHouseType.is_nullable(ty: ClickHouseType) -> bool { ty is .Nullable(_) }
+
+priv fn ClickHouseTypeParser.invalid(p: ClickHouseTypeParser, reason: str) -> ClickHouseFetchError {
+    .Decode("parse type at offset ${p.pos}: $reason")
+}
+
+priv fn ClickHouseTypeParser.space(mut p: ClickHouseTypeParser) {
+    while p.pos < p.input.len() && std.text.is_ascii_space(p.input.byte(p.pos)) { p.pos += 1 }
+}
+
+priv fn ClickHouseTypeParser.take(mut p: ClickHouseTypeParser, c: u8) -> bool {
+    p.space()
+    if p.pos == p.input.len() || p.input.byte(p.pos) != c { return false }
+    p.pos += 1
+    true
+}
+
+priv fn ClickHouseTypeParser.expect(mut p: ClickHouseTypeParser, token: str) fails { ClickHouseFetchError } {
+    if !p.take(token.byte(0)) { fail p.invalid("expected '$token'") }
+}
+
+priv fn ClickHouseTypeParser.quoted(mut p: ClickHouseTypeParser, quote: u8, keep: bool = true) -> str fails { ClickHouseFetchError } {
+    if !p.take(quote) { fail p.invalid("expected a quoted string") }
+    let result = std.bytes.Bytes.new()
+    while p.pos < p.input.len() {
+        let c = p.input.byte(p.pos)
+        p.pos += 1
+        if c == '\\' {
+            if p.pos == p.input.len() { fail p.invalid("unterminated escape") }
+            let next = p.input.byte(p.pos)
+            p.pos += 1
+            c = match next {
+                'n' => '\n', 't' => '\t', 'r' => '\r', '0' => 0, 'b' => 8, 'f' => 12,
+                _ => next,
+            }
+        } else if c == quote {
+            if p.pos == p.input.len() || p.input.byte(p.pos) != quote {
+                return result.to_str() ?? fail p.invalid("quoted string is not UTF-8")
+            }
+            p.pos += 1
+        }
+        if keep { result.push_byte(c) }
+    }
+    fail p.invalid("unterminated quoted string")
+}
+
+priv fn ClickHouseTypeParser.identifier(mut p: ClickHouseTypeParser) -> str fails { ClickHouseFetchError } {
+    p.space()
+    let start = p.pos
+    while p.pos < p.input.len() {
+        let c = p.input.byte(p.pos)
+        if p.pos == start && (c == '`' || c == '"') { return p.quoted(c)? }
+        if !std.text.is_ascii_alnum(c) && c != '_' { break }
+        p.pos += 1
+    }
+    if p.pos == start { fail p.invalid("expected an identifier") }
+    p.input[start..p.pos].clone()
+}
+
+priv fn ClickHouseTypeParser.number(mut p: ClickHouseTypeParser, low: i64, high: i64) -> i64 fails { ClickHouseFetchError } {
+    p.space()
+    let start = p.pos
+    if p.pos < p.input.len() && p.input.byte(p.pos) == '-' { p.pos += 1 }
+    while p.pos < p.input.len() && std.text.is_ascii_digit(p.input.byte(p.pos)) { p.pos += 1 }
+    let value = std.num.parse_i64(p.input[start..p.pos]) ?? fail p.invalid("expected a number")
+    if value < low || value > high { fail p.invalid("number out of range") }
+    value
+}
+
+priv fn ClickHouseTypeParser.small(mut p: ClickHouseTypeParser) -> u8 fails { ClickHouseFetchError } {
+    p.number(0, 255)?.to_u8()
+}
+
+priv fn ClickHouseTypeParser.skip_arguments(mut p: ClickHouseTypeParser) fails { ClickHouseFetchError } {
+    let level: u64 = 1
+    while p.pos < p.input.len() {
+        let c = p.input.byte(p.pos)
+        if c == '\'' || c == '`' || c == '"' {
+            let _ = p.quoted(c, false)?
+            continue
+        }
+        p.pos += 1
+        if c == '(' { level += 1 }
+        if c == ')' {
+            level -= 1
+            if level == 0 { return }
+        }
+    }
+    fail p.invalid("unbalanced parentheses")
+}
+
+priv fn ClickHouseTypeParser.enumeration(mut p: ClickHouseTypeParser, narrow: bool) -> ClickHouseType fails { ClickHouseFetchError } {
+    let short: Vec<(str, i8)> = []
+    let wide: Vec<(str, i16)> = []
+    loop {
+        let name = p.quoted('\'')?
+        p.expect("=")?
+        if narrow {
+            short.push((move name, p.number(-128, 127)?.to_i8()))
+        } else {
+            wide.push((move name, p.number(-32768, 32767)?.to_i16()))
+        }
+        if !p.take(',') { break }
+    }
+    if narrow { .Enum8(move short) } else { .Enum16(move wide) }
+}
+
+priv fn ClickHouseTypeParser.element_name(mut p: ClickHouseTypeParser) -> Option<str> fails { ClickHouseFetchError } {
+    let start = p.pos
+    let candidate = p.identifier()?
+    let end = p.pos
+    p.space()
+    if p.pos > end && p.pos < p.input.len() {
+        let c = p.input.byte(p.pos)
+        if std.text.is_ascii_alpha(c) || c == '`' || c == '"' { return .Some(move candidate) }
+    }
+    p.pos = start
+    .None
+}
+
+priv fn clickhouse_point() -> ClickHouseType {
+    .Tuple([(.None, .Float64), (.None, .Float64)])
+}
+
+priv fn ClickHouseTypeParser.read_type(mut p: ClickHouseTypeParser, depth: u64) -> ClickHouseType fails { ClickHouseFetchError } {
+    if depth >= CLICKHOUSE_TYPE_DEPTH { fail p.invalid("nested more than $CLICKHOUSE_TYPE_DEPTH deep") }
+    p.space()
+    let start = p.pos
+    let name = p.identifier()?
+    match name {
+        "Bool" | "Boolean" => return .Bool,
+        "Int8" => return .Int8,
+        "Int16" => return .Int16,
+        "Int32" => return .Int32,
+        "Int64" => return .Int64,
+        "Int128" => return .Int128,
+        "Int256" => return .Int256,
+        "UInt8" => return .UInt8,
+        "UInt16" => return .UInt16,
+        "UInt32" => return .UInt32,
+        "UInt64" => return .UInt64,
+        "UInt128" => return .UInt128,
+        "UInt256" => return .UInt256,
+        "Float32" => return .Float32,
+        "Float64" => return .Float64,
+        "BFloat16" => return .BFloat16,
+        "String" => return .String,
+        "UUID" => return .Uuid,
+        "Date" => return .Date,
+        "Date32" => return .Date32,
+        "Time" => return .Time,
+        "IPv4" => return .Ipv4,
+        "IPv6" => return .Ipv6,
+        "Nothing" => return .Nothing,
+        "Point" => return clickhouse_point(),
+        "Ring" | "LineString" => return .Array(clickhouse_point()),
+        "Polygon" | "MultiLineString" => return .Array(.Array(clickhouse_point())),
+        "MultiPolygon" => return .Array(.Array(.Array(clickhouse_point()))),
+        _ => {},
+    }
+    if name.starts_with("Interval") { return .Interval }
+    if !p.take('(') {
+        return match name {
+            "DateTime" => .DateTime(.None),
+            "JSON" => .Json,
+            "Dynamic" => .Unsupported("Dynamic"),
+            _ => fail p.invalid("unknown type"),
+        }
+    }
+    let ty: ClickHouseType = match name {
+        "DateTime" => .DateTime(.Some(p.quoted('\'')?)),
+        "DateTime64" => {
+            let precision = p.small()?
+            let zone: Option<str> = if p.take(',') { .Some(p.quoted('\'')?) } else { .None }
+            .DateTime64(precision, move zone)
+        }
+        "Time64" => .Time64(p.small()?),
+        "FixedString" => .FixedString(p.number(0, std.i64.MAX)?.to_u64()),
+        "Decimal" => {
+            let precision = p.small()?
+            let scale: u8 = if p.take(',') { p.small()? } else { 0 }
+            .Decimal { precision, scale }
+        }
+        "Decimal32" | "Decimal64" | "Decimal128" | "Decimal256" => {
+            let precision: u8 = match name { "Decimal32" => 9, "Decimal64" => 18, "Decimal128" => 38, _ => 76 }
+            .Decimal { precision, scale: p.small()? }
+        }
+        "Enum8" | "Enum16" => p.enumeration(name == "Enum8")?,
+        "Nullable" => .Nullable(p.read_type(depth + 1)?),
+        "Array" => .Array(p.read_type(depth + 1)?),
+        "LowCardinality" => p.read_type(depth + 1)?,
+        "Map" => {
+            let key = p.read_type(depth + 1)?
+            p.expect(",")?
+            let value = p.read_type(depth + 1)?
+            .Map(move key, move value)
+        }
+        "Tuple" | "Nested" => {
+            let elements: Vec<(Option<str>, ClickHouseType)> = []
+            loop {
+                let field = p.element_name()?
+                let element = p.read_type(depth + 1)?
+                elements.push((move field, move element))
+                if !p.take(',') { break }
+            }
+            let tuple = ClickHouseType.Tuple(move elements)
+            if name == "Nested" { .Array(move tuple) } else { tuple }
+        }
+        "Variant" => {
+            let alternatives: Vec<ClickHouseType> = [p.read_type(depth + 1)?]
+            while p.take(',') { alternatives.push(p.read_type(depth + 1)?) }
+            .Variant(move alternatives)
+        }
+        "SimpleAggregateFunction" => {
+            let _ = p.identifier()?
+            if p.take('(') { p.skip_arguments()? }
+            p.expect(",")?
+            p.read_type(depth + 1)?
+        }
+        _ => {
+            p.skip_arguments()?
+            if name == "JSON" || name == "Object" { return .Json }
+            return .Unsupported(p.input[start..p.pos].clone())
+        }
+    }
+    p.expect(")")?
+    ty
+}
+
+pub fn ClickHouseType.display(ty: ClickHouseType) -> str {
+    let result = ""
+    ty.write_type(mut result)
+    result
+}
+
+priv fn clickhouse_type_quote(value: str) -> str { "'${value.replace("'", "\\'")}'" }
+
+priv fn clickhouse_enum_display<T: std.Show>(mut out: str, values: Vec<(str, T)>) {
+    for i in 0..values.len() {
+        if i > 0 { out.push(", ") }
+        out.push(clickhouse_type_quote(values[i].0))
+        out.push(" = ${values[i].1}")
+    }
+    out.push(")")
+}
+
+priv fn ClickHouseType.write_type(ty: ClickHouseType, mut out: str) {
+    match ty {
+        .Bool => out.push("Bool"),
+        .Int8 => out.push("Int8"),
+        .Int16 => out.push("Int16"),
+        .Int32 => out.push("Int32"),
+        .Int64 | .Interval => out.push("Int64"),
+        .Int128 => out.push("Int128"),
+        .Int256 => out.push("Int256"),
+        .UInt8 => out.push("UInt8"),
+        .UInt16 => out.push("UInt16"),
+        .UInt32 => out.push("UInt32"),
+        .UInt64 => out.push("UInt64"),
+        .UInt128 => out.push("UInt128"),
+        .UInt256 => out.push("UInt256"),
+        .Float32 => out.push("Float32"),
+        .Float64 => out.push("Float64"),
+        .BFloat16 => out.push("BFloat16"),
+        .Decimal { precision, scale } => out.push("Decimal($precision, $scale)"),
+        .String => out.push("String"),
+        .FixedString(n) => out.push("FixedString($n)"),
+        .Uuid => out.push("UUID"),
+        .Date => out.push("Date"),
+        .Date32 => out.push("Date32"),
+        .DateTime(.None) => out.push("DateTime"),
+        .DateTime(.Some(zone)) => out.push("DateTime(${clickhouse_type_quote(zone)})"),
+        .DateTime64(n, .None) => out.push("DateTime64($n)"),
+        .DateTime64(n, .Some(zone)) => out.push("DateTime64($n, ${clickhouse_type_quote(zone)})"),
+        .Time => out.push("Time"),
+        .Time64(n) => out.push("Time64($n)"),
+        .Enum8(values) => {
+            out.push("Enum8(")
+            clickhouse_enum_display(mut out, values)
+        }
+        .Enum16(values) => {
+            out.push("Enum16(")
+            clickhouse_enum_display(mut out, values)
+        }
+        .Ipv4 => out.push("IPv4"),
+        .Ipv6 => out.push("IPv6"),
+        .Nullable(inner) | .Array(inner) => {
+            if ty is .Nullable(_) { out.push("Nullable(") } else { out.push("Array(") }
+            inner.write_type(mut out)
+            out.push(")")
+        }
+        .Tuple(elements) => {
+            out.push("Tuple(")
+            for i in 0..elements.len() {
+                if i > 0 { out.push(", ") }
+                if elements[i].0 is .Some(name) {
+                    out.push(name)
+                    out.push(" ")
+                }
+                elements[i].1.write_type(mut out)
+            }
+            out.push(")")
+        }
+        .Map(key, value) => {
+            out.push("Map(")
+            key.write_type(mut out)
+            out.push(", ")
+            value.write_type(mut out)
+            out.push(")")
+        }
+        .Variant(types) => {
+            out.push("Variant(")
+            for i in 0..types.len() {
+                if i > 0 { out.push(", ") }
+                types[i].write_type(mut out)
+            }
+            out.push(")")
+        }
+        .Json => out.push("JSON"),
+        .Nothing => out.push("Nothing"),
+        .Unsupported(name) => out.push(name),
+    }
+}
