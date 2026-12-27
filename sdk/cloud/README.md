@@ -145,7 +145,7 @@ if work.pull()? is .Some(msg) {
 `publish` returns a provider ID (`str`); serialized JSON is limited to
 **256 KiB** before base64. `pull()` requests one message without long polling.
 `.None` means no delivery (HTTP 404); back off before polling again. A
-Use the exact logical binding key in `CloudSubscription.name`. If several topics declare the same subscription name, use `orders.created.notify` or `orders.paid.notify`, not `notify`. Only the last period separates the two components. Keep distinct physical targets and do not mix a bare name with its qualified form.
+`CloudSubscription.name` is always a local name without periods. For a repeated name, use `senketsu.CloudSubscription<Order> { name: "notify", topic: .Some("orders.created") }` to address the exact `orders.created.notify` bridge key. Omit `topic` for an existing unique binding. Keep distinct physical targets and do not mix a bare key with its qualified form.
 
 `CloudMessage<T>` keeps the original subscription and opaque receipt private.
 Call `ack()` or `retry()` once per delivery. A malformed payload fails without
