@@ -67,7 +67,7 @@ if (resource) reload()
         </div>
       </aside>
       <section class="min-w-0">
-        <LazySqlConsole v-if="consoleOpen" v-model="sql" :database="resource.name" />
+        <LazySqlConsole v-if="consoleOpen" v-model="sql" :database="resource.name" :tables="data" />
         <StateMessage v-else-if="pending" loading text="Loading tables…" />
         <TableBrowser v-else-if="table" :key="table" :database="resource.name" :table />
         <StateMessage v-else-if="!error" text="No public tables." />
