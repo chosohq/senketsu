@@ -40,7 +40,7 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-write-trust | sdk/routing/edge.blood:83 | Cross-origin writes require exact trusted origin or enabled CORS, with the CORS path requiring exact credential trust for Cookie or Authorization and never wildcard credential trust. |
 | ingress-cors-grant | sdk/routing/edge.blood:145 | Gateway CORS grants credentials only to an exact configured origin and adds a wildcard only for otherwise uncredentialed requests, never when CORS is disabled. |
 | ingress-preflight | sdk/routing/edge.blood:154 | With CORS enabled, matched OPTIONS with valid Origin returns a gateway preflight without starting a trace or invoking hooks or service; disabled CORS delegates it. |
-| ingress-fresh-context | docs/runtime.md:23 | Public calls start a new root with no caller-supplied trace parent, identity or inherited request-local fields. |
+| ingress-fresh-context | docs/runtime.md:25 | Public calls start a new root with no caller-supplied trace parent, identity or inherited request-local fields. |
 | ingress-context-failure | sdk/routing/edge.blood:158 | Failure to establish the root trace returns 503 without running hooks or service code. |
 | ingress-trace-attribution | sdk/routing/edge.blood:163 | Each started request records one completion with selected service, method, public template rather than raw input, final status and the same ID returned in X-Trace-Id. |
 | ingress-hook-order | sdk/routing/edge.blood:103 | Request hooks share request-local state in registration order and only unanimous Proceed invokes the target once. |
@@ -58,25 +58,25 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-client-result | sdk/gateway.blood:91 | A call succeeds only on decodable typed 2xx output, terminates on transport errors or redirects and closes its client span with the result. |
 | ingress-plan-only | sdk/server.blood:32 | Configuration validates catalog and security before emitting a plan or returning a runtime; plan emits only the catalog without serving and other commands fail. |
 | ingress-runtime-endpoint | sdk/server.blood:39 | Serving requires a port from 1 through 65535, default 9400, and forbids a development runtime binding all interfaces. |
-| ingress-dev-visibility | sdk/server.blood:76 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
-| ingress-redaction-selection | sdk/server.blood:59 | Only development plus explicit redaction selects the configured redacted gateway telemetry layer. |
-| ingress-probes | sdk/server.blood:98 | Liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
-| ingress-server-limits | sdk/server.blood:115 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
-| ingress-server-drain | sdk/server.blood:120 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
-| ingress-server-release | sdk/server.blood:112 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
-| ingress-dashboard-host | sdk/dashboard.blood:75 | Dashboard-wrapped requests require an exact localhost or IPv4 loopback Host with configured port, or an exact configured preview host. |
-| ingress-dashboard-origin | sdk/dashboard.blood:76 | Except for preview-enabled HTML and assets, the dashboard requires absent, same-origin or none fetch metadata and any Origin must match local HTTP or configured preview HTTPS. |
-| ingress-dashboard-dispatch | sdk/dashboard.blood:30 | Only registered method and path pairs reach their designated developer operations, with matched application routes delegated and no dashboard catch-all. |
-| ingress-dashboard-intent | sdk/dashboard.blood:44 | Developer POSTs require the exact dashboard intent header before any inspector or replay operation. |
+| ingress-dev-visibility | sdk/server.blood:83 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
+| ingress-redaction-selection | sdk/server.blood:66 | Only development plus explicit redaction selects the configured redacted gateway telemetry layer. |
+| ingress-probes | sdk/server.blood:105 | Liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
+| ingress-server-limits | sdk/server.blood:122 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
+| ingress-server-drain | sdk/server.blood:127 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
+| ingress-server-release | sdk/server.blood:119 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
+| ingress-dashboard-host | sdk/dashboard.blood:90 | Dashboard-wrapped requests require an exact localhost or IPv4 loopback Host with configured port, or an exact configured preview host. |
+| ingress-dashboard-origin | sdk/dashboard.blood:91 | Except for preview-enabled HTML and assets, the dashboard requires absent, same-origin or none fetch metadata and any Origin must match local HTTP or configured preview HTTPS. |
+| ingress-dashboard-dispatch | sdk/dashboard.blood:38 | Only registered method and path pairs reach their designated developer operations, with matched application routes delegated and no dashboard catch-all. |
+| ingress-dashboard-intent | sdk/dashboard.blood:54 | Developer POSTs require the exact dashboard intent header before any inspector or replay operation. |
 | ingress-inspector-absent | sdk/dashboard.blood:9 | Disabled inspectors and unsupported replay return 404 rather than performing a management operation or falling back to a trigger. |
-| ingress-database-body | sdk/dashboard.blood:53 | Database inspection rejects bodies over 65536 bytes or invalid UTF-8 before invoking the inspector. |
+| ingress-database-body | sdk/dashboard.blood:63 | Database inspection rejects bodies over 65536 bytes or invalid UTF-8 before invoking the inspector. |
 | ingress-sql-permission | examples/storefront/runtime.blood:35 | The reference inspector selects only the configured database and permits custom SQL or inserts only with explicit SENKETSU_SQL=1. |
-| ingress-cron-replay | sdk/dashboard.blood:59 | An execution header selects replay, never a fresh trigger, and requires an empty body and 1 to 128 printable non-space ASCII bytes. |
+| ingress-cron-replay | sdk/dashboard.blood:69 | An execution header selects replay, never a fresh trigger, and requires an empty body and 1 to 128 printable non-space ASCII bytes. |
 | ingress-asset-admission | sdk/dashboard_assets.blood:47 | Dashboard snapshots exclude hidden or unsafe names, the top-level dev tree, non-regular entries and media outside the static allowlist, including arbitrary JSON. |
 | ingress-asset-budget | sdk/dashboard_assets.blood:39 | Loading requires a readable regular UTF-8 index and fails on more than 4096 additional assets or more than 32 MiB total including the index. |
 | ingress-asset-snapshot | sdk/dashboard_assets.blood:68 | Exact static routes serve the startup snapshot's bytes and media type, not later file contents or an HTML fallback. |
 | ingress-cache-policy | sdk/dashboard_assets.blood:70 | Only non-JSON Nuxt assets matching the fingerprint convention receive private immutable caching; other files, HTML and developer responses use no-store. |
-| ingress-dashboard-headers | sdk/dashboard.blood:118 | Served dashboard and developer replies enforce nosniff, no-referrer and a self-only default CSP blocking frames, objects, form actions and base URLs. |
+| ingress-dashboard-headers | sdk/dashboard.blood:133 | Served dashboard and developer replies enforce nosniff, no-referrer and a self-only default CSP blocking frames, objects, form actions and base URLs. |
 | ingress-admin-owner | sdk/access/policy.blood:75 | An administrative policy requires a valid catalog and an existing service, even with no rules or principals. |
 | ingress-admin-private-route | sdk/access/policy.blood:45 | Each rule must match an exact private method and path declared on the selected service, never a public or different service's route. |
 | ingress-admin-path | sdk/access/policy.blood:43 | Administrative paths must be literal valid paths under /admin/ of at most 512 bytes with service-name segments and no templates. |

@@ -78,15 +78,15 @@ not automated release gates. A successful preview, startup or smoke run is not t
 | release-bindings-mount | deploy/chart/README.md:30 | Only the cloud bridge mounts the identifier map, read-only, never as application credentials. |
 | release-provider-startup | deploy/secure/cloud.yaml:7 | Compose gates API and worker startup on database and applicable bridge health, with managed API startup also gated on cache health. |
 | release-process-selection | examples/storefront/main.blood:69 | The standard image's worker and migrate commands take no extra arguments, require valid external deployment settings and never start HTTP; worker additionally requires a cloud target. |
-| release-report-secret | examples/storefront/runtime.blood:150 | Cloud startup requires the provider's nonempty ReportsKey without local fallback; the optional self-hosted key cannot be empty when set. |
+| release-report-secret | examples/storefront/runtime.blood:158 | Cloud startup requires the provider's nonempty ReportsKey without local fallback; the optional self-hosted key cannot be empty when set. |
 | release-report-access | examples/storefront/runtime.blood:19 | A configured reports key requires a matching bearer token before reading reports. |
-| release-runtime-readiness | examples/storefront/runtime.blood:60 | A failed SQL or Redis read prevents readiness; worker progress is not readiness evidence. |
+| release-runtime-readiness | examples/storefront/runtime.blood:67 | A failed SQL or Redis read prevents readiness; worker progress is not readiness evidence. |
 | release-cloud-cutover | tests/cloud.sh:50 | A cloud API leaves committed delivery pending without workers rather than creating local receipts or acknowledging on their behalf. |
 | release-data-bootstrap | deploy/secure/bootstrap.sql:3 | Only the owner owns orders; runtime gets connect and schema usage without public database access or public schema creation. |
 | release-data-timeouts | deploy/secure/bootstrap.sql:6 | Runtime SQL defaults to a 15-second statement limit, 5-second lock limit, 30-second idle transaction limit and pg_catalog-first search path. |
 | release-managed-bootstrap | deploy/managed/bootstrap.sql:17 | Successful managed bootstrap revokes its temporary non-inherited operator membership in the owner role. |
 | release-runtime-grants | deploy/secure/grants.sql:2 | Shared runtime grants are limited to order and report reads and inserts, subscription reads, delivery CRUD, sequence usage and cron reads and cursor updates. |
-| release-runtime-database | examples/storefront/runtime.blood:112 | Shared external API and worker require verified app-role sessions, matching subscription and schedule, required DML and sequence privileges, and no DDL or cron definition changes. |
+| release-runtime-database | examples/storefront/runtime.blood:120 | Shared external API and worker require verified app-role sessions, matching subscription and schedule, required DML and sequence privileges, and no DDL or cron definition changes. |
 | release-split-logins | deploy/isolated/roles.sql:2 | Both split logins receive orders connection and public schema usage with runtime timeouts and search path but no administrative, replication, RLS bypass or DDL privileges. |
 | release-split-business-grants | deploy/isolated/grants.sql:2 | Only the split API receives order and report reads and inserts, cron reads, cursor-column updates and cron sequence usage. |
 | release-split-queue-grants | deploy/isolated/grants.sql:5 | Both split roles read subscription metadata and use the broker sequence; only the API inserts deliveries and only the worker reads, deletes and updates the seven settlement columns. |

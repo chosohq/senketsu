@@ -102,7 +102,7 @@ application wiring and dashboard code still need the integration tests.
 | telemetry-metric-escaping | sdk/metrics/snapshot.blood:63 | Prometheus labels escape backslash, quote and newline and preserve typed values without introducing extra samples. |
 | telemetry-metric-composition | sdk/metrics/snapshot.blood:142 | WithMetrics appends application samples to wrapped metrics without replacing local counters, intercepting records or changing recent traces. |
 | telemetry-checkout-meter | examples/storefront/runtime.blood:14 | The storefront counts successful 201 checkouts only in development and does not change the checkout response on a recording error. |
-| telemetry-dashboard-endpoints | sdk/dashboard.blood:50 | Developer trace and metric reads select the configured telemetry layer's JSON history and Prometheus text respectively, without caching or self-recording. |
+| telemetry-dashboard-endpoints | sdk/dashboard.blood:60 | Developer trace and metric reads select the configured telemetry layer's JSON history and Prometheus text respectively, without caching or self-recording. |
 | telemetry-dashboard-group | dashboard/app/utils/spans.ts:13 | Join only retained segments with identical trace IDs, preserving every span and its parent and leaving the input segments unchanged. |
 | telemetry-dashboard-response | dashboard/app/utils/spans.ts:24 | Joined groups retain the first chronological parentless root's response and duration, falling back to the earliest segment, and count other statuses at least 400 separately. |
 | telemetry-dashboard-clock | dashboard/app/utils/spans.ts:25 | Joined span offsets are relative to the earliest millisecond start and end-to-end time covers every adjusted span and at least the root duration. |
