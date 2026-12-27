@@ -26,6 +26,7 @@ they do not share a verdict.
 | [Settings](../sdk/verification/settings.md) | [Blood](../sdk/verification/settings_tests.blood) | Secret resolution, layers, validation and reload |
 | [Local environment](../sdk/verification/environment.md) | [Blood](../sdk/verification/environment_tests.blood) | Local settings scope, file handling, stdin, secret replacement and watch sessions |
 | [Cache](../sdk/verification/cache.md) | [Blood](../sdk/verification/cache_tests.blood) | Redis protocol and transactions, test fixtures and isolation |
+| [Named fixtures](../sdk/verification/fixtures.md) | [Blood](../sdk/verification/fixtures_tests.blood) | Module selection, named snapshots, concurrent reuse, invalidation, recovery and teardown |
 | [Delivery](../sdk/verification/delivery.md) | [Blood](../sdk/verification/delivery_tests.blood) | Publication, ordering, retry, fencing, acknowledgment, UTC jobs |
 | [Local broker](../sdk/verification/broker.md) | [Blood](../sdk/verification/broker_tests.blood) | Protobuf, attribute expressions, pause, structural journal and release |
 | [Telemetry](../sdk/verification/telemetry.md) | [Blood](../sdk/verification/telemetry_tests.blood) | Context, spans, logs, redaction, metrics, OTLP and dashboard projections |

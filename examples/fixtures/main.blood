@@ -1,0 +1,85 @@
+namespace fixtures
+
+pub layer Team(root: str, marker: str): senketsu.FixtureSetup needs { senketsu.FixtureHost } {
+    fn seed(name: str, data: senketsu.TestData, _app: Option<senketsu.FixtureApp>) fails { senketsu.FixtureError } {
+        if name != "team" { fail .InvalidDeclaration }
+        std.sys.Fs.write_atomic("$root/calls/${data.id()}", marker) ?? fail .Files
+        let db = data.open() ?? fail .Postgres
+        defer db.close()
+        let _ = db.simple_query("CREATE TABLE team(name text)") ?? fail .Postgres
+        let _ = db.exec("INSERT INTO team VALUES ($1)", [pg.Param.text(marker)], 0, .None) ?? fail .Postgres
+        provide { std.sys.Env.Fixed(data.environment()) } {
+            let _ = (senketsu.Bucket { name: "uploads" }).upload("team", std.bytes.of_str(marker)) ?? fail senketsu.FixtureError.Setup
+        }
+        std.sys.Fs.write_atomic("$root/building", marker) ?? fail .Files
+        await_file(root, "peer")?
+        std.sys.Clock.sleep(std.time.millis(150))
+        if std.sys.Fs.exists("$root/fail") ?? true { fail .Setup }
+    }
+}
+
+pub fn config(root: str) -> senketsu.FixtureConfig {
+    senketsu.FixtureConfig {
+        directory: "$root/cache", sources: ["examples/fixtures", "$root/source"],
+        databases: [senketsu.Database.named("shop")],
+    }
+}
+
+pub fn await_file(root: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { senketsu.FixtureError } {
+    for _ in 0..2000 {
+        if std.sys.Fs.exists("$root/$name") ?? false { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail .Setup
+}
+
+pub fn consume(run: senketsu.FixtureRun, root: str, marker: str)
+    needs { senketsu.FixtureHost, senketsu.FixtureSetup } fails { senketsu.FixtureError } {
+    let owner = run.test()?
+    defer owner.close()?
+    if marker == "peer" { std.sys.Fs.write_atomic("$root/peer", b"waiting") ?? fail .Files }
+    let loaded = try owner.load(senketsu.Fixture.new("team"))
+    if std.sys.Fs.exists("$root/fail") ?? true {
+        if !(loaded is .Err(.Setup)) { fail .Snapshot }
+        return
+    }
+    loaded?
+    let data = owner.data()?
+    let db = data.open() ?? fail .Postgres
+    defer db.close()
+    if (db.exec("UPDATE team SET name = $1 WHERE name = 'first'", [pg.Param.text(marker)], 0, .None)
+        ?? fail senketsu.FixtureError.Postgres) != 1 { fail .Snapshot }
+    provide { std.sys.Env.Fixed(data.environment()) } {
+        let bucket = senketsu.Bucket { name: "uploads" }
+        if (bucket.download("team") ?? fail senketsu.FixtureError.Setup) != std.bytes.of_str("first") {
+            fail senketsu.FixtureError.Snapshot
+        }
+        let _ = bucket.upload("team", std.bytes.of_str(marker)) ?? fail senketsu.FixtureError.Setup
+    }
+    std.sys.Fs.write_atomic("$root/$marker-written", data.id()) ?? fail .Files
+    await_file(root, "first-written")?
+    await_file(root, "peer-written")?
+    let result = db.query("SELECT 1 FROM team WHERE name = $1", [pg.Param.text(marker)], 0, .None) ?? fail .Postgres
+    if result.rows.len() != 1 { fail .Snapshot }
+    provide { std.sys.Env.Fixed(data.environment()) } {
+        let bucket = senketsu.Bucket { name: "uploads" }
+        if (bucket.download("team") ?? fail senketsu.FixtureError.Setup) != std.bytes.of_str(marker) {
+            fail senketsu.FixtureError.Snapshot
+        }
+    }
+}
+
+pub fn main() fails { senketsu.FixtureError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, senketsu.OpenSsl, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let root = std.sys.Env.arg(0) ?? fail senketsu.FixtureError.InvalidDirectory
+        let suite = senketsu.FixtureSuite.start(config(root))?
+        defer suite.close(std.sys.Env.arg(1) != .Some("purge"))?
+        let run = suite.run()
+        std.sys.Fs.write_atomic("$root/token", run.token())?
+        provide { Team(root, "first") } {
+            consume(run, root, "first")?
+        }
+        await_file(root, "done")?
+    }
+}

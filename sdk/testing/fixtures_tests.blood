@@ -1,0 +1,400 @@
+namespace senketsu
+
+priv layer FixtureCart(counts: str): FixtureSetup
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Client } {
+    fn seed(name: str, data: TestData, _app: Option<FixtureApp>) fails { FixtureError } {
+        std.sys.Fs.write_atomic("$counts/${data.id()}", name) ?? fail .Files
+        if name == "shared" {
+            load_cart(data) ?? fail .Setup
+            let cache = data.cache(Cache { name: "cart" }) ?? fail .Redis
+            defer cache.close()
+            let _ = cache.hset("titles", "home", "Home") ?? fail .Redis
+            cache.set("soon", "expiring", 600) ?? fail .Redis
+            std.sys.Clock.sleep(std.time.millis(80))
+            return
+        }
+        let db = data.open() ?? fail .Postgres
+        defer db.close()
+        if name == "read" {
+            let cache = data.cache(Cache { name: "unused" }) ?? fail .Redis
+            defer cache.close()
+            if (cache.get("key") ?? fail FixtureError.Redis).is_some() { fail .Setup }
+        }
+        if name == "shared-plus" {
+            let cache = data.cache(Cache { name: "cart" }) ?? fail .Redis
+            defer cache.close()
+            let _ = cache.incr("visits", 5) ?? fail .Redis
+            let _ = db.simple_query("INSERT INTO cart VALUES ('more')") ?? fail .Postgres
+            return
+        }
+        if name == "analytics" {
+            let stats = data.clickhouse("stats")?
+            stats.exec("INSERT INTO events VALUES (42)") ?? fail .Analytics
+            provide { std.sys.Env.Fixed(data.environment()) } {
+                let other = Database.named("ledger").open() ?? fail FixtureError.Postgres
+                defer other.close()
+                let _ = other.simple_query("CREATE TABLE invoices(id int); INSERT INTO invoices VALUES (42)") ?? fail FixtureError.Postgres
+                let _ = (Bucket { name: "reports" }).upload("sales", b"42") ?? fail FixtureError.Setup
+            }
+            let ledger = data.cache(Cache { name: "ledger" }) ?? fail .Redis
+            defer ledger.close()
+            ledger.set("sales", "42", 0) ?? fail .Redis
+        }
+        if name == "team" {
+            let _ = db.simple_query("INSERT INTO users VALUES ('Ada'), ('Grace')") ?? fail .Postgres
+            let secret = Secret { service: "sales", name: "Demo" }
+            let variable = secret.variable() ?? fail .Setup
+            let env = data.environment().set(variable, "setup") ?? fail .Setup
+            provide { std.sys.Env.Fixed(env) } {
+                let roster = Bucket { name: "roster", versioned: true }
+                let _ = roster.upload("list", b"Ada") ?? fail FixtureError.Setup
+                let _ = roster.upload("list", b"Ada,Grace") ?? fail FixtureError.Setup
+                let secret_value = secret.value(.Test) ?? fail FixtureError.Setup
+                if secret_value.expose() != "setup" { fail FixtureError.Setup }
+                let path = "${std.sys.Env.var("SENKETSU_STORAGE") ?? ""}/setup.json"
+                std.sys.Fs.write_atomic(path, "42") ?? fail FixtureError.Files
+                let cfg = Config<u64> { path }
+                if (cfg.get() ?? 0) != 42 { fail FixtureError.Setup }
+            }
+            let sub = charge_subscription()
+            sub.register(mut db) ?? fail .Postgres
+            let _ = sub.topic.publish(mut db, "not inherited") ?? fail .Postgres
+            return
+        }
+        if name == "bad" && !(std.sys.Fs.exists("$counts/repair") ?? false) {
+            load_cart(data) ?? fail .Setup
+            fail .Setup
+        }
+        let _ = db.exec("INSERT INTO users VALUES ($1)", [pg.Param.text(name)], 0, .None) ?? fail .Postgres
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct FixtureSales { total: u64 }
+
+@timeout(ms: 60000)
+test "named fixtures snapshot ClickHouse and multiple SQL bindings alongside buckets and Redis" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSsl, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
+        if !target.ends_with(":fixtures") || !test_services_available() {
+            std.r#test.skip("run bash tests/fixtures.sh against disposable servers")
+            return
+        }
+        let port = std.num.parse_u64(target.split(":")[0])?
+        assert port >= 1024 && port <= 65535
+        let cache = std.r#test.TempDir.new()?
+        defer cache.close()?
+        let sources = std.r#test.TempDir.new()?
+        defer sources.close()?
+        let counts = std.r#test.TempDir.new()?
+        defer counts.close()?
+        let ch = std.r#test.TempDir.new()?
+        defer ch.close()?
+        std.sys.write_text(ch.join("1_create.up.sql")?, """
+            CREATE TABLE events (amount UInt64) ENGINE=MergeTree ORDER BY amount;
+            INSERT INTO events VALUES (1);
+        """)?
+        let config = fixture_shop(cache.path(), sources.path())?
+        config.databases.push(Database.named("ledger"))
+        config.analytics.push(ClickHouse { name: "stats", port: port.to_u16(), migrations: ch.path() })
+        let suite = FixtureSuite.start(config)?
+        defer suite.close(false)?
+        let run = suite.run()
+        provide { FixtureCart(counts.path()) } {
+            let fixture = Fixture.new("analytics")
+            let child = Fixture.extending(fixture, "invoice")
+            let choices = [child.clone(), fixture.clone(), child.clone()]
+            for i in 0..3 {
+                let owner = run.test("", .Named(choices[i].clone()))?
+                defer owner.close()?
+                let data = owner.data()?
+                let stats = data.clickhouse("stats")?
+                assert stats.query<FixtureSales>("SELECT sum(amount) AS total FROM events")?[0].total == 43
+                stats.exec("TRUNCATE TABLE events")?
+                assert stats.query<FixtureSales>("SELECT count() AS total FROM events")?[0].total == 0
+                assert fixture_rows(data)? == (if i == 1 { "analytics" } else { "analytics,invoice" })
+                let ledger = data.cache(Cache { name: "ledger" })?
+                defer ledger.close()
+                assert ledger.get("sales")? == .Some("42")
+                assert ledger.del("sales")?
+                provide { std.sys.Env.Fixed(data.environment()) } {
+                    let other = Database.named("ledger").open()?
+                    defer other.close()
+                    assert other.query("DELETE FROM invoices WHERE id = 42 RETURNING id", [], 0, .None)?.rows.len() == 1
+                    let reports = Bucket { name: "reports" }
+                    assert reports.download("sales")? == std.bytes.of_str("42")
+                    reports.delete("sales")?
+                }
+            }
+            assert std.sys.Fs.list(counts.path())?.len() == 2
+        }
+    }
+}
+
+priv fn fixture_consumer(run: FixtureRun, item: str, both: std.sync.Latch) -> bool
+    needs { FixtureHost, FixtureSetup } fails { FixtureError } {
+    let owner = run.test("", .Named(Fixture.new("shared")))?
+    defer owner.close()?
+    let data = owner.data()?
+    let cache = data.cache(Cache { name: "cart" }) ?? fail .Redis
+    defer cache.close()
+    if (cache.hget("titles", "home") ?? fail FixtureError.Redis) != .Some("Home")
+        || (cache.ttl("soon") ?? fail FixtureError.Redis) <= 0 { return false }
+    let _ = cache.hset("titles", "home", item) ?? fail .Redis
+    if !(parallel_cart(data, item, both) ?? false) { return false }
+    (cache.hget("titles", "home") ?? .None) == .Some(item.clone())
+}
+
+test "named fixtures share one build across parallel tests, not their rows, keys or buckets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSsl, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if !test_services_available() { return }
+        let dir = std.r#test.TempDir.with_prefix("fixture-test")?
+        defer dir.close()?
+        let config = FixtureConfig {
+            directory: dir.path(), sources: ["sdk/testing/fixtures_tests.blood"], databases: [Database.named("shop")],
+        }
+        let counts = std.r#test.TempDir.new()?
+        defer counts.close()?
+        let suite = FixtureSuite.start(config)?
+        defer suite.close(false)?
+        let run = suite.run()
+        provide { FixtureCart(counts.path()) } {
+            let both = std.sync.Latch.new(2)
+            let parallel = scope {
+                let left = fork { fixture_consumer(run, "a", both) ?? false }
+                let right = fixture_consumer(run, "b", both) ?? false
+                left.join_ok() && right
+            }
+            assert parallel
+            assert std.sys.Fs.list(counts.path())?.len() == 1
+            let owner = run.test()?
+            defer owner.close()?
+            let fixture = Fixture.new("shared")
+            owner.load(fixture)?
+            let data = owner.data()?
+            let db = data.open()?
+            defer db.close()
+            let rows = db.query("SELECT item FROM cart", [], 0, .None)?
+            assert broker_column(rows.rows[0], 0)? == "seed"
+            let cache = data.cache(Cache { name: "cart" })?
+            defer cache.close()
+            assert cache.get("item")? == .Some("seed")
+            assert cache.hget("titles", "home")? == .Some("Home")
+            owner.load(fixture)?
+            assert (try owner.without_fixture()) is .Err(.LateChoice)
+            assert (try owner.load(Fixture.new("other"))) is .Err(.LateChoice)
+            let child = run.test("", .Named(Fixture.extending(fixture, "shared-plus")))?
+            defer child.close()?
+            let extra = child.data()?
+            let more = extra.cache(Cache { name: "cart" })?
+            defer more.close()
+            assert more.get("visits")? == .Some("5") && cache.get("visits")?.is_none()
+            assert more.hget("titles", "home")? == .Some("Home")
+            assert std.sys.Fs.list(counts.path())?.len() == 2
+        }
+    }
+}
+
+priv fn fixture_rows(data: TestData) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    let db = data.open()?
+    defer db.close()
+    let rows = db.query("SELECT coalesce(string_agg(name, ',' ORDER BY name),'') FROM users", [], 0, .None)?
+    broker_column(rows.rows[0], 0)?
+}
+
+priv fn fixture_shop(dir: str, sources: str) -> FixtureConfig needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$sources/1_users.up.sql", "CREATE TABLE users(name text)")?
+    FixtureConfig {
+        directory: dir.clone(), sources: [sources.clone()],
+        databases: [Database { name: "shop", migrations: sources.clone() }],
+    }
+}
+
+@timeout(ms: 60000)
+test "named fixtures honor innermost module, explicit override, opt out and manual selection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSsl, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if !test_services_available() { return }
+        let cache = std.r#test.TempDir.new()?
+        defer cache.close()?
+        let sources = std.r#test.TempDir.new()?
+        defer sources.close()?
+        let counts = std.r#test.TempDir.new()?
+        defer counts.close()?
+        let base = Fixture.new("team")
+        let first = Fixture.declare("shop::sales", "A", .Some(base.clone()), true)?
+        let nested = Fixture.declare("shop::sales::uk", "B", .Some(first.clone()), true)?
+        let config = fixture_shop(cache.path(), sources.path())?
+        config.modules = FixtureModule.new([nested.clone(), first.clone(), base.clone()])?
+        let suite = FixtureSuite.start(config)?
+        defer suite.close(false)?
+        let run = suite.run()
+        provide { FixtureCart(counts.path()) } {
+            let manual = run.test("sales::uk", .Manual, false)?
+            defer manual.close()?
+            assert (try manual.data()) is .Err(.MissingChoice)
+            manual.load(nested)?
+            manual.load(base)?
+            assert fixture_rows(manual.data()?)? == "Ada,Grace"
+            assert (try manual.load(nested)) is .Err(.LateChoice)
+            let fresh = run.test("shop::sales", .Manual)?
+            defer fresh.close()?
+            assert (try fresh.data()) is .Err(.MissingChoice)
+            fresh.without_fixture()?
+            assert fixture_rows(fresh.data()?)? == ""
+            fresh.without_fixture()?
+            assert (try fresh.load(first)) is .Err(.LateChoice)
+            for i in 0..5 {
+                let module = ["shop::sales::us", "shop::sales::uk::a", "shop::sales_us", "shop::sales", "shop::sales"]
+                let choice: FixtureChoice = match i {
+                    3 => .Named(base.clone()),
+                    4 => .Empty,
+                    _ => .Automatic,
+                }
+                let expected = ["Ada,Grace,shop::sales::A", "Ada,Grace,shop::sales::A,shop::sales::uk::B", "", "Ada,Grace", ""]
+                let owner = run.test(module[i], choice)?
+                defer owner.close()?
+                let data = owner.data()?
+                let seeded = !expected[i].is_empty()
+                provide { std.sys.Env.Fixed(data.environment()) } {
+                    let roster = Bucket { name: "roster", versioned: true }
+                    assert roster.exists("list")? == seeded
+                    let secret = Secret { service: "sales", name: "Demo" }
+                    assert secret.optional()?.is_none()
+                    assert !std.sys.Fs.exists("${std.sys.Env.var("SENKETSU_STORAGE") ?? ""}/setup.json")?
+                    if seeded {
+                        assert roster.download("list")? == std.bytes.of_str("Ada,Grace")
+                        roster.delete("list")?
+                    }
+                }
+                assert fixture_rows(data)? == expected[i]
+                let db = data.open()?
+                defer db.close()
+                assert db.query("SELECT 1 FROM senketsu_deliveries", [], 0, .None)?.rows.is_empty()
+                assert db.query("SELECT 1 FROM senketsu_subscriptions", [], 0, .None)?.rows.is_empty()
+                if i != 3 { assert (try owner.load(base)) is .Err(.LateChoice) }
+            }
+            assert std.sys.Fs.list(counts.path())?.len() == 3
+        }
+    }
+}
+
+priv fn fixture_end_early(move suite: FixtureSuite, run: FixtureRun)
+    needs { FixtureHost, FixtureSetup, std.r#test.Asserts } fails { FixtureError, pg.Error } {
+    let owner = run.test("", .Named(Fixture.new("team"))) catch { e => { suite.close(false)?; fail e } }
+    defer owner.close()?
+    assert (try suite.close(false)) is .Err(.Busy)
+    assert fixture_rows(owner.data()?)? == "Ada,Grace"
+}
+
+test "named fixtures fence suite teardown and retry interrupted cleanup without disturbing an active owner" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSsl, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if !test_services_available() { return }
+        let cache = std.r#test.TempDir.new()?
+        defer cache.close()?
+        let sources = std.r#test.TempDir.new()?
+        defer sources.close()?
+        let counts = std.r#test.TempDir.new()?
+        defer counts.close()?
+        let config = fixture_shop(cache.path(), sources.path())?
+        provide { FixtureCart(counts.path()) } {
+            let suite = FixtureSuite.start(config)?
+            let run = suite.run()
+            fixture_end_early(move suite, run)?
+            assert (try FixtureRun.join(config, run.token())) is .Err(.Closed)
+            let snapshot = fixture_read("${fixture_slot(cache.path(), "team")}.current")?
+            std.sys.Fs.remove_tree("${cache.path()}/instances/$snapshot/files")?
+            let next = FixtureSuite.start(config)?
+            defer next.close(false)?
+            let other = next.run().test("", .Named(Fixture.new("team")))?
+            defer other.close()?
+            assert fixture_rows(other.data()?)? == "Ada,Grace"
+            assert std.sys.Fs.list(counts.path())?.len() == 2
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "named fixtures validate source, migration and store identity and rebuild every Redis touch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSsl, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if !test_services_available() { return }
+        let cache = std.r#test.TempDir.new()?
+        defer cache.close()?
+        let sources = std.r#test.TempDir.new()?
+        defer sources.close()?
+        let counts = std.r#test.TempDir.new()?
+        defer counts.close()?
+        let config = fixture_shop(cache.path(), sources.path())?
+        std.sys.write_text(sources.join("app.blood")?, "initial")?
+        provide { FixtureCart(counts.path()) } {
+            for i in 0..5 {
+                if i == 2 { std.sys.write_text(sources.join("app.blood")?, "changed")? }
+                if i == 3 { std.sys.write_text(sources.join("1_users.up.sql")?, "CREATE TABLE users(name text NOT NULL)")? }
+                let run = {
+                    let suite = FixtureSuite.start(config)?
+                    defer suite.close(i != 4)?
+                    let run = suite.run()
+                    for name in ["team", "read", "shared", "team", "read", "shared"] {
+                        let owner = run.test("", .Named(Fixture.new(name)))?
+                        defer owner.close()?
+                        let data = owner.data()?
+                        if name == "team" { assert fixture_rows(data)? == "Ada,Grace" }
+                    }
+                    let expected: [u64; 5] = [3, 5, 8, 11, 14]
+                    assert std.sys.Fs.list(counts.path())?.len() == expected[i]
+                    run
+                }
+                assert std.sys.Fs.list(cache.join("instances")?)?.len() == (if i == 4 { 0 } else { 1 })
+                assert (try FixtureRun.join(config, run.token())) is .Err(.Closed)
+                if i == 3 {
+                    let id = fixture_read("${fixture_slot(cache.path(), "team")}.current")?
+                    let db = pg.connect(run.postgres)?
+                    defer db.close()
+                    let _ = db.simple_query("DROP DATABASE ${id}_0")?
+                }
+            }
+        }
+    }
+}
+
+test "named fixtures do not publish partial setup and can be repaired without losing the selection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OpenSsl, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        if !test_services_available() { return }
+        let cache = std.r#test.TempDir.new()?
+        defer cache.close()?
+        let sources = std.r#test.TempDir.new()?
+        defer sources.close()?
+        let counts = std.r#test.TempDir.new()?
+        defer counts.close()?
+        let config = fixture_shop(cache.path(), sources.path())?
+        let suite = FixtureSuite.start(config)?
+        defer suite.close(false)?
+        let run = suite.run()
+        provide { FixtureCart(counts.path()) } {
+            let owner = run.test("", .Named(Fixture.new("team")))?
+            defer owner.close()?
+            let failed = Fixture.new("bad")
+            assert (try owner.load(failed)) is .Err(.Setup)
+            assert std.sys.Fs.list(cache.join("instances")?)?.len() == 1
+            assert fixture_rows(owner.data()?)? == "Ada,Grace"
+            std.sys.write_text(counts.join("repair")?, "fixed")?
+            let recovered = run.test("", .Named(failed))?
+            defer recovered.close()?
+            let data = recovered.data()?
+            assert fixture_rows(data)? == "bad"
+            let redis = data.cache(Cache { name: "cart" })?
+            defer redis.close()
+            assert redis.get("item")?.is_none()
+            provide { std.sys.Env.Fixed(data.environment()) } {
+                assert !(Bucket { name: "cart" }).exists("item")?
+            }
+        }
+    }
+}
