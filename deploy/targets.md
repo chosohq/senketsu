@@ -46,6 +46,8 @@ Make the file readable by bridge UID 65532 in Compose, without making it writabl
 
 ## Operator sequence
 
+For a reviewed release, first [protect the project](changes.md). In a protected project every `migrate`, `up` and `stop` below needs its own current `--plan ID`. The ordinary `plan` display and `status` stay read-only.
+
 1. Create an exclusive Compose project and network per environment. Give only this stack and its trusted backends access. Set `SENKETSU_NETWORK` to the existing network name, `SENKETSU_PKI` to an absolute directory outside the checkout, and optionally `SENKETSU_PROJECT` (default `senketsu-$target`). Configure DNS for `postgres.internal` and `redis.internal`. Use [the required PEM layout](secure/README.md#staging-prerequisites). The edge publishes `127.0.0.1:8443` unless `SENKETSU_HTTPS_PORT` changes the port.
 2. Bootstrap a **new** database once with [bootstrap.sql](secure/bootstrap.sql) as an administrator. Run `bin/senketsu deploy "$target" migrate` in a maintenance window. This starts only the owner PgBouncer and one-shot migration, then removes that provider. Never run concurrent migrations. Inspect for a leftover owner container after a host failure.
 3. As the database owner, apply [grants.sql](secure/grants.sql) **in `orders`**. Do not grant application DDL. If public TLS is needed, configure [Let's Encrypt](acme/README.md) before starting; otherwise leave `SENKETSU_ACME_MODE=off`.

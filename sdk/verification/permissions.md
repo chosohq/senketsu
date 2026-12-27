@@ -32,7 +32,7 @@ No real identities, provider calls or credentials are inputs. Preview generation
 | permissions-gcp-grouping | bin/permissions.jq:77 | Emit one unique permission set per physical resource, collapsing subscriber pull, ack and retry into consume while preserving each requested bridge operation. |
 | permissions-object-binding | bin/package.jq:115 | Retain each optional action only for an exact bucket identifier and an authorized workload use, never from another role or another name. |
 | permissions-object-request | bin/permissions.jq:23 | A base bucket alone, a mismatched identifier or a different action binding cannot authorize an optional operation. |
-| permissions-conditional-read | bin/permissions.jq:64 | Every AWS match condition and GCS metadata replacement needs an explicit read of the live object in the same bucket and role. A version read is insufficient. |
+| permissions-conditional-read | bin/permissions.jq:64 | AWS and GCS conditional writes, deletes and metadata replacement need an explicit read of the live object in the same bucket and role. A version read is insufficient. |
 | permissions-object-aws | bin/permissions.jq:35 | Project archive and live actions to their respective object or bucket ARNs, require the appropriate conditional header, and never imply live listing for a version read. |
 | permissions-object-gcp | bin/permissions.jq:53 | Project only the appropriate get, list, create, update or delete permission for each optional operation, with no cross-bucket substitution. |
 | permissions-object-replacement | bin/permissions.jq:74 | Replacing GCS writes, with or without a precondition, require a same-role live deletion grant. Archive deletion does not suffice. |
