@@ -1,0 +1,188 @@
+namespace senketsu
+
+@derive(Copy, Eq, Show)
+pub enum SystemData { Isolated, Shared }
+
+pub struct SystemSession {
+    priv plan: Catalog,
+    priv hub: TestData,
+    priv mode: SystemData,
+    priv tests: Vec<SystemTest> = [],
+}
+
+pub struct SystemTest {
+    priv id: str,
+    priv data: TestData,
+    priv hub: TestData,
+    priv mode: SystemData,
+}
+
+pub fn TestScope.system(mut owner: TestScope, plan: Catalog, mode: SystemData = .Isolated) -> SystemSession
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { TestError, InvalidPlan, pg.Error } {
+    plan.validate()?
+    let hub = owner.data()?
+    let db = hub.open()?
+    defer db.close()
+    db.tx { mut tx =>
+        let _ = tx.simple_query(r"
+            ALTER TABLE senketsu_test_requests
+                ADD COLUMN test_id text NOT NULL DEFAULT '',
+                ADD COLUMN description text NOT NULL DEFAULT 'a request';
+            CREATE TABLE senketsu_test_session (closed boolean NOT NULL);
+            INSERT INTO senketsu_test_session VALUES (false);
+            CREATE TABLE senketsu_test_subscribers (
+                topic text NOT NULL, subscription text NOT NULL, service text NOT NULL,
+                PRIMARY KEY (topic, subscription)
+            );
+            CREATE TABLE senketsu_test_services (
+                service text PRIMARY KEY, generation bigint NOT NULL,
+                starting integer NOT NULL CHECK (starting >= 0),
+                running integer NOT NULL DEFAULT 0 CHECK (running >= 0),
+                problem text NOT NULL DEFAULT ''
+            )")?
+        let _ = tx.exec(r"
+            INSERT INTO senketsu_test_subscribers
+            SELECT detail, name, service FROM json_to_recordset($1::json)
+                AS r(kind text, name text, service text, detail text)
+            WHERE kind = 'subscription'", [pg.Param.text(std.json.encode(plan.resources))], 0, .None)?
+    }?
+    SystemSession { plan: plan.clone(), hub, mode }
+}
+
+pub fn SystemSession.begin(mut session: SystemSession, isolated: Option<TestData> = .None) -> SystemTest
+    needs { std.sys.Random } fails { TestError, std.os.Errno } {
+    let data = match session.mode {
+        .Isolated => {
+            let .Some(data) = isolated else { fail .WrongScope }
+            if data.id == session.hub.id || session.tests.any({ t => t.data.id == data.id }) { fail .WrongScope }
+            data.clone()
+        }
+        .Shared => {
+            if isolated.is_some() { fail .WrongScope }
+            session.hub.clone()
+        }
+    }
+    let seed = std.sys.Random.bytes(16)?
+    if seed.len() != 16 { fail .UnsafeFixture }
+    let id = std.enc.hex_str(seed)
+    if session.tests.any({ t => t.id == id }) { fail .WrongScope }
+    let current = SystemTest { id, data, hub: session.hub.clone(), mode: session.mode }
+    session.tests.push(current.clone())
+    current
+}
+
+pub fn SystemSession.background(session: SystemSession) -> SystemTest {
+    SystemTest { id: "", data: session.hub.clone(), hub: session.hub.clone(), mode: session.mode }
+}
+
+pub fn SystemTest.id(current: SystemTest) -> str { current.id.clone() }
+
+pub fn SystemTest.data(current: SystemTest) -> TestData { current.data.clone() }
+
+pub fn SystemTest.attach(current: SystemTest, mut ctx: Context) fails { FieldError } {
+    if current.id.is_empty() { fail .InvalidValue }
+    scope_field().set(mut ctx, current.id)?
+}
+
+pub fn SystemTest.call<I: std.Json, O: std.Json>(current: SystemTest, client: Client, method: str, path: str, input: I) -> O
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { CallError, FieldError, std.os.Errno } {
+    if !client.forward_fields || !client.origin.starts_with("http://127.0.0.1:") { fail .Configuration }
+    let ctx = Context.start(RequestInfo { service: "test", method: method.clone(), pattern: path.clone() })?
+    current.attach(mut ctx)?
+    client.call<I, O>(mut ctx, method, path, input)?
+}
+
+priv fn resolve_test(session: SystemSession, id: Option<str>) -> SystemTest fails { TestError } {
+    let .Some(value) = id else { return session.background() }
+    for current in session.tests {
+        if current.id == value { return current.clone() }
+    }
+    fail .WrongScope
+}
+
+pub fn SystemSession.current(session: SystemSession, ctx: Context) -> SystemTest fails { TestError } {
+    resolve_test(session, scope_field().get(ctx) ?? fail TestError.WrongScope)?
+}
+
+pub fn SystemSession.shutdown(session: SystemSession)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    let db = session.hub.open()?
+    defer db.close()
+    let _ = db.exec("UPDATE senketsu_test_session SET closed = true", [], 0, .None)?
+}
+
+priv fn request_test(session: SystemSession, req: http.Request) -> SystemTest fails { TestError } {
+    let name = "x-senketsu-meta-ctx-test-id"
+    let rx = req.rx.view_of()
+    let value = http.header(rx, req.head, name) ?? return session.background()
+    let start = value.off + value.len
+    let rest = std.bytes.Span { off: start, len: req.head.headers.off + req.head.headers.len - start }
+    if (try http.header_in(rx, rest, name)) is .Ok { fail .WrongScope }
+    let raw = req.header(name) ?? fail .WrongScope
+    resolve_test(session, .Some(scope_field().decode(raw) ?? fail TestError.WrongScope))?
+}
+
+@inline
+priv fn track_session_request<R>(mut db: pg.Conn, current: SystemTest, description: str, handle: () -> R from { handle } fails E) -> R
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    let row = db.query(r"
+        INSERT INTO senketsu_test_requests(test_id, description)
+        SELECT $1, $2 FROM senketsu_test_session WHERE NOT closed RETURNING id",
+        [pg.Param.text(current.id), pg.Param.text(description)], 0, .None)?
+    if row.rows.len() != 1 || row.rows[0].len() != 1 { fail .Config("system test session is closed") }
+    let id = broker_column(row.rows[0], 0)?
+    defer {
+        let _ = db.exec("DELETE FROM senketsu_test_requests WHERE id = $1", [pg.Param.text(id)], 0, .None)?
+    }
+    handle()?
+}
+
+pub enum SystemListener { Gateway(str), Service(str) }
+
+pub layer SystemTestApp(session: SystemSession, move listener: SystemListener): http.App
+    needs { Application, Telemetry, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        match listener {
+            .Gateway(_) => session.plan.mount(mut b)?,
+            .Service(name) => {
+                for i in 0..session.plan.services.len() {
+                    let service = session.plan.services[i]
+                    if service.name != name { continue }
+                    for j in 0..service.routes.len() {
+                        let route = service.routes[j]
+                        if routing_method(route.method) is .Some(method) {
+                            b.add(method, route.path, (i * 65536 + j).to_u32())?
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let current = request_test(session, req) ?? return http.Response.status(403)
+        let name = match listener { .Gateway(n) | .Service(n) => n.clone() }
+        let method = http.method_name(req.method())
+        let path = std.bytes.to_str(req.path()) ?? return http.Response.status(400)
+        let description = "$name: handling $method $path"
+        let db = current.hub.open() ?? return http.Response.status(503)
+        defer db.close()
+        track_session_request(mut db, current, description) {
+            if http.unmatched_response(req) is .Some(r) { return r }
+            let .Some(owner) = session.plan.services.get_view(req.route_id.to_u64() / 65536) else {
+                return http.Response.status(404)
+            }
+            let ctx = Context.start(RequestInfo {
+                service: owner.name.clone(), method: method.clone(), pattern: req.pattern.clone(),
+                parent: req.header("traceparent") ?? "",
+            }) ?? return http.Response.status(503)
+            if !current.id.is_empty() { current.attach(mut ctx) ?? return http.Response.status(503) }
+            let response = Application.handle(owner.name, req, mut ctx)
+            let answer = response.with_header("X-Trace-Id", ctx.id())
+            Telemetry.record(ctx.finish(answer.status))
+            answer
+        } ?? http.Response.status(503)
+    }
+}

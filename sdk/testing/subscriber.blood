@@ -1,0 +1,119 @@
+namespace senketsu
+
+priv fn system_field(id: str) -> str {
+    std.enc.base64_str(std.json.encode(id), .UrlNoPad)
+}
+
+priv fn system_outgoing(current: SystemTest, move meta: MessageContext) -> MessageContext {
+    if current.id.is_empty() {
+        let _ = meta.fields.remove("test-id")
+    } else {
+        meta.fields.insert("test-id", system_field(current.id))
+    }
+    meta
+}
+
+pub fn SystemTest.publish<T>(current: SystemTest, topic: Topic<T>, value: T, meta: MessageContext = MessageContext {}) -> i64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    let db = current.hub.open()?
+    defer db.close()
+    if !session_open(mut db)? { fail .Config("system test session is closed") }
+    topic.publish(mut db, value, system_outgoing(current, meta.clone()))?
+}
+
+priv fn session_open(mut db: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let state = db.query("SELECT 1 FROM senketsu_test_session WHERE NOT closed", [], 0, .None)?
+    state.rows.len() == 1
+}
+
+priv fn delivery_test(session: SystemSession, meta: MessageContext) -> SystemTest fails { TestError } {
+    let .Some(raw) = meta.fields.lookup("test-id") else { return session.background() }
+    resolve_test(session, .Some(scope_field().decode(raw) ?? fail TestError.WrongScope))?
+}
+
+@derive(Show)
+pub struct ServiceStartError {
+    pub summary: str,
+}
+
+priv fn subscriber_start(mut db: pg.Conn, topic: str, subscription: str) -> (str, str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let row = db.query(r"
+        INSERT INTO senketsu_test_services AS s (service, generation, starting)
+        SELECT service, 1, 1 FROM senketsu_test_subscribers, senketsu_test_session
+        WHERE topic = $1 AND subscription = $2 AND NOT closed
+        ON CONFLICT (service) DO UPDATE SET
+            generation = s.generation + 1, starting = s.starting + 1, problem = ''
+        RETURNING service, generation",
+        [pg.Param.text(topic), pg.Param.text(subscription)], 0, .None)?
+    if row.rows.len() != 1 || row.rows[0].len() != 2 { fail .Config("no subscriber in the active session") }
+    (broker_column(row.rows[0], 0)?, broker_column(row.rows[0], 1)?)
+}
+
+priv fn subscriber_started(mut db: pg.Conn, service: str, generation: str, problem: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let count = db.exec(r"
+        UPDATE senketsu_test_services SET
+            starting = starting - 1, running = running + CASE WHEN $3 = '' THEN 1 ELSE 0 END,
+            problem = CASE WHEN generation = $2 THEN $3 ELSE problem END
+        WHERE service = $1",
+        [pg.Param.text(service), pg.Param.text(generation), pg.Param.text(problem)], 0, .None)?
+    if count != 1 { fail .Config("missing system test service") }
+}
+
+priv fn subscriber_stopped(mut db: pg.Conn, service: str, generation: str, incompatible: bool)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = db.exec(r"
+        UPDATE senketsu_test_services SET running = running - 1,
+            problem = CASE WHEN generation = $2 AND $3::boolean THEN 'subscriber configuration failed' ELSE problem END
+        WHERE service = $1", [pg.Param.text(service), pg.Param.text(generation), pg.Param.text("$incompatible")], 0, .None)?
+}
+
+@inline
+pub fn SystemSession.worker<T>(
+    session: SystemSession, sub: Subscription<T>, stop: std.sync.Atomic<bool>,
+    start: () -> Result<(), ServiceStartError> from { start },
+    handle: (SystemTest, Delivery<T>) -> bool from { handle }
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, TestError, ServiceStartError } {
+    if stop.load(.Acquire) { return }
+    let db = session.hub.open()?
+    defer db.close()
+    let (service, generation) = subscriber_start(mut db, sub.topic.name, sub.name)?
+    if start() is .Err(error) {
+        let summary = error.summary
+        let reason = if summary.is_empty() || summary.len() > 512 || summary.contains("\0") {
+            "subscriber startup failed"
+        } else { summary.clone() }
+        subscriber_started(mut db, service, generation, reason)?
+        fail ServiceStartError { summary: reason }
+    }
+    subscriber_started(mut db, service, generation, "")?
+    let incompatible = false
+    defer subscriber_stopped(mut db, service, generation, incompatible)?
+    while !stop.load(.Acquire) && session_open(mut db)? {
+        let next = sub.claim(mut db) catch {
+            pg.Error.Config(reason) => {
+                incompatible = true
+                fail pg.Error.Config(reason.clone())
+            }
+            _ => ?,
+        }
+        let .Some(msg) = next else {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        let current = delivery_test(session, msg.meta) catch {
+            error => {
+                let _ = msg.retry(mut db, "invalid-test-context")?
+                fail error
+            }
+        }
+        if handle(current, msg) {
+            let _ = msg.ack(mut db)?
+        } else {
+            let _ = msg.retry(mut db, "handler-error")?
+        }
+    }
+}
