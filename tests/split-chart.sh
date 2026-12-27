@@ -166,10 +166,7 @@ for target in aws gcp; do
     fi
 done
 
-mkdir "$tmp/cache"
-validate=(kubeconform -strict -summary -cache "$tmp/cache" -kubernetes-version "$version"
-    -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
-    -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/949aa8790a8382b195262b7b0655f7c91989fb62/cert-manager.io/{{.ResourceKind}}_v1.json')
+validate=(bash tests/validate-chart.sh "$version")
 "${validate[@]}" "$tmp"/*.yaml
 yq 'select(.kind == "Deployment" and .metadata.name == "shop-worker") | del(.spec.selector)' "$tmp/aws-default.yaml" >"$tmp/broken.yaml"
 if "${validate[@]}" "$tmp/broken.yaml" >"$tmp/error" || ! grep -q 'Invalid: 1, Errors: 0' "$tmp/error"; then

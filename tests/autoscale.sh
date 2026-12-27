@@ -93,8 +93,5 @@ for target in aws gcp; do
     reject -f "$chart/values-$target.yaml" --set migration.enabled=true --skip-schema-validation
 done
 
-mkdir "$tmp/cache"
-kubeconform -strict -summary -cache "$tmp/cache" -kubernetes-version "$version" \
-    -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
-    "$tmp"/*.yaml
+bash tests/validate-chart.sh "$version" "$tmp"/*.yaml
 echo "Autoscaling: cloud HPA, rollout and disruption limits, fixed replicas and invalid values passed"
