@@ -16,8 +16,8 @@ algorithm, scheduler or certificate authority is verified. Finite scenarios do n
 parsers, arbitrary inputs, timings or workloads. SDK profile, workload packaging, discovery,
 broker and storage primitives have separate inventories; this one covers their release wiring.
 
-The model calls Senketsu’s target and security validation, database URL parser, secret lookup
-and catalog validation on overlapping cases. The remaining deployment decisions are explicit
+The model calls Senketsu’s target and security validation, database URL parser, secret lookup,
+catalog validation and workload loader on overlapping cases. The remaining decisions are explicit
 Blood abstractions of the cited Bash, SQL, Python, proxy, Compose, Helm and Terraform inputs.
 No model reads this checkout or invokes those interpreters. Their own integration tests are
 still needed to detect drift, including merges of overlays and actual schema validation.
@@ -35,7 +35,20 @@ equivalent readers, and compares one complete read cycle rather than simulating 
 Archive damage, read errors and prior-version compatibility are explicit inputs, not proofs
 of backup tools, actual images or a provider's durability.
 
-The boundary follows docs/release.md:17 and docs/release.md:58. Approval to serve customers,
+The split models distinguish the API and worker, their orchestration units, and each
+provider's loopback authority. A binding file has a path and an underlying file identity.
+Compose inspects the map contents; Helm can inspect only the references. Image identity
+means the configured reference for Compose and the final digest or tag reference for
+Helm, not inspected image bytes. A projection or checksum change means a request to roll
+one pod template, not successful replacement or automatic external key rotation. The models
+assume a coherent local receipt volume, no legacy writer or inherited grants and authorized
+operator-provisioned credentials; neither metadata isolation nor live IAM is inferred.
+Each split image loads synthetic role metadata from memory. A single queued order models
+independent API and worker restarts. The upgrade graph crosses two configuration edits with
+intervening or batched rendering; distinct checksum inputs stand for distinct revisions.
+Policy parity models matching and stale artifact classes, not a live filesystem comparison.
+
+The boundary follows docs/release.md:17 and docs/release.md:61. Approval to serve customers,
 staging validation against real infrastructure, operator sequencing outside the shipped
 commands, continuous availability, online backups, live failover and schema downgrade are
 not automated release gates. A successful preview, startup or smoke run is not that evidence.
@@ -43,32 +56,47 @@ not automated release gates. A successful preview, startup or smoke run is not t
 | Rule | Source | Safety contract |
 | --- | --- | --- |
 | release-deploy-command | bin/deploy:5 | Deploy accepts exactly one self-hosted, aws or gcp target and one plan, migrate, up, status or stop action before dispatch. |
-| release-deploy-modes | bin/deploy:28 | Compose accepts only mtls or managed data and off, staging or production ACME, defaulting to mtls and off. |
-| release-worker-count | bin/deploy:12 | Only worker counts 1 through 4 are valid, with self-hosting restricted to the default 1 and no worker service. |
-| release-cloud-bindings | bin/deploy:20 | Cloud up requires an absolute readable file with nonempty string bindings for invoices, order-placed, issue-receipt and ReportsKey. |
-| release-aws-region | bin/deploy:23 | AWS up requires a nonempty region; other targets and offline previews do not. |
-| release-compose-preview | bin/deploy:53 | Plan renders only project, worker count and service image, ports, namespace and command without starting anything or exposing environment or mount contents. |
-| release-compose-status | bin/deploy:67 | Status only inspects services in the selected project. |
-| release-compose-migration | bin/deploy:59 | Migrate waits for the isolated owner provider before a single one-shot job and starts neither runtime nor cloud nor public ingress services. |
-| release-migration-cleanup | bin/deploy:58 | The deploy wrapper requests owner-provider removal on both successful and failed migration exits. |
-| release-private-transition | bin/deploy:63 | Private up refuses a project with an existing ACME container, even if that container is stopped. |
-| release-compose-stop | bin/deploy:68 | Stop removes this project's containers and orphans, not named volumes, external networks or provisioned resources. |
-| release-compose-topology | tests/deploy.sh:12 | Runtime services share the edge namespace with only loopback HTTPS published by the edge, not provider or app ports. |
+| release-deploy-modes | bin/deploy:59 | Compose accepts only mtls or managed data and off, staging or production ACME, defaulting to mtls and off. |
+| release-worker-count | bin/deploy:55 | Compose accepts 1 through 4 workers on cloud or split deployments; shared self-hosting requires 1 and starts no worker service. |
+| release-cloud-bindings | bin/deploy:48 | Shared cloud up requires an absolute readable file with nonempty string bindings for invoices, order-placed, issue-receipt and ReportsKey. |
+| release-compose-layout | bin/deploy:14 | The default shared layout and opt-in split are the only Compose layouts; split requires mtls data even when migrating. |
+| release-split-images | bin/deploy:25 | Split nonmigration actions require distinct nonempty API and worker image references, with separate placeholders supplied only for plan. |
+| release-split-migration | bin/deploy:17 | Split migration uses the standard owner job and image without split runtime overlays, images, binding maps or public ingress. |
+| release-split-binding-files | bin/deploy:39 | Split cloud up requires two absolute regular binding files that do not resolve to the same underlying file. |
+| release-split-binding-content | bin/deploy:42 | Split cloud up requires exactly the API invoices and ReportsKey map and worker invoices, order-placed and issue-receipt map with nonempty string values and identical bucket IDs. |
+| release-aws-region | bin/deploy:52 | AWS up requires a nonempty region; other targets and offline previews do not. |
+| release-compose-preview | bin/deploy:84 | Plan renders only project, worker count and service image, ports, namespace and command without starting anything or exposing environment or mount contents. |
+| release-compose-status | bin/deploy:98 | Status only inspects services in the selected project. |
+| release-compose-migration | bin/deploy:90 | Migrate waits for the isolated owner provider before a single one-shot job and starts neither runtime nor cloud nor public ingress services. |
+| release-migration-cleanup | bin/deploy:89 | The deploy wrapper requests owner-provider removal on both successful and failed migration exits. |
+| release-private-transition | bin/deploy:94 | Private up refuses a project with an existing ACME container, even if that container is stopped. |
+| release-compose-stop | bin/deploy:99 | Stop removes this project's containers and orphans, not named volumes, external networks or provisioned resources. |
+| release-compose-topology | deploy/isolated/compose.yaml:48 | Compose keeps application and provider ports unpublished and the edge HTTPS binding on loopback, separating the split worker namespace from the API edge. |
 | release-runtime-hardening | deploy/secure/compose.yaml:1 | Deployment containers use nonroot identities and read-only roots with all capabilities dropped and privilege escalation disabled. |
-| release-runtime-profile | tests/chart.sh:61 | Release application processes select external security, disable wildcard binding and connect to the role-specific passwordless loopback provider. |
-| release-receipt-placement | deploy/targets.md:57 | Only self-hosted storefronts mount persistent receipt storage and consume locally; cloud deployments use a bridge and separate worker. |
+| release-runtime-profile | tests/chart.sh:62 | Release application processes select external security, disable wildcard binding and connect to the role-specific passwordless loopback provider. |
+| release-receipt-placement | deploy/isolated/README.md:12 | Only self-hosting mounts receipt storage, writable by the shared storefront or the split worker and read-only for the split API; cloud uses a bridge and separate worker. |
 | release-bindings-mount | deploy/chart/README.md:30 | Only the cloud bridge mounts the identifier map, read-only, never as application credentials. |
 | release-provider-startup | deploy/secure/cloud.yaml:7 | Compose gates API and worker startup on database and applicable bridge health, with managed API startup also gated on cache health. |
-| release-process-selection | examples/storefront/main.blood:69 | Worker and migrate take no extra arguments, require valid external deployment settings and never start HTTP; worker additionally requires a cloud target. |
-| release-report-secret | examples/storefront/runtime.blood:146 | Cloud startup requires the provider's nonempty ReportsKey without local fallback; the optional self-hosted key cannot be empty when set. |
+| release-process-selection | examples/storefront/main.blood:69 | The standard image's worker and migrate commands take no extra arguments, require valid external deployment settings and never start HTTP; worker additionally requires a cloud target. |
+| release-report-secret | examples/storefront/runtime.blood:150 | Cloud startup requires the provider's nonempty ReportsKey without local fallback; the optional self-hosted key cannot be empty when set. |
 | release-report-access | examples/storefront/runtime.blood:19 | A configured reports key requires a matching bearer token before reading reports. |
 | release-runtime-readiness | examples/storefront/runtime.blood:60 | A failed SQL or Redis read prevents readiness; worker progress is not readiness evidence. |
 | release-cloud-cutover | tests/cloud.sh:50 | A cloud API leaves committed delivery pending without workers rather than creating local receipts or acknowledging on their behalf. |
 | release-data-bootstrap | deploy/secure/bootstrap.sql:3 | Only the owner owns orders; runtime gets connect and schema usage without public database access or public schema creation. |
 | release-data-timeouts | deploy/secure/bootstrap.sql:6 | Runtime SQL defaults to a 15-second statement limit, 5-second lock limit, 30-second idle transaction limit and pg_catalog-first search path. |
 | release-managed-bootstrap | deploy/managed/bootstrap.sql:17 | Successful managed bootstrap revokes its temporary non-inherited operator membership in the owner role. |
-| release-runtime-grants | deploy/secure/grants.sql:2 | Runtime grants are limited to order and report reads and inserts, subscription reads, delivery CRUD, sequence usage and cron reads and cursor updates. |
-| release-runtime-database | examples/storefront/runtime.blood:112 | External API and worker require verified app-role sessions, matching subscription and schedule, required DML and sequence privileges, and no DDL or cron definition changes. |
+| release-runtime-grants | deploy/secure/grants.sql:2 | Shared runtime grants are limited to order and report reads and inserts, subscription reads, delivery CRUD, sequence usage and cron reads and cursor updates. |
+| release-runtime-database | examples/storefront/runtime.blood:112 | Shared external API and worker require verified app-role sessions, matching subscription and schedule, required DML and sequence privileges, and no DDL or cron definition changes. |
+| release-split-logins | deploy/isolated/roles.sql:2 | Both split logins receive orders connection and public schema usage with runtime timeouts and search path but no administrative, replication, RLS bypass or DDL privileges. |
+| release-split-business-grants | deploy/isolated/grants.sql:2 | Only the split API receives order and report reads and inserts, cron reads, cursor-column updates and cron sequence usage. |
+| release-split-queue-grants | deploy/isolated/grants.sql:5 | Both split roles read subscription metadata and use the broker sequence; only the API inserts deliveries and only the worker reads, deletes and updates the seven settlement columns. |
+| release-split-database-identity | deploy/isolated/compose.yaml:20 | The split API and worker each use a passwordless loopback URL, PgBouncer identity, client certificate mount and health query matching only their own SQL role. |
+| release-split-entrypoints | deploy/isolated/entries.json:2 | Dedicated role images run their native entry without a shared worker argument or runtime override, placing the edge and four application services only on API and fulfillment.issue only on worker. |
+| release-split-bridge | deploy/isolated/cloud.yaml:34 | Split cloud Compose places one bridge per role namespace with its own role selector and read-only grants and role-specific bindings, never the peer's binding file. |
+| release-split-api-material | tests/isolated.sh:99 | Only the split API side receives read-only checkout policy, ingress and Redis configuration; workers receive no cache URL, client key, proxy or application secret variables. |
+| release-split-progress-probe | deploy/chart/templates/workload.yaml:224 | Only split workers enable the health command with private memory-backed progress storage; Helm wires it to readiness rather than liveness. |
+| release-split-provider-startup | deploy/isolated/cloud.yaml:50 | A split role starts only after its own database provider and applicable cloud bridge are healthy, independently of the peer workload. |
+| release-split-independent-delivery | tests/isolated.sh:105 | Stopping the split worker leaves a new order queued without a receipt; a restarted worker can deliver with the API offline and a restarted API reads the matching receipt. |
 | release-data-credentials | deploy/secure/README.md:38 | Database credentials mount only into the matching runtime or migration provider and never into application processes. |
 | release-postgres-channel | deploy/secure/pgbouncer.ini:17 | The single-role loopback session pool resets backend state and requires TLS 1.2 or 1.3 with full upstream name and chain verification. |
 | release-redis-channel | deploy/secure/haproxy.cfg:42 | In mtls mode the loopback Redis listener uses a client certificate, TLS, SNI and verified server chain and DNS name. |
@@ -89,24 +117,37 @@ not automated release gates. A successful preview, startup or smoke run is not t
 | release-acme-state | deploy/acme/compose.yaml:31 | ACME account and certificate state persists through restart in volumes separated by project and issuer mode. |
 | release-chart-inputs | deploy/chart/values.schema.json:4 | The chart rejects missing required or unknown fields and ill-typed or malformed names, hosts, images and IPv4 CIDRs, including a zero prefix length. |
 | release-chart-platform | deploy/chart/Chart.yaml:6 | The native-sidecar chart requires Kubernetes 1.33 or later and selects Linux amd64 nodes. |
-| release-chart-target | deploy/chart/values.schema.json:99 | Self-hosting forbids cloud inputs; cloud targets require bridge and named bindings with AWS role and region or GCP service account and optional signer, never mixed identities. |
-| release-chart-secrets | deploy/chart/templates/workload.yaml:13 | Owner, runtime, edge, server TLS and any mounted bindings Secret must be distinct; bindings ConfigMap must not alias the release's provider configuration. |
-| release-chart-migration | deploy/chart/templates/workload.yaml:41 | Migration renders only a no-retry 300-second owner Job with PgBouncer, without a runtime Deployment, cloud identity, ingress, receipt mount or scaling resources. |
-| release-chart-identity | deploy/chart/templates/workload.yaml:20 | Only cloud runtime service accounts request target-specific identity annotations; no release asks for automatic Kubernetes API tokens or application RBAC. |
-| release-chart-aws-identity | deploy/chart/templates/workload.yaml:67 | The AWS pod requests IRSA injection only for the bridge and disables EC2 metadata credential fallback there. |
-| release-chart-network | deploy/chart/templates/network.yaml:52 | Network policy scopes ingress to runtime edge ports and egress to DNS and PostgreSQL plus runtime Redis, cloud HTTPS excluding link-local, and GCP-only metadata exceptions. |
-| release-chart-probes | deploy/chart/templates/workload.yaml:155 | Native sidecars gate app startup on database and applicable bridge and cache listeners; runtime readiness checks the API and applicable bridge. |
-| release-chart-redirect | deploy/chart/templates/providers.yaml:50 | The chart's plaintext edge redirects only GET or HEAD slash paths to the configured HTTPS host and denies other requests without forwarding. |
-| release-chart-certificate | deploy/chart/templates/network.yaml:25 | Only a runtime with a configured issuer requests a host-specific Certificate, always rotating the key and renewing at 33 percent remaining lifetime. |
-| release-chart-rotation | deploy/chart/templates/workload.yaml:181 | Edge liveness detects projected key changes or listener loss and requests an edge-only restart after two failures, without automatic fallback to offline keys. |
-| release-fixed-replicas | deploy/chart/values.schema.json:16 | Fixed cloud counts are integers 1 through 16; self-hosting always uses one replica and Recreate updates. |
-| release-scaling-admission | deploy/chart/values.schema.json:94 | Autoscaling is opt-in only for a cloud runtime with fixed-count input left at 1, never migration or self-hosting. |
+| release-chart-target | deploy/chart/values.schema.json:141 | Shared Helm self-hosting forbids cloud inputs; cloud targets require bridge and named bindings with AWS role and region or GCP service account and optional signer, never mixed identities. |
+| release-chart-secrets | deploy/chart/templates/_validate.tpl:54 | All configured shared and split PostgreSQL, edge, server TLS and mounted bindings Secrets must be distinct, and no bindings ConfigMap can alias a generated provider map. |
+| release-chart-migration | deploy/chart/templates/workload.yaml:31 | Migration renders only a no-retry 300-second owner Job with PgBouncer, without a runtime Deployment, cloud identity, ingress, receipt mount or scaling resources. |
+| release-chart-identity | deploy/chart/templates/workload.yaml:10 | Only cloud runtime service accounts request target-specific identity annotations; no release asks for automatic Kubernetes API tokens or application RBAC. |
+| release-chart-aws-identity | deploy/chart/templates/workload.yaml:63 | The AWS pod requests IRSA injection only for the bridge and disables EC2 metadata credential fallback there. |
+| release-chart-network | deploy/chart/templates/network.yaml:53 | Only edge pods receive ingress and Redis egress; all pods get DNS and PostgreSQL plus cloud runtimes get HTTPS excluding link-local and GCP-only metadata exceptions. |
+| release-chart-probes | deploy/chart/templates/workload.yaml:156 | Native sidecars gate app startup on database and applicable bridge and cache listeners; edge readiness checks the API and applicable bridge. |
+| release-chart-split-mode | deploy/chart/templates/_validate.tpl:11 | Split rendering requires AWS or GCP runtime, top-level replicas 1, no autoscaling and no shared identity or bindings, even without schema validation. |
+| release-chart-split-fields | deploy/chart/values.schema.json:37 | Split requires exactly two complete role configurations with image, replicas, PostgreSQL secret, identity and bindings; disabled split forbids either role's settings. |
+| release-chart-split-identities | deploy/chart/templates/_validate.tpl:23 | Each split role requires only its target's identity type without signing, with distinct principals after case folding and ignoring AWS role paths. |
+| release-chart-split-images | deploy/chart/templates/_validate.tpl:33 | Helm requires distinct shared, API and worker image references and rejects reuse of a digest under different names. |
+| release-chart-split-bindings | deploy/chart/templates/_validate.tpl:36 | Each split role requires an external named Secret or ConfigMap, with distinct binding names even across kinds. |
+| release-chart-split-selectors | tests/split-chart.sh:48 | API and worker have disjoint named Deployments, service accounts, provider maps and policies with matching component selectors; only API gets the release Service and optional Certificate. |
+| release-chart-split-accounts | tests/split-chart.sh:94 | Each split pod uses its own KSA and cloud principal, requesting bridge-only IRSA with metadata fallback disabled on AWS or metadata-enabled nodes on GCP, without automatic Kubernetes tokens. |
+| release-chart-split-policy | deploy/chart/templates/providers.yaml:12 | Each split provider map contains only that component's grants and API-only checkout policy; missing required packaged policy prevents rendering. |
+| release-chart-split-projection | deploy/chart/templates/workload.yaml:249 | Only the split bridge receives the read-only bindings projection combining its role's grants and that role's external binding map, with matching role and no signer. |
+| release-chart-split-parity | tests/split-chart.sh:9 | Packaged checkout policy, role grants and rendered database identities must match the corresponding repository sources. |
+| release-chart-split-replicas | deploy/chart/README.md:36 | Split API and worker independently accept integer fixed counts 1 through 16 and receive per-component spread and matching one-unavailable budgets only above one. |
+| release-chart-split-upgrade | tests/split-chart.sh:132 | Updating the worker image or count leaves the API Deployment unchanged, and changing API count, TLS or Redis leaves the worker Deployment unchanged. |
+| release-chart-split-checksums | deploy/chart/templates/workload.yaml:55 | Every split pod template incorporates its own provider configuration and cloud identity checksums so changing either updates the corresponding template. |
+| release-chart-redirect | deploy/chart/templates/providers.yaml:60 | The chart's plaintext edge redirects only GET or HEAD slash paths to the configured HTTPS host and denies other requests without forwarding. |
+| release-chart-certificate | deploy/chart/templates/network.yaml:26 | Only a runtime with a configured issuer requests a host-specific Certificate, always rotating the key and renewing at 33 percent remaining lifetime. |
+| release-chart-rotation | deploy/chart/templates/workload.yaml:182 | Edge liveness detects projected key changes or listener loss and requests an edge-only restart after two failures, without automatic fallback to offline keys. |
+| release-fixed-replicas | deploy/chart/values.schema.json:29 | Fixed cloud counts are integers 1 through 16; self-hosting always uses one replica and Recreate updates. |
+| release-scaling-admission | deploy/chart/templates/_validate.tpl:11 | Autoscaling is opt-in only for a shared cloud runtime with fixed-count input left at 1, never migration, split or self-hosting. |
 | release-scaling-range | deploy/chart/templates/autoscaling.yaml:2 | Autoscaling limits are ordered integers from 2 through 16 and CPU utilization is an integer from 1 through 100. |
-| release-scaling-requests | deploy/chart/values.schema.json:27 | CPU autoscaling requires and renders one integer request from 1 through 8000 millicores per app container and native sidecar. |
+| release-scaling-requests | deploy/chart/values.schema.json:51 | CPU autoscaling requires and renders one integer request from 1 through 8000 millicores per app container and native sidecar. |
 | release-scaling-ownership | tests/autoscale.sh:45 | The CPU autoscaler targets the entire release Deployment and Helm omits fixed replicas on install and upgrade. |
 | release-scaling-stability | deploy/chart/templates/autoscaling.yaml:26 | Scale-in requests a 300-second stabilization window and at most one pod per 60 seconds. |
-| release-cloud-rollout | deploy/chart/templates/workload.yaml:49 | Cloud updates request zero unavailable, one surge pod, five ready seconds and a 60-second termination grace period. |
-| release-disruption-budget | tests/chart.sh:117 | Only replicated or autoscaled runtimes request soft node spread and a one-unavailable disruption budget matching the workload selector. |
+| release-cloud-rollout | deploy/chart/templates/workload.yaml:39 | Cloud updates request zero unavailable, one surge pod, five ready seconds and a 60-second termination grace period. |
+| release-disruption-budget | tests/chart.sh:118 | Only replicated or autoscaled runtimes request soft node spread and a one-unavailable disruption budget matching the workload selector. |
 | release-plan-prefix | deploy/catalog/main.tf:7 | Deployment prefixes are lowercase letter-led alphanumeric groups with single hyphens and no reserved goog, sthree or amzn-s3-demo prefix per the catalog filter. |
 | release-plan-ownership | deploy/catalog/main.tf:34 | Terraform accepts only named apps, unique nonblank service names and supported resources owned by a declared service. |
 | release-plan-identifiers | deploy/catalog/main.tf:84 | Resource names are alphanumeric groups with single dot, underscore or hyphen separators, unique per kind after lowercase hyphen normalization. |

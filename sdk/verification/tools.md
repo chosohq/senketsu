@@ -11,25 +11,38 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 - Runner models use one compatible and one incompatible rebuild, one competing session, two start generations, a preferred port with a free successor and a conflicting listener. Timeouts are outcomes, not elapsed-time guarantees. Installation models a digest comparison, not archive parsing. The session log is an event mask with a generation owner; actual file permissions and log text require the session integration test.
 - Fork states use distinct source, sibling and target identities. The two low row bits represent application data and migration state; the high bits represent excluded job and queue state. File staging, label ownership, logical dump, checked Redis restore and ordinary rollback are separate effects. The pending marker blocks a stranded target; there is no cross-system atomicity claim. A smoke GET distinguishes successful, failed and interrupted requests; curl redirect and proxy behavior is an external assumption.
 - The models call SDK profile, naming, catalog, URL, request-field and typed client code directly. Fixed environments, a fixed clock and the in-memory HTTP recorder supply controlled inputs and inspect outgoing calls without a listener. The shell, jq, JavaScript, MCP observer and RPC generator live outside this package. Their decision and publication models represent input classes, selected fields, symbol and reference graphs, and output ownership, not executions of those other programs. Repeatability compares emitted binding sets, not generated file bytes; fixture comparisons still check those. The gRPC helper model covers endpoint and timeout configuration, not HTTP/2 behavior.
-- Protocol evidence remains in tests/sessions.sh, tests/namespaces.sh, tests/debug.sh, tests/codegen.sh, tests/graphql.sh and tests/grpc.sh. In particular the models do not establish arbitrary SQL safety, prove a complete GraphQL validator, inspect every error string, check a real listener's process tree or guarantee rollback after a cleanup failure.
+- Scaffolding assumes a trusted workspace and cooperating scaffold writers. Staging and each filesystem publication are separate effects. The low file bit denotes the original handler; two other bits denote candidate additions. Faults represent occupied paths, links, edited manifest or registry and conflicting registration. A failed service addition may leave an unregistered directory or mismatched registration files, not a transaction across three renames. Generated names and paths need not pass a later catalog validation: for example the syntactically valid service name dev produces a reserved dashboard path. The model keeps the SDK's subsequent refusal distinct from scaffold admission.
+- Streaming models use the mixed Shelf descriptor, discrete monotonic time, symbolic messages and three counter IDs. The duplex model uses two ordered payloads (161 with a retained unknown-field marker, then 7), a separate invalid zero ID, and message token 1 for missing book. It distinguishes staged, flushed and received replies, late errors and interrupted siblings. The counter model explores individual sends through the first excess message. The fixture's limits are not global transport limits. Wire decoding, HTTP/2 framing, polling and socket delivery are abstract effects, not proofs about Blood's transport or live networks.
+- Protocol evidence remains in tests/sessions.sh, tests/namespaces.sh, tests/debug.sh, tests/codegen.sh, tests/graphql.sh, tests/grpc.sh, tests/grpc-streaming.sh and tests/scaffold.sh. In particular the models do not establish arbitrary SQL safety, prove a complete GraphQL validator, inspect every error string, check a real listener's process tree or guarantee rollback after a cleanup failure.
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| tools-install-integrity | bin/senketsu:140 | Setup may install a downloaded toolchain only after its pinned archive checksum passes. |
+| tools-install-integrity | bin/senketsu:147 | Setup may install a downloaded toolchain only after its pinned archive checksum passes. |
 | tools-locked-build | bin/README.md:21 | Workspace checks, builds and tests must use frozen dependencies, not resolve new versions. |
-| tools-dev-target | bin/senketsu:79 | Run, inspect, cron and MCP require the local self-hosted profile and a valid TCP port. |
-| tools-cron-request | bin/senketsu:95 | Manual cron sends an empty loopback dashboard POST to one literal job and only attaches a validated explicit replay ID. |
-| tools-plan-effects | bin/senketsu:304 | Printing a plan must not provision services or start the app listener. |
-| tools-run-ownership | bin/senketsu:331 | Only one run may hold a checkout, entry and app namespace and no run may enter a fork in progress or a pending fork. |
-| tools-managed-resources | bin/README.md:48 | Development preserves explicit bindings and otherwise assigns persistent resources by checkout, entry, app and logical name, never declaration order. |
-| tools-run-cleanup | bin/senketsu:118 | Runner cleanup stops its own app before its managed containers and retains development volumes. |
-| tools-watch-replacement | bin/senketsu:396 | A failed build leaves the previous app running and a rebuilt app may replace it only under an unchanged managed manifest. |
-| tools-dashboard-build | bin/senketsu:258 | Reuse a dashboard only with a nonempty index and either an explicit prebuilt root or matching input and output stamps in run mode. |
-| tools-build-environment | bin/senketsu:274 | Dashboard builds, GraphQL generation and MCP startup discard inherited database, cache and secret bindings. |
-| tools-test-environment | bin/README.md:107 | Test mode replaces development bindings, storage, port and dashboard settings, drops inherited secrets and supplies a fresh storefront E2E key. |
-| tools-test-services | bin/senketsu:349 | Tests reserve SDK binding names and use disposable app, SDK and broker databases and a distinct SDK cache. |
-| tools-test-gates | bin/senketsu:369 | Run E2E only after uncached native tests pass and the launched app is alive with a responding catalog. |
-| tools-test-cleanup | bin/README.md:119 | Test exit, failure or interrupt removes the runner's disposable containers, anonymous volumes and scratch data without removing checkout data. |
+| tools-run-alias | bin/senketsu:75 | Run forwards attach, list, stop and status to the same session actions and options after optional redaction; only detach requests a new session. |
+| tools-scaffold-dispatch | bin/scaffold:14 | Dispatch only app new, app init and service new with their exact operand counts and required app option, never a runner launch. |
+| tools-scaffold-name | bin/scaffold:7 | App and service names must be lowercase ASCII slugs of 1–63 characters with an initial letter, single internal hyphens and no all or shared. |
+| tools-scaffold-path | bin/scaffold:11 | Adoption and service addition require canonical relative package members with regular nonlinked manifests; adopted directories must resolve inside the member and generated apps must be under examples. |
+| tools-scaffold-lock | bin/scaffold:39 | Serialize scaffold writers through validation and publication so contenders cannot both claim one destination or discard a successful sibling registration. |
+| tools-scaffold-new | bin/scaffold:84 | Publish a complete staged starter under a real examples directory only into an absent destination, never replacing an existing file, directory or link. |
+| tools-scaffold-init | bin/scaffold:78 | Adoption adds only a previously absent app manifest for the supplied service root, rejecting conflicting service manifests and preserving source, package and workspace. |
+| tools-scaffold-ownership | bin/scaffold:121 | Add a service only to matching generated manifest and registry contents, rejecting missing, linked, edited or already registered targets. |
+| tools-scaffold-publication | bin/scaffold:126 | Install the new handler without replacement before registry then manifest, never replacing another handler or reporting success after a partial move. |
+| tools-scaffold-identity | bin/README.md:26 | Normalize hyphens only in Blood symbols and entry names; emitted source roots, registry services and their public GET routes must retain the original identities. |
+| tools-scaffold-routing | bin/scaffold:71 | Generated dispatch must select the route's service and reject unknown services; the generated entry must configure a valid catalog before running. |
+| tools-dev-target | bin/senketsu:86 | Run, inspect, cron and MCP require the local self-hosted profile and a valid TCP port. |
+| tools-cron-request | bin/senketsu:102 | Manual cron sends an empty loopback dashboard POST to one literal job and only attaches a validated explicit replay ID. |
+| tools-plan-effects | bin/senketsu:311 | Printing a plan must not provision services or start the app listener. |
+| tools-run-ownership | bin/senketsu:338 | Only one run may hold a checkout, entry and app namespace and no run may enter a fork in progress or a pending fork. |
+| tools-managed-resources | bin/README.md:54 | Development preserves explicit bindings and otherwise assigns persistent resources by checkout, entry, app and logical name, never declaration order. |
+| tools-run-cleanup | bin/senketsu:125 | Runner cleanup stops its own app before its managed containers and retains development volumes. |
+| tools-watch-replacement | bin/senketsu:403 | A failed build leaves the previous app running and a rebuilt app may replace it only under an unchanged managed manifest. |
+| tools-dashboard-build | bin/senketsu:265 | Reuse a dashboard only with a nonempty index and either an explicit prebuilt root or matching input and output stamps in run mode. |
+| tools-build-environment | bin/senketsu:281 | Dashboard builds, GraphQL generation and MCP startup discard inherited database, cache and secret bindings. |
+| tools-test-environment | bin/senketsu:321 | Test mode replaces development bindings, storage, port and dashboard settings, drops inherited runtime settings and secrets and supplies a fresh storefront E2E key. |
+| tools-test-services | bin/senketsu:356 | Tests reserve SDK binding names and use disposable app, SDK and broker databases and a distinct SDK cache. |
+| tools-test-gates | bin/senketsu:376 | Run E2E only after uncached native tests pass and the launched app is alive with a responding catalog. |
+| tools-test-cleanup | bin/README.md:126 | Test exit, failure or interrupt removes the runner's disposable containers, anonymous volumes and scratch data without removing checkout data. |
 | tools-checkout-local | bin/session:86 | Detached sessions and namespace operations require local loopback development, checkout-managed bindings and a local Unix Docker endpoint. |
 | tools-session-exclusive | bin/session:111 | A checkout and entry may have at most one session even across data homes, and the supervisor must inherit the matching locks and start ID. |
 | tools-session-port | bin/session:68 | Reserve an unused locked port in 1024–65535, failing rather than substituting for an unavailable explicit port. |
@@ -58,7 +71,7 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-debug-metric | bin/debug.jq:49 | Reject malformed, nonfinite or duplicate metric series and duplicate labels; lookup returns only the named series. |
 | tools-debug-rows | bin/debug.jq:62 | Return only a successful rectangular table of text or null cells with a consistent total, never a raw database error. |
 | tools-debug-bucket | bin/debug.jq:73 | Filter object keys by literal prefix before paging and return only key, size, content type, ETag and revision. |
-| tools-mcp-local | bin/senketsu:173 | The stdio observer requires local loopback development without preview hosts and a nonprivileged port. |
+| tools-mcp-local | bin/senketsu:180 | The stdio observer requires local loopback development without preview hosts and a nonprivileged port. |
 | tools-mcp-tools | cli/mcp/observer/main.blood:82 | Only catalog, counters and trace reads may issue fixed loopback GETs; accept no arguments except a nonzero lower-hex trace ID for trace_get. |
 | tools-mcp-projection | cli/mcp/README.md:9 | Project only catalog structure, built-in integer counters, at most 20 recent summaries or matching structural trace links, never payloads or resource values. |
 | tools-mcp-bounds | cli/mcp/observer/main.blood:154 | Bound messages to 64 KiB, fetches to 3 seconds and 4 MiB and replies to 512 KiB, using generic errors for unavailable data. |
@@ -79,11 +92,29 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-graphql-request | codegen/graphql/generate.mjs:135 | POST only the named operation and its reachable fragments to a fixed service path on the supplied peer with variables separate from query text. |
 | tools-graphql-wire | codegen/graphql/generate.mjs:77 | Preserve original wire names and nullable values and omit absent optional or defaulted inputs instead of sending explicit null. |
 | tools-graphql-response | codegen/graphql/client.blood.tmpl:35 | Keep partial data and GraphQL errors together and reject failed transport, non-2xx, malformed or empty envelopes. |
-| tools-grpc-roots | bin/grpc:82 | Stage only distinct safe schema paths from declared roots without links or special files, bounded to 256 files and 4 MiB for sources and descriptors. |
-| tools-grpc-selection | codegen/grpc/generator/main.blood:35 | Default to root services only; explicit fully qualified selectors must resolve and cannot select undeclared imports. |
-| tools-grpc-unary | codegen/grpc/generator/main.blood:48 | Require supported packaged proto3 services, at most 256 selectors and 1–256 selected unary methods with canonical paths. |
-| tools-grpc-exposure | codegen/grpc/generator/main.blood:47 | Internal bindings include all selected methods; gateway requires explicit service or exact method exposure and removes other RPCs before descriptors and dispatchers are emitted. |
-| tools-grpc-output | bin/grpc:118 | Under an output lock replace only a separate absent, empty or checksum-matching generated tree, restoring the old tree on ordinary publish failure. |
+| tools-grpc-roots | bin/grpc:90 | Stage only distinct safe schema paths from declared roots without links or special files, bounded to 256 files and 4 MiB for sources and descriptors. |
+| tools-grpc-selection | codegen/grpc/generator/main.blood:40 | Default to root services only; explicit fully qualified selectors must resolve and cannot select undeclared imports. |
+| tools-grpc-unary | codegen/grpc/generator/main.blood:53 | Require supported packaged proto3 services, at most 256 selectors and 1–256 canonical methods, rejecting any selected streaming method unless streaming was enabled. |
+| tools-grpc-exposure | codegen/grpc/generator/main.blood:52 | Gateway filters exact services or methods before shape checks and dispatcher generation so a unary selection from a mixed service works without exposing private streams; internal includes all selected methods. |
+| tools-grpc-stream-flag | bin/grpc:38 | Streaming requires exactly one explicit opt-in, rejecting duplicate flags without publishing output. |
+| tools-grpc-stream-inventory | codegen/grpc/generator/main.blood:63 | Streaming inventories record both direction flags for every selected method including unary; legacy inventories omit both fields. |
+| tools-grpc-stream-order | tests/grpc-streaming.sh:52 | Selector duplicates and order cannot change descriptor order, method counts or generated dispatch, and an invalid selection must preserve previous bindings. |
+| tools-grpc-stream-envelope | tests/grpc-streaming.sh:116 | Malformed, over-1024-byte and truncated fixture requests terminate with invalid-argument, resource-exhausted and internal respectively, not a successful count. |
+| tools-grpc-list-request | sdk/grpc/README.md:145 | Invoke the server-stream hook exactly once after half-close for one request only; missing or multiple requests fail without replies. |
+| tools-grpc-list-page | codegen/grpc/fixtures/streaming.blood:19 | List emits ordered IDs from one through the requested limit including an empty page, rejecting limits above 32 without partial output. |
+| tools-grpc-list-metadata | codegen/grpc/fixtures/streaming.blood:29 | Successful pages expose the reference header and exact count trailer, including zero, before handle release. |
+| tools-grpc-count-admission | codegen/grpc/fixtures/streaming.blood:37 | Admit at most two concurrent counters; refusing a third cannot change a live call's count. |
+| tools-grpc-count-limit | codegen/grpc/fixtures/streaming.blood:43 | Each counter permits 1024 messages; a further message fails without incrementing or returning a successful total. |
+| tools-grpc-count-end | codegen/grpc/fixtures/streaming.blood:47 | A successful client stream returns exactly one total of its own messages, including zero, only after finish. |
+| tools-grpc-count-close | codegen/grpc/fixtures/streaming.blood:52 | Closing a completed, failed or reset counter releases only that stream ID and makes its slot reusable. |
+| tools-grpc-bidi-open | tests/grpc-streaming.sh:143 | Echo opens without waiting for headers and permits the first response before the next send or request half-close. |
+| tools-grpc-bidi-order | codegen/grpc/fixtures/streaming.blood:61 | Echo returns each accepted message once in order with its unknown fields intact. |
+| tools-grpc-half-close | sdk/grpc/README.md:132 | Finishing closes only the send side; further sends fail and queued responses remain readable until the terminal status. |
+| tools-grpc-late-status | codegen/grpc/fixtures/streaming.blood:167 | A late zero-ID echo preserves earlier replies then returns not-found with message and binary details, never a successful stream end. |
+| tools-grpc-hook-visibility | sdk/grpc/README.md:143 | Messages queued in a synchronous server hook cannot reach a client before that hook returns. |
+| tools-grpc-stream-deadline | codegen/grpc/fixtures/streaming.blood:142 | The fixture charges connection time against its single two-second budget and receiving a reply cannot restart the remaining call deadline. |
+| tools-grpc-stream-isolation | sdk/grpc/README.md:140 | Cancellation or expiry affects only the owning live call, returns the corresponding error and leaves a sibling stream usable on the same client. |
+| tools-grpc-output | bin/grpc:127 | Under an output lock replace only a separate absent, empty or checksum-matching generated tree, restoring the old tree on ordinary publish failure. |
 | tools-grpc-loopback | codegen/grpc/consumer/loopback.blood:5 | The cleartext helper uses literal loopback only and a two-second connect and default RPC timeout. |
 | tools-generation-repeatability | docs/encore-rs.md:443 | Repeating generation with the same validated inputs and options must not change the emitted bindings. |
 | tools-generation-authority | sdk/grpc/README.md:6 | Generating a client or method inventory cannot add a catalog route, grant runtime access or start a listener. |

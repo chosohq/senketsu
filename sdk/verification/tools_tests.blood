@@ -269,14 +269,14 @@ priv fn tool_namespace_environment(i: u64) -> Observation {
 
 priv fn tool_test_environment(i: u64) -> Observation {
     let env: Map<str, str> = Map.new()
-    let keys = ["db", "cache", "secret", "port", "storage", "dashboard"]
+    let keys = ["db", "cache", "secret", "port", "storage", "dashboard", "SENKETSU_RUNTIME"]
     for j in 0..keys.len() { if tool_bit(i, 1 << j) { env.insert(keys[j].clone(), "development") } }
-    for key in ["db", "cache", "secret", "dashboard"] { let _ = env.remove(key) }
+    for key in ["db", "cache", "secret", "dashboard", "SENKETSU_RUNTIME"] { let _ = env.remove(key) }
     env.insert("port", "ephemeral")
     env.insert("storage", "scratch")
-    if tool_bit(i, 64) { env.insert("secret", "fresh") }
+    if tool_bit(i, 128) { env.insert("secret", "fresh") }
     for key in keys { if env.lookup(key) == .Some("development") { return .Violation } }
-    observe((env.lookup("secret") == .Some("fresh")) == (i >= 64) && env.contains("port") && env.contains("storage"), i % 64 != 0)
+    observe((env.lookup("secret") == .Some("fresh")) == (i >= 128) && env.contains("port") && env.contains("storage"), i % 128 != 0)
 }
 
 priv fn tool_test_services(i: u64) -> Observation {
@@ -325,7 +325,7 @@ test "proof tools-install-integrity" {
         assert_rule<ToolRunner, ToolRun, ToolRunEvent>("tools-watch-replacement", ToolRunner { rule: .Watch })
         assert_inputs("tools-dashboard-build", 32, tool_dashboard_build)
         assert_inputs("tools-build-environment", 64, tool_build_environment)
-        assert_inputs("tools-test-environment", 128, tool_test_environment)
+        assert_inputs("tools-test-environment", 256, tool_test_environment)
         assert_inputs("tools-test-services", 8, tool_test_services)
     }
 }
@@ -1587,16 +1587,38 @@ priv fn tool_grpc_unary(i: u64) -> Observation {
     let syntax = if tool_bit(i, 16) { "proto2" } else { "proto3" }
     let client_streaming = tool_bit(i, 32)
     let server_streaming = tool_bit(i, 64)
+    let streaming = tool_bit(i, 128)
     let valid = syntax == "proto3" && !package_name.is_empty() && selectors <= 256
     let emitted: u64 = 0
     for _ in 0..n {
-        if emitted >= 256 || client_streaming || server_streaming { valid = false; break }
+        if emitted >= 256 || (!streaming && (client_streaming || server_streaming)) { valid = false; break }
         emitted += 1
     }
-    tool_gate(valid && emitted > 0, i == 1 || i == 2)
+    let expected = if i < 128 { i == 1 || i == 2 } else { i % 32 == 1 || i % 32 == 2 }
+    tool_gate(valid && emitted > 0, expected)
 }
 
 priv fn tool_grpc_exposure(i: u64) -> Observation {
+    if i >= 14 {
+        let mask = (i - 14) % 16
+        let streaming = i >= 30
+        let selected: Vec<str> = []
+        let rpc = ["Lookup", "List", "Count", "Echo"]
+        for k in 0..4 { if tool_bit(mask, 1 << k) { selected.push(rpc[k].clone()) } }
+        let allowed = mask == 1 || (streaming && mask != 0)
+        let routes = tool_shelf(selected, streaming) ?? return tool_gate(false, allowed)
+        let observed: u64 = 0
+        for route in routes {
+            observed = observed | match route.path {
+                "/catalog.v1.Shelf/Lookup" => 1u64,
+                "/catalog.v1.Shelf/List" => 2u64,
+                "/catalog.v1.Shelf/Count" => 4u64,
+                "/catalog.v1.Shelf/Echo" => 8u64,
+                _ => return .Violation,
+            }
+        }
+        return observe(allowed && observed == mask, false)
+    }
     let selectors = ["", "shop.Books", "shop.Books.Get", "shop.Books.Internal", "common.Ids", "shop.Books.*", "shop.Missing"]
     let result = tool_rpc_methods("shop.Books", selectors[i % 7], i >= 7, true)
     let expected = i == 0 || (i >= 8 && i <= 10)
@@ -1628,8 +1650,8 @@ test "proof tools-graphql-documents" {
         assert_inputs("tools-graphql-response", 15, tool_graphql_response)
         assert_inputs("tools-grpc-roots", 40, tool_grpc_roots)
         assert_inputs("tools-grpc-selection", 10, tool_grpc_selection)
-        assert_inputs("tools-grpc-unary", 128, tool_grpc_unary)
-        assert_inputs("tools-grpc-exposure", 14, tool_grpc_exposure)
+        assert_inputs("tools-grpc-unary", 256, tool_grpc_unary)
+        assert_inputs("tools-grpc-exposure", 46, tool_grpc_exposure)
         assert_inputs("tools-grpc-loopback", 12, tool_grpc_loopback)
     }
 }
@@ -1793,5 +1815,680 @@ test "proof tools-graphql-output" {
         assert_rule<ToolPublication, ToolOutput, ToolOutputOp>("tools-grpc-output", ToolPublication { rule: .Grpc })
         assert_rule<ToolPublication, ToolOutput, ToolOutputOp>("tools-generation-repeatability", ToolPublication { rule: .Repeat })
         assert_inputs("tools-generation-authority", 24, tool_generation_authority)
+    }
+}
+
+priv fn tool_run_alias(i: u64) -> Observation {
+    let commands = ["attach", "list", "stop", "status", "--detach", "--watch", "start", "logs", "unknown"]
+    let arg = commands[i % 9]
+    let suffix = if tool_bit(i / 9, 1) { " --json" } else { "" }
+    let prefix = if tool_bit(i / 9, 2) { "--redact " } else { "" }
+    let line = "$prefix$arg$suffix"
+    let args = if line.starts_with("--redact ") { line[9..].clone() } else { line.clone() }
+    let verb = args.split(" ")[0].clone()
+    let action = match verb {
+        "attach" | "list" | "stop" | "status" => "session $args",
+        "--detach" => "session start$suffix",
+        "--watch" if suffix.is_empty() => "foreground",
+        _ => "invalid",
+    }
+    let expected = ["session attach", "session list", "session stop", "session status", "session start"]
+    if i % 9 < 5 { return observe(action == "${expected[i % 9]}$suffix", false) }
+    observe(action == (if i % 18 == 5 { "foreground" } else { "invalid" }), true)
+}
+
+priv fn tool_scaffold_dispatch(i: u64) -> Observation {
+    let commands = ["app:new", "app:init", "service:new", "service:init", "app:run"]
+    let count = 3 + (i / 5) % 4
+    let flag = if i < 20 { "--app" } else { "--root" }
+    let route = match commands[i % 5] {
+        "app:new" if count == 3 => "create",
+        "app:init" if count == 6 => "adopt",
+        "service:new" if count == 5 && flag == "--app" => "extend",
+        _ => "reject",
+    }
+    let expected = match i { 0 | 20 => "create", 16 | 36 => "adopt", 12 => "extend", _ => "reject" }
+    observe(route == expected, expected == "reject")
+}
+
+priv fn tool_scaffold_name(i: u64) -> Observation {
+    let names = ["a", "a-2", "a".repeat(63), "a".repeat(64), "a--b", "x-", "9x", "../path", "UP", "all", "shared", "a_b"]
+    let app = names[i / 12]
+    let service = names[i % 12]
+    for name in [app.clone(), service.clone()] {
+        if !valid_name(name, "service") || name == "all" || name == "shared" {
+            return tool_gate(false, i / 12 < 3 && i % 12 < 3)
+        }
+    }
+    tool_gate(true, i / 12 < 3 && i % 12 < 3)
+}
+
+priv fn tool_scaffold_path(i: u64) -> Observation {
+    let roots = ["examples/order", "apps/order", "../order", "/other", "examples/../order"]
+    let root = roots[i % 5]
+    let bits = i / 5
+    let adopt = tool_bit(bits, 1)
+    let manifest_regular = !tool_bit(bits, 2) && !tool_bit(bits, 4)
+    let canonical = if tool_bit(bits, 8) { "/other" } else { std.path.normalize("/repo/$root") }
+    let subdir = if tool_bit(bits, 16) { "../outside" } else { "src/orders" }
+    let resolved = if tool_bit(bits, 32) { "/other" } else { std.path.normalize("$canonical/$subdir") }
+    let member = !root.starts_with("/") && canonical == "/repo/$root" && manifest_regular
+    let target = if adopt { !tool_bit(bits, 64) && resolved == "$canonical/$subdir" } else { root.starts_with("examples/") }
+    let expected = if adopt { bits == 1 && i % 5 < 2 } else { bits % 16 == 0 && i % 5 == 0 }
+    tool_gate(member && target, expected)
+}
+
+priv fn tool_starter(app: str, service: str) -> Catalog {
+    let plan = Catalog { app: app.clone(), services: [] }
+    for name in ["greeter", service.clone()] {
+        plan.services.push(Service { name: name.clone(), routes: [Route { method: "GET", path: "/$name/{name}", public: true }] })
+    }
+    plan
+}
+
+priv fn tool_scaffold_identity(i: u64) -> Observation {
+    let apps = ["book-shop", "test"]
+    let names = ["status-page", "catalog"]
+    let app = apps[i / 2]
+    let service = names[i % 2]
+    let plan = tool_starter(app, service)
+    let entry = "app_${app.replace("-", "_")}.main"
+    let symbol = "route_${service.replace("-", "_")}"
+    let entries = ["app_book_shop.main", "app_test.main"]
+    let symbols = ["route_status_page", "route_catalog"]
+    let path = plan.services[1].routes[0].path
+    let valid = (try plan.validate()).is_ok() && entry == entries[i / 2] && symbol == symbols[i % 2]
+        && plan.app == app && plan.services[1].name == service && path == "/$service/{name}"
+    observe(valid, app.contains("-") || service.contains("-"))
+}
+
+priv fn tool_scaffold_routing(i: u64) -> Observation {
+    let names = ["status-page", "dev", "greeter"]
+    let paths = ["/greeter/Ada", "/status-page/Ada", "/unknown/Ada"]
+    let plan = tool_starter("book-shop", names[i / 3])
+    if (try plan.validate()).is_err() { return tool_gate(false, i < 3) }
+    let builder = http.RouterBuilder.new()
+    plan.mount(mut builder) ?? return .Violation
+    let router = builder.compile() ?? return .Violation
+    let hit = http.Hit { index: 0, params: [], query: "" }
+    match router.resolve(.Get, paths[i % 3], "", mut hit) {
+        .Some { index } => {
+            let owner = plan.services.get_view(index / 65536) ?? return .Violation
+            let expected = ["greeter", "status-page", "unknown"]
+            observe(i < 2 && owner.name == expected[i % 3] && hit.params.len() == 1 && hit.params[0].value == "Ada", false)
+        },
+        .None => observe(i == 2, true),
+        _ => .Violation,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolCreatePhase { Idle, Staged, Handler, Registry }
+@derive(Copy, Eq, Hash)
+priv struct ToolCreate {
+    fault: u8,
+    same_name: bool,
+    owner: u8 = 0,
+    phase: ToolCreatePhase = .Idle,
+    attempted: u8 = 0,
+    accepted: u8 = 0,
+    files: u8 = 0,
+    registry: u8 = 0,
+    manifest: u8 = 0,
+    staged: u8 = 0,
+    waited: bool = false,
+    interrupted: bool = false,
+}
+@derive(Copy)
+priv enum ToolCreateRule { Lock, New, Init, Ownership, Publish }
+@derive(Copy)
+priv struct ToolScaffold { rule: ToolCreateRule }
+
+impl SafetyRule<ToolCreate, u8> for ToolScaffold {
+    fn init(m: Self, mut out: Vec<ToolCreate>) {
+        for fault in 0..6 {
+            let start: u8 = if m.rule is .New | .Init { 0 } else { 1 }
+            for same_name in [false, true] {
+                out.push(ToolCreate { fault: fault.to_u8(), same_name, files: start, registry: start, manifest: start })
+            }
+        }
+    }
+    fn actions(_m: Self, _s: ToolCreate, mut out: Vec<u8>) {
+        out.push(1)
+        out.push(2)
+        out.push(3)
+    }
+    fn step(m: Self, s: ToolCreate, a: u8) -> Option<ToolCreate> {
+        let n = s
+        if a == 3 {
+            if s.owner == 0 { return .None }
+            n.phase = .Idle
+            n.owner = 0
+            n.interrupted = true
+            return .Some(n)
+        }
+        let target: u8 = if s.same_name || a == 1 { 2 } else { 4 }
+        if s.owner != 0 && s.owner != a { n.waited = true; return .Some(n) }
+        match s.phase {
+            .Idle => {
+                if s.attempted & a != 0 { return .None }
+                n.attempted = s.attempted | a
+                let occupied = s.fault == 1 || s.fault == 2
+                let edited = s.fault == 3 || s.fault == 4
+                let conflict = s.fault == 5
+                if m.rule is .New | .Init {
+                    if occupied || conflict || s.manifest != 0 { return .Some(n) }
+                } else if occupied || edited || conflict || s.registry != s.manifest
+                    || (s.files & target) != 0 || (s.manifest & target) != 0 { return .Some(n) }
+                n.staged = s.manifest | target
+                n.owner = a
+                n.phase = .Staged
+                return .Some(n)
+            },
+            .Staged => {
+                if m.rule is .New | .Init {
+                    if m.rule is .New { n.files = s.staged; n.registry = s.staged }
+                    n.manifest = s.staged
+                } else {
+                    n.files = s.files | target
+                    n.phase = .Handler
+                    return .Some(n)
+                }
+            },
+            .Handler => { n.registry = s.staged; n.phase = .Registry; return .Some(n) }
+            .Registry => n.manifest = s.staged,
+        }
+        n.accepted = s.accepted | a
+        n.phase = .Idle
+        n.owner = 0
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolCreate) -> Observation {
+        if s.attempted == 0 { return .Pending }
+        if s.phase != .Idle && s.owner == 0 { return .Violation }
+        let blocked = s.fault == 1 || s.fault == 2 || s.fault == 5
+        match m.rule {
+            .New | .Init => {
+                if s.accepted == 3 || (blocked && s.manifest != 0) { return .Violation }
+                if m.rule is .Init && (s.files != 0 || s.registry != 0) { return .Violation }
+                if m.rule is .New && (s.files != s.registry || s.registry != s.manifest) { return .Violation }
+                if s.phase == .Idle { return observe((s.manifest != 0) == (s.accepted != 0), blocked) }
+            },
+            .Lock => {
+                if s.same_name && s.accepted == 3 { return .Violation }
+                if s.accepted == 3 { return observe(s.files == 7 && s.manifest == 7 && s.registry == 7, s.waited) }
+            },
+            .Ownership => {
+                if s.fault != 0 { return observe(s.files == 1 && s.registry == 1 && s.manifest == 1 && s.accepted == 0, true) }
+                if s.accepted != 0 { return observe((s.files & 1) != 0 && s.files != 1, false) }
+            },
+            .Publish => {
+                if s.manifest & ~s.registry != 0 || s.registry & ~s.files != 0 { return .Violation }
+                let successes: u8 = if s.same_name && s.accepted != 0 { 2 } else { s.accepted * 2 }
+                if s.manifest != 1 + successes { return .Violation }
+                if s.phase == .Idle && (s.accepted != 0 || s.interrupted) { return observe(s.files & 1 == 1, s.interrupted) }
+            },
+        }
+        .Pending
+    }
+}
+
+test "proof tools-run-alias" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-run-alias", 36, tool_run_alias)
+        assert_inputs("tools-scaffold-dispatch", 40, tool_scaffold_dispatch)
+        assert_inputs("tools-scaffold-name", 144, tool_scaffold_name)
+        assert_inputs("tools-scaffold-path", 640, tool_scaffold_path)
+        assert_rule<ToolScaffold, ToolCreate, u8>("tools-scaffold-lock", ToolScaffold { rule: .Lock })
+        assert_rule<ToolScaffold, ToolCreate, u8>("tools-scaffold-new", ToolScaffold { rule: .New })
+        assert_rule<ToolScaffold, ToolCreate, u8>("tools-scaffold-init", ToolScaffold { rule: .Init })
+        assert_rule<ToolScaffold, ToolCreate, u8>("tools-scaffold-ownership", ToolScaffold { rule: .Ownership })
+        assert_rule<ToolScaffold, ToolCreate, u8>("tools-scaffold-publication", ToolScaffold { rule: .Publish })
+        assert_inputs("tools-scaffold-identity", 4, tool_scaffold_identity)
+        assert_inputs("tools-scaffold-routing", 9, tool_scaffold_routing)
+    }
+}
+
+@derive(std.Json)
+priv struct ToolRpc {
+    path: str,
+    @std.Json(omit_empty)
+    client_streaming: Option<bool>,
+    @std.Json(omit_empty)
+    server_streaming: Option<bool>,
+}
+
+priv fn tool_shelf(selected: Vec<str>, streaming: bool) -> Option<Vec<ToolRpc>> {
+    let routes: Vec<ToolRpc> = []
+    let found: Set<str> = Set.new()
+    for method in ["Lookup", "List", "Count", "Echo"] {
+        if !selected.contains(method) { continue }
+        let client = method == "Count" || method == "Echo"
+        let server = method == "List" || method == "Echo"
+        if !streaming && (client || server) { return .None }
+        let _ = found.insert(method.clone())
+        routes.push(ToolRpc { path: "/catalog.v1.Shelf/$method",
+            client_streaming: if streaming { .Some(client) } else { .None },
+            server_streaming: if streaming { .Some(server) } else { .None } })
+    }
+    for name in selected { if !found.contains(name) { return .None } }
+    if routes.is_empty() { .None } else { .Some(routes) }
+}
+
+priv fn tool_stream_flag(i: u64) -> Observation {
+    let methods = ["Lookup", "List", "Count", "Echo"]
+    let flags = i / 4
+    let streaming = false
+    for _ in 0..flags {
+        if streaming { return tool_gate(false, i < 8 && (i == 0 || i >= 4)) }
+        streaming = true
+    }
+    let emitted = tool_shelf([methods[i % 4].clone()], streaming)
+    tool_gate(emitted.is_some(), i == 0 || (i >= 4 && i < 8))
+}
+
+priv fn tool_stream_inventory(i: u64) -> Observation {
+    let names = ["Lookup", "List", "Count", "Echo"]
+    let methods = tool_shelf([names[i % 4].clone()], i >= 4) ?? return tool_gate(false, i == 0 || i >= 4)
+    if methods.len() != 1 { return .Violation }
+    let json = std.json.encode(methods[0])
+    let expected = if i == 0 { r#"{"path":"/catalog.v1.Shelf/Lookup"}"# } else {
+        let client = i >= 6
+        let server = i % 2 == 1
+        "{\"path\":\"/catalog.v1.Shelf/${names[i % 4]}\",\"client_streaming\":$client,\"server_streaming\":$server}"
+    }
+    observe(json == expected, i == 0)
+}
+
+priv fn tool_stream_order(i: u64) -> Observation {
+    let selected: Vec<str> = if tool_bit(i, 1) { ["Echo", "List"] } else { ["List", "Echo"] }
+    if tool_bit(i, 2) { selected.push("List") }
+    if tool_bit(i, 4) { selected.push("common.Imported.Echo") }
+    let published = "prior"
+    if tool_shelf(selected, !tool_bit(i, 8)) is .Some(routes) {
+        let paths: Vec<str> = []
+        for r in routes { paths.push(r.path.clone()) }
+        published = std.text.join(paths, ",")
+    }
+    let expected = if i >= 4 { "prior" } else { "/catalog.v1.Shelf/List,/catalog.v1.Shelf/Echo" }
+    observe(published == expected, i >= 4)
+}
+
+priv fn tool_stream_envelope(i: u64) -> Observation {
+    let sizes = [2u64, 1024u64, 1025u64]
+    let announced = sizes[i % 3]
+    let actual = if tool_bit(i / 3, 1) { announced - 1 } else { announced }
+    let decoded = !tool_bit(i / 3, 2)
+    let status: u8 = if announced > 1024 { 8 } else if actual != announced { 13 } else if !decoded { 3 } else { 0 }
+    let expected = [0u8, 0u8, 8u8, 13u8, 13u8, 8u8, 3u8, 3u8, 8u8, 13u8, 13u8, 8u8]
+    observe(status == expected[i], i >= 2)
+}
+
+test "proof tools-grpc-stream-flag" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-grpc-stream-flag", 12, tool_stream_flag)
+        assert_inputs("tools-grpc-stream-inventory", 8, tool_stream_inventory)
+        assert_inputs("tools-grpc-stream-order", 16, tool_stream_order)
+        assert_inputs("tools-grpc-stream-envelope", 12, tool_stream_envelope)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolListStage { Receiving, Closed, Hook, Flush, Done }
+@derive(Copy, Eq, Hash)
+priv struct ToolListCall {
+    limit: u8,
+    phase: ToolListStage = .Receiving,
+    requests: u8 = 0,
+    hooks: u8 = 0,
+    queued: u8 = 0,
+    received: u8 = 0,
+    last: u8 = 0,
+    header: bool = false,
+    trailer: Option<u8> = .None,
+    status: u8 = 0,
+}
+@derive(Copy)
+priv enum ToolListRule { Request, Page, Metadata }
+@derive(Copy)
+priv struct ToolListModel { rule: ToolListRule }
+
+impl SafetyRule<ToolListCall, bool> for ToolListModel {
+    fn init(_m: Self, mut out: Vec<ToolListCall>) {
+        for limit in [0u8, 1u8, 3u8, 32u8, 33u8] { out.push(ToolListCall { limit }) }
+    }
+    fn actions(_m: Self, _s: ToolListCall, mut out: Vec<bool>) { out.push(true); out.push(false) }
+    fn step(_m: Self, s: ToolListCall, send: bool) -> Option<ToolListCall> {
+        let n = s
+        match s.phase {
+            .Receiving => {
+                if send {
+                    if s.requests == 2 { return .None }
+                    n.requests += 1
+                } else { n.phase = .Closed }
+            },
+            .Closed => {
+                if s.requests != 1 { n.status = 3; n.phase = .Done }
+                else { n.hooks += 1; n.phase = .Hook }
+            },
+            .Hook => {
+                if s.limit > 32 { n.status = 8; n.phase = .Done }
+                else {
+                    n.header = true
+                    n.queued = s.limit
+                    n.trailer = .Some(s.limit)
+                    n.phase = .Flush
+                }
+            },
+            .Flush => {
+                if s.queued == 0 { n.phase = .Done }
+                else {
+                    n.last = s.limit - s.queued + 1
+                    n.queued -= 1
+                    n.received += 1
+                }
+            },
+            .Done => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolListCall) -> Observation {
+        if s.hooks > 1 || (s.hooks > 0 && (s.requests != 1 || s.phase == .Receiving)) { return .Violation }
+        if s.received > 32 || s.last != s.received || (s.received > 0 && !s.header) { return .Violation }
+        if s.phase != .Done { return .Pending }
+        match m.rule {
+            .Request => {
+                if s.requests == 1 { return observe(s.hooks == 1, false) }
+                observe(s.received == 0 && s.status == 3 && s.hooks == 0, true)
+            },
+            .Page => {
+                if s.requests != 1 { return .Pending }
+                if s.limit == 33 { return observe(s.status == 8 && s.received == 0, true) }
+                observe(s.received == s.limit && s.status == 0, false)
+            },
+            .Metadata => {
+                if s.status != 0 { return observe(!s.header && s.trailer.is_none(), true) }
+                observe(s.header && s.trailer == .Some(s.received) && s.received == s.limit, false)
+            },
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ToolSlots {
+    opened: u8 = 0,
+    registered: u8 = 0,
+    ended: u8 = 0,
+    reset: u8 = 0,
+    failed: u8 = 0,
+    closed: u8 = 0,
+    refused: u8 = 0,
+    reused: bool = false,
+}
+@derive(Copy)
+priv struct ToolCounterTable { cleanup: bool }
+
+impl SafetyRule<ToolSlots, u8> for ToolCounterTable {
+    fn init(_m: Self, mut out: Vec<ToolSlots>) { out.push(ToolSlots {}) }
+    fn actions(_m: Self, _s: ToolSlots, mut out: Vec<u8>) {
+        for op in 0..15 { out.push(op.to_u8()) }
+    }
+    fn step(_m: Self, s: ToolSlots, op: u8) -> Option<ToolSlots> {
+        let id: u8 = 1 << (op % 3)
+        let n = s
+        if op < 3 {
+            if s.opened & id != 0 { return .None }
+            let used = (s.registered & 1) + ((s.registered >> 1) & 1) + ((s.registered >> 2) & 1)
+            if used >= 2 { n.refused = s.refused | id }
+            else {
+                n.opened = s.opened | id
+                n.registered = s.registered | id
+                if s.refused & id != 0 { n.reused = true }
+            }
+        } else if s.registered & id == 0 { return .None }
+        else if op < 12 && s.ended & id == 0 {
+            n.ended = s.ended | id
+            if op >= 9 { n.failed = s.failed | id }
+            else if op >= 6 { n.reset = s.reset | id }
+        } else if op >= 12 && s.ended & id != 0 {
+            n.registered = s.registered & ~id
+            n.closed = s.closed | id
+        } else { return .None }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolSlots) -> Observation {
+        if s.registered != (s.opened & ~s.closed) || s.registered == 7 { return .Violation }
+        if m.cleanup {
+            if s.closed == 0 { return .Pending }
+            if s.reused && (s.reset | s.failed) & s.closed != 0 { return observe(s.opened == 7, true) }
+            if s.reset == 0 && s.failed == 0 { return observe(s.closed & ~s.ended == 0, false) }
+        } else {
+            if s.refused != 0 { return observe((s.opened | s.refused) == 7, true) }
+            if s.registered == 3 { return observe(s.opened == 3 || s.closed == 4, false) }
+        }
+        .Pending
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ToolCounterCall {
+    sent: u64 = 0,
+    value: u64 = 0,
+    finished: bool = false,
+    overflow: bool = false,
+    reply: Option<u64> = .None,
+    late_send: bool = false,
+}
+@derive(Copy)
+priv struct ToolCounting { limit: bool }
+
+impl SafetyRule<ToolCounterCall, u8> for ToolCounting {
+    fn init(_m: Self, mut out: Vec<ToolCounterCall>) { out.push(ToolCounterCall {}) }
+    fn actions(_m: Self, _s: ToolCounterCall, mut out: Vec<u8>) {
+        out.push(0)
+        out.push(1)
+        out.push(2)
+    }
+    fn step(_m: Self, s: ToolCounterCall, op: u8) -> Option<ToolCounterCall> {
+        if s.overflow { return .None }
+        let n = s
+        if op == 0 {
+            if s.finished { n.late_send = true }
+            else {
+                n.sent += 1
+                if s.value >= 1024 { n.overflow = true } else { n.value += 1 }
+            }
+        } else if op == 1 && !s.finished { n.finished = true }
+        else if op == 2 && s.finished && s.reply.is_none() { n.reply = .Some(s.value) }
+        else { return .None }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolCounterCall) -> Observation {
+        if s.value > 1024 || (s.overflow && (s.sent != 1025 || s.reply.is_some())) { return .Violation }
+        if m.limit {
+            if s.sent >= 1024 { return observe(s.value == 1024 && s.overflow == (s.sent == 1025), s.overflow) }
+        } else if s.reply is .Some(total) { return observe(s.finished && total == s.sent, s.late_send) }
+        .Pending
+    }
+}
+
+test "proof tools-grpc-list-request" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ToolListModel, ToolListCall, bool>("tools-grpc-list-request", ToolListModel { rule: .Request })
+        assert_rule<ToolListModel, ToolListCall, bool>("tools-grpc-list-page", ToolListModel { rule: .Page })
+        assert_rule<ToolListModel, ToolListCall, bool>("tools-grpc-list-metadata", ToolListModel { rule: .Metadata })
+        assert_rule<ToolCounterTable, ToolSlots, u8>("tools-grpc-count-admission", ToolCounterTable { cleanup: false })
+        assert_rule<ToolCounterTable, ToolSlots, u8>("tools-grpc-count-close", ToolCounterTable { cleanup: true })
+        assert_rule<ToolCounting, ToolCounterCall, u8>("tools-grpc-count-limit", ToolCounting { limit: true })
+        assert_rule<ToolCounting, ToolCounterCall, u8>("tools-grpc-count-end", ToolCounting { limit: false })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolEchoStatus { Live, Ok, NotFound }
+@derive(Copy, Eq, Hash)
+priv struct ToolEchoCall {
+    sent: u8 = 0,
+    invalid: bool = false,
+    finished: bool = false,
+    rejected: bool = false,
+    hook: u8 = 0,
+    flushed: u8 = 0,
+    wire: u16 = 0,
+    received: u8 = 0,
+    output: u16 = 0,
+    status: ToolEchoStatus = .Live,
+    observed: ToolEchoStatus = .Live,
+    details: u16 = 0,
+    message: u8 = 0,
+    waiting: bool = false,
+    sibling: u8 = 0,
+    reset: bool = false,
+    elapsed_ms: u8 = 0,
+    sibling_released: bool = false,
+}
+@derive(Copy)
+priv enum ToolEchoOp { Send, Fault, Finish, Enter, Return, Receive, Cancel, Expire, Release }
+@derive(Copy)
+priv enum ToolEchoRule { Open, Order, HalfClose, Late, Visibility, Sibling }
+@derive(Copy)
+priv struct ToolDuplex { rule: ToolEchoRule }
+
+impl SafetyRule<ToolEchoCall, ToolEchoOp> for ToolDuplex {
+    fn init(_m: Self, mut out: Vec<ToolEchoCall>) { out.push(ToolEchoCall {}) }
+    fn actions(m: Self, _s: ToolEchoCall, mut out: Vec<ToolEchoOp>) {
+        for op in [ToolEchoOp.Send, .Fault, .Finish, .Enter, .Return, .Receive] { out.push(op) }
+        if m.rule is .Sibling { out.push(.Expire); out.push(.Cancel); out.push(.Release) }
+    }
+    fn step(_m: Self, s: ToolEchoCall, op: ToolEchoOp) -> Option<ToolEchoCall> {
+        if s.observed != .Live { return .None }
+        let n = s
+        match op {
+            .Send if s.finished => n.rejected = true,
+            .Send if !s.invalid && s.sent < 2 => n.sent += 1,
+            .Fault if !s.finished && !s.invalid => n.invalid = true,
+            .Finish if !s.finished => n.finished = true,
+            .Enter if s.hook == 0 && s.status == .Live => {
+                if s.flushed < s.sent {
+                    n.hook = if s.flushed == 0 { 0xa1 } else { 0x07 }
+                } else if s.invalid {
+                    n.status = .NotFound
+                    n.details = 0x0805
+                    n.message = 1
+                } else if s.finished { n.status = .Ok }
+                else { return .None }
+            },
+            .Return if s.hook != 0 => {
+                n.wire = (s.wire << 8) | s.hook.to_u16()
+                n.hook = 0
+                n.flushed += 1
+            },
+            .Receive => {
+                if s.received < s.flushed {
+                    let shift = (s.flushed - s.received - 1).to_u16() * 8
+                    n.output = (s.output << 8) | ((s.wire >> shift) & 255)
+                    n.received += 1
+                } else if s.status != .Live { n.observed = s.status }
+                else { n.waiting = true }
+            },
+            .Cancel | .Expire if s.sibling == 0 && s.received == 1 && !s.finished => {
+                if op is .Cancel { n.reset = true } else { n.elapsed_ms = 100 }
+                if n.reset { n.sibling = 1 }
+                else if n.elapsed_ms >= 100 { n.sibling = 4 }
+            },
+            .Release if s.sibling != 0 => n.sibling_released = true,
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolEchoCall) -> Observation {
+        if s.received > s.flushed || s.flushed > s.sent { return .Violation }
+        if s.observed != .Live && (s.received != s.sent || s.hook != 0) { return .Violation }
+        match m.rule {
+            .Open => {
+                if s.sent == 1 && s.received == 1 && !s.finished && !s.invalid {
+                    return observe(s.status == .Live && s.output == 161, s.waiting)
+                }
+            },
+            .Order => {
+                if s.received == 1 { return observe(s.output == 161, false) }
+                if s.received == 2 { return observe(s.output == 41223, true) }
+            },
+            .HalfClose => {
+                if s.status == .Ok && (!s.finished || s.invalid) { return .Violation }
+                if s.observed == .Ok {
+                    return observe(s.received == s.sent && s.finished, s.rejected && s.received > 0)
+                }
+            },
+            .Late => {
+                if s.observed != .Live && s.sent >= 1 {
+                    if s.invalid { return observe(s.observed == .NotFound && s.details == 2053 && s.message == 1, true) }
+                    return observe(s.observed == .Ok && s.details == 0, false)
+                }
+            },
+            .Visibility => {
+                if s.hook != 0 && s.flushed >= s.sent { return .Violation }
+                if s.hook != 0 && s.waiting { return observe(s.received < s.sent, true) }
+                if s.received > 0 { return observe(s.flushed > 0, false) }
+            },
+            .Sibling => {
+                if s.sibling != 0 && ((s.sibling == 1) != s.reset || (s.sibling == 4) != (s.elapsed_ms != 0)) {
+                    return .Violation
+                }
+                if s.sibling_released && !s.invalid && s.sent == 2 && s.observed != .Live {
+                    return observe(s.observed == .Ok && s.output == 41223, s.sibling == 4)
+                }
+            },
+        }
+        .Pending
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ToolBudget {
+    now: u64 = 0,
+    until: u64 = 0,
+    connected: bool = false,
+    replies: u8 = 0,
+    expired: bool = false,
+}
+@derive(Copy)
+priv struct ToolDeadline {}
+
+impl SafetyRule<ToolBudget, u64> for ToolDeadline {
+    fn init(_m: Self, mut out: Vec<ToolBudget>) { out.push(ToolBudget {}) }
+    fn actions(_m: Self, _s: ToolBudget, mut out: Vec<u64>) {
+        for ms in [1u64, 999u64, 1000u64, 1999u64, 2000u64] { out.push(ms) }
+    }
+    fn step(_m: Self, s: ToolBudget, ms: u64) -> Option<ToolBudget> {
+        if s.expired || s.replies == 3 { return .None }
+        let n = s
+        n.now += ms * 1000000
+        let deadline = if s.connected { s.until } else { http.read_deadline(s.now, 2000) }
+        if n.now >= deadline { n.expired = true }
+        else if !s.connected {
+            let remaining = deadline - n.now
+            n.connected = true
+            n.until = n.now + remaining
+        } else { n.replies += 1 }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: ToolBudget) -> Observation {
+        if s.connected && s.until != 2000000000 { return .Violation }
+        if s.expired != (s.now >= 2000000000) { return .Violation }
+        if s.replies > 0 { return observe(s.connected, s.expired) }
+        .Pending
+    }
+}
+
+test "proof tools-grpc-bidi-open" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-bidi-open", ToolDuplex { rule: .Open })
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-bidi-order", ToolDuplex { rule: .Order })
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-half-close", ToolDuplex { rule: .HalfClose })
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-late-status", ToolDuplex { rule: .Late })
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-hook-visibility", ToolDuplex { rule: .Visibility })
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-stream-isolation", ToolDuplex { rule: .Sibling })
+        assert_rule<ToolDeadline, ToolBudget, u64>("tools-grpc-stream-deadline", ToolDeadline {})
     }
 }

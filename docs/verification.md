@@ -16,15 +16,18 @@ they do not share a verdict.
 | Inventory and assumptions | Native models | Subject |
 | --- | --- | --- |
 | [Declaration](../sdk/verification/declaration.md) | [Blood](../sdk/verification/declaration_tests.blood) | Catalog, discovery, ownership, policy, workload bindings |
-| [Ingress](../sdk/verification/ingress.md) | [Blood](../sdk/verification/ingress_tests.blood) | Routing, browser policy, gateway, developer plane, lifecycle |
+| [Ingress](../sdk/verification/ingress.md) | [Blood](../sdk/verification/ingress_tests.blood) | Routing, browser policy, gateway, private admin authorization and audit, developer plane, lifecycle |
 | [Boundary](../sdk/verification/boundary.md) | [Blood](../sdk/verification/boundary_tests.blood) | Profiles, peers, cloud SDK, bridge and workers |
 | [SQL](../sdk/verification/sql.md) | [Blood](../sdk/verification/sql_tests.blood) | PostgreSQL, reader roles, explorer, ClickHouse, migration and recovery |
 | [Storage](../sdk/verification/storage.md) | [Blood](../sdk/verification/storage_tests.blood) | Conditional writes, versioned reads, publication, retention and lifecycle |
+| [Lifecycle](../sdk/verification/lifecycle.md) | [Blood](../sdk/verification/lifecycle_tests.blood) | Local object lifecycle preview, execution, archival and failures |
 | [Settings](../sdk/verification/settings.md) | [Blood](../sdk/verification/settings_tests.blood) | Secret resolution, layers, validation and reload |
 | [Cache](../sdk/verification/cache.md) | [Blood](../sdk/verification/cache_tests.blood) | Redis protocol and transactions, test fixtures and isolation |
 | [Delivery](../sdk/verification/delivery.md) | [Blood](../sdk/verification/delivery_tests.blood) | Publication, ordering, retry, fencing, acknowledgment, UTC jobs |
 | [Telemetry](../sdk/verification/telemetry.md) | [Blood](../sdk/verification/telemetry_tests.blood) | Context, spans, logs, redaction, metrics, OTLP and dashboard projections |
-| [Tools](../sdk/verification/tools.md) | [Blood](../sdk/verification/tools_tests.blood) | Runner, sessions, namespace forks, inspection, MCP and client generation |
+| [Tools](../sdk/verification/tools.md) | [Blood](../sdk/verification/tools_tests.blood) | Runner, scaffolding, sessions, namespace forks, inspection, MCP, client and streaming RPC generation |
+| [Workloads](../sdk/verification/workloads.md) | [Blood](../sdk/verification/workloads_tests.blood) | Runtime bindings, isolated API and worker roles, readiness and worker progress |
+| [Permissions](../sdk/verification/permissions.md) | [Blood](../sdk/verification/permissions_tests.blood) | Offline role compilation and provider-specific permission projections |
 | [Release](../sdk/verification/release.md) | [Blood](../sdk/verification/release_tests.blood) | Deployment admission, data identities, topology, scaling and recovery |
 
 ## What counts

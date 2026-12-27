@@ -21,7 +21,7 @@ settlement and atomic provider create-if-absent; publication, receipt storage
 and acknowledgment are separate effects. A lost reply may follow a successful
 write. Duplicates, stale claims, failure and restart matter; eventual delivery,
 exactly-once processing, real-time bounds, memory erasure and live URL acceptance
-are not established by finite exploration. See docs/release.md:8–16 and :33–40.
+are not established by finite exploration. See docs/release.md:8–17 and :33–43.
 
 Bridge admission tracks sixteen occupied slots, one distinguished provider
 operation and interchangeable other requests. Object and relay schedules use
@@ -30,6 +30,15 @@ represented by a size class or distinct identity. The relay distinguishes a
 rejected publish, a successful publish with a lost reply, and a confirmed one.
 Retries and restarts represent ordering windows, not an unbounded workload.
 Transport checks concern the configured hop, not credential lookup or DNS.
+
+The bridge reads operator-controlled maps at startup. Its selected scope is
+shared by all callers in that namespace, not an identity claim or live IAM
+policy. Model decoded JSON tokens (including equal keys expressed by different
+escapes), file errors and valid/invalid document shapes separately from grant
+compilation. The storefront allowlists are transcribed from deploy/roles/grants.json.
+The test-only shared object fixture assumes distinct opaque names for distinct
+keys, a trusted open root, atomic hard-link creation and successful cleanup
+operations. Neither its address function nor its queue is a cloud provider.
 
 Database and Redis binding checks, profiled file storage, generic routing and
 request-field limits, broker leases and telemetry formatting belong to their
@@ -78,19 +87,37 @@ documented cloud delivery contract, not to specify application business policy.
 | boundary-cloud-envelope | sdk/cloud/messages.blood:63 | Only opted-in messages use validated context; opted-in pull accepts legacy data but never treats an invalid reserved envelope as legacy. |
 | boundary-cloud-delivery | sdk/cloud/messages.blood:56 | A delivery requires nonempty ID and token each at most 16 KiB and at most 256 KiB of decodable typed UTF-8 JSON; malformed deliveries are not acknowledged. |
 | boundary-cloud-settlement | sdk/cloud/messages.blood:76 | Ack and retry use the original subscription and opaque token for that delivery, never its message ID or another delivery’s receipt. |
-| boundary-bridge-startup | providers/bridge/cmd/bridge/main.go:38 | Open only the IPv4 loopback listener after loading bindings and initializing exactly the selected AWS or GCP adapter. |
-| boundary-bridge-bindings | providers/bridge/proxy/proxy.go:48 | Accept only a JSON document of at most 1 MiB with at least one cloud binding, rejecting unknown or malformed groups and ignoring database, cache and dead-letter outputs. |
-| boundary-bridge-targets | providers/bridge/proxy/proxy.go:62 | Every cloud binding requires a valid logical name and a nonempty physical identifier of at most 2048 bytes free of whitespace and controls. |
-| boundary-bridge-origin | providers/bridge/proxy/proxy.go:168 | Require the literal bridge authority and no browser origin; only exact GET health is exempt from marked POST admission and it never contacts a provider. |
-| boundary-bridge-dispatch | providers/bridge/proxy/proxy.go:180 | Dispatch only exact versioned routes for supported kind-action pairs and bound logical names, substituting the configured physical identifier. |
-| boundary-bridge-sign-grant | providers/bridge/proxy/proxy.go:187 | Download and upload signing are independently disabled unless the matching grant names the very same bucket binding at load and dispatch. |
-| boundary-bridge-capacity | providers/bridge/proxy/proxy.go:192 | At most 16 calls may occupy slots; reject excess requests without dispatch and release every acquired slot on all exits. |
-| boundary-bridge-body | providers/bridge/proxy/proxy.go:200 | Before dispatch decode one non-null request with no unknown fields or trailing values, bounded by 6 MiB for put, 352 KiB for publish and 128 KiB otherwise. |
-| boundary-bridge-input | providers/bridge/proxy/proxy.go:119 | Even direct bridge calls must satisfy key or prefix rules, cursor and token limits of 16 KiB, list limits of 0–1000 and nonempty settlement tokens. |
-| boundary-bridge-data | providers/bridge/proxy/proxy.go:134 | Only put and publish admit data, requiring strict standard base64 without line breaks and at most 4 MiB for put or 1 to 262144 bytes for publish. |
-| boundary-bridge-sign-input | providers/bridge/proxy/proxy.go:112 | A signing request contains only a valid key and lifetime of 1–604800 seconds, and non-signing actions reject nonzero lifetimes. |
-| boundary-bridge-deadline | providers/bridge/proxy/proxy.go:213 | Provider calls inherit cancellation with an eight-second maximum context deadline and the context is canceled on return. |
-| boundary-bridge-response | providers/bridge/proxy/proxy.go:216 | Return non-cacheable JSON with a non-null items array on success or status alone on failure, mapping invalid, forbidden, missing, exists and other errors to 400, 403, 404, 409 and 503. |
+| boundary-bridge-startup | providers/bridge/cmd/bridge/main.go:38 | Validate bindings and any requested scope before initializing the selected AWS or GCP adapter, then open only the IPv4 loopback listener. |
+| boundary-bridge-bindings | providers/bridge/proxy/proxy.go:43 | Require a valid binding document of at most 1 MiB and at least one cloud binding, rejecting unknown or malformed groups and ignoring database, cache and dead-letter outputs only after document validation. |
+| boundary-bridge-targets | providers/bridge/proxy/proxy.go:57 | Every cloud binding requires a valid logical name and a nonempty physical identifier of at most 2048 bytes free of whitespace and controls. |
+| boundary-bridge-origin | providers/bridge/proxy/proxy.go:167 | Require the literal bridge authority and no browser origin; only exact GET health is exempt from marked POST admission and it never contacts a provider. |
+| boundary-bridge-dispatch | providers/bridge/proxy/proxy.go:185 | Dispatch only exact versioned routes for supported kind-action pairs and bound logical names permitted by the active scope, substituting the configured physical identifier. |
+| boundary-bridge-sign-grant | providers/bridge/proxy/scope.go:110 | Each signing direction requires the exact matching physical bucket binding at load and dispatch plus its own action grant when scoped. |
+| boundary-scope-settings | providers/bridge/proxy/scope.go:35 | Preserve binding-only mode only when both scope settings are absent; otherwise require api or worker and a nonempty grants path, with no fallback or sensitive startup errors. |
+| boundary-scope-documents | providers/bridge/proxy/scope.go:136 | Both bindings and grants must be readable single UTF-8 JSON documents of at most 1 MiB that decode to the expected map shape. |
+| boundary-scope-unique-keys | providers/bridge/proxy/scope.go:153 | Reject duplicate decoded keys within any object, including nested or ignored groups, without forbidding equal names in separate objects. |
+| boundary-scope-roles | providers/bridge/proxy/scope.go:64 | Require the selected role and validate every supplied role, including unselected ones, accepting only nonempty api and worker grant maps. |
+| boundary-scope-resources | providers/bridge/proxy/scope.go:86 | Every grant must belong to a supported nonempty kind group with valid logical names and nonempty lists of actions supported on that kind. |
+| boundary-scope-unique-actions | providers/bridge/proxy/scope.go:97 | Reject duplicate grants per role, kind and logical name after normalizing bucket create to put, including either order of create and put. |
+| boundary-scope-aliases | providers/bridge/proxy/scope.go:54 | Scoped bindings must have distinct physical targets within each kind even for ungranted names, without conflating separate kinds. |
+| boundary-scope-required-bindings | providers/bridge/proxy/scope.go:76 | Every selected operation must resolve to its binding at startup, including signing opt-ins; resources exclusive to another role may be unbound. |
+| boundary-scope-snapshot | deploy/roles/README.md:22 | A running bridge uses only its startup role and grants; neither request metadata nor later configuration edits change that scope before restart. |
+| boundary-scope-denial | providers/bridge/proxy/proxy.go:186 | Reject ungranted operations with an empty 403 before slot admission, request decoding or any provider effect, including under overload. |
+| boundary-scope-create | providers/bridge/proxy/proxy.go:211 | A create grant authorizes only valid bucket put requests with if_absent true; omission or false yields 403 without provider dispatch, while put permits replacement. |
+| boundary-scope-api | deploy/roles/grants.json:2 | The storefront API bridge may only get ReportsKey and invoices objects, even when extra names and signing bindings exist. |
+| boundary-scope-worker | deploy/roles/grants.json:6 | The storefront worker bridge may only publish order-placed, pull or settle issue-receipt and get or conditionally create invoices objects. |
+| boundary-fixture-target | providers/bridge/testdata/emulator/main.go:36 | The emulator acts only on the exact fixture target for the requested kind after applying the same bridge scope as the shipped binary. |
+| boundary-fixture-secret | providers/bridge/testdata/emulator/main.go:103 | The worker emulator never loads or serves the fixture secret; API and legacy emulators require a readable nonempty key at startup. |
+| boundary-fixture-address | providers/bridge/testdata/emulator/objects.go:56 | Shared fixture reads and writes use the same root-relative opaque address per full key, preserving distinct nested keys across processes and distinguishing missing from failed reads. |
+| boundary-fixture-create | providers/bridge/testdata/emulator/objects.go:38 | Fixture puts require if_absent and competing creates publish at most one complete value per address, with conflict rather than overwrite for later writers. |
+| boundary-fixture-cleanup | providers/bridge/testdata/emulator/objects.go:33 | A failed stage or close cannot publish partial fixture data, and every opened temporary file is removed on normal, conflicting or failed return. |
+| boundary-bridge-capacity | providers/bridge/proxy/proxy.go:190 | At most 16 calls may occupy slots; reject excess requests without dispatch and release every acquired slot on all exits. |
+| boundary-bridge-body | providers/bridge/proxy/proxy.go:198 | Before dispatch decode one non-null request with no unknown fields or trailing values, bounded by 6 MiB for put, 352 KiB for publish and 128 KiB otherwise. |
+| boundary-bridge-input | providers/bridge/proxy/proxy.go:118 | Even direct bridge calls must satisfy key or prefix rules, cursor and token limits of 16 KiB, list limits of 0–1000 and nonempty settlement tokens. |
+| boundary-bridge-data | providers/bridge/proxy/proxy.go:133 | Only put and publish admit data, requiring strict standard base64 without line breaks and at most 4 MiB for put or 1 to 262144 bytes for publish. |
+| boundary-bridge-sign-input | providers/bridge/proxy/proxy.go:111 | A signing request contains only a valid key and lifetime of 1–604800 seconds, and non-signing actions reject nonzero lifetimes. |
+| boundary-bridge-deadline | providers/bridge/proxy/proxy.go:215 | Provider calls inherit cancellation with an eight-second maximum context deadline and the context is canceled on return. |
+| boundary-bridge-response | providers/bridge/proxy/proxy.go:218 | Return non-cacheable JSON with a non-null items array on success or status alone on failure, mapping invalid, forbidden, missing, exists and other errors to 400, 403, 404, 409 and 503. |
 | boundary-bridge-drain | providers/bridge/cmd/bridge/main.go:72 | On interrupt or termination stop accepting work and request a bounded twelve-second shutdown, propagating failure rather than reporting a clean drain. |
 | boundary-provider-egress | providers/bridge/awsprovider/provider.go:58 | Use standard provider API endpoints without redirects or arbitrary endpoint overrides, limiting AWS non-HTTPS exceptions to the listed metadata addresses. |
 | boundary-provider-resources | providers/bridge/gcpprovider/provider.go:116 | Reject malformed physical bucket names, noncanonical SQS queue URLs and GCP resource paths not matching the requested kind before remote dispatch. |
@@ -106,10 +133,10 @@ documented cloud delivery contract, not to specify application business policy.
 | boundary-provider-empty | providers/bridge/awsprovider/messaging.go:41 | Only an empty successful provider poll becomes 404 and no delivery; a missing remote subscription or timeout remains a failure. |
 | boundary-provider-delivery | providers/bridge/awsprovider/messaging.go:52 | Forward only a single well-formed delivery with bounded base64 data and nonempty ID and receipt, enforcing AWS 100 and 1024 byte bounds or GCP 16 KiB each. |
 | boundary-provider-settlement | providers/bridge/gcpprovider/pubsub.go:58 | Only a valid receipt may delete or acknowledge a message; retry instead sets its visibility or acknowledgment deadline to zero. |
-| boundary-worker-placement | examples/storefront/main.blood:69 | Start the separate worker only for a validated cloud target with migrated runtime access, and disable local receipt consumption in the cloud API. |
+| boundary-worker-placement | examples/storefront/cloud.blood:73 | Start a cloud relay only for a validated cloud target with migrated access for the selected worker mode; the isolated self-hosted worker consumes locally and neither isolated nor cloud APIs consume receipts. |
 | boundary-outbox-commit | examples/storefront/orders.blood:117 | Commit the order and SQL delivery together, exposing neither to the relay on rollback. |
 | boundary-outbox-settlement | examples/storefront/cloud.blood:21 | A relay may acknowledge a claim only after a successful publish; publication failure requests SQL retry, and stale workers cannot remove a reclaimed delivery. |
 | boundary-worker-receipt | examples/storefront/cloud.blood:32 | Only positive IDs reach receipt storage, using create-only writes keyed by order ID so duplicate or conflicting delivery never replaces stored bytes. |
 | boundary-worker-settlement | examples/storefront/cloud.blood:53 | Acknowledge only after a confirmed write or byte-identical conflict read; storage failure or mismatch requests cloud retry instead. |
 | boundary-worker-context | tests/multiworker.sh:48 | Preserve the publish-to-relay-to-delivery parent chain and opted-in metadata across retries without including payload data in structural logs. |
-| boundary-worker-drain | examples/storefront/cloud.blood:78 | Check for stop before each claim and pull, finish active work before closing the pool and back off 500 ms after an idle iteration. |
+| boundary-worker-drain | examples/storefront/cloud.blood:80 | Check for stop before each claim and pull, finish active work before closing the pool and back off 500 ms after an idle iteration. |

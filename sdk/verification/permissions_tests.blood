@@ -1,0 +1,637 @@
+namespace senketsu
+
+@derive(Eq, Hash)
+priv struct PreviewRequest {
+    role: str,
+    kind: str,
+    name: str,
+    action: str,
+}
+
+@derive(Eq, Hash)
+priv struct PreviewTarget {
+    role: str,
+    kind: str,
+    name: str,
+    id: str,
+}
+
+priv fn preview_roles(names: [str], bindings: [PreviewTarget]) -> bool {
+    if names.len() == 0 { return false }
+    for name in names {
+        if name != "api" && name != "worker" { return false }
+        if !bindings.any({ target => target.role == name }) { return false }
+    }
+    for target in bindings {
+        if !names.any({ name => name == target.role }) { return false }
+    }
+    true
+}
+
+priv fn preview_shape(text: str) -> bool {
+    let role = std.json.decode<Map<str, Map<str, Vec<str>>>>(text) ?? return false
+    if role.len() == 0 { return false }
+    for kind in role.keys_view() {
+        let targets = role.get(kind) ?? return false
+        if targets.len() == 0 { return false }
+        for name in targets.keys_view() {
+            let actions = targets.get(name) ?? return false
+            if actions.is_empty() { return false }
+        }
+    }
+    true
+}
+
+priv fn preview_permission(kind: str, action: str) -> Option<str> {
+    match kind {
+        "bucket" => match action {
+            "get" => .Some("read"), "create" | "put" => .Some("write"),
+            "list" | "delete" => .Some(action.clone()), _ => .None,
+        },
+        "topic" if action == "publish" => .Some("publish"),
+        "subscription" if action == "pull" || action == "ack" || action == "retry" => .Some("consume"),
+        "secret" if action == "get" => .Some("read"),
+        _ => .None,
+    }
+}
+
+priv fn preview_authorized(w: Workload, q: PreviewRequest) -> bool {
+    if q.role != w.metadata.workload { return false }
+    let .Some(action) = preview_permission(q.kind, q.action) else { return false }
+    for service in w.hosted_services {
+        let use = ResourceUse { service: service.clone(), kind: q.kind.clone(), name: q.name.clone(), action: action.clone() }
+        if w.allows(use) { return true }
+    }
+    false
+}
+
+priv fn preview_workload(role: str, service: str, kind: str, name: str, action: str) -> Workload {
+    let grants = Map.new<str, Vec<WorkloadGrant>>()
+    grants.insert(service.clone(), [WorkloadGrant { kind: kind.clone(), name: name.clone(), action: action.clone() }])
+    Workload {
+        metadata: WorkloadMetadata { app: "shop", workload: role.clone(), target: "aws",
+            environment: WorkloadEnvironment { name: "development", type: "development" } },
+        hosted_services: ["orders", "receipts"], hosted_workers: [], hosted_gateways: [],
+        service_grants: move grants, service_discovery: Map.new(), colocated: [],
+    }
+}
+
+priv fn preview_binding(targets: [PreviewTarget], q: PreviewRequest) -> Option<str> {
+    for t in targets {
+        if t.role == q.role && t.kind == q.kind && t.name == q.name { return .Some(t.id.clone()) }
+    }
+    .None
+}
+
+priv fn preview_unambiguous(targets: [PreviewTarget]) -> bool {
+    let seen = Set.new<str>()
+    for t in targets {
+        if !seen.insert("${t.role}:${t.kind}:${t.id}") { return false }
+    }
+    true
+}
+
+priv fn permission_roles_input(i: u64) -> Observation {
+    let roles: Vec<str> = []
+    let targets: Vec<PreviewTarget> = []
+    let names = ["api", "worker", "extra"]
+    for j in 0..3 {
+        if (i % 8) & (1u64 << j) != 0 { roles.push(names[j].clone()) }
+        if (i / 8) & (1u64 << j) != 0 {
+            targets.push(PreviewTarget { role: names[j].clone(), kind: "bucket", name: "files", id: "one" })
+        }
+    }
+    let valid = i == 9 || i == 18 || i == 27
+    observe(preview_roles(roles, targets) == valid, !valid)
+}
+
+priv fn permission_shape_input(i: u64) -> Observation {
+    let raw = [r#"{"bucket":{"files":["get"]}}"#, r#"{"secret":{"key":["get"]}}"#,
+        "null", "[]", "{}", r#"{"bucket":{}}"#, r#"{"bucket":null}"#, r#"{"bucket":{"f":[]}}"#,
+        r#"{"bucket":{"f":"get"}}"#, r#"{"bucket":{"f":["get",1]}}"#, r#"{"bucket":{"f":[null]}}"#]
+    let index = i % 11
+    let text = if i < 11 { raw[index].clone() }
+        else if index == 0 { r#"{"topic":{"q":["publish"]},"bucket":{"a":["get"],"b":["get","create"]}}"# }
+        else { "{\"topic\":{\"q\":[\"publish\"]},\"bucket\":${raw[index]}}" }
+    let valid = i < 2 || i == 11
+    observe(preview_shape(text) == valid, !valid)
+}
+
+priv fn permission_verbs_input(i: u64) -> Observation {
+    let kinds = ["bucket", "secret", "topic", "subscription", "cache", "unknown"]
+    let actions = ["get", "create", "put", "list", "delete", "publish", "pull", "ack", "retry", "sign-upload", "sign-download", "read", "GET"]
+    let permissions = ["read", "write", "write", "list", "delete", "publish", "consume", "consume", "consume"]
+    let masks: Vec<u64> = [31, 1, 32, 448, 0, 0]
+    let expected = masks[i / 13] & (1u64 << (i % 13)) != 0
+    let actual = preview_permission(kinds[i / 13], actions[i % 13])
+    observe(if expected { actual == .Some(permissions[i % 13].clone()) } else { actual.is_none() }, !expected)
+}
+
+priv fn permission_grants_input(i: u64) -> Observation {
+    let services = ["orders", "receipts", "elsewhere"]
+    let actions = ["read", "write", "list", "delete"]
+    let requests = ["get", "create", "put", "list", "delete", "sign-upload"]
+    let required: Vec<u64> = [0, 1, 1, 2, 3, 4]
+    let flags = i / 72
+    let service = i / 24 % 3
+    let declared = i / 6 % 4
+    let w = preview_workload(if flags & 1 == 0 { "api" } else { "worker" }, services[service],
+        if flags & 2 == 0 { "bucket" } else { "secret" }, if flags & 4 == 0 { "files" } else { "other" }, actions[declared])
+    let q = PreviewRequest { role: "api", kind: "bucket", name: "files", action: requests[i % 6].clone() }
+    let allowed = flags == 0 && service != 2 && required[i % 6] == declared
+    observe(preview_authorized(w, q) == allowed, !allowed)
+}
+
+priv fn permission_binding_input(i: u64) -> Observation {
+    let roles = ["api", "worker"]
+    let kinds = ["topic", "bucket"]
+    let names = ["files", "other"]
+    let q = PreviewRequest { role: roles[i % 2].clone(), kind: kinds[i / 2 % 2].clone(), name: names[i / 4 % 2].clone(), action: "get" }
+    let targets: Vec<PreviewTarget> = []
+    for j in 0..8 {
+        if i / 8 == j { continue }
+        targets.push(PreviewTarget { role: roles[j % 2].clone(), kind: kinds[j / 2 % 2].clone(),
+            name: names[j / 4].clone(), id: "physical-$j" })
+    }
+    let missing = i / 8 == i % 8
+    let result = preview_binding(targets, q)
+    observe(if missing { result.is_none() } else { result == .Some("physical-${i % 8}") }, missing)
+}
+
+priv fn permission_alias_input(i: u64) -> Observation {
+    let targets = [
+        PreviewTarget { role: "api", kind: "bucket", name: "files", id: "physical" },
+        PreviewTarget { role: if i % 2 == 0 { "api" } else { "worker" }, kind: if i % 4 < 2 { "bucket" } else { "topic" },
+            name: "unused", id: if i % 8 < 4 { "physical" } else { "unique" } },
+        PreviewTarget { role: "worker", kind: "topic", name: "orders", id: if i < 8 { "physical" } else { "other" } },
+    ]
+    let alias = i % 8 == 0 || i == 3
+    observe(preview_unambiguous(targets) != alias, alias)
+}
+
+test "proof permissions-role-set" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("permissions-role-set", 64, permission_roles_input)
+        assert_inputs("permissions-map-shape", 22, permission_shape_input)
+        assert_inputs("permissions-operation-vocabulary", 78, permission_verbs_input)
+        assert_inputs("permissions-workload-grants", 576, permission_grants_input)
+        assert_inputs("permissions-binding", 64, permission_binding_input)
+        assert_inputs("permissions-alias", 16, permission_alias_input)
+    }
+}
+
+@derive(Eq, Hash)
+priv struct PreviewGrant {
+    role: str,
+    resource: str,
+    action: str,
+    condition: str = "",
+    effect: str = "",
+}
+
+priv fn preview_aws(q: PreviewRequest, id: str) -> Option<PreviewGrant> {
+    let grant = PreviewGrant { role: q.role.clone(), resource: id.clone(), action: "", effect: "Allow" }
+    match q.kind {
+        "bucket" => {
+            grant.action = match q.action {
+                "get" => "s3:GetObject", "put" | "create" => "s3:PutObject",
+                "list" => "s3:ListBucket", "delete" => "s3:DeleteObject", _ => return .None,
+            }
+            grant.resource = "arn:aws:s3:::$id"
+            if q.action != "list" { grant.resource.push("/*") }
+            if q.action == "create" { grant.condition = r#"{"Null":{"s3:if-none-match":"false"}}"# }
+        },
+        "subscription" => {
+            let url = http.parse_url(id) ?? return .None
+            let host = url.host.split(".")
+            let path = url.target.split("/")
+            if host.len() != 4 || path.len() != 3 { return .None }
+            grant.resource = "arn:aws:sqs:${host[1]}:${path[1]}:${path[2]}"
+            grant.action = match q.action {
+                "pull" => "sqs:ReceiveMessage", "ack" => "sqs:DeleteMessage",
+                "retry" => "sqs:ChangeMessageVisibility", _ => return .None,
+            }
+        },
+        "topic" if q.action == "publish" => grant.action = "sns:Publish",
+        "secret" if q.action == "get" => grant.action = "secretsmanager:GetSecretValue",
+        _ => return .None,
+    }
+    .Some(move grant)
+}
+
+priv fn preview_gcp(q: PreviewRequest, id: str) -> Option<PreviewGrant> {
+    let (service, permission) = match q.kind {
+        "bucket" => ("storage.googleapis.com/projects/_/buckets", match q.action {
+            "get" => "storage.objects.get", "put" | "create" => "storage.objects.create",
+            "list" => "storage.objects.list", "delete" => "storage.objects.delete", _ => return .None,
+        }),
+        "secret" => ("secretmanager.googleapis.com", "secretmanager.versions.access"),
+        "topic" => ("pubsub.googleapis.com", "pubsub.topics.publish"),
+        "subscription" => ("pubsub.googleapis.com", "pubsub.subscriptions.consume"),
+        _ => return .None,
+    }
+    .Some(PreviewGrant { role: q.role.clone(), resource: "//$service/$id", action: permission })
+}
+
+priv fn preview_query(kind: str, action: str, worker: bool) -> PreviewRequest {
+    PreviewRequest { role: if worker { "worker" } else { "api" }, kind: kind.clone(), name: "files", action: action.clone() }
+}
+
+priv fn permission_aws_create_input(i: u64) -> Observation {
+    let actions = ["create", "put", "get", "delete", "list"]
+    let q = preview_query("bucket", actions[i % 5], i >= 10)
+    let id = if i / 5 % 2 == 0 { "receipts" } else { "exports" }
+    let .Some(grant) = preview_aws(q, id) else { return .Violation }
+    let protected = grant.condition == r#"{"Null":{"s3:if-none-match":"false"}}"#
+    let writes = grant.action == "s3:PutObject"
+    observe(writes == (i % 5 < 2) && (if i % 5 == 0 { protected } else { grant.condition.is_empty() })
+        && grant.role == q.role, i % 5 == 1)
+}
+
+priv fn permission_aws_queue_input(i: u64) -> Observation {
+    let actions = ["pull", "ack", "retry", "publish"]
+    let operations = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility"]
+    let area = if i / 4 % 2 == 0 { "us-east-1" } else { "ap-southeast-3" }
+    let account = if i / 8 % 2 == 0 { "111122223333" } else { "000000000002" }
+    let queue = if i < 16 { "invoices" } else { "Test_queue-1" }
+    let q = preview_query("subscription", actions[i % 4], true)
+    let actual = preview_aws(q, "https://sqs.$area.amazonaws.com/$account/$queue")
+    if i % 4 == 3 { return observe(actual.is_none(), true) }
+    let .Some(grant) = actual else { return .Violation }
+    observe(grant.action == operations[i % 4] && grant.resource == "arn:aws:sqs:$area:$account:$queue"
+        && grant.effect == "Allow" && grant.condition.is_empty(), i / 8 % 2 != 0)
+}
+
+priv fn permission_aws_named_input(i: u64) -> Observation {
+    let topic = i % 2 == 0
+    let verbs = ["publish", "get"]
+    let stem = if i < 4 { "us-west-2:111122223333" } else { "us-east-1:000000000002" }
+    let arn = if topic { "arn:aws:sns:$stem:orders" } else { "arn:aws:secretsmanager:$stem:secret:reports-a1" }
+    let q = preview_query(if topic { "topic" } else { "secret" }, verbs[i / 2 % 2], topic)
+    let grant = preview_aws(q, arn)
+    let mismatch = (i % 4 == 1 || i % 4 == 2)
+    if mismatch { return observe(grant.is_none(), true) }
+    let .Some(g) = grant else { return .Violation }
+    observe(g.effect == "Allow" && g.resource == arn && g.role == q.role &&
+        g.action == (if topic { "sns:Publish" } else { "secretsmanager:GetSecretValue" }), false)
+}
+
+priv fn permission_gcp_resources_input(i: u64) -> Observation {
+    let verbs = ["get", "create", "put", "delete", "list", "get", "publish", "pull", "ack", "retry"]
+    let expected = ["storage.objects.get", "storage.objects.create", "storage.objects.create", "storage.objects.delete",
+        "storage.objects.list", "secretmanager.versions.access", "pubsub.topics.publish",
+        "pubsub.subscriptions.consume", "pubsub.subscriptions.consume", "pubsub.subscriptions.consume"]
+    let j = i % 10
+    let project = if i / 10 % 2 == 0 { "shop" } else { "other" }
+    let kind = match j { 5 => "secret", 6 => "topic", 7 | 8 | 9 => "subscription", _ => "bucket" }
+    let q = preview_query(kind, verbs[j], i >= 20)
+    let id = if j < 5 { "$project-files" } else { "projects/$project/${kind}s/files" }
+    let wanted = match j {
+        5 => "//secretmanager.googleapis.com/projects/$project/secrets/files",
+        6 => "//pubsub.googleapis.com/projects/$project/topics/files",
+        7 | 8 | 9 => "//pubsub.googleapis.com/projects/$project/subscriptions/files",
+        _ => "//storage.googleapis.com/projects/_/buckets/$project-files",
+    }
+    let .Some(grant) = preview_gcp(q, id) else { return .Violation }
+    observe(grant.action == expected[j] && grant.role == q.role && grant.resource == wanted, i / 10 % 2 != 0)
+}
+
+priv fn permission_storefront_input(i: u64) -> Observation {
+    let reviewed = r#"{"api":{"secret":{"ReportsKey":["get"]},"bucket":{"invoices":["get"]}},"worker":{"topic":{"order-placed":["publish"]},"subscription":{"issue-receipt":["pull","ack","retry"]},"bucket":{"invoices":["get","create"]}}}"#
+    let roles = std.json.decode<Map<str, Map<str, Map<str, Vec<str>>>>>(reviewed) ?? return .Violation
+    let kinds = ["bucket", "secret", "topic", "subscription"]
+    let names = ["invoices", "ReportsKey", "order-placed", "issue-receipt", "unrelated"]
+    let verbs = ["get", "create", "put", "list", "delete", "sign-upload", "sign-download", "publish", "pull", "ack", "retry"]
+    let role = i / 220
+    let kind = i / 55 % 4
+    let name = i / 11 % 5
+    let op = i % 11
+    let grants = roles.get(if role == 0 { "api" } else { "worker" }) ?? return .Violation
+    let targets = grants.lookup(kinds[kind]) ?? Map.new()
+    let allowed = (targets.lookup(names[name]) ?? []).contains(verbs[op])
+    let masks: Vec<u64> = [1, 1, 0, 0, 3, 0, 128, 1792]
+    let expected = name == kind && masks[role * 4 + kind] & (1u64 << op) != 0
+    observe(allowed == expected, !expected && kind == name)
+}
+
+test "proof permissions-aws-create" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("permissions-aws-create", 20, permission_aws_create_input)
+        assert_inputs("permissions-aws-queue", 32, permission_aws_queue_input)
+        assert_inputs("permissions-aws-named", 8, permission_aws_named_input)
+        assert_inputs("permissions-gcp-resources", 40, permission_gcp_resources_input)
+        assert_inputs("permissions-storefront-roles", 440, permission_storefront_input)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum PreviewRule { Distinct, WriteModes, Atomic, Canonical, AwsResources, List, Replace, Group }
+@derive(Copy, Eq, Hash)
+priv enum PreviewPhase { Collect, Render, Rejected, Published }
+@derive(Copy)
+priv struct PermissionProjection { rule: PreviewRule }
+@derive(Eq, Hash)
+priv struct PreviewGroup {
+    role: str,
+    resource: str,
+    permissions: Vec<str>,
+}
+@derive(Eq, Hash)
+priv struct PreviewOutput {
+    metadata: str = "",
+    operations: Vec<str> = [],
+    grants: Vec<PreviewGrant> = [],
+    bindings: Vec<PreviewGroup> = [],
+}
+@derive(Eq, Hash)
+priv struct PreviewState {
+    aws: bool,
+    listing: bool,
+    metadata: str = "shop/development",
+    phase: PreviewPhase = .Collect,
+    requests: Vec<u64> = [],
+    draft: Vec<PreviewRequest> = [],
+    output: PreviewOutput = PreviewOutput {},
+    diagnostic: str = "",
+}
+@derive(Copy, Eq, Hash)
+priv enum PreviewAction { Add(u64), Finish, Emit }
+
+priv fn projection_request(n: u64) -> PreviewRequest {
+    let verbs = ["get", "create", "put", "delete", "list", "get", "get", "delete", "delete", "create",
+        "pull", "ack", "retry", "get", "publish", "get", "sign-upload"]
+    let kind = match n { 10 | 11 | 12 => "subscription", 13 => "secret", 14 => "topic", _ => "bucket" }
+    let worker = n == 5 || (n >= 8 && n <= 12) || n == 15
+    let q = preview_query(kind, verbs[n], worker)
+    q.name = match n {
+        6 | 7 => "other", 10 | 11 | 12 => "receipts", 13 => "ReportsKey", 14 => "orders",
+        15 => "unbound-sensitive", _ => "files",
+    }
+    move q
+}
+
+priv fn projection_targets(aws: bool) -> Vec<PreviewTarget> {
+    let targets: Vec<PreviewTarget> = []
+    for role in ["api", "worker"] {
+        targets.push(PreviewTarget { role: role.clone(), kind: "bucket", name: "files", id: "shop-files" })
+    }
+    targets.push(PreviewTarget { role: "api", kind: "bucket", name: "other", id: "shop-other" })
+    targets.push(PreviewTarget { role: "api", kind: "secret", name: "ReportsKey", id: if aws {
+        "arn:aws:secretsmanager:us-east-1:111122223333:secret:reports-abcdef"
+    } else { "projects/shop/secrets/reports" } })
+    targets.push(PreviewTarget { role: "worker", kind: "subscription", name: "receipts", id: if aws {
+        "https://sqs.us-east-1.amazonaws.com/111122223333/receipts"
+    } else { "projects/shop/subscriptions/receipts" } })
+    targets.push(PreviewTarget { role: "api", kind: "topic", name: "orders", id: if aws {
+        "arn:aws:sns:us-east-1:111122223333:orders"
+    } else { "projects/shop/topics/orders" } })
+    targets
+}
+
+priv fn projection_allowed(q: PreviewRequest, listing: bool) -> bool {
+    let w = preview_workload(q.role, "orders", "bucket", "files", "read")
+    let grants: Vec<WorkloadGrant> = []
+    for name in ["files", "other"] {
+        for action in ["read", "write", "delete"] {
+            grants.push(WorkloadGrant { kind: "bucket", name: name.clone(), action: action.clone() })
+        }
+    }
+    if q.role == "worker" {
+        grants.push(WorkloadGrant { kind: "subscription", name: "receipts", action: "consume" })
+    } else {
+        if listing { grants.push(WorkloadGrant { kind: "bucket", name: "files", action: "list" }) }
+        grants.push(WorkloadGrant { kind: "secret", name: "ReportsKey", action: "read" })
+    }
+    w.service_grants.insert("receipts", move grants)
+    preview_authorized(w, q)
+}
+
+priv fn projection_add(mut s: PreviewState, q: PreviewRequest) -> bool {
+    if preview_binding(projection_targets(s.aws), q).is_none() || !projection_allowed(q, s.listing) { return false }
+    for prior in s.draft {
+        if prior.role != q.role || prior.kind != q.kind || prior.name != q.name { continue }
+        if prior.action == q.action || (prior.action == "create" && q.action == "put")
+            || (prior.action == "put" && q.action == "create") { return false }
+    }
+    s.draft.push(q.clone())
+    true
+}
+
+priv fn projection_insert(mut output: PreviewOutput, grant: PreviewGrant) {
+    if !output.grants.contains(grant) { output.grants.push(grant.clone()) }
+}
+
+priv fn projection_render(s: PreviewState) -> Option<PreviewOutput> {
+    let targets = projection_targets(s.aws)
+    if !preview_unambiguous(targets) { return .None }
+    let result = PreviewOutput { metadata: s.metadata.clone() }
+    for q in s.draft {
+        let .Some(id) = preview_binding(targets, q) else { return .None }
+        result.operations.push("${q.role}/${q.kind}/${q.name}/${q.action}/$id")
+        if s.aws {
+            let .Some(g) = preview_aws(q, id) else { return .None }
+            projection_insert(mut result, g)
+            if q.kind == "bucket" && q.action == "get" {
+                let listing = q.clone()
+                listing.action = "list"
+                if projection_allowed(listing, s.listing) {
+                    let .Some(extra) = preview_aws(listing, id) else { return .None }
+                    projection_insert(mut result, extra)
+                }
+            }
+        } else {
+            let deletion = q.clone()
+            deletion.action = "delete"
+            if q.kind == "bucket" && q.action == "put" && !s.draft.contains(deletion) { return .None }
+            let .Some(g) = preview_gcp(q, id) else { return .None }
+            projection_insert(mut result, g)
+        }
+    }
+    result.operations.sort()
+    result.grants.sort_by { a, b =>
+        "${a.role}:${a.resource}:${a.action}".cmp("${b.role}:${b.resource}:${b.action}")
+    }
+    if !s.aws {
+        for grant in result.grants {
+            let count = result.bindings.len()
+            if count > 0 && result.bindings[count - 1].role == grant.role && result.bindings[count - 1].resource == grant.resource {
+                result.bindings[count - 1].permissions.push(grant.action.clone())
+            } else {
+                result.bindings.push(PreviewGroup {
+                    role: grant.role.clone(), resource: grant.resource.clone(), permissions: [grant.action.clone()],
+                })
+            }
+        }
+    }
+    .Some(move result)
+}
+
+priv fn projection_denied(s: PreviewState) -> bool {
+    let seen: u64 = 0
+    for n in s.requests {
+        let bit = 1u64 << n
+        if seen & bit != 0 || n >= 14 || (n == 4 && !s.listing) { return true }
+        seen |= bit
+    }
+    if seen & 6 == 6 { return true }
+    !s.aws && seen & 4 != 0 && seen & 8 == 0
+}
+
+priv fn projection_exact_aws(s: PreviewState) -> bool {
+    let expected: Vec<str> = []
+    for n in s.requests {
+        let role = if n == 5 || n == 8 || n == 9 { "worker" } else { "api" }
+        let bucket = if n == 6 || n == 7 { "shop-other" } else { "shop-files" }
+        let verb = match n {
+            0 | 5 | 6 => "GetObject", 1 | 2 | 9 => "PutObject", 3 | 7 | 8 => "DeleteObject", 4 => "ListBucket",
+            _ => return false,
+        }
+        let path = if n == 4 { bucket.clone() } else { "$bucket/*" }
+        expected.push("$role:s3:$verb:arn:aws:s3:::$path")
+    }
+    if s.listing && s.requests.contains(0) && !s.requests.contains(4) {
+        expected.push("api:s3:ListBucket:arn:aws:s3:::shop-files")
+    }
+    let actual: Vec<str> = []
+    for grant in s.output.grants {
+        if grant.effect != "Allow" || grant.resource == "*" { return false }
+        actual.push("${grant.role}:${grant.action}:${grant.resource}")
+    }
+    actual.sort()
+    expected.sort()
+    actual == expected
+}
+
+priv fn projection_listing(s: PreviewState) -> bool {
+    let count: u64 = 0
+    for g in s.output.grants {
+        if g.action == "s3:ListBucket" {
+            if g.role != "api" || g.resource != "arn:aws:s3:::shop-files" { return false }
+            count += 1
+        }
+    }
+    let bridge = s.output.operations.contains("api/bucket/files/list/shop-files")
+    let required = s.requests.contains(4) || (s.listing && s.requests.contains(0))
+    bridge == s.requests.contains(4) && count == (if required { 1 } else { 0 })
+}
+
+priv fn projection_canonical(s: PreviewState) -> bool {
+    if s.output.metadata != s.metadata || s.output.operations.len() != s.requests.len() { return false }
+    let reversed = s.clone()
+    reversed.draft.reverse()
+    if projection_render(reversed) != .Some(s.output.clone()) { return false }
+    let ordered: Vec<str> = []
+    for n in [0u64, 6, 13, 5, 11, 10, 12] {
+        if !s.requests.contains(n) { continue }
+        let q = projection_request(n)
+        let .Some(id) = preview_binding(projection_targets(s.aws), q) else { return false }
+        ordered.push("${q.role}/${q.kind}/${q.name}/${q.action}/$id")
+    }
+    s.output.operations == ordered
+}
+
+priv fn projection_gcp_group(s: PreviewState) -> bool {
+    let subscribe = s.requests.any({ n => n >= 10 && n <= 12 })
+    let wanted: Vec<str> = []
+    if subscribe { wanted.push("worker://pubsub.googleapis.com/projects/shop/subscriptions/receipts:pubsub.subscriptions.consume") }
+    if s.requests.contains(5) { wanted.push("worker://storage.googleapis.com/projects/_/buckets/shop-files:storage.objects.get") }
+    if s.requests.contains(9) { wanted.push("worker://storage.googleapis.com/projects/_/buckets/shop-files:storage.objects.create") }
+    let actual: Vec<str> = []
+    let resources = Set.new<str>()
+    for g in s.output.bindings {
+        if g.permissions.is_empty() || !resources.insert("${g.role}:${g.resource}") { return false }
+        for permission in g.permissions { actual.push("${g.role}:${g.resource}:$permission") }
+    }
+    wanted.sort()
+    actual == wanted && s.output.operations.len() == s.requests.len()
+}
+
+priv fn projection_gcp_replace(s: PreviewState) -> bool {
+    let deletes = s.output.bindings.any({ g => g.role == "api" && g.permissions.contains("storage.objects.delete")
+        && g.resource == "//storage.googleapis.com/projects/_/buckets/shop-files" })
+    let creates = s.output.bindings.any({ g => g.role == "api" && g.permissions.contains("storage.objects.create")
+        && g.resource == "//storage.googleapis.com/projects/_/buckets/shop-files" })
+    deletes == s.requests.contains(3) && creates == (s.requests.contains(1) || s.requests.contains(2))
+}
+
+impl SafetyRule<PreviewState, PreviewAction> for PermissionProjection {
+    fn init(m: Self, mut out: Vec<PreviewState>) {
+        for aws in [false, true] {
+            if aws && m.rule is .Replace | .Group { continue }
+            if !aws && m.rule is .AwsResources | .List | .WriteModes { continue }
+            out.push(PreviewState { aws, listing: true })
+            if m.rule is .Canonical { out.push(PreviewState { aws, listing: true, metadata: "review/ephemeral" }) }
+            if m.rule is .List | .AwsResources { out.push(PreviewState { aws, listing: false }) }
+        }
+    }
+    fn actions(m: Self, s: PreviewState, mut out: Vec<PreviewAction>) {
+        if s.phase is .Render { out.push(.Emit); return }
+        if !(s.phase is .Collect) { return }
+        if !s.draft.is_empty() { out.push(.Finish) }
+        if s.requests.len() >= 3 { return }
+        let candidates: Vec<u64> = match m.rule {
+            .Distinct => [0, 5, 6, 13], .WriteModes => [1, 2, 9],
+            .Atomic => [0, 5, 10, 14, 15, 16], .Canonical => [0, 5, 6, 10, 11, 12, 13],
+            .AwsResources => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], .List => [0, 4, 5, 6],
+            .Replace => [1, 2, 3, 7, 8], .Group => [5, 9, 10, 11, 12],
+        }
+        for n in candidates {
+            if m.rule is .Distinct || !s.requests.contains(n) { out.push(.Add(n)) }
+        }
+    }
+    fn step(_m: Self, s: PreviewState, a: PreviewAction) -> Option<PreviewState> {
+        let n = s.clone()
+        match a {
+            .Add(index) => {
+                n.requests.push(index)
+                if !projection_add(mut n, projection_request(index)) { n.phase = .Rejected }
+            },
+            .Finish => n.phase = .Render,
+            .Emit => match move projection_render(s) {
+                .Some(document) => { n.output = move document; n.phase = .Published },
+                .None => n.phase = .Rejected,
+            },
+        }
+        if n.phase is .Rejected { n.diagnostic = "permissions: invalid grant" }
+        .Some(move n)
+    }
+    fn audit(m: Self, s: PreviewState) -> Observation {
+        if !(s.phase is .Published) && s.output != (PreviewOutput {}) { return .Violation }
+        if s.phase is .Collect | .Render { return .Pending }
+        let denied = projection_denied(s)
+        if (s.phase is .Rejected) != denied { return .Violation }
+        if denied {
+            let safe = !s.diagnostic.is_empty() && !s.diagnostic.contains("sensitive")
+            return observe(safe, s.requests.len() >= 2)
+        }
+        let preserved = s.output.operations.len() == s.requests.len()
+        let ok = match m.rule {
+            .List => projection_listing(s),
+            .AwsResources => projection_exact_aws(s),
+            .Canonical => projection_canonical(s),
+            .Group => projection_gcp_group(s),
+            .Replace => projection_gcp_replace(s),
+            _ => preserved,
+        }
+        let adverse = match m.rule {
+            .Group => s.requests.contains(10) && s.requests.contains(11) && s.requests.contains(12),
+            .Canonical => s.requests.len() > 1 && s.requests[0] > s.requests[1],
+            .AwsResources | .List => !s.listing && s.requests.contains(0),
+            _ => false,
+        }
+        observe(ok && preserved && s.diagnostic.is_empty(), adverse)
+    }
+}
+
+test "proof permissions-distinct-actions" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<PermissionProjection, PreviewState, PreviewAction>("permissions-distinct-actions", PermissionProjection { rule: .Distinct })
+        assert_rule<PermissionProjection, PreviewState, PreviewAction>("permissions-write-modes", PermissionProjection { rule: .WriteModes })
+        assert_rule<PermissionProjection, PreviewState, PreviewAction>("permissions-atomic-preview", PermissionProjection { rule: .Atomic })
+        assert_rule<PermissionProjection, PreviewState, PreviewAction>("permissions-canonical-operations", PermissionProjection { rule: .Canonical })
+        assert_rule<PermissionProjection, PreviewState, PreviewAction>("permissions-aws-resources", PermissionProjection { rule: .AwsResources })
+        assert_rule<PermissionProjection, PreviewState, PreviewAction>("permissions-aws-list", PermissionProjection { rule: .List })
+        assert_rule<PermissionProjection, PreviewState, PreviewAction>("permissions-gcp-replace", PermissionProjection { rule: .Replace })
+        assert_rule<PermissionProjection, PreviewState, PreviewAction>("permissions-gcp-grouping", PermissionProjection { rule: .Group })
+    }
+}

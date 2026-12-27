@@ -1296,3 +1296,596 @@ test "proof ingress-dev-visibility" {
         assert_inputs("ingress-rewrite-extent", 42, edge_extent)
     }
 }
+
+priv fn edge_admin_book() -> Catalog {
+    Catalog { app: "library", services: [
+        Service { name: "operations", routes: [
+            Route { method: "GET", path: "/admin/queue" },
+            Route { method: "POST", path: "/admin/queue" },
+        ] },
+        Service { name: "other" },
+    ] }
+}
+
+priv fn edge_admin_routes() -> Vec<AdminRule> {
+    [
+        AdminRule { method: "GET", path: "/admin/queue", action: "read-queue", roles: ["viewer", "operator"] },
+        AdminRule { method: "POST", path: "/admin/queue", action: "update-queue", roles: ["operator"] },
+    ]
+}
+
+priv fn edge_admin_grant(mut plan: Catalog, name: str, owner: str = "operations", grant: bool = true) {
+    plan.resources.push(Resource { service: owner.clone(), kind: "secret", name: name.clone() })
+    if grant {
+        plan.uses.push(ResourceUse { service: owner.clone(), kind: "secret", name: name.clone(), action: "read" })
+    }
+}
+
+priv fn edge_admin_roles(previous: bool) -> Vec<AdminPrincipal> {
+    [
+        AdminPrincipal { name: "monitor", role: "viewer", secret: "Reader" },
+        AdminPrincipal { name: "scheduler", role: "operator", secret: "Operator",
+            previous: if previous { .Some(RetiringSecret { name: "OldOperator", until: 3 }) } else { .None } },
+    ]
+}
+
+@derive(Copy)
+priv enum EdgeAdminCheck { Owner, Private, Path, Rules, Grants, Principals, Scope, Format, Unique, Window, Startup }
+@derive(Copy, Eq, Hash)
+priv enum EdgeAdminResult { Start, Compiled, Catalog, Service, Rule, Principal, Secret, Rotation, Exposed, Plan, Rejected }
+@derive(Copy, Eq, Hash)
+priv struct EdgeAdminFact {
+    input: u64 = 0,
+    result: EdgeAdminResult = .Start,
+    rules: u64 = 0,
+    keys: u64 = 0,
+}
+priv struct EdgeAdminPolicy {
+    rule: EdgeAdminCheck,
+    facts: Vec<EdgeAdminFact>,
+}
+
+priv layer EdgeBeforeEpoch: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: -1_000_000_000 } }
+    ..
+}
+
+priv fn edge_admin_start(i: u64) -> EdgeAdminResult
+    needs { OpenSsl, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.sys.Stdio } {
+    let plan = edge_admin_book()
+    for key in ["Reader", "Operator", "OldOperator"] { edge_admin_grant(mut plan, key) }
+    let mode = i / 4 % 5
+    if mode == 1 { plan.app = "" }
+    if i >= 20 {
+        std.sys.Env.Test.set("SENKETSU_DEV", "1")
+        std.sys.Env.Test.set("SENKETSU_BIND_ALL", "1")
+    }
+    if mode == 4 { std.sys.Env.Test.set("PORT", "65536") }
+    if i % 4 != 0 { std.sys.Env.Test.push_arg(if i % 4 == 3 { "unknown" } else { "plan" }) }
+    if i % 4 == 2 { std.sys.Env.Test.push_arg("extra") }
+    std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__Reader", "a".repeat(64))
+    if mode != 2 { std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__Operator", "b".repeat(64)) }
+    if std.sys.Env.arg(0) is .Some(command) {
+        if command != "plan" || std.sys.Env.arg(1).is_some() { return .Rejected }
+        plan.validate() ?? return .Catalog
+        let json = std.json.encode(plan)
+        let printed = std.json.decode<Catalog>(json) ?? return .Exposed
+        if !edge_admin_clean(json) || printed.services[0].routes.any({ r => r.public }) { return .Exposed }
+        std.sys.Stdio.write_out("$json\n") ?? return .Rejected
+        return .Plan
+    }
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "9400") ?? return .Rejected
+    if port == 0 || port > 65535 { return .Rejected }
+    let roles = edge_admin_roles(mode == 3)
+    if mode == 3 { roles[1].previous = .Some(RetiringSecret { name: "OldOperator", until: 0 }) }
+    if (try plan.admin_policy("operations", edge_admin_routes(), roles)).is_err() {
+        std.sys.Stdio.eprintln("Invalid administrative access configuration")
+        return .Rejected
+    }
+    let server = Server { port: port.to_u16(), max_body: 1024, max_conns: 32 }
+    if server.external || server.port != 9400 { return .Exposed }
+    .Compiled
+}
+
+priv fn edge_admin_compile(check: EdgeAdminCheck, i: u64) -> EdgeAdminFact
+    needs { OpenSsl, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.sys.Clock.TestControl } {
+    let plan = edge_admin_book()
+    let owner = "operations"
+    let rules = edge_admin_routes()
+    let accounts: Vec<AdminPrincipal> = []
+    match check {
+        .Startup => {
+            provide { std.sys.Stdio.Capture } {
+                let status = edge_admin_start(i)
+                let out = std.sys.Stdio.Capture.stdout_text() ?? return EdgeAdminFact { result: .Exposed }
+                let err = std.sys.Stdio.Capture.stderr_text() ?? return EdgeAdminFact { result: .Exposed }
+                let diagnostic = i % 20 == 4 || i % 20 == 8 || i % 20 == 12
+                if !edge_admin_clean(err) || !edge_admin_clean(out) || err.is_empty() == diagnostic
+                    || out.is_empty() == (status is .Plan) { return EdgeAdminFact { result: .Exposed } }
+                return EdgeAdminFact { input: i, result: status }
+            }
+        }
+        .Owner => {
+            rules.clear()
+            if (i & 1) != 0 { plan.app = "" }
+            if (i & 2) != 0 { owner = "missing" }
+        }
+        .Private => {
+            if (i & 1) != 0 { owner = "other" }
+            if (i & 2) != 0 { plan.services[0].routes[0].public = true }
+            if i / 4 == 1 { rules[0].method = "DELETE" }
+            if i / 4 == 2 { rules[0].path = "/admin/other" }
+        }
+        .Path => {
+            let prefix = "/admin/${"a".repeat(62)}/${"b".repeat(62)}/${"c".repeat(62)}/${"d".repeat(62)}/${"e".repeat(62)}/${"f".repeat(62)}/${"g".repeat(62)}/${"h".repeat(62)}"
+            let paths = ["/admin/a1", "/admin/read/queue-name", "$prefix/x", "$prefix/xx", "/admin", "/admin/",
+                "/admin/{id}", "/admin/*", "/admin/..", "/dev/x", "/admin/A", "/admin/a--b", "/admin/%40"]
+            let path = paths[i / 2]
+            rules[i % 2].path = path.clone()
+            plan.services[0].routes[i % 2].path = path.clone()
+        }
+        .Rules => {
+            if i < 3 {
+                rules.clear()
+                for k in 0..(255 + i) {
+                    let path = "/admin/q$k"
+                    plan.services[0].routes.push(Route { method: "GET", path: path.clone() })
+                    rules.push(AdminRule { action: "read$k", method: "GET", path })
+                }
+            } else {
+                if i == 3 { rules[1].method = "GET" }
+                if i == 4 { rules[1].action = "read-queue" }
+                if i == 5 { rules[1].action = "bad.action" }
+            }
+        }
+        .Grants => {
+            let grants: Vec<str> = []
+            if i < 3 { for k in 0..(63 + i) { grants.push("role$k") } }
+            if i == 3 { grants = ["x", "x"] }
+            if i == 4 { grants = ["*"] }
+            if i == 5 { grants = ["viewer", "Bad"] }
+            rules[0].roles = move grants
+        }
+        .Principals => {
+            let count = if i <= 2 { 63 + i } else { 2 }
+            for k in 0..count {
+                let name = "Private$k"
+                edge_admin_grant(mut plan, name)
+                std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__$name", std.text.fmt_hex_u64(k + 1, 16).repeat(4))
+                accounts.push(AdminPrincipal { name: "actor$k", role: "viewer", secret: name })
+            }
+            if i == 3 { accounts[1].name = "actor0" }
+            if i == 4 { accounts[1].name = "invalid actor" }
+            if i == 5 { accounts[1].role = "*" }
+        }
+        .Scope | .Format | .Unique | .Window => {
+            accounts = edge_admin_roles(true)
+            for j in 0..3 {
+                let name = ["Reader", "Operator", "OldOperator"][j]
+                let value = ["a", "b", "c"][j].repeat(64)
+                if check is .Scope && j == i % 3 {
+                    if i / 3 < 4 { std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__$name", value) }
+                    if i / 3 == 1 { continue }
+                    if i / 3 == 2 { edge_admin_grant(mut plan, name, "other"); continue }
+                    if i / 3 == 3 { edge_admin_grant(mut plan, name, "operations", false); continue }
+                    if i / 3 == 4 {
+                        edge_admin_grant(mut plan, name)
+                        for scope in ["SHARED", "GLOBAL", "SERVICE_OTHER"] {
+                            std.sys.Env.Test.set("SENKETSU_SECRET_${scope}__$name", value)
+                        }
+                        continue
+                    }
+                }
+                edge_admin_grant(mut plan, name)
+                if check is .Format && i % 3 == j {
+                    if i / 3 == 6 {
+                        std.sys.Env.Test.set_bytes("SENKETSU_SECRET_SERVICE_OPERATIONS__$name", b"\xff")
+                            ?? return EdgeAdminFact { result: .Exposed }
+                        continue
+                    }
+                    value = ["3".repeat(64), "", "a".repeat(63), "a".repeat(65), "A".repeat(64), "g".repeat(64)][i / 3].clone()
+                }
+                if check is .Unique {
+                    if i == 1 && j == 1 { value = "a".repeat(64) }
+                    if i == 2 && j == 2 { value = "a".repeat(64) }
+                    if i == 3 && j == 2 { value = "b".repeat(64) }
+                }
+                std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__$name", value)
+            }
+            if check is .Window {
+                let now: i64 = if i < 5 { 0 } else { 100 }
+                std.sys.Clock.Test.advance(std.time.seconds(now))
+                let offsets: [i64; 5] = [-1, 0, 1, 86400, 86401]
+                accounts[1].previous = .Some(RetiringSecret { name: "OldOperator", until: now + offsets[i % 5] })
+            }
+        }
+    }
+    let fact = EdgeAdminFact { input: i }
+    let result = if check is .Window && i == 10 {
+        provide { EdgeBeforeEpoch } { try plan.admin_policy(owner, rules, accounts) }
+    } else { try plan.admin_policy(owner, rules, accounts) }
+    match result {
+        .Err(err) => fact.result = match err {
+            .Catalog => .Catalog, .Service => .Service, .Rule => .Rule,
+            .Principal => .Principal, .Secret => .Secret, .Rotation => .Rotation,
+        }
+        .Ok(policy) => {
+            fact.result = .Compiled
+            fact.rules = policy.rules.len()
+            fact.keys = policy.keys.len()
+            for key in policy.keys { if "${key.value}" != "<REDACTED>" { fact.result = .Exposed } }
+        }
+    }
+    fact
+}
+
+priv fn edge_admin_policy(rule: EdgeAdminCheck) -> EdgeAdminPolicy needs { OpenSsl } {
+    let count: u64 = match rule {
+        .Owner | .Unique => 4, .Private => 12, .Path => 26, .Grants => 7, .Rules | .Principals => 6,
+        .Scope => 15, .Format => 21, .Window => 11,
+        .Startup => 40,
+    }
+    let facts: Vec<EdgeAdminFact> = []
+    for i in 0..count {
+        provide { std.sys.Env.Test, std.sys.Clock.Test } { facts.push(edge_admin_compile(rule, i)) }
+    }
+    EdgeAdminPolicy { rule, facts }
+}
+
+impl SafetyRule<EdgeAdminFact, u64> for EdgeAdminPolicy {
+    fn init(_m: Self, mut out: Vec<EdgeAdminFact>) { out.push(EdgeAdminFact {}) }
+    fn actions(m: Self, s: EdgeAdminFact, mut out: Vec<u64>) {
+        if s.result is .Start { for i in 0..m.facts.len() { out.push(i) } }
+    }
+    fn step(m: Self, _s: EdgeAdminFact, a: u64) -> Option<EdgeAdminFact> { m.facts.get_cloned(a) }
+    fn audit(m: Self, s: EdgeAdminFact) -> Observation {
+        if s.result is .Start { return .Pending }
+        let i = s.input
+        let expected: EdgeAdminResult = match m.rule {
+            .Startup => {
+                if i % 20 == 0 { .Compiled }
+                else if i % 20 == 5 { .Catalog }
+                else if i % 4 == 1 { .Plan }
+                else { .Rejected }
+            }
+            .Owner => if i == 0 { .Compiled } else if i == 2 { .Service } else { .Catalog }
+            .Private => if i == 0 { .Compiled } else { .Rule }
+            .Path => if i < 6 { .Compiled } else { .Rule }
+            .Rules => if i <= 1 { .Compiled } else { .Rule }
+            .Grants => if i <= 1 || i == 6 { .Compiled } else { .Rule }
+            .Principals => if i <= 1 { .Compiled } else { .Principal }
+            .Scope | .Format => if i < 3 { .Compiled } else { .Secret }
+            .Unique => if i == 0 { .Compiled } else { .Secret }
+            .Window => if i % 5 == 2 || i % 5 == 3 { .Compiled } else { .Rotation }
+        }
+        if expected is .Compiled {
+            if m.rule is .Rules && s.rules != i + 255 { return .Violation }
+            if m.rule is .Principals && s.keys != i + 63 { return .Violation }
+            if m.rule is .Scope | .Format | .Unique | .Window && s.keys != 3 { return .Violation }
+        }
+        observe(s.result == expected, !(expected is .Compiled))
+    }
+}
+
+test "proof ingress-admin-owner" {
+    provide { std.sys.SystemStdio, OpenSsl } {
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-owner", edge_admin_policy(.Owner))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-plan", edge_admin_policy(.Startup))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-private-route", edge_admin_policy(.Private))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-path", edge_admin_policy(.Path))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-rule-set", edge_admin_policy(.Rules))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-role-list", edge_admin_policy(.Grants))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-principals", edge_admin_policy(.Principals))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-secret-scope", edge_admin_policy(.Scope))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-key-format", edge_admin_policy(.Format))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-key-distinct", edge_admin_policy(.Unique))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-rotation-window", edge_admin_policy(.Window))
+    }
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EdgeQueueValue { paused: bool }
+
+priv struct EdgeQueueLog {
+    events: str = "",
+    actor: str = "",
+    role: str = "",
+    action: str = "",
+    body: str = "",
+    paused: bool,
+}
+
+priv service EdgeQueueProbe {
+    fn attempted()
+    fn snapshot() -> EdgeQueueLog
+}
+
+priv fn edge_queue_log(initial: bool) -> std.sync.Mutex<EdgeQueueLog> {
+    std.sync.Mutex.new(EdgeQueueLog { paused: initial })
+}
+
+priv layer EdgeQueue(initial: bool): AdminApplication, EdgeQueueProbe, AdminAudit {
+    let log: std.sync.Mutex<EdgeQueueLog> = edge_queue_log(initial)
+    fn write(_record: AdminRecord) -> bool {
+        log.with { mut entry => entry.events.push("A") }
+        false
+    }
+    fn attempted() { log.with { mut entry => entry.events.push("A") } }
+    fn snapshot() -> EdgeQueueLog { log.with { entry => entry.clone() } }
+    fn handle(actor: AdminActor, action: str, body: [u8]) -> http.Response {
+        log.with { mut entry =>
+            entry.events.push("H")
+            entry.actor = actor.name.clone()
+            entry.role = actor.role.clone()
+            entry.action = action.clone()
+            entry.body = std.bytes.to_str(body) ?? "invalid"
+            match action {
+                "read-queue" => http.Response.json(200, EdgeQueueValue { paused: entry.paused })
+                "update-queue" => {
+                    let value = std.json.decode_bytes<EdgeQueueValue>(body) ?? return http.Response.status(400)
+                    entry.paused = value.paused
+                    http.Response.status(204)
+                }
+                _ => http.Response.status(404)
+            }
+        }
+    }
+}
+
+priv layer EdgeAudit: AdminAudit needs { AdminAudit, EdgeQueueProbe } {
+    fn write(record: AdminRecord) -> bool {
+        EdgeQueueProbe.attempted()
+        AdminAudit.write(record)
+    }
+}
+
+priv struct EdgeAdminAnswer {
+    reply: http.Response,
+    log: EdgeQueueLog,
+    output: str,
+}
+
+priv fn edge_admin_request(move policy: AdminPolicy, i: u64, available: bool) -> http.Response
+    needs { http.App, AdminAudit, AdminApplication, EdgeQueueProbe, std.sys.Clock, std.sys.Stdio, OpenSsl, Lifecycle } {
+    if edge_body(http.call(.Get, "/app")) != "app" { return http.Response.status(500) }
+    let method: http.Method = match i {
+        3 | 4 | 5 | 6 | 7 | 22 | 23 | 24 | 28 => .Post
+        8 => .Delete
+        9 => .Head
+        _ => .Get
+    }
+    let path = match i {
+        10 => "/admin/missing", 11 => "/dev/catalog", 25 => "http://localhost/admin/queue",
+        26 => "/healthz", 27 => "/readyz", 28 => "/dev/db", 29 => "/admin/queue/more",
+        _ => "/admin/queue?token=request-canary",
+    }
+    let token = match i {
+        0 | 3 | 23 => "a".repeat(64), 2 | 5 => "c".repeat(64), 18 => "d".repeat(64),
+        19 => "B".repeat(64), 20 => "b".repeat(63), _ => "b".repeat(64),
+    }
+    let headers = "X-Actor: request-canary\r\nX-Role: operator\r\n"
+    if i != 15 {
+        let scheme = if i == 16 { "Basic" } else { "Bearer" }
+        headers.push("Authorization: $scheme $token\r\n")
+    }
+    match i {
+        12 => headers.push("Origin: https://request-canary.invalid"),
+        13 => headers.push("Sec-Fetch-Site: same-origin"),
+        14 => headers.push("X-SenKetsu-Meta-Ctx-User: request-canary"),
+        17 => headers.push("aUthorization: Bearer $token"),
+        _ => {}
+    }
+    let body = match i {
+        5 => "{\"paused\":false}", 6 => "{\"paused\":\"request-canary\"}",
+        7 => "{\"paused\":true,\"extra\":1}", 24 => "{}", _ => "{\"paused\":true}",
+    }
+    if !available {
+        provide { AdminRouter(move policy), Probes } { return http.call(method, path, headers, body) }
+    }
+    provide { AdminAudit.JsonLines, EdgeAudit, AdminRouter(move policy), Probes } {
+        http.call(method, path, headers, body)
+    }
+}
+
+priv fn edge_admin_capture(i: u64, epoch: u64, available: bool) -> EdgeAdminAnswer needs { OpenSsl } fails { AdminError } {
+    let plan = edge_admin_book()
+    for name in ["Reader", "Operator", "OldOperator"] { edge_admin_grant(mut plan, name) }
+    let routes = edge_admin_routes()
+    if i == 22 { routes[1].roles.clear() }
+    let actors = edge_admin_roles(epoch == 1 || epoch == 2)
+    if i == 21 { actors.clear() }
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture, EdgeBase, Lifecycle.Idle,
+        EdgeQueue(epoch == 1 || epoch == 2) } {
+        std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__Reader", "a".repeat(64))
+        std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__Operator", if epoch == 0 { "c".repeat(64) } else { "b".repeat(64) })
+        std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__OldOperator", "c".repeat(64))
+        let policy = plan.admin_policy("operations", routes, actors)?
+        std.sys.Clock.Test.advance(std.time.seconds(epoch.to_i64() + 1))
+        let reply = edge_admin_request(move policy, i, available)
+        EdgeAdminAnswer { reply, log: EdgeQueueProbe.snapshot(), output: std.sys.Stdio.Capture.stdout_text() ?? "invalid" }
+    }
+}
+
+@derive(Copy)
+priv enum EdgeAdminRule {
+    Match, Headers, Bearer, Expiry, Roles, Dispatch, Audit, Decision, Minimal, Cache, Listener, Queue, Revoke, Output,
+}
+
+priv struct EdgeAdminExchange {
+    rule: EdgeAdminRule,
+    answers: Vec<EdgeAdminAnswer>,
+}
+
+priv fn edge_admin_exchange(rule: EdgeAdminRule) -> EdgeAdminExchange needs { OpenSsl } fails { AdminError } {
+    let answers: Vec<EdgeAdminAnswer> = []
+    for i in 0..30 {
+        for epoch in 0..4 {
+            for available in [true, false] { answers.push(edge_admin_capture(i, epoch, available)?) }
+        }
+    }
+    EdgeAdminExchange { rule, answers }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct EdgeAdminState {
+    epoch: u64 = 0,
+    request: u64 = 30,
+    failed: bool = false,
+    completed: bool = false,
+}
+
+priv struct EdgeAdminWant {
+    code: u16,
+    decision: str,
+    action: str = "",
+    actor: str = "",
+    role: str = "",
+    retiring: bool = false,
+}
+
+priv fn edge_admin_expected(i: u64, epoch: u64) -> EdgeAdminWant {
+    if i == 26 || i == 27 { return EdgeAdminWant { code: 200, decision: "probe" } }
+    if (i >= 8 && i <= 11) || i == 25 || i >= 28 { return EdgeAdminWant { code: 404, decision: "unmatched" } }
+    let write = (i >= 3 && i <= 7) || (i >= 22 && i <= 24)
+    let action = if write { "update-queue" } else { "read-queue" }
+    if i >= 12 && i <= 14 { return EdgeAdminWant { code: 403, decision: "invalid_headers", action } }
+    let reader = i == 0 || i == 3 || i == 23
+    let previous = i == 2 || i == 5
+    let accepted = reader || (previous && epoch <= 1) || (!previous && epoch != 0 && (i < 15 || i > 21))
+    if !accepted { return EdgeAdminWant { code: 401, decision: "unauthenticated", action } }
+    let denied = i == 3 || i == 22 || i == 23
+    let invalid = i == 6 || i == 7 || i == 24
+    EdgeAdminWant { action, actor: if reader { "monitor" } else { "scheduler" },
+        role: if reader { "viewer" } else { "operator" }, retiring: previous && epoch == 1,
+        code: if denied { 403 } else if invalid { 400 } else if write { 204 } else { 200 },
+        decision: if denied { "forbidden" } else { "allow" } }
+}
+
+priv fn edge_admin_clean(text: str) -> bool {
+    for marker in ["request-canary", "Bearer ", "a".repeat(64), "b".repeat(64), "c".repeat(64), "d".repeat(64)] {
+        if text.contains(marker) { return false }
+    }
+    true
+}
+
+priv fn edge_admin_verify(rule: EdgeAdminRule, s: EdgeAdminState, got: EdgeAdminAnswer) -> Observation {
+    let i = s.request
+    let want = edge_admin_expected(i, s.epoch)
+    let probe = want.decision == "probe"
+    let allow = want.decision == "allow"
+    let refused = s.failed && !probe
+    let status: u16 = if refused { 503 } else { want.code }
+    let called = allow && !s.failed
+    let events = if probe { "" } else if called { "AH" } else { "A" }
+    if got.reply.status != status || got.log.events != events { return .Violation }
+    let start = s.epoch == 1 || s.epoch == 2
+    let body = edge_body(got.reply)
+    match rule {
+        .Match => observe(want.decision != "unmatched" || got.log.action.is_empty(), want.decision == "unmatched")
+        .Headers => observe(want.decision != "invalid_headers" || got.log.actor.is_empty(), want.decision == "invalid_headers")
+        .Bearer => observe((got.reply.header("WWW-Authenticate") == .Some("Bearer")) == (status == 401), status == 401)
+        .Expiry => {
+            if i != 2 && i != 5 { return .Pending }
+            observe(!called || got.log.actor == "scheduler" && got.log.role == "operator", s.epoch == 2)
+        }
+        .Roles => observe(!called || got.log.role == want.role, want.decision == "forbidden")
+        .Dispatch => {
+            let expected = match i {
+                5 => "{\"paused\":false}", 6 => "{\"paused\":\"request-canary\"}",
+                7 => "{\"paused\":true,\"extra\":1}", 24 => "{}", _ => "{\"paused\":true}",
+            }
+            observe(!called || (got.log.actor == want.actor && got.log.role == want.role
+                && got.log.action == want.action && got.log.body == expected), !called)
+        }
+        .Audit => observe((got.output.is_empty() == (s.failed || probe)) && (!refused || got.log.paused == start), refused)
+        .Decision | .Minimal => {
+            if s.failed || probe { return observe(got.output.is_empty(), true) }
+            let row = std.json.decode<AdminRecord>(got.output) ?? return .Violation
+            let method = match i {
+                8 => "DELETE", 9 => "HEAD", 28 => "POST", _ => if want.action == "update-queue" { "POST" } else { "GET" },
+            }
+            if rule is .Decision {
+                return observe(row.decision == want.decision && row.action == want.action && row.actor == want.actor
+                    && row.role == want.role && row.retiring == want.retiring && row.service == "operations"
+                    && row.method == method && row.at_ms == (s.epoch.to_i64() + 1) * 1000, !allow)
+            }
+            let fields = got.output.split("\":")
+            observe(got.output == "${std.json.encode(row)}\n" && fields.len() == 9 && edge_admin_clean(got.output)
+                && !got.output.contains("/admin") && !got.output.contains("paused"), status >= 400)
+        }
+        .Cache => observe(probe || got.reply.header("Cache-Control") == .Some("no-store"), status >= 400)
+        .Listener => {
+            let server = Server { port: 9511, max_conns: 32, max_body: 1024 }
+            let route = if i == 26 { "alive\n" } else { "ready\n" }
+            for n in 1024..=1025 {
+                let bytes = "POST /admin/queue HTTP/1.1\r\nHost: local\r\nContent-Length: $n\r\n\r\n${"a".repeat(n)}"
+                let at: u64 = 0
+                let parsed = http.next_request(bytes, mut at, server.max_body)
+                if n == 1024 && !(parsed is .Whole { .. }) { return .Violation }
+                if n == 1025 && !(parsed is .Refused { status: 413, .. }) { return .Violation }
+            }
+            observe(!server.external && server.max_conns == 32 && (if probe { body == route && got.output.is_empty() }
+                else { !called || !got.log.actor.is_empty() }), !probe)
+        }
+        .Queue => {
+            let paused = if status == 204 { i == 4 } else { start }
+            let read = if status == 200 && !probe { body == "{\"paused\":$paused}" } else { true }
+            observe(got.log.paused == paused && read, status >= 400)
+        }
+        .Revoke => {
+            if (i != 1 && i != 2) || s.failed { return .Pending }
+            observe(called == (if i == 1 { s.epoch > 0 } else { s.epoch < 2 }), s.epoch == 3)
+        }
+        .Output => observe(edge_admin_clean(body) && edge_admin_clean(got.reply.headers), status >= 400)
+    }
+}
+
+impl SafetyRule<EdgeAdminState, u64> for EdgeAdminExchange {
+    fn init(_m: Self, mut out: Vec<EdgeAdminState>) { out.push(EdgeAdminState {}) }
+    fn actions(_m: Self, s: EdgeAdminState, mut out: Vec<u64>) {
+        if s.completed { return }
+        if s.epoch < 3 { out.push(30) }
+        if !s.failed { out.push(31) }
+        if s.request == 30 { for i in 0..30 { out.push(i) } }
+        else { out.push(32) }
+    }
+    fn step(_m: Self, s: EdgeAdminState, a: u64) -> Option<EdgeAdminState> {
+        let next = s
+        match a {
+            30 => next.epoch += 1
+            31 => next.failed = true
+            32 => next.completed = true
+            _ => next.request = a
+        }
+        .Some(next)
+    }
+    fn audit(m: Self, s: EdgeAdminState) -> Observation {
+        if !s.completed { return .Pending }
+        let index = (s.request * 4 + s.epoch) * 2 + (if s.failed { 1 } else { 0 })
+        edge_admin_verify(m.rule, s, m.answers[index])
+    }
+}
+
+test "proof ingress-admin-route-match" {
+    provide { std.sys.SystemStdio, OpenSsl } {
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-route-match", edge_admin_exchange(.Match)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-header-isolation", edge_admin_exchange(.Headers)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-bearer", edge_admin_exchange(.Bearer)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-key-expiry", edge_admin_exchange(.Expiry)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-role-check", edge_admin_exchange(.Roles)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-dispatch", edge_admin_exchange(.Dispatch)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-audit-gate", edge_admin_exchange(.Audit)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-audit-decision", edge_admin_exchange(.Decision)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-audit-minimal", edge_admin_exchange(.Minimal)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-no-store", edge_admin_exchange(.Cache)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-listener", edge_admin_exchange(.Listener)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-queue", edge_admin_exchange(.Queue)?)
+    }
+}
+test "proof ingress-admin-revocation" {
+    provide { std.sys.SystemStdio, OpenSsl } {
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-revocation", edge_admin_exchange(.Revoke)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-output", edge_admin_exchange(.Output)?)
+    }
+}

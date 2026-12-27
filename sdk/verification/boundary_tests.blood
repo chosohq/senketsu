@@ -707,20 +707,514 @@ test "proof boundary-cloud-single-hop" {
     }
 }
 
+@derive(Copy, Eq, Hash)
+priv enum BridgePermission { Deny, Permit, CreateOnly }
+
+priv fn bridge_unique(value: std.json.Value) -> bool {
+    if value is .Object { keys, values } {
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            if !seen.insert(keys[i].clone()) || !bridge_unique(values[i]) { return false }
+        }
+    } else if value is .List { items } {
+        for i in 0..items.len() { if !bridge_unique(items[i]) { return false } }
+    }
+    true
+}
+
+priv fn bridge_document(raw: [u8], padding: u64) -> bool {
+    if raw.len + padding > 1 << 20 || (try std.bytes.validate_utf8(raw)).is_err() { return false }
+    let value = std.json.Value.parse_bytes(raw) ?? return false
+    value.is_object() && bridge_unique(value)
+}
+
+priv fn bridge_supported(kind: str, action: str) -> bool {
+    match kind {
+        "bucket" => action == "get" || action == "put" || action == "delete" || action == "list" ||
+            action == "sign-upload" || action == "sign-download",
+        "subscription" => action == "pull" || action == "ack" || action == "retry",
+        "topic" => action == "publish",
+        "secret" => action == "get",
+        _ => false,
+    }
+}
+
+priv fn compile_scope(document: str, selected: str) -> Option<Map<str, BridgePermission>> {
+    if !bridge_document(document, 0) { return .None }
+    let roles = std.json.decode<Map<str, Map<str, Map<str, Vec<str>>>>>(document) ?? return .None
+    let result: Option<Map<str, BridgePermission>> = .None
+    for (role, groups) in roles.entries() {
+        if (role != "api" && role != "worker") || groups.len() == 0 { return .None }
+        let grants = Map.new<str, BridgePermission>()
+        for (kind, names) in groups.entries() {
+            if names.len() == 0 { return .None }
+            for (name, list) in names.entries() {
+                if !valid_name(name, kind) || list.is_empty() { return .None }
+                for requested in list {
+                    let create = requested == "create" && kind == "bucket"
+                    let action = if create { "put" } else { requested.clone() }
+                    let key = "$kind/$name/$action"
+                    if !bridge_supported(kind, action) || grants.contains(key) { return .None }
+                    grants.insert(move key, if create { .CreateOnly } else { .Permit })
+                }
+            }
+        }
+        if role == selected { result = .Some(move grants) }
+    }
+    result
+}
+
+priv const STOREFRONT_GRANTS: str = r#"{"api":{"secret":{"ReportsKey":["get"]},"bucket":{"invoices":["get"]}},"worker":{"topic":{"order-placed":["publish"]},"subscription":{"issue-receipt":["pull","ack","retry"]},"bucket":{"invoices":["get","create"]}}}"#
+
+@derive(Copy, Eq, Hash)
+priv enum ProviderScope { Legacy, Api, Worker, Invalid }
+
+priv fn scope_environment(role: Option<str>, path: Option<str>) -> (ProviderScope, str) {
+    if role.is_none() && path.is_none() { return (.Legacy, "") }
+    let selected = role ?? ""
+    let file = path ?? ""
+    if file.is_empty() || (selected != "api" && selected != "worker") { return (.Invalid, "set both settings") }
+    if file == "private-file" { return (.Invalid, "cannot read provider grants") }
+    let document = if file == "both" { STOREFRONT_GRANTS } else { r#"{"api":{"bucket":{"files":["get"]}}}"# }
+    if compile_scope(document, selected).is_none() { return (.Invalid, "no grants for provider role") }
+    (if selected == "api" { .Api } else { .Worker }, "")
+}
+
+priv fn scope_settings(i: u64) -> Observation {
+    let roles: Vec<Option<str>> = [.None, .Some(""), .Some("api"), .Some("worker"), .Some("private-role"), .Some("API")]
+    let paths: Vec<Option<str>> = [.None, .Some(""), .Some("both"), .Some("api-only"), .Some("private-file")]
+    let (mode, error) = scope_environment(roles[i % 6], paths[i / 6])
+    let expected: ProviderScope = match i { 0 => .Legacy, 14 | 20 => .Api, 15 => .Worker, _ => .Invalid }
+    observe(mode == expected && error.is_empty() == (expected != .Invalid) && !error.contains("private"), expected == .Invalid)
+}
+
+priv fn scope_documents(i: u64) -> Observation {
+    let docs = [r#"{"bucket":{"b":"store"}}"#, r#"{"api":{"bucket":{"b":["get"]}}}"#, "[]", "{}{}", "{", "null", "{}"]
+    let bytes = std.bytes.of_str(docs[i % 7])
+    if i % 7 == 6 { bytes.push(255) }
+    let length = 1048575 + i / 7 % 3
+    let readable = i < 21
+    let admitted = readable && bridge_document(bytes, length - bytes.len())
+    let expected = i == 0 || i == 1 || i == 7 || i == 8
+    observe(admitted == expected, !expected)
+}
+
+priv fn scope_unique_keys(i: u64) -> Observation {
+    let names = ["books", r"b\u006foks", "Books", "another"]
+    let name = names[i % 4]
+    let body = "{\"books\":1,\"$name\":2}"
+    let cases = [body.clone(), "{\"bucket\":$body}", "{\"cache\":[$body]}", "{\"api\":{\"bucket\":$body}}",
+        "{\"bucket\":{\"books\":1},\"topic\":{\"$name\":2}}"]
+    let expected = i >= 16 || i % 4 >= 2
+    observe(bridge_document(cases[i / 4], 0) == expected, !expected)
+}
+
+priv fn scope_roles(i: u64) -> Observation {
+    let selected = if i < 12 { "api" } else { "worker" }
+    let other = if i < 12 { "worker" } else { "api" }
+    let valid = r#"{"bucket":{"files":["get"]}}"#
+    let invalid = r#"{"bucket":{"Bad":["get"]}}"#
+    let entries = ["\"$other\":$valid", "\"$other\":{}", "\"$other\":$invalid", "\"admin\":$valid"]
+    let own = ["\"$selected\":$valid,", "\"$selected\":null,", ""]
+    let doc = "{${own[i / 4 % 3]}${entries[i % 4]}}"
+    let expected = i % 12 == 0
+    observe(compile_scope(doc, selected).is_some() == expected, !expected)
+}
+
+priv fn scope_resources(i: u64) -> Observation {
+    let kinds = ["bucket", "topic", "subscription", "secret", "database"]
+    let actions = ["get", "put", "delete", "list", "create", "sign-upload", "sign-download", "publish", "pull", "ack", "retry", "*"]
+    let kind = kinds[i / 12 % 5]
+    let action = actions[i % 12]
+    let maps = ["{\"item\":[\"$action\"]}", "{\"bad/name\":[\"$action\"]}", "{\"item\":[]}", "{}", "{\"item\":\"$action\"}"]
+    let doc = "{\"api\":{\"$kind\":${maps[i / 60]}}}"
+    let expected: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 19, 32, 33, 34, 36]
+    observe(compile_scope(doc, "api").is_some() == expected.contains(i), !expected.contains(i))
+}
+
+priv fn scope_duplicates(i: u64) -> Observation {
+    let actions = ["get", "create", "put", "delete"]
+    let left = actions[i % 4]
+    let right = actions[i / 4 % 4]
+    let names = if i < 16 { "\"item\":[\"$left\",\"$right\"]" } else { "\"item\":[\"$left\"],\"other\":[\"$right\"]" }
+    let doc = "{\"worker\":{\"bucket\":{$names}}}"
+    let conflicts: Vec<u64> = [0, 5, 6, 9, 10, 15]
+    observe(compile_scope(doc, "worker").is_none() == conflicts.contains(i), conflicts.contains(i))
+}
+
+priv fn scope_aliases(i: u64) -> Observation {
+    let kind = if i % 2 == 0 { "bucket" } else { "topic" }
+    let target = if i & 2 == 0 { "store" } else { "other" }
+    let scoped = i & 4 != 0
+    let bindings = [("bucket", "files", "store"), (kind, "alias", target)]
+    let seen = Set.new<str>()
+    let accepted = true
+    for (group, _, physical) in bindings {
+        if scoped && !seen.insert("$group/$physical") { accepted = false }
+    }
+    observe(accepted == (i != 4), !accepted)
+}
+
+priv fn scope_required(i: u64) -> Observation {
+    let worker = i & 1 != 0
+    let bucket = i & 2 != 0
+    let secret = i & 4 != 0
+    let topic = i & 8 != 0
+    let sub = i & 16 != 0
+    let bindings = Set.new<str>()
+    if bucket { bindings.insert("bucket/invoices") }
+    if secret { bindings.insert("secret/ReportsKey") }
+    if sub { bindings.insert("subscription/issue-receipt") }
+    if topic { bindings.insert("topic/order-placed") }
+    let selected = compile_scope(STOREFRONT_GRANTS, if worker { "worker" } else { "api" }) ?? return .Violation
+    let complete = true
+    for key in selected.keys_view() {
+        let parts = key.split("/")
+        if !bindings.contains("${parts[0]}/${parts[1]}") { complete = false }
+    }
+    let expected = bucket && (if worker { topic && sub } else { secret })
+    observe(complete == expected, !expected)
+}
+
+test "proof boundary-scope-settings" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-scope-settings", 30, scope_settings)
+        assert_inputs("boundary-scope-documents", 42, scope_documents)
+        assert_inputs("boundary-scope-unique-keys", 20, scope_unique_keys)
+        assert_inputs("boundary-scope-roles", 24, scope_roles)
+        assert_inputs("boundary-scope-resources", 300, scope_resources)
+        assert_inputs("boundary-scope-unique-actions", 32, scope_duplicates)
+        assert_inputs("boundary-scope-aliases", 8, scope_aliases)
+        assert_inputs("boundary-scope-required-bindings", 32, scope_required)
+    }
+}
+
+priv fn bridge_permission(scope: ProviderScope, key: str, replace: bool = false) -> BridgePermission {
+    let parts = key.split("/")
+    if parts.len() != 3 || !bridge_supported(parts[0], parts[2]) { return .Deny }
+    if scope == .Legacy { return .Permit }
+    if scope == .Invalid { return .Deny }
+    let document = if replace { STOREFRONT_GRANTS.replace("\"create\"", "\"put\"") } else { STOREFRONT_GRANTS }
+    let grants = compile_scope(document, if scope == .Worker { "worker" } else { "api" }) ?? return .Deny
+    grants.lookup(key) ?? .Deny
+}
+
+priv fn scoped_operation(i: u64) -> str {
+    let operations = ["secret/ReportsKey/get", "bucket/invoices/get", "bucket/invoices/put", "topic/order-placed/publish",
+        "subscription/issue-receipt/pull", "subscription/issue-receipt/ack", "subscription/issue-receipt/retry",
+        "bucket/invoices/list", "bucket/invoices/delete", "bucket/invoices/sign-upload", "bucket/invoices/sign-download",
+        "bucket/invoices/create", "bucket/other/get", "secret/Other/get", "topic/other/publish", "subscription/other/pull"]
+    operations[i].clone()
+}
+
+priv fn scope_api(i: u64) -> Observation {
+    let mode = bridge_permission(.Api, scoped_operation(i))
+    observe(mode == (if i <= 1 { .Permit } else { .Deny }), i > 1)
+}
+
+priv fn scope_worker(i: u64) -> Observation {
+    let mode = bridge_permission(.Worker, scoped_operation(i))
+    let expected: BridgePermission = match i { 1 | 3 | 4 | 5 | 6 => .Permit, 2 => .CreateOnly, _ => .Deny }
+    observe(mode == expected, expected == .Deny)
+}
+
+test "proof boundary-scope-api" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-scope-api", 16, scope_api)
+        assert_inputs("boundary-scope-worker", 16, scope_worker)
+    }
+}
+
+@derive(Copy)
+priv enum GrantRule { Snapshot, Denial, Create }
+@derive(Copy)
+priv struct RoleAdmission { rule: GrantRule }
+@derive(Copy, Eq, Hash)
+priv enum GrantStage { Cold, Ready, Check, Acquire, Decode, Dispatch, Done }
+@derive(Copy, Eq, Hash)
+priv struct GrantState {
+    stage: GrantStage = .Cold, original: ProviderScope, configured: ProviderScope, loaded: ProviderScope = .Invalid,
+    changed: bool = false, restarted: bool = false, caller: ProviderScope = .Invalid, replace: bool = false,
+    request: u8 = 0, permission: BridgePermission = .Deny, full: bool = false,
+    acquired: bool = false, decoded: bool = false, calls: u8 = 0, status: u16 = 0, returned: bool = false,
+}
+
+priv fn sdk_create_body(condition: bool) -> str {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, cloud_wire())
+        (CloudBucket { name: "invoices" }).put("1.json", b"order", condition) ?? return ""
+        let log = http.ClientStubCtrl.requests()
+        if log.len() != 1 || !log[0].url.ends_with("/bucket/invoices/put") { return "" }
+        boundary_json(log[0])
+    }
+}
+
+impl SafetyRule<GrantState, u8> for RoleAdmission {
+    fn init(_m: Self, mut out: Vec<GrantState>) {
+        for mode in [ProviderScope.Legacy, .Api, .Worker] {
+            out.push(GrantState { original: mode, configured: mode })
+        }
+        out.push(GrantState { original: .Worker, configured: .Worker, replace: true })
+    }
+    fn actions(_m: Self, s: GrantState, mut out: Vec<u8>) {
+        out.push(0)
+        if s.stage is .Ready { for i in 1..16 { out.push(i.to_u8()) } }
+        if s.stage is .Check { out.push(1) }
+    }
+    fn step(_m: Self, s: GrantState, a: u8) -> Option<GrantState> {
+        let n = s
+        n.stage = match s.stage {
+            .Cold => { n.loaded = s.configured; .Ready },
+            .Ready if a == 0 && !s.changed => {
+                n.configured = if s.configured == .Worker { .Api } else { .Worker }
+                n.changed = true
+                .Ready
+            },
+            .Ready if a == 1 && s.changed && !s.restarted => { n.restarted = true; .Cold },
+            .Ready if a >= 2 => {
+                n.caller = if a % 2 == 0 { .Worker } else { .Api }
+                n.request = a / 2 - 1
+                .Check
+            },
+            .Check => {
+                n.full = a == 1
+                let operation = match s.request {
+                    0 => "secret/ReportsKey/get",
+                    1 => "topic/order-placed/publish",
+                    6 => "bucket/invoices/create",
+                    _ => "bucket/invoices/put",
+                }
+                n.permission = bridge_permission(s.loaded, operation, s.replace)
+                if n.permission == .Deny { n.status = 403; .Done } else { .Acquire }
+            },
+            .Acquire => {
+                if s.full { n.status = 503; .Done } else { n.acquired = true; .Decode }
+            },
+            .Decode => {
+                n.decoded = true
+                let body = match s.request {
+                    2 => sdk_create_body(true),
+                    3 => sdk_create_body(false),
+                    4 => r#"{"key":"1.json"}"#,
+                    5 => "{",
+                    _ => "{}",
+                }
+                let decoded = try std.json.decode<CloudRequest>(body)
+                if decoded is .Err { n.status = 400; .Done }
+                else if decoded is .Ok(input) && s.permission == .CreateOnly && input.if_absent != .Some(true) {
+                    n.status = 403
+                    .Done
+                } else { .Dispatch }
+            },
+            .Dispatch => { n.calls += 1; n.status = 200; n.returned = true; .Done },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: GrantState) -> Observation {
+        if !(s.stage is .Done) { return .Pending }
+        let role = if s.restarted { s.configured } else { s.original }
+        let allowed = match role {
+            .Legacy => s.request != 6, .Api => s.request == 0, .Worker => s.request >= 1 && s.request <= 5,
+            .Invalid => false,
+        }
+        match m.rule {
+            .Snapshot => observe(role == s.loaded && (s.permission != .Deny) == allowed,
+                s.changed && !s.restarted && s.caller != role),
+            .Denial => {
+                if !allowed {
+                    return observe(s.status == 403 && !s.acquired && !s.decoded && !s.returned && s.calls == 0, s.full)
+                }
+                observe(s.acquired != s.full && s.decoded == s.acquired && (s.status == 503) == s.full, false)
+            },
+            .Create => {
+                if s.request < 2 || s.full { return .Pending }
+                let expected: u16 = if !allowed { 403 } else if s.request == 5 { 400 }
+                    else if role == .Worker && !s.replace && s.request != 2 { 403 } else { 200 }
+                observe(s.status == expected && s.calls == (if expected == 200 { 1 } else { 0 }) &&
+                    s.returned == (expected == 200), role == .Worker && !s.replace && (s.request == 3 || s.request == 4))
+            },
+        }
+    }
+}
+
+test "proof boundary-scope-snapshot" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<RoleAdmission, GrantState, u8>("boundary-scope-snapshot", RoleAdmission { rule: .Snapshot })
+        assert_rule<RoleAdmission, GrantState, u8>("boundary-scope-denial", RoleAdmission { rule: .Denial })
+        assert_rule<RoleAdmission, GrantState, u8>("boundary-scope-create", RoleAdmission { rule: .Create })
+    }
+}
+
+priv fn fixture_target(i: u64) -> Observation {
+    let op = i % 7
+    let request = scoped_operation(op)
+    let parts = request.split("/")
+    let target = ["fixture-secret", "fixture-bucket", "fixture-topic", "fixture-subscription", "other"]
+    let physical = i / 7 % 5
+    let roles = [ProviderScope.Legacy, .Api, .Worker, .Invalid]
+    let mode = roles[i / 35]
+    let authorized = bridge_permission(mode, request) != .Deny
+    let active = authorized && target[physical] == "fixture-${parts[0]}"
+    let targets: Vec<u64> = [0, 1, 1, 2, 3, 3, 3]
+    let expected = physical == targets[op] && match mode {
+        .Legacy => true, .Api => op <= 1, .Worker => op != 0, .Invalid => false,
+    }
+    observe(active == expected, authorized && !expected)
+}
+
+priv fn fixture_secret(i: u64) -> Observation {
+    let roles = [ProviderScope.Legacy, .Api, .Worker]
+    let mode = roles[i % 3]
+    let files: Vec<Option<str>> = [.None, .Some(""), .Some("fixture-key")]
+    let key = ""
+    let opened = mode != .Worker
+    if opened { key = files[i / 3].clone() ?? "" }
+    let ready = !opened || !key.is_empty()
+    let permitted = ready && !key.is_empty() && bridge_permission(mode, "secret/ReportsKey/get") == .Permit
+    let worker = i % 3 == 2
+    observe(ready == (worker || i >= 6) && opened != worker && permitted == (i == 6 || i == 7), worker)
+}
+
+test "proof boundary-fixture-target" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("boundary-fixture-target", 140, fixture_target)
+        assert_inputs("boundary-fixture-secret", 9, fixture_secret)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum BridgeFixturePhase { Open, Write, Close, Link, Cleanup, Done }
+@derive(Copy, Eq, Hash)
+priv struct FixtureWriter {
+    phase: BridgeFixturePhase = .Open, temporary: bool = false, complete: bool = false,
+    closed: bool = false, result: u16 = 0, failed: bool = false, if_absent: bool = false,
+}
+@derive(Copy, Eq, Hash)
+priv struct FixtureState {
+    left: FixtureWriter = FixtureWriter {}, right: FixtureWriter = FixtureWriter {},
+    first: u8 = 0, second: u8 = 0, distinct: bool,
+}
+@derive(Copy)
+priv enum FixtureRule { Address, Create, Cleanup }
+@derive(Copy)
+priv struct SharedFixture { rule: FixtureRule }
+
+priv fn fixture_address(key: str) -> u8 {
+    match key { "a/1.json" => 1, "b/1.json" => 2, _ => 0 }
+}
+
+priv fn fixture_fetch(store: FixtureState, key: str, read_failed: bool) -> (u16, u8) {
+    let value: u8 = match fixture_address(key) { 1 => store.first, 2 => store.second, _ => 0 }
+    if read_failed { return (503, 0) }
+    if value == 0 { (404, 0) } else { (200, value) }
+}
+
+impl SafetyRule<FixtureState, u8> for SharedFixture {
+    fn init(_m: Self, mut out: Vec<FixtureState>) {
+        for distinct in [false, true] { out.push(FixtureState { distinct }) }
+    }
+    fn actions(_m: Self, _s: FixtureState, mut out: Vec<u8>) { for i in 0..6 { out.push(i.to_u8()) } }
+    fn step(_m: Self, s: FixtureState, a: u8) -> Option<FixtureState> {
+        let n = s
+        let id = a % 2 + 1
+        let w = if id == 1 { s.left } else { s.right }
+        let io_error = a / 2 == 1
+        if a >= 4 && !(w.phase is .Open) { return .None }
+        if w.phase is .Open { w.if_absent = a < 4 }
+        w.phase = match w.phase {
+            .Open if !w.if_absent => { w.result = 400; .Done },
+            .Open if io_error => { w.result = 503; .Done },
+            .Open => { w.temporary = true; .Write },
+            .Write => { w.complete = !io_error; .Close },
+            .Close => {
+                w.closed = !io_error
+                if w.closed && w.complete { .Link }
+                else { w.failed = true; w.result = 503; .Cleanup }
+            },
+            .Link => {
+                let key = if id == 2 && s.distinct { "b/1.json" } else { "a/1.json" }
+                let addr = fixture_address(key)
+                let present = if addr == 1 { s.first } else { s.second }
+                if io_error { w.failed = true; w.result = 503 }
+                else if present != 0 { w.result = 409 }
+                else {
+                    if addr == 1 { n.first = id } else { n.second = id }
+                    w.result = 200
+                }
+                .Cleanup
+            },
+            .Cleanup => { w.temporary = false; .Done },
+            .Done => return .None,
+        }
+        if id == 1 { n.left = w } else { n.right = w }
+        .Some(n)
+    }
+    fn audit(m: Self, s: FixtureState) -> Observation {
+        let left = s.left.result == 200
+        let right = s.right.result == 200
+        let first: u8 = if left { 1 } else if !s.distinct && right { 2 } else { 0 }
+        let second: u8 = if s.distinct && right { 2 } else { 0 }
+        match m.rule {
+            .Address => {
+                let (a, x) = fixture_fetch(s, "a/1.json", false)
+                let (b, y) = fixture_fetch(s, "b/1.json", false)
+                let (err, leaked) = fixture_fetch(s, "a/1.json", true)
+                observe(a == (if first == 0 { 404 } else { 200 }) && x == first &&
+                    b == (if second == 0 { 404 } else { 200 }) && y == second && err == 503 && leaked == 0,
+                    !left && !right)
+            },
+            .Create => {
+                let conflict = s.left.result == 409 || s.right.result == 409
+                let both = s.left.phase is .Done && s.right.phase is .Done
+                if !both { return .Pending }
+                for w in [s.left, s.right] {
+                    if w.if_absent == (w.result == 400) { return .Violation }
+                }
+                observe(s.first == first && s.second == second && (s.distinct || !(left && right)) &&
+                    (!conflict || (!s.distinct && left != right)) && (!left || s.left.complete && s.left.closed) &&
+                    (!right || s.right.complete && s.right.closed), conflict)
+            },
+            .Cleanup => {
+                let finished = false
+                let failed = false
+                for w in [s.left, s.right] {
+                    if w.phase is .Done {
+                        if w.temporary || (w.failed && w.result != 503) { return .Violation }
+                        finished = true
+                        failed = failed || w.failed
+                    }
+                }
+                if !finished { return .Pending }
+                observe(s.first == first && s.second == second, failed)
+            },
+        }
+    }
+}
+
+test "proof boundary-fixture-address" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SharedFixture, FixtureState, u8>("boundary-fixture-address", SharedFixture { rule: .Address })
+        assert_rule<SharedFixture, FixtureState, u8>("boundary-fixture-create", SharedFixture { rule: .Create })
+        assert_rule<SharedFixture, FixtureState, u8>("boundary-fixture-cleanup", SharedFixture { rule: .Cleanup })
+    }
+}
+
 priv fn bridge_bindings(i: u64) -> Observation {
     let groups = ["bucket", "secret", "topic", "subscription", "sign-upload", "sign-download",
         "database", "cache", "dead_letter", "other"]
     let name = groups[i % 10]
     let bytes = 1048575 + i / 10 % 3
-    let has_bucket = i >= 90
+    let has_bucket = i / 90 % 2 == 1
     let shape = i / 30 % 3
     let passive: Vec<str> = ["database", "cache", "dead_letter"]
     let cloud: Vec<str> = ["bucket", "secret", "topic", "subscription", "sign-upload", "sign-download"]
     let ignored = passive.contains(name)
     let recognized = cloud.contains(name)
-    let accepted = bytes <= (1 << 20) && shape != 2 &&
+    let content = if i >= 180 { "{\"$name\":{\"b\":1,\"b\":2}}" } else { "{\"$name\":{}}" }
+    let accepted = bridge_document(content, bytes - content.len()) && shape != 2 &&
         (if ignored { has_bucket } else { recognized && shape == 0 && (!name.starts_with("sign-") || has_bucket) })
-    let expected = i / 10 % 3 != 2 && shape < 2 &&
+    let expected = i < 180 && i / 10 % 3 != 2 && shape < 2 &&
         (if i % 10 < 4 { shape == 0 } else if i % 10 < 6 { shape == 0 && has_bucket } else { i % 10 < 9 && has_bucket })
     observe(accepted == expected, !expected)
 }
@@ -760,21 +1254,15 @@ priv fn bridge_route(i: u64) -> Observation {
     let action = actions[i / 5 % 9]
     let variants = ["/v1/$kind/item/$action", "/v1/$kind/store/$action", "/v2/$kind/item/$action",
         "/v1/$kind/item/$action?x", "/v1/$kind/item/$action/"]
-    let parts = variants[i / 45].split("/")
+    let parts = variants[i / 45 % 5].split("/")
+    let scoped = i >= 225
     let target = ""
     if parts.len() == 5 && parts[0].is_empty() && parts[1] == "v1" && parts[3] == "item" {
-        let object: Vec<str> = ["get", "put", "delete", "list"]
-        let queue: Vec<str> = ["pull", "ack", "retry"]
-        let allowed = match parts[2] {
-            "bucket" => object.contains(parts[4]),
-            "secret" => parts[4] == "get",
-            "topic" => parts[4] == "publish",
-            "subscription" => queue.contains(parts[4]),
-            _ => false,
-        }
-        if allowed { target = "store" }
+        let grants = compile_scope(r#"{"api":{"bucket":{"item":["get"]}}}"#, "api") ?? return .Violation
+        let key = "${parts[2]}/${parts[3]}/${parts[4]}"
+        if bridge_supported(parts[2], parts[4]) && (!scoped || grants.contains(key)) { target = "store" }
     }
-    let valid: Vec<u64> = [0, 1, 5, 10, 15, 22, 28, 33, 38]
+    let valid: Vec<u64> = [0, 1, 5, 10, 15, 22, 28, 33, 38, 225]
     observe(target == (if valid.contains(i) { "store" } else { "" }), !valid.contains(i))
 }
 
@@ -841,10 +1329,10 @@ priv fn bridge_sign_input(i: u64) -> Observation {
 
 test "proof boundary-bridge-bindings" {
     provide { std.sys.SystemStdio } {
-        assert_inputs("boundary-bridge-bindings", 180, bridge_bindings)
+        assert_inputs("boundary-bridge-bindings", 360, bridge_bindings)
         assert_inputs("boundary-bridge-targets", 84, bridge_targets)
         assert_inputs("boundary-bridge-origin", 64, bridge_origin)
-        assert_inputs("boundary-bridge-dispatch", 225, bridge_route)
+        assert_inputs("boundary-bridge-dispatch", 450, bridge_route)
         assert_inputs("boundary-bridge-body", 45, bridge_body)
         assert_inputs("boundary-bridge-input", 720, bridge_fields)
         assert_inputs("boundary-bridge-data", 90, bridge_data)
@@ -858,7 +1346,7 @@ priv enum BridgePhase { Cold, Configured, Ready, Draining, Stopped, Failed }
 priv enum BridgeAction { Start, Load, Enter, Decode, Invalid, Cancel, Finish, Stop, Timeout }
 @derive(Copy, Eq, Hash)
 priv struct BridgeState {
-    phase: BridgePhase = .Cold, config: u8, port: u16 = 0, loopback: bool = false, adapter: u8 = 0,
+    phase: BridgePhase = .Cold, config: u8, scope: ProviderScope, port: u16 = 0, loopback: bool = false, adapter: u8 = 0,
     slots: u8 = 0, parsing: u8 = 0, running: bool = false, shed: bool = false, abort: bool = false,
     deadline: u8 = 0, parent: u8, context: bool = false, completed: bool = false, grace: u8 = 0,
 }
@@ -868,19 +1356,23 @@ priv enum BridgeRule { Start, Capacity, Deadline, Drain }
 priv struct BridgeProtocol { rule: BridgeRule }
 
 impl SafetyRule<BridgeState, BridgeAction> for BridgeProtocol {
-    fn init(_m: Self, mut out: Vec<BridgeState>) {
+    fn init(m: Self, mut out: Vec<BridgeState>) {
         for mode in 0..12 {
-            for deadline in [3u8, 8, 20] { out.push(BridgeState { config: mode.to_u8(), parent: deadline }) }
+            for scope in [ProviderScope.Legacy, .Api, .Worker, .Invalid] {
+                if !(m.rule is .Start) && scope != .Legacy { continue }
+                for deadline in [3u8, 8, 20] { out.push(BridgeState { config: mode.to_u8(), scope, parent: deadline }) }
+            }
         }
     }
-    fn actions(_m: Self, _s: BridgeState, mut out: Vec<BridgeAction>) {
+    fn actions(m: Self, _s: BridgeState, mut out: Vec<BridgeAction>) {
+        if m.rule is .Start { out.push(.Load); out.push(.Start); return }
         for a in [BridgeAction.Start, .Load, .Enter, .Decode, .Invalid, .Cancel, .Finish, .Stop, .Timeout] { out.push(a) }
     }
     fn step(_m: Self, s: BridgeState, a: BridgeAction) -> Option<BridgeState> {
         let n = s
         let active = s.phase is .Ready | .Draining
         match a {
-            .Load if s.phase is .Cold => n.phase = if s.config & 1 == 0 { .Configured } else { .Failed },
+            .Load if s.phase is .Cold => n.phase = if s.config & 1 == 0 && s.scope != .Invalid { .Configured } else { .Failed },
             .Start if s.phase is .Configured => {
                 let target = s.config / 4
                 if target == 2 || s.config & 2 != 0 { n.phase = .Failed }
@@ -918,7 +1410,7 @@ impl SafetyRule<BridgeState, BridgeAction> for BridgeProtocol {
         if s.phase is .Cold | .Configured { return .Pending }
         match m.rule {
             .Start => {
-                let expected: u8 = match s.config { 0 => 1, 4 => 2, _ => 0 }
+                let expected: u8 = match s.config { 0 if s.scope != .Invalid => 1, 4 if s.scope != .Invalid => 2, _ => 0 }
                 observe(s.adapter == expected && (s.port > 0) == (s.phase is .Ready) &&
                     (s.port == 0 || (s.loopback && s.port == 9410 && expected != 0)), expected == 0)
             },
@@ -1070,6 +1562,7 @@ priv enum SigningStage { Load, Request, Sign, Blob, Check, Denied, Released }
 @derive(Copy, Eq, Hash)
 priv struct SigningState {
     stage: SigningStage = .Load, gcp: bool, download: u8, upload: u8, signer: u8, write: bool = false,
+    scope: u8,
     bound: u8 = 0, permitted: bool = false, method: u8 = 0, object: u8 = 0, ttl: u64 = 0,
     iam: u8 = 0, version: u8 = 0, bytes: u64 = 0, mismatch: bool = false, reply: u8 = 0,
 }
@@ -1080,8 +1573,9 @@ priv fn signing_host(gcp: bool, target: u8) -> str {
 
 impl SafetyRule<SigningState, u8> for Signing {
     fn init(_m: Self, mut out: Vec<SigningState>) {
-        for i in 0..36 {
-            out.push(SigningState { gcp: i >= 9, signer: (i / 9).to_u8(), upload: (i / 3 % 3).to_u8(), download: (i % 3).to_u8() })
+        for i in 0..180 {
+            out.push(SigningState { gcp: i % 36 >= 9, signer: (i / 9 % 4).to_u8(), scope: (i / 36).to_u8(),
+                upload: (i / 3 % 3).to_u8(), download: (i % 3).to_u8() })
         }
     }
     fn actions(_m: Self, _s: SigningState, mut out: Vec<u8>) {
@@ -1091,13 +1585,15 @@ impl SafetyRule<SigningState, u8> for Signing {
         let n = s
         n.stage = match s.stage {
             .Load => {
-                if s.upload > 1 || s.download > 1 || s.signer == 3 { .Denied }
+                let missing = (s.scope & 1 != 0 && s.download == 0) || (s.scope & 2 != 0 && s.upload == 0)
+                if s.upload > 1 || s.download > 1 || s.signer == 3 || missing { .Denied }
                 else { n.bound = 1; .Request }
             },
             .Request => {
                 n.write = a % 2 == 1
                 let grant = if n.write { s.upload } else { s.download }
-                n.permitted = grant == s.bound
+                let bit: u8 = if n.write { 2 } else { 1 }
+                n.permitted = grant == s.bound && (s.scope == 0 || s.scope & bit != 0)
                 if n.permitted { .Sign } else { .Denied }
             },
             .Sign => {
@@ -1128,12 +1624,15 @@ impl SafetyRule<SigningState, u8> for Signing {
     }
     fn audit(m: Self, s: SigningState) -> Observation {
         if !(s.stage is .Denied | .Released) { return .Pending }
-        let loaded = s.upload != 2 && s.download != 2 && s.signer != 3
-        let enabled = loaded && ((s.write && s.upload == 1) || (!s.write && s.download == 1))
+        let loaded = s.upload != 2 && s.download != 2 && s.signer != 3 && match s.scope {
+            1 => s.download == 1, 2 => s.upload == 1, 3 => s.upload == 1 && s.download == 1, _ => true,
+        }
+        let direction = s.scope == 0 || s.scope == 3 || (s.write && s.scope == 2) || (!s.write && s.scope == 1)
+        let enabled = loaded && direction && ((s.write && s.upload == 1) || (!s.write && s.download == 1))
         let signer_ok = !s.gcp || (s.signer == 2 && (s.bytes == 1 || s.bytes == 1024))
         let released = s.stage is .Released
         match m.rule {
-            .Grant => observe(s.permitted == enabled && (!released || enabled), !enabled),
+            .Grant => observe((s.bound == 1) == loaded && s.permitted == enabled && (!released || enabled), !enabled),
             .Method => {
                 if !enabled { return .Pending }
                 observe(s.object == 1 && s.ttl == 3600 && s.method == (if s.write { 2 } else { 1 }), s.write)
@@ -1611,22 +2110,22 @@ test "proof boundary-outbox-commit" {
 }
 
 @derive(Copy, Eq, Hash)
-priv enum WorkerStage { Boot, Check, Send, BeforePull, Consume, Idle, Done, Rejected }
+priv enum WorkerStage { Boot, Check, Send, BeforePull, Consume, Idle, Done, Local, Rejected }
 @derive(Copy, Eq, Hash)
 priv struct WorkerState {
     phase: WorkerStage = .Boot, config: u8, stop: bool = false, closed: bool = false,
-    worker: bool = false, embedded: bool = false, active: u8 = 0, completed: u8 = 0,
+    worker: bool = false, local: bool = false, embedded: bool = false, active: u8 = 0, completed: u8 = 0,
     signal_at: u8 = 0, claims: u8 = 0, polls: u8 = 0, sent: bool = false, got: bool = false, delay: u64 = 0,
 }
 @derive(Copy)
 priv struct CloudWorker { placement: bool }
 impl SafetyRule<WorkerState, u8> for CloudWorker {
     fn init(_m: Self, mut out: Vec<WorkerState>) {
-        for i in 0..32 { out.push(WorkerState { config: i.to_u8() }) }
+        for i in 0..64 { out.push(WorkerState { config: i.to_u8() }) }
     }
     fn actions(_m: Self, _s: WorkerState, mut out: Vec<u8>) { for a in 0..3 { out.push(a.to_u8()) } }
     fn step(_m: Self, s: WorkerState, a: u8) -> Option<WorkerState> {
-        if s.phase is .Done | .Rejected { return .None }
+        if s.phase is .Done | .Local | .Rejected { return .None }
         let n = s
         if a == 2 && !s.stop && !(s.phase is .Boot) {
             n.stop = true
@@ -1638,11 +2137,14 @@ impl SafetyRule<WorkerState, u8> for CloudWorker {
                 let hosted = s.config & 1 != 0
                 let profile = s.config & 2 == 0
                 let migrated = s.config & 4 == 0
-                let role = s.config & 8 == 0
+                let isolated = s.config & 32 != 0
+                let worker_role = s.config & 8 != 0
                 let access = s.config & 16 == 0
-                n.embedded = hosted
-                n.worker = !hosted && profile && migrated && role && access
-                if n.worker { .Check } else { .Rejected }
+                let admitted = profile && migrated && worker_role == isolated && access
+                n.embedded = hosted && !isolated
+                n.worker = !hosted && admitted
+                n.local = hosted && isolated && admitted
+                if n.worker { .Check } else if n.local { .Local } else { .Rejected }
             },
             .Check | .BeforePull if s.stop => { n.closed = true; .Done },
             .Check => { n.active = 1; n.claims += 1; .Send },
@@ -1664,8 +2166,9 @@ impl SafetyRule<WorkerState, u8> for CloudWorker {
     fn audit(m: Self, s: WorkerState) -> Observation {
         if s.phase is .Boot { return .Pending }
         if m.placement {
-            return observe(s.worker == (s.config == 0) && (s.config % 2 != 0 || !s.embedded) &&
-                (s.worker || s.claims + s.polls == 0), s.config != 0)
+            return observe(s.worker == (s.config == 0 || s.config == 40) && s.local == (s.config == 41) &&
+                s.embedded == (s.config < 32 && s.config % 2 == 1) &&
+                (s.worker || s.claims + s.polls == 0), !s.worker && !s.local)
         }
         if !s.worker { return .Pending }
         let started = s.claims + s.polls
