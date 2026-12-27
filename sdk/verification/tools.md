@@ -36,16 +36,16 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-scaffold-routing | bin/scaffold:71 | Generated dispatch must select the route's service and reject unknown services; the generated entry must configure a valid catalog before running. |
 | tools-dev-target | bin/senketsu:137 | Run, inspect, cron and MCP require the local self-hosted profile and a valid TCP port. |
 | tools-cron-request | bin/senketsu:153 | Manual cron sends an empty loopback dashboard POST to one literal job and only attaches a validated explicit replay ID. |
-| tools-plan-effects | bin/senketsu:394 | Printing a plan must not provision services or start the app listener. |
-| tools-run-ownership | bin/senketsu:426 | Only one run may hold a checkout, entry and app namespace and no run may enter a fork in progress or a pending fork. |
+| tools-plan-effects | bin/senketsu:391 | Printing a plan must not provision services or start the app listener. |
+| tools-run-ownership | bin/senketsu:423 | Only one run may hold a checkout, entry and app namespace and no run may enter a fork in progress or a pending fork. |
 | tools-managed-resources | bin/README.md:58 | Development preserves explicit bindings and otherwise assigns persistent resources by checkout, entry, app and logical name, never declaration order. |
 | tools-run-cleanup | bin/senketsu:176 | Runner cleanup stops its own app before its managed containers and retains development volumes. |
-| tools-watch-replacement | bin/senketsu:518 | A failed build leaves the previous app running and a rebuilt app may replace it only under an unchanged managed manifest. |
-| tools-dashboard-build | bin/senketsu:322 | Reuse a dashboard only with a nonempty index and either an explicit prebuilt root or matching input and output stamps in run mode. |
-| tools-build-environment | bin/senketsu:338 | Dashboard builds, GraphQL generation and MCP startup discard inherited database, cache and secret bindings. |
-| tools-test-environment | bin/senketsu:404 | Test mode replaces development bindings, storage, port and dashboard settings, drops inherited runtime settings and secrets and supplies a fresh storefront E2E key. |
-| tools-test-services | bin/senketsu:450 | Tests reserve SDK binding names and use disposable app, SDK and broker databases and a distinct SDK cache. |
-| tools-test-gates | bin/senketsu:478 | Run E2E only after uncached native tests pass and the launched app is alive with a responding catalog. |
+| tools-watch-replacement | bin/senketsu:515 | A failed build leaves the previous app running and a rebuilt app may replace it only under an unchanged managed manifest. |
+| tools-dashboard-build | bin/senketsu:319 | Reuse a dashboard only with a nonempty index and either an explicit prebuilt root or matching input and output stamps in run mode. |
+| tools-build-environment | bin/senketsu:335 | Dashboard builds, GraphQL generation and MCP startup discard inherited database, cache and secret bindings. |
+| tools-test-environment | bin/senketsu:401 | Test mode replaces development bindings, storage, port and dashboard settings, drops inherited runtime settings and secrets and supplies a fresh storefront E2E key. |
+| tools-test-services | bin/senketsu:447 | Tests reserve SDK binding names and use disposable app, SDK and broker databases and a distinct SDK cache. |
+| tools-test-gates | bin/senketsu:475 | Run E2E only after uncached native tests pass and the launched app is alive with a responding catalog. |
 | tools-test-cleanup | bin/README.md:134 | Test exit, failure or interrupt removes the runner's disposable containers, anonymous volumes and scratch data without removing checkout data. |
 | tools-checkout-local | bin/session:86 | Detached sessions and namespace operations require local loopback development, checkout-managed bindings and a local Unix Docker endpoint. |
 | tools-session-exclusive | bin/session:111 | A checkout and entry may have at most one session even across data homes, and the supervisor must inherit the matching locks and start ID. |

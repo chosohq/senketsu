@@ -36,12 +36,12 @@ The native HTTP, parallel and CLI scenarios exercise those boundaries separately
 | settings-secret-override | sdk/storage/secrets.blood:252 | Both handle types accept test overrides only from an authorized unit store; system and normal stores reject mutations. |
 | settings-secret-isolation | sdk/storage/secrets.blood:262 | A test override shadows a held base value, never a sibling test, and invalid bytes fail at read until replaced. |
 | settings-secret-diagnostics | sdk/storage/secrets.blood:285 | Neither formatting a value or error nor encoding declarations exports loaded bytes. |
-| settings-secret-literals | bin/discover.mjs:154 | Source bindings require literal options and known constants; only optional bindings accept selectors and only app scopes may cross service boundaries. |
+| settings-secret-literals | bin/discover.mjs:164 | Source bindings require literal options and known constants; only optional bindings accept selectors and only app scopes may cross service boundaries. |
 | settings-secret-layers | bin/settings.mjs:265 | Test user files override committed placeholders, then local user files; empty values win, malformed inputs fail closed and ordinary runs exclude test files. |
-| settings-secret-projection | bin/package.jq:128 | Only granted workloads receive shared keys, all workloads receive global keys, and private names retain the service prefix. |
+| settings-secret-projection | bin/package.jq:125 | Only granted workloads receive shared keys, all workloads receive global keys, and private names retain the service prefix. |
 | settings-secret-filter | bin/settings.mjs:124 | Missing-only reports include absent required and matching optional declarations only, never a present empty value. |
 | settings-secret-run | bin/settings:9 | Local and test file loading must reject explicit target names or types belonging to a different environment; run never replaces an explicit selection. |
-| settings-secret-transport | sdk/workloads/deployment.blood:201 | Alternate runtime metadata must select identical requirements through Deployment.load and Workload.load, including recovery when an absent value becomes present. |
+| settings-secret-transport | sdk/workloads/deployment.blood:202 | Alternate runtime metadata must select identical requirements through Deployment.load and Workload.load, including recovery when an absent value becomes present. |
 | settings-file | sdk/storage/settings.blood:118 | Required typed files must read, decode and pass validation; invalid snapshots are not returned. |
 | settings-layer-path | sdk/storage/config.blood:25 | Layer names and environment selection cannot escape their configured directory. |
 | settings-overrides | sdk/storage/config.blood:32 | User overrides are local only; deployed overrides are refused in local and test modes. |

@@ -1,5 +1,6 @@
 include "subscriptions";
 include "secret-scopes";
+include "resource-graph";
 
 def require(test; message):
   if test then . else error("senketsu policy: " + message) end;
@@ -29,13 +30,9 @@ def valid_name:
   (if scoped then (.name | test("\\A[A-Za-z_][A-Za-z0-9_]{0,62}\\z"))
    elif .kind == "database" then (.name | test("\\A(?!senketsu_)[a-z]([a-z0-9_]{0,61}[a-z0-9])?\\z"))
    elif .kind == "topic" then (.name | test("\\A[a-z]([a-z0-9.-]{0,61}[a-z0-9])?\\z"))
+   elif .kind == "clickhouse" then (.name | clickhouse_name)
    else (.name | valid_label) end);
 
-def actions: {
-  database: ["read", "write"], cache: ["read", "write"],
-  bucket: ["read", "write", "delete", "list"], topic: ["publish"],
-  subscription: ["consume"], secret: ["read"], config: ["read"], cron: ["run"]
-};
 def valid_kind: .kind as $k | ($k | type == "string") and (actions | has($k));
 def valid_action:
   valid_kind and (.action | type == "string")
@@ -107,12 +104,12 @@ def model($catalog; $policy):
   | ($services | INDEX(.name)) as $names
   | (.resources
       | require(secret_scopes_valid; "invalid or conflicting app secret scope")
-      | map(require(type == "object" and valid_kind and valid_name and (app_secret or (.service | known($names)));
+      | map(require(type == "object" and valid_kind and valid_name and valid_resource_options and (app_secret or (.service | known($names)));
             "invalid resource kind, name or owner")
           | if .kind == "subscription" then {kind, name, service, detail}
             elif app_secret then {kind, name, service, secret_scope} else {kind, name, service} end)
       | sort_by(resource_id, .detail)) as $resources
-  | ($resources | subscription_targets | require(distinct_by(resource_id); "duplicate resource")) as $targets
+  | ($resources | subscription_targets | require(distinct_by(normalized_id | resource_id); "duplicate resource")) as $targets
   | ($targets | INDEX(resource_id)) as $owners
   | require(all($resources[]; .kind != "subscription" or
       ((.detail | type == "string") and ("topic:" + .detail | known($owners)))); "unknown subscription topic")

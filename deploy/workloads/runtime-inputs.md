@@ -145,7 +145,14 @@ and role by ID, with `SecretData.source.env` (also supports encoded and
 JSON-key sources). `SENKETSU_` and `ENCORE_` keys cannot be password sources.
 Missing values, duplicate or unmatched database names or roles, malformed
 URLs and incompatible security profiles fail without printing the values.
-Read-only grants receive the reader key, not a writer fallback. Restrict
+Read-only grants receive the reader key, not a writer fallback. For a
+[source-checked image](../../codegen/discovery/README.md#named-resources),
+`read_primary()` selects `SENKETSU_DB__PRIMARY_NAME`, `read()` selects
+`SENKETSU_DB__READ_NAME`, and use of both exposes both keys from the same
+read-only login on the supported single primary. A service that also writes
+still needs its **separate** writer role. The image fixes these accessors
+and the per-service resource metadata; a runtime input cannot add an owner,
+change a loopback port or replace a bucket's options. Restrict
 actual privileges in PostgreSQL. Local connections use the existing Blood
 PostgreSQL driver; keep production database security behind the
 [external provider boundary](../secure/README.md). There is no production

@@ -229,6 +229,171 @@ test "proof delivery-map-budgets" {
     }
 }
 
+priv layer DeliveryLookup(move requested: str, move resource: Resource, missing: bool): ResourceBindings {
+    fn lookup(kind: str, name: str) -> Resource fails { InvalidPlan } {
+        if kind != "topic" || name != requested { fail InvalidPlan { reason: "wrong query" } }
+        if missing { fail InvalidPlan { reason: "not found" } }
+        resource.clone()
+    }
+}
+
+priv fn delivery_named_identity(i: u64) -> Observation {
+    let name = ["orders.placed", "orders.refunded", "invalid."][i / 4]
+    let fault = i % 4
+    let resource = Resource { service: "orders", detail: "json:standard",
+        kind: if fault == 1 { "bucket" } else { "topic" },
+        name: if fault == 2 { "other" } else { name.clone() } }
+    provide { DeliveryLookup(name.clone(), move resource, fault == 3) } {
+        let result = try Topic.named<str>(name)
+        if fault == 3 { return observe(result is .Err(error) && error.reason == "not found", true) }
+        if fault != 0 || i >= 8 { return observe(result.is_err(), true) }
+        observe(result is .Ok(topic) && topic.name == name, false)
+    }
+}
+
+priv fn delivery_topic_codec<T>(sub: Subscription<T>, codec: u64, confirmed: bool, corrupt: bool = false) -> bool {
+    let wire = ["json", "raw", "raw", "protobuf"][codec]
+    if sub.name != "audit" || sub.topic.name != "orders.placed" || sub.topic.wire != wire ||
+        sub.topic.confirmed != confirmed { return false }
+    let bytes: Vec<u8> = if corrupt { [255] } else {
+        match codec { 0 => [34, 65, 34], 1 => [0, 128], 2 => [65], _ => [16, 150, 1] }
+    }
+    let decode = sub.topic.decode
+    let (data, original) = decode(bytes.clone())
+    if original != bytes { return false }
+    if corrupt && codec != 1 { return data.is_none() }
+    let .Some(value) = data else { return false }
+    (broker_payload(sub.topic, value) ?? return false) == bytes
+}
+
+priv fn delivery_named_codec(which: u64, confirmed: bool) -> bool needs { ResourceBindings } fails { InvalidPlan } {
+    let name = "orders.placed"
+    match which {
+        0 => delivery_topic_codec(Topic.named<str>(name)?.subscription("audit"), 0, confirmed),
+        1 => delivery_topic_codec(Topic.named_raw(name)?.subscription("audit"), 1, confirmed),
+        2 => delivery_topic_codec(Topic.named_utf8(name)?.subscription("audit"), 2, confirmed),
+        3 => delivery_topic_codec(Topic.named_protobuf<BrokerProtoRecord>(name)?.subscription("audit"), 3, confirmed),
+        4 => delivery_topic_codec(OrderedTopic.named<str>(name)?.subscription("audit"), 0, confirmed),
+        5 => delivery_topic_codec(OrderedTopic.named_raw(name)?.subscription("audit"), 1, confirmed),
+        6 => delivery_topic_codec(OrderedTopic.named_utf8(name)?.subscription("audit"), 2, confirmed),
+        _ => delivery_topic_codec(OrderedTopic.named_protobuf<BrokerProtoRecord>(name)?.subscription("audit"), 3, confirmed),
+    }
+}
+
+priv fn delivery_named_binding(i: u64) -> Observation {
+    let which = i % 8
+    let declaration = i / 8
+    let details = [
+        "json:standard", "json:confirmed", "json:standard:ordered", "json:confirmed:ordered",
+        "raw:standard", "raw:confirmed", "raw:standard:ordered", "raw:confirmed:ordered",
+        "protobuf:standard", "protobuf:confirmed", "protobuf:standard:ordered", "protobuf:confirmed:ordered",
+        "", "json", "raw:unknown", "protobuf:confirmed:ordered:extra", "raw:standard:", "JSON:standard",
+        "json:confirmed:ordered:ordered", "utf8:standard",
+    ]
+    let resource = Resource { kind: "topic", name: "orders.placed", service: "orders", detail: details[declaration].clone() }
+    let encoding = [0u64, 1, 1, 2][which % 4]
+    let compatible = declaration / 4 == encoding && (declaration % 4 >= 2) == (which >= 4)
+    provide { DeliveryLookup("orders.placed", move resource, false) } {
+        let result = try delivery_named_codec(which, declaration % 2 == 1)
+        if !compatible { return observe(result.is_err(), true) }
+        observe(result is .Ok(true), false)
+    }
+}
+
+priv fn delivery_ordered_codec<T>(base: OrderedTopic<T>, codec: u64, confirmed: bool, corrupt: bool) -> bool {
+    let sub = if confirmed { base.exactly_once().subscription("audit") } else { base.subscription("audit") }
+    !base.topic.confirmed && delivery_topic_codec(sub, codec, confirmed, corrupt)
+}
+
+priv fn delivery_ordered_binding(i: u64) -> Observation {
+    let confirmed = i % 8 >= 4
+    let corrupt = i >= 8
+    let name = "orders.placed"
+    let ok = match i % 4 {
+        0 => delivery_ordered_codec(OrderedTopic.new<str>(name), 0, confirmed, corrupt),
+        1 => delivery_ordered_codec(OrderedTopic.raw(name), 1, confirmed, corrupt),
+        2 => delivery_ordered_codec(OrderedTopic.utf8(name), 2, confirmed, corrupt),
+        _ => delivery_ordered_codec(OrderedTopic.protobuf<BrokerProtoRecord>(name), 3, confirmed, corrupt),
+    }
+    observe(ok, corrupt && i % 4 != 1)
+}
+
+priv fn delivery_ordered_publish(i: u64) -> Observation {
+    let key = ["A", "B", "", "a\0", std.text.repeat("a", 513)][i % 5]
+    let confirmed = i / 5 % 2 == 1
+    let invalid_meta = i / 10 % 2 == 1
+    let missing = i >= 20
+    let base = OrderedTopic.utf8("edits")
+    let topic = if confirmed { base.exactly_once() } else { base }
+    let meta = MessageContext { traceparent: if invalid_meta { "bad" } else { "" } }
+    meta.attributes.insert("source", "import")
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let reply: Vec<u8> = []
+        sql_rows(mut reply, "id", pg.INT8, .Some("7"), if missing { 0 } else { 1 }, 'I')
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = sql_sent(server) ?? return .Violation
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let result = try topic.publish(mut conn, "body", key, meta)
+        let wire = sql_sent(server) ?? return .Violation
+        if invalid_meta || i % 5 >= 2 { return observe(result is .Err(.Config(_)) && wire.is_empty(), true) }
+        let answer = if missing { result is .Err(.Config(_)) } else { result is .Ok(7) }
+        let mode = if confirmed { "raw\0\0\0\x04true" } else { "raw\0\0\0\x05false" }
+        observe(answer && wire.contains("edits\0\0\0\x01$key\0\0\0\x04body") &&
+            wire.contains(std.json.encode(meta)) && wire.contains(mode), missing)
+    }
+}
+
+priv fn delivery_ordered_batch(i: u64) -> Observation {
+    let keys: Vec<Option<str>> = [.Some("a"), .Some("b"), .None, .Some(""), .Some("x\0")]
+    let a = i % 5
+    let b = i / 5 % 5
+    let reject = i >= 25
+    let items: Vec<Publication<str>> = if i == 50 { [] } else {
+        [Publication { data: "one", ordering_key: keys[a].clone() },
+         Publication { data: "two", ordering_key: keys[b].clone() }]
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let reply: Vec<u8> = []
+        if reject { sql_fail(mut reply, "23514", 'I') }
+        else { sql_rows(mut reply, "id", pg.INT8, .Some("7"), 1, 'I') }
+        sql_rows(mut reply, "id", pg.INT8, .Some("8"), 1, 'I')
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = sql_sent(server) ?? return .Violation
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let result = try OrderedTopic.utf8("edits").publish_batch(mut conn, items)
+        let wire = sql_sent(server) ?? return .Violation
+        if items.is_empty() { return observe(result is .Ok(ids) && ids.is_empty() && wire.is_empty(), false) }
+        if a >= 2 || b >= 2 { return observe(result is .Err(.Config(_)) && wire.is_empty(), true) }
+        let .Ok(ids) = result else { return .Violation }
+        if ids.len() != 2 { return .Violation }
+        let first = if reject { ids[0] is .Err(.Server(e)) && e.code == "23514" } else { ids[0] is .Ok(7) }
+        let skip = reject && a == b
+        let second = if skip { ids[1] is .Err(.Config(_)) } else { ids[1] is .Ok(8) }
+        let left = if a == 0 { "a" } else { "b" }
+        let right = if b == 0 { "a" } else { "b" }
+        let sent = wire.find("edits\0\0\0\x01$left\0\0\0\x03one") ?? return .Violation
+        let ordered = if skip { !wire.contains("\x03two") }
+            else { sent < (wire.find("edits\0\0\0\x01$right\0\0\0\x03two") ?? return .Violation) }
+        observe(first && second && ordered, reject)
+    }
+}
+
+test "proof delivery-named-identity" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("delivery-named-identity", 12, delivery_named_identity)
+        assert_inputs("delivery-named-binding", 160, delivery_named_binding)
+        assert_inputs("delivery-ordered-binding", 16, delivery_ordered_binding)
+        assert_inputs("delivery-ordered-publish", 40, delivery_ordered_publish)
+        assert_inputs("delivery-ordered-batch", 51, delivery_ordered_batch)
+    }
+}
+
 priv fn delivery_job(schedule_text: str) -> Job {
     Job { name: "work", path: "/worker", schedule: schedule_text.clone() }
 }

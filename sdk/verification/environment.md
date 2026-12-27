@@ -23,7 +23,7 @@ Scoped variables in one app process are names, not an access-control boundary.
 | --- | --- | --- |
 | environment-opt-in | bin/senketsu:116 | Only run opts into dotenv injection; an explicit root beats an inherited root and survives detach, while missing or option-like operands fail. |
 | environment-local | bin/settings:8 | Loading local files, listing and editing require self-hosted loopback development, the default data mode and neither runtime nor preview host set. |
-| environment-preflight | bin/senketsu:377 | Require a compiled and checked catalog before loading; secret operations neither consume stdin during preparation nor provision or launch an app. |
+| environment-preflight | bin/senketsu:374 | Require a compiled and checked catalog before loading; secret operations neither consume stdin during preparation nor provision or launch an app. |
 | environment-root | bin/settings.mjs:255 | The resolved root must be a real directory at or below the checkout, never a prefix sibling or symlink. |
 | environment-catalog | bin/settings.mjs:50 | Require a valid app, unique nonreserved service slugs and well-named private or explicit app-wide secret declarations. |
 | environment-mapping | bin/settings.mjs:78 | A matching manifest must bind each service exactly once to distinct, nonoverlapping relative directories; without one use optional service-name directories, not catalog metadata. |
@@ -43,13 +43,13 @@ Scoped variables in one app process are names, not an access-control boundary.
 | environment-secret-cli | bin/senketsu:95 | Require the exact list or set operands with a nonempty root; accept only the missing filter on list and no value argument on set. |
 | environment-list | bin/settings.mjs:132 | Report identities, optional selector metadata and environment, file or missing source in that order; missing-only omits every configured key. |
 | environment-missing | bin/settings.mjs:139 | After emitting the list, missing-only exits 1 for any missing applicable declarations, otherwise 0; ordinary listing succeeds even with missing declarations. |
-| environment-set | bin/senketsu:383 | Edit only a declared target on noninteractive input and, in Git checkouts, only if ignored and untracked. |
+| environment-set | bin/senketsu:380 | Edit only a declared target on noninteractive input and, in Git checkouts, only if ignored and untracked. |
 | environment-stdin | bin/settings.mjs:151 | Accept up to 64 KiB of NUL-free UTF-8, including empty input, removing exactly one final LF or CRLF. |
 | environment-edit | bin/settings.mjs:172 | Edit just the target quoted assignment or insert it, preserving sibling entries and comments; reject complex edits, failed round trips and oversize results. |
-| environment-lock | bin/senketsu:388 | Serialize competing checkout writers through the read and replacement so successful disjoint edits survive in either order. |
+| environment-lock | bin/senketsu:385 | Serialize competing checkout writers through the read and replacement so successful disjoint edits survive in either order. |
 | environment-atomic | bin/settings.mjs:189 | Publish only a complete private staged write after sync and source recheck; failures discard staging without replacing the destination. |
 | environment-export | bin/settings:22 | Only a fully received, successful candidate reaches the app child by NUL-delimited assignments; no partial export to the runner or its other children. |
 | environment-errors | bin/settings.mjs:294 | Diagnostics use fixed locations and reasons or a generic failure, never input values or raw parser exceptions. |
-| environment-watch-inputs | bin/senketsu:370 | With a settings root, watch dotenv layers and user TOML by path, inode and change time, excluding pruned directories and unrelated files. |
-| environment-watch | bin/senketsu:510 | Settings-only changes reuse a clean binary; failed builds and loads retain pending source work for the next observed change. |
-| environment-reload | bin/senketsu:522 | A rejected load preserves the running app and settings; valid changes replace the snapshot from scratch, including deletions. |
+| environment-watch-inputs | bin/senketsu:367 | With a settings root, watch dotenv layers and user TOML by path, inode and change time, excluding pruned directories and unrelated files. |
+| environment-watch | bin/senketsu:507 | Settings-only changes reuse a clean binary; failed builds and loads retain pending source work for the next observed change. |
+| environment-reload | bin/senketsu:519 | A rejected load preserves the running app and settings; valid changes replace the snapshot from scratch, including deletions. |

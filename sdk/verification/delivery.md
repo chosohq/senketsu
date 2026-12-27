@@ -18,6 +18,12 @@ results, crashes and lost responses are environment actions.
   Attribute bits represent equality of each required pair plus an extra pair.
   Batches use a six-item ordering and failure pattern with projected counts and
   byte lengths for size boundaries, not 1000 concrete payloads.
+- Named topics exercise the SDK against a supplied lookup layer, not discovery
+  or the catalog loader. All eight constructors cross the twelve canonical
+  details and malformed samples. Raw bytes and UTF-8 share one wire; a detail
+  cannot establish payload schema compatibility. Ordered publish checks inspect
+  the actual SDK's PostgreSQL requests with simulated replies for individual
+  messages and empty or two-item batches. They do not model provider concurrency.
 - Broker traces use competing keys, three attempts, live and expired deadlines
   and stale receipts. The cleanup graphs use 72 expiry positions, a live lease,
   a dead letter, an unrelated subscription and a conflicting lock. The worker
@@ -49,6 +55,11 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | delivery-register-compatibility | sdk/broker/topic.blood:81 | Registrations on a topic cannot mix JSON, raw and Protobuf or change its confirmed acknowledgement mode. |
 | delivery-register-update | sdk/broker/topic.blood:84 | Re-registering a name replaces its policy and filter without duplicating the subscription or rewriting queued rows, and plain registration clears the filter. |
 | delivery-confirmed-binding | sdk/broker/encoding.blood:80 | Opting into confirmations changes only the returned binding's mode, preserved along with its wire codec by subscription construction. |
+| delivery-named-identity | sdk/broker/ordered.blood:46 | A named binding asks for the requested topic, propagates lookup failure and rejects an invalid name or a different returned name or kind. |
+| delivery-named-binding | sdk/broker/ordered.blood:51 | Both topic types accept exactly the declared wire and ordering with a recognized mode; their subscriptions retain the declared confirmation mode and the requested codec. |
+| delivery-ordered-binding | sdk/broker/ordered.blood:23 | Ordered declarations preserve topic, subscription and codec through binding, and enabling confirmations affects only the returned binding. |
+| delivery-ordered-publish | sdk/broker/ordered.blood:33 | Single ordered sends require a valid key and context before any request and forward the topic, payload, key, metadata, mode and publication outcome. |
+| delivery-ordered-batch | sdk/broker/ordered.blood:39 | On an ordered topic every item must have a valid key before any send. Valid batches retain key and input order, skipping later items of a failed key only. |
 | delivery-json-wire | sdk/broker/encoding.blood:13 | JSON publishes require one valid encoded value and preserve those bytes alongside the decoded value. |
 | delivery-raw-wire | sdk/broker/README.md:30 | Raw and text share the exact unquoted bytes, including empty and binary payloads, but only valid UTF-8 decodes as text. |
 | delivery-payload-limit | sdk/broker/README.md:94 | Each publication rejects encoded payloads over 8 MiB regardless of codec. |

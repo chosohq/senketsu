@@ -1,0 +1,148 @@
+namespace senketsu
+
+priv layer BrokerTopicCatalog: ResourceBindings {
+    fn lookup(kind: str, name: str) -> Resource fails { InvalidPlan } {
+        if kind != "topic" { fail InvalidPlan { reason: "unexpected resource kind" } }
+        let detail = match name {
+            "orders.placed" => "json:confirmed:ordered",
+            "orders.refunded" => "json:standard",
+            "edits" => "raw:standard:ordered",
+            "files" => "raw:confirmed",
+            "updates" => "protobuf:confirmed:ordered",
+            "records" => "protobuf:standard",
+            "invalid" => "raw:confirmed:ordered:extra",
+            _ => fail InvalidPlan { reason: "missing topic" },
+        }
+        Resource { kind: kind.clone(), name: name.clone(), service: "orders", detail }
+    }
+}
+
+test "broker named topic bindings require an exact declaration and propagate missing resources" {
+    provide { BrokerTopicCatalog } {
+        assert (try Topic.named<str>("missing")) is .Err(error) && error.reason == "missing topic"
+        assert (try OrderedTopic.named<str>("missing")) is .Err(error) && error.reason == "missing topic"
+        assert (try Topic.named<str>("orders.placed")).is_err()
+        assert (try OrderedTopic.named<str>("orders.refunded")).is_err()
+        assert (try Topic.named_utf8("orders.refunded")).is_err()
+        assert (try OrderedTopic.named_raw("orders.placed")).is_err()
+        assert (try OrderedTopic.named_utf8("invalid")).is_err()
+        assert (try Topic.named_protobuf<BrokerProtoRecord>("files")).is_err()
+        assert (try OrderedTopic.named_protobuf<BrokerProtoRecord>("edits")).is_err()
+        assert (try Topic.named_raw("records")).is_err()
+        assert OrderedTopic.named<str>("orders.placed")?.subscription("audit").topic.confirmed
+        assert !Topic.named<str>("orders.refunded")?.confirmed
+    }
+}
+
+test "broker named ordered publication preserves confirmed retries and isolates namesake subscriptions" {
+    provide { std.sys.Host, BrokerTopicCatalog } {
+        broker_fixture { mut db, mut peer =>
+            let publisher = OrderedTopic.named<BrokerEvent>("orders.placed")?
+            let event = BrokerEvent { customer: "Ana", number: 42 }
+            assert (try publisher.publish(mut db, event, "A")) is .Err(.Config(_))
+            let placed = OrderedTopic.new<BrokerEvent>("orders.placed").exactly_once().subscription("audit")
+            placed.policy = .{ retry_ms: 0 }
+            let refunded = Topic.named<BrokerEvent>("orders.refunded")?.subscription("audit")
+            placed.register(mut db)?
+            refunded.register(mut db)?
+            assert (try publisher.publish(mut db, event, "")) is .Err(.Config(_))
+            assert (try publisher.publish(mut db, event, "A", .{ traceparent: "bad" })) is .Err(.Config(_))
+            assert placed.claim(mut peer)?.is_none()
+            let meta = MessageContext {}
+            meta.attributes.insert("source", "web")
+            let a1 = publisher.publish(mut db, event, "A", meta)?
+            let a2 = publisher.publish(mut db, event, "A")?
+            let b = publisher.publish(mut db, event, "B")?
+            let other = Topic.new<BrokerEvent>("orders.refunded").publish(mut db, event)?
+            let head = broker_expect(placed, mut peer)?
+            assert head.id == a1 && a1 != a2 && head.ordering_key == "A"
+            assert head.data.customer == event.customer && head.meta.attributes.lookup("source") == .Some("web")
+            let independent = broker_expect(refunded, mut db)?
+            assert independent.id == other && independent.ordering_key == ""
+            assert independent.ack(mut db)? && !independent.ack(mut db)?
+            let parallel = broker_expect(placed, mut db)?
+            assert parallel.id == b && parallel.ordering_key == "B" && parallel.ack(mut db)?
+            assert placed.claim(mut db)?.is_none()
+            assert head.retry(mut peer, "busy")? && !head.ack(mut db)?
+            let retry = broker_expect(placed, mut db)?
+            assert retry.id == a1 && retry.attempt == 2 && retry.ack(mut db)? && retry.ack(mut peer)?
+            let tail = broker_expect(placed, mut peer)?
+            assert tail.id == a2 && tail.attempt == 1 && tail.ack(mut peer)?
+            assert placed.claim(mut db)?.is_none() && refunded.claim(mut db)?.is_none()
+        }?
+    }
+}
+
+test "broker named ordered batches preflight every key and recover after a key-local failure" {
+    provide { std.sys.Host, BrokerTopicCatalog } {
+        broker_fixture { mut db, mut peer =>
+            let publisher = OrderedTopic.named_utf8("edits")?
+            let sub = OrderedTopic.utf8("edits").subscription("index")
+            sub.register(mut peer)?
+            assert publisher.publish_batch(mut db, [])?.is_empty()
+            let keys: Vec<Option<str>> = [.None, .Some(""), .Some("a\0"), .Some(std.text.repeat("a", 513))]
+            for key in keys {
+                let invalid: Vec<Publication<str>> = [
+                    Publication { data: "held", ordering_key: .Some("ok") },
+                    Publication { data: "bad", ordering_key: key.clone() },
+                ]
+                assert (try publisher.publish_batch(mut db, invalid)) is .Err(.Config(_))
+                assert sub.claim(mut peer)?.is_none()
+            }
+            let _ = db.simple_query(r"
+                ALTER TABLE senketsu_deliveries ADD CONSTRAINT reject_edit
+                CHECK (raw_payload <> convert_to('reject', 'UTF8'))")?
+            let meta = MessageContext {}
+            meta.attributes.insert("source", "import")
+            let items: Vec<Publication<str>> = [
+                Publication { data: "first", ordering_key: .Some("a"), meta },
+                Publication { data: "reject", ordering_key: .Some("a") },
+                Publication { data: "skipped", ordering_key: .Some("a") },
+                Publication { data: "other", ordering_key: .Some("b") },
+            ]
+            let results = publisher.publish_batch(mut db, items)?
+            assert results.len() == 4 && results[1] is .Err(.Server(error)) && error.code == "23514"
+            assert results[2] is .Err(.Config(_))
+            let first = broker_read(sub, mut peer)?
+            assert results[0] is .Ok(id) && first.id == id && first.data == "first" && first.ordering_key == "a"
+            assert first.meta.attributes.lookup("source") == .Some("import") && first.ack(mut peer)?
+            let other = broker_read(sub, mut peer)?
+            assert results[3] is .Ok(id) && other.id == id && other.data == "other" && other.ordering_key == "b"
+            assert other.ack(mut peer)? && sub.claim(mut peer)?.is_none()
+            let id = publisher.publish(mut db, "recovered", "a")?
+            let recovered = broker_read(sub, mut peer)?
+            assert recovered.id == id && recovered.data == "recovered" && recovered.ack(mut peer)?
+        }?
+    }
+}
+
+test "broker named byte and protobuf bindings retain their codecs and delivery modes" {
+    provide { std.sys.Host, BrokerTopicCatalog } {
+        broker_fixture { mut db, mut peer =>
+            let edits = OrderedTopic.named_raw("edits")?.subscription("archive")
+            let files = Topic.named_utf8("files")?.subscription("archive")
+            let updates = OrderedTopic.named_protobuf<BrokerProtoRecord>("updates")?.subscription("archive")
+            let records = Topic.named_protobuf<BrokerProtoRecord>("records")?.subscription("archive")
+            edits.register(mut db)?
+            files.register(mut db)?
+            updates.register(mut db)?
+            records.register(mut db)?
+            let bytes: Vec<u8> = [0, 255, 128]
+            let edit = OrderedTopic.raw("edits").publish(mut peer, bytes, "x")?
+            let file = Topic.named_raw("files")?.publish(mut peer, [65, 0, 66])?
+            let record = BrokerProtoRecord { id: 150 }
+            let updated = OrderedTopic.protobuf<BrokerProtoRecord>("updates").exactly_once().publish(mut peer, record, "x")?
+            let stored = Topic.protobuf<BrokerProtoRecord>("records").publish(mut peer, record)?
+            let a = broker_read(edits, mut db)?
+            assert a.id == edit && a.data == bytes && a.ordering_key == "x" && a.ack(mut db)? && !a.ack(mut peer)?
+            let b = broker_read(files, mut db)?
+            assert b.id == file && b.data == "A\0B" && b.ordering_key == "" && b.ack(mut db)? && b.ack(mut peer)?
+            let c = broker_read(updates, mut db)?
+            assert c.id == updated && c.data.id == 150 && c.raw_data == [16, 150, 1] && c.ordering_key == "x"
+            assert c.ack(mut db)? && c.ack(mut peer)?
+            let d = broker_read(records, mut db)?
+            assert d.id == stored && d.data.id == 150 && d.raw_data == c.raw_data && d.ordering_key == ""
+            assert d.ack(mut db)? && !d.ack(mut peer)?
+        }?
+    }
+}

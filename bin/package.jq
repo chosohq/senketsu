@@ -1,6 +1,7 @@
 include "object-scopes";
 include "subscriptions";
 include "secret-scopes";
+include "resource-graph";
 
 def require(ok; message): if ok then . else error("package: " + message) end;
 def only($fields): type == "object" and (keys - $fields == []);
@@ -16,13 +17,8 @@ def resource_name:
    elif $k == "database" then test("\\A[a-z]([a-z0-9_]*[a-z0-9])?\\z") and (startswith("senketsu_") | not)
      and . != "template0" and . != "template1"
    elif $k == "topic" then test("\\A[a-z]([a-z0-9.-]*[a-z0-9])?\\z")
+   elif $k == "clickhouse" then clickhouse_name
    else slug end);
-
-def actions: {
-  database: ["read", "write"], cache: ["read", "write"],
-  bucket: ["read", "write", "list", "delete"], topic: ["publish"],
-  subscription: ["consume"], secret: ["read"], config: ["read"], cron: ["run"]
-};
 
 def validate_catalog:
   {uses: [], resources: []} + .
@@ -32,10 +28,10 @@ def validate_catalog:
   | require($names | all(component) and distinct; "invalid or duplicate service")
   | require(all(.services[]; .name as $caller | ({calls: []} + .).calls |
       type == "array" and distinct and index($caller) == null and (. - $names == [])); "invalid service call")
-  | require((.resources | secret_scopes_valid) and all(.resources[]; . as $r | resource_name and (actions | has($r.kind))
+  | require((.resources | secret_scopes_valid) and all(.resources[]; . as $r | resource_name and valid_resource_options and (actions | has($r.kind))
       and (app_secret or ((.service | component) and ($names | index($r.service) != null)))); "invalid resource")
   | (.resources | subscription_targets) as $targets
-  | require([$targets[] | resource_key] | distinct; "duplicate resource")
+  | require([$targets[] | normalized_id | resource_key] | distinct; "duplicate resource")
   | INDEX($targets[]; resource_key) as $resources
   | require(all($targets[] | select(.kind == "subscription");
       .detail as $topic | ($topic | type == "string") and ($resources["topic:\($topic):"] != null)); "subscription without a topic")
@@ -106,7 +102,7 @@ def provider_id($kind):
    elif $kind == "subscription" then test("\\Ahttps://sqs\\.[a-z0-9-]+\\.amazonaws\\.com/[0-9]{12}/[A-Za-z0-9_-]{1,80}\\z")
    else test("\\Aarn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]{1,512}\\z") end);
 
-def provider_map($grants):
+def provider_map($grants; $operations):
   if $target == "self-hosted" then {}
   else reduce ($grants[] | select(.kind | bridge_kind)) as $grant ({};
     $providers[0][$grant.kind][$grant.name] as $id
@@ -114,7 +110,8 @@ def provider_map($grants):
     | .[$grant.kind][$grant.name] = $id
     | if $grant.kind == "bucket" then
         reduce (object_scopes | to_entries[] | select(.value == $grant.action) | .key) as $op (.;
-          if $providers[0][$op][$grant.name] == $id then .[$op][$grant.name] = $id else . end)
+          if $providers[0][$op][$grant.name] == $id and permits_bucket($operations; $grant.name; $op)
+          then .[$op][$grant.name] = $id else . end)
       else . end)
   end;
 
@@ -127,6 +124,7 @@ def workload($c; $t; $meta; $placement; $workers; $group):
   | ($uses + global_reads($c.resources; [$hosted[0]])) as $effective
   | ($effective | map(if .kind == "secret" and $app_keys[.name] then .scope = ($app_keys[.name] | secret_owner)
       elif scoped then .scope = .service else . end | del(.service)) | unique) as $grants
+  | bucket_operations($c; $hosted) as $ops
   | {
       metadata: ($meta + {workload: $group}),
       hosted_services: $hosted,
@@ -138,19 +136,25 @@ def workload($c; $t; $meta; $placement; $workers; $group):
         .[$s] = {base_url: "http://\($placement[$s]):9400", env: "SENKETSU_SERVICE_\($s | env_key)"})),
       service_grants: (reduce $hosted[] as $s ({}; .[$s] = [$uses[] | select(.service == $s) | del(.service)])),
       workload_grants: $grants,
-      provider_bindings: provider_map($grants),
+      provider_bindings: provider_map($grants; $ops),
       app_configs: ($t.config | with_entries(select($placement[.key] == $group))),
       runtime_env: ([$effective[] |
         if .kind == "secret" and $target == "self-hosted" then
           if $app_keys[.name] then "SENKETSU_SECRET_\($app_keys[.name].secret_scope | ascii_upcase)__\(.name)"
           else "SENKETSU_SECRET_SERVICE_\(.service | env_key)__\(.name)" end
+        elif .kind == "database" and .action == "read" and $c.source != null then
+          . as $use | $c.source.readers[] | select(.service==$use.service and .name==$use.name)
+          | if .action == "read_primary" then "SENKETSU_DB__PRIMARY_\(.name | env_key)" else "SENKETSU_DB__READ_\(.name | env_key)" end
         elif .kind == "database" then
           if $writers[[.service, .name] | @json] then "SENKETSU_DB_\(.name | env_key)"
           else "SENKETSU_DB__READ_\(.name | env_key)" end
+        elif .kind == "cache" and $c.source != null then
+          . as $use | $c.source.operations[] | select(.kind=="cache" and .service==$use.service and .name==$use.name)
+          | if .action == "read" then "SENKETSU_CACHE__READ_\(.name | env_key)" else "SENKETSU_CACHE_\(.name | env_key)" end
         elif .kind == "cache" then "SENKETSU_CACHE_\(.name | env_key)"
         elif .kind == "bucket" and $target == "self-hosted" then "SENKETSU_STORAGE"
         else empty end] | unique)
-    };
+    } + (if $c.source != null then {resource_bindings:resource_bindings($c; $hosted),bucket_operations:$ops} else {} end);
 
 def plan:
   require(($catalog | length) == 1 and ($topology | length) == 1; "expected one catalog and one topology")
@@ -168,6 +172,9 @@ def plan:
           "the cloud bridge cannot disambiguate service-scoped secrets")
       | require([$c.uses[] | select(.kind == "subscription") | $providers[0].subscription[.name]] | distinct;
           "ambiguous physical subscription binding")
+      | require($c.source == null or all("bucket","topic"; . as $kind |
+          ([$c.uses[] | select(.kind == $kind) | .name] | unique | map($providers[0][$kind][.]) | distinct));
+          "ambiguous physical resource binding")
     else . end
   | {app: $c.app, target: $target, environment:
       (if $environment == "preview" then {name: $t.preview.name, type: "ephemeral"}

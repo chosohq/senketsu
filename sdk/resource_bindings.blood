@@ -1,0 +1,188 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct ResourceSource {
+    pub version: u64,
+    pub root: str,
+    pub operations: Vec<ResourceUse> = [],
+    @std.Json(omit_empty)
+    pub readers: Option<Vec<ResourceUse>> = .None,
+}
+
+priv fn ResourceUse.permissions(op: ResourceUse) -> Vec<str> {
+    match op.kind {
+        "database" if op.action == "read" || op.action == "read_primary" => ["read"],
+        "cache" => match op.action {
+            "read" | "read_primary" => ["read"],
+            "connect" | "pool" => ["read", "write"],
+            _ => [],
+        },
+        "bucket" => match op.action {
+            "attrs" | "attrs_version" | "exists" | "download" | "download_if_etag" | "download_range" |
+            "download_range_if_match" | "download_range_if_etag" | "download_version" | "download_version_range" => ["read"],
+            "upload" | "upload_with" | "upload_if_absent" | "upload_if_match" | "upload_if_etag" | "upload_stream" |
+            "replace_metadata_if_match" | "replace_metadata_if_etag" | "extend_retention" | "release_expired_retention" => ["write"],
+            "delete" | "delete_if_match" | "delete_if_etag" => ["delete"],
+            "list" | "list_page" => ["list"],
+            _ => [],
+        },
+        _ => [],
+    }
+}
+
+fn ResourceSource.check_access(source: ResourceSource, uses: [ResourceUse]) fails { InvalidPlan } {
+    let expected = Set.new<str>()
+    let invalid = InvalidPlan { reason: "Resource operations do not match service grants" }
+    for edge in uses {
+        if edge.kind == "cache" || edge.kind == "bucket" ||
+            (source.readers.is_some() && edge.kind == "database" && edge.action == "read") {
+            let _ = expected.insert("${edge.service}:${edge.kind}:${edge.name}:${edge.action}")
+        }
+    }
+    let seen = Set.new<str>()
+    let covered = Set.new<str>()
+    check_operations(source.operations, false, expected, mut seen, mut covered)?
+    if source.readers is .Some(readers) {
+        check_operations(readers, true, expected, mut seen, mut covered)?
+    }
+    if expected.len() != covered.len() { fail invalid }
+}
+
+priv fn check_operations(group: [ResourceUse], database: bool, expected: Set<str>, mut seen: Set<str>, mut covered: Set<str>)
+    fails { InvalidPlan } {
+    let invalid = InvalidPlan { reason: "Invalid or duplicate resource operation" }
+    for op in group {
+        let key = "${op.service}:${op.kind}:${op.name}"
+        let permissions = op.permissions()
+        if (op.kind == "database") != database || permissions.is_empty() || !seen.insert("$key:${op.action}") {
+            fail invalid
+        }
+        for action in permissions {
+            let id = "$key:$action"
+            if !expected.contains(id) { fail invalid }
+            let _ = covered.insert(move id)
+        }
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct BucketOptions {
+    pub versioned: bool = false,
+    pub object_retention: bool = false,
+    pub storage_class: StorageClass = .Standard,
+    @std.Json(omit_empty)
+    pub public_base_url: Option<str> = .None,
+}
+
+fn Resource.validate_options(r: Resource) fails { InvalidPlan } {
+    if r.port.is_some() && (r.kind != "clickhouse" || r.port == .Some(0)) {
+        fail InvalidPlan { reason: "Expected a ClickHouse port" }
+    }
+    if r.bucket is .Some(options) {
+        if r.kind != "bucket" { fail InvalidPlan { reason: "Unexpected bucket options" } }
+        if options.public_base_url.is_some() {
+            let _ = options.bucket(r.name).public_url("check") ?? fail InvalidPlan { reason: "Invalid public bucket URL" }
+        }
+    }
+}
+
+priv fn BucketOptions.bucket(o: BucketOptions, name: str) -> Bucket {
+    Bucket { name: name.clone(), versioned: o.versioned, object_retention: o.object_retention,
+        storage_class: o.storage_class, public_base_url: o.public_base_url.clone() }
+}
+
+pub struct ResourceGraph {
+    priv resources: Map<str, Resource>,
+}
+
+pub service ResourceBindings {
+    fn lookup(kind: str, name: str) -> Resource fails { InvalidPlan }
+}
+
+pub layer ResourceBindings.ForService(move graph: ResourceGraph): ResourceBindings {
+    fn lookup(kind: str, name: str) -> Resource fails { InvalidPlan } {
+        graph.resources.get("$kind:$name") ?? fail InvalidPlan { reason: "Resource is not bound to this service" }
+    }
+}
+
+priv fn Catalog.service_graph(c: Catalog, service: str) -> ResourceGraph {
+    let targets = Set.new<str>()
+    let queues = c.queue_names()
+    for use in c.uses {
+        if use.service != service { continue }
+        match use.kind {
+            "subscription" => {
+                for r in c.resources {
+                    if r.kind == "subscription" && r.service == service &&
+                        queues.lookup("${r.detail}.${r.name}") == .Some(use.name.clone()) {
+                        let _ = targets.insert("topic:${r.detail}")
+                    }
+                }
+            }
+            "database" | "clickhouse" | "bucket" | "cache" | "topic" => {
+                let _ = targets.insert("${use.kind}:${use.name}")
+            }
+            _ => (),
+        }
+    }
+    let resources = Map.new<str, Resource>()
+    for r in c.resources {
+        let key = "${r.kind}:${r.name}"
+        if targets.contains(key) { resources.insert(move key, r.clone()) }
+    }
+    ResourceGraph { resources: move resources }
+}
+
+pub fn Catalog.bindings(c: Catalog, service: str) -> ResourceGraph fails { InvalidPlan } {
+    c.validate()?
+    if !c.services.any({ entry => entry.name == service }) {
+        fail InvalidPlan { reason: "Unknown binding service" }
+    }
+    c.service_graph(service)
+}
+
+fn Workload.check_resource_bindings(w: Workload, c: Catalog) fails { InvalidPlan } {
+    let invalid = InvalidPlan { reason: "Workload resource bindings do not match the catalog" }
+    let .Some(rows) = w.resource_bindings else {
+        if c.source.is_some() { fail invalid }
+        return
+    }
+    if rows.len() != w.hosted_services.len() { fail invalid }
+    for name in w.hosted_services {
+        let expected = c.service_graph(name)
+        let supplied = rows.get(name) ?? fail invalid
+        if expected.resources.len() != supplied.len() { fail invalid }
+        for item in supplied {
+            let key = "${item.kind}:${item.name}"
+            let .Some(r) = expected.resources.remove(key) else { fail invalid }
+            if r.kind != item.kind || r.name != item.name || r.service != item.service ||
+                r.port != item.port || r.bucket != item.bucket ||
+                (r.kind == "topic" && r.detail != item.detail) { fail invalid }
+        }
+    }
+}
+
+pub fn Workload.bindings(w: Workload, c: Catalog, service: str) -> ResourceGraph fails { InvalidPlan } {
+    w.check(c)?
+    if !w.hosts(service) { fail InvalidPlan { reason: "Service is not hosted here" } }
+    c.service_graph(service)
+}
+
+pub fn Bucket.named(name: str) -> Bucket needs { ResourceBindings } fails { InvalidPlan } {
+    let resource = ResourceBindings.lookup("bucket", name)?
+    if resource.kind != "bucket" || resource.name != name || !valid_name(name, "bucket") {
+        fail InvalidPlan { reason: "Invalid named bucket binding" }
+    }
+    resource.validate_options()?
+    let options = resource.bucket ?? BucketOptions {}
+    options.bucket(name)
+}
+
+pub fn ClickHouse.named(name: str) -> ClickHouse needs { ResourceBindings } fails { InvalidPlan } {
+    let resource = ResourceBindings.lookup("clickhouse", name)?
+    if resource.kind != "clickhouse" || resource.name != name || !valid_name(name, "clickhouse") {
+        fail InvalidPlan { reason: "Invalid named ClickHouse binding" }
+    }
+    resource.validate_options()?
+    ClickHouse { name: name.clone(), port: resource.port ?? 8123 }
+}

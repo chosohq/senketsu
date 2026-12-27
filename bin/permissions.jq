@@ -1,4 +1,5 @@
 include "object-scopes";
+include "resource-graph";
 
 def require(ok; message): if ok then . else error("permissions: " + message) end;
 def bridge: . == "bucket" or . == "secret" or . == "topic" or . == "subscription";
@@ -20,6 +21,8 @@ def requested($role; $workload):
      | .[] as $action
      | operation[$kind][$action] as $permission
      | $workload.provider_bindings[$kind][$name] as $id
+     | require($kind != "bucket" or permits_bucket($workload.bucket_operations; $name; $action);
+         "bucket operation not authorized by source")
      | require((object_scopes | has($action) | not) or $workload.provider_bindings[$action][$name] == $id;
          "missing matching object operation binding")
      | require($id != null and $permission != null and any($workload.workload_grants[];

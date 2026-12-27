@@ -1,5 +1,137 @@
 namespace senketsu
 
+priv fn graph_workload(grouped: bool) -> (Catalog, Workload) {
+    let c = workload_catalog()
+    let op = c.uses[0].clone()
+    op.action = "download"
+    c.source = .Some(ResourceSource { version: 1, root: "apps", operations: [move op] })
+    let w = workload_fixture(grouped)
+    let bindings = Map.new<str, Vec<Resource>>()
+    bindings.insert("web", c.resources.clone())
+    if grouped { bindings.insert("data-hub", []) }
+    w.resource_bindings = .Some(move bindings)
+    (move c, move w)
+}
+
+priv fn workload_graph_members(i: u64) -> Observation {
+    let (c, w) = graph_workload(i % 2 == 1)
+    let .Some(rows) = w.resource_bindings.clone() else { return .Violation }
+    match i / 2 {
+        1 => { let _ = rows.remove("web") },
+        2 => rows.insert("web", []),
+        3 => rows.insert("web", [c.resources[0].clone(), c.resources[0].clone()]),
+        4 => rows.insert("data-hub", c.resources.clone()),
+        5 => rows.insert("other", []),
+        _ => (),
+    }
+    w.resource_bindings = if i / 2 == 6 { .None } else { .Some(move rows) }
+    observe((try w.check(c)).is_ok() == (i < 2), i >= 2)
+}
+
+priv fn workload_graph_settings(i: u64) -> Observation {
+    let (c, w) = graph_workload(false)
+    c.resources.push(Resource { kind: "topic", name: "changed", service: "data-hub", detail: "json:confirmed" })
+    c.resources.push(Resource { kind: "clickhouse", name: "orders", service: "data-hub", port: .Some(8123) })
+    c.uses.push(ResourceUse { service: "web", kind: "topic", name: "changed", action: "publish" })
+    c.uses.push(ResourceUse { service: "web", kind: "clickhouse", name: "orders", action: "read" })
+    w.service_grants.insert("web", [workload_grant("read"), WorkloadGrant { kind: "topic", name: "changed", action: "publish" },
+        WorkloadGrant { kind: "clickhouse", name: "orders", action: "read" }])
+    let resources = c.resources.clone()
+    match i / 2 {
+        1 => resources[0].service = "web",
+        2 => resources[1].name = "other",
+        3 => resources[2].kind = "database",
+        4 => resources[0].bucket = .Some(BucketOptions { object_retention: true }),
+        5 => resources[1].detail = "json:standard",
+        6 => resources[1].detail = "raw:confirmed",
+        7 => resources[2].port = .Some(9000),
+        8 => resources[2] = resources[0].clone(),
+        _ => (),
+    }
+    if i % 2 == 1 { resources.reverse() }
+    let bindings = Map.new<str, Vec<Resource>>()
+    bindings.insert("web", move resources)
+    w.resource_bindings = .Some(move bindings)
+    observe((try w.check(c)).is_ok() == (i < 2), i >= 2)
+}
+
+priv fn workload_graph_lookup(i: u64) -> Observation {
+    let (c, w) = graph_workload(i % 2 == 1)
+    let service = ["web", "data-hub", "other", "unknown"][i / 2]
+    let result = try w.bindings(c, service)
+    if i == 2 || i >= 4 { return observe(result.is_err(), true) }
+    let .Ok(graph) = result else { return .Violation }
+    provide { ResourceBindings.ForService(move graph) } {
+        observe((try Bucket.named("orders")).is_ok() == (i < 2), i >= 2)
+    }
+}
+
+priv fn workload_graph_placement(i: u64) -> Observation {
+    let grouped = i % 2 == 1
+    let (_, w) = graph_workload(grouped)
+    let image = mount_placement(grouped)
+    w.hosted_workers = image.hosted_workers.clone()
+    image.resource_bindings = w.resource_bindings.clone()
+    if i / 2 == 1 { w.resource_bindings = .None }
+    if i / 2 == 2 { image.resource_bindings = .None }
+    if i / 2 == 3 { w.resource_bindings = .Some(Map.new()) }
+    if i / 2 == 4 { w.resource_bindings = .None; image.resource_bindings = .None }
+    let accepted = i < 2 || i >= 8
+    observe((try check_image_scope(image, w)).is_ok() == accepted, !accepted)
+}
+
+priv fn workload_graph_readers(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let image = mount_placement(true)
+        let writer = i % 2 == 1
+        let reader = i / 2 % 3 != 1
+        let primary = i / 2 % 3 != 0
+        let edge = ResourceUse { kind: "database", name: "books", service: "web", action: "read" }
+        image.uses.push(edge.clone())
+        if writer {
+            image.uses.push(ResourceUse { kind: "database", name: "books", service: "web", action: "write" })
+        }
+        let sites = Vec.new<ResourceUse>()
+        if reader { sites.push(edge.clone()) }
+        if primary { edge.action = "read_primary"; sites.push(edge.clone()) }
+        match i / 6 {
+            1 => sites.clear(),
+            2 => sites[0].service = "data-hub",
+            3 => sites[0].name = "other",
+            4 => sites[0].action = "open",
+            _ => (),
+        }
+        image.readers = .Some(move sites)
+        let infra = RuntimeInfrastructure {}
+        let db = RuntimeDatabase { encore_name: "books", cloud_name: "books" }
+        for login in ["reader", "writer"] {
+            if login == "writer" && !writer || login == "reader" && i >= 30 { continue }
+            infra.credentials.sql_roles.push(RuntimeRole { rid: login.clone(), username: login.clone(),
+                password: RuntimePassword { source: RuntimeSource { embedded: .Some("") } } })
+            db.conn_pools.push(RuntimePool { role_rid: login.clone(), is_readonly: login == "reader" })
+        }
+        infra.resources.sql_clusters.push(RuntimeCluster {
+            servers: [RuntimeSqlServer { host: "db", kind: .Str { value: "primary" } }], databases: [move db] })
+        let result = try sql_bindings(infra, image)
+        if i >= 6 { return observe(result.is_err(), true) }
+        let .Ok(urls) = result else { return .Violation }
+        observe(urls.contains("SENKETSU_DB_BOOKS") == writer &&
+            urls.contains("SENKETSU_DB__READ_BOOKS") == reader && urls.contains("SENKETSU_DB__PRIMARY_BOOKS") == primary &&
+            (!reader || (urls.get("SENKETSU_DB__READ_BOOKS") ?? "").starts_with("postgres://reader@")) &&
+            (!primary || (urls.get("SENKETSU_DB__PRIMARY_BOOKS") ?? "").starts_with("postgres://reader@")), false)
+    }
+}
+
+test "proof workloads-graph-members" {
+    provide { std.sys.Host } {
+        assert_inputs("workloads-graph-members", 14, workload_graph_members)
+        assert_inputs("workloads-graph-settings", 18, workload_graph_settings)
+        assert_inputs("workloads-graph-lookup", 8, workload_graph_lookup)
+        assert_inputs("workloads-graph-placement", 10, workload_graph_placement)
+        assert_inputs("workloads-graph-readers", 36, workload_graph_readers)
+    }
+}
+
 priv fn workload_catalog() -> Catalog {
     Catalog {
         app: "shop",
