@@ -40,6 +40,7 @@ ready() {
 }
 ready
 [[ $(docker exec "$app" id -u) != 0 ]]
+[[ $(curl -qs -o /dev/null -w '%{http_code}' "$base/") == 404 ]]
 [[ $(curl -qs -o /dev/null -w '%{http_code}' "$base/dev/catalog") == 404 ]]
 api /orders --json '{"shopper":"fixture","total":49000,"currency":"IDR"}' | jq -e '.id == 1' >/dev/null
 for _ in {1..50}; do

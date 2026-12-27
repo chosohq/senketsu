@@ -21,8 +21,8 @@ Usage: bin/senketsu <command>
   provider         Build the cloud identity bridge and its container
   deploy TARGET ACTION   Compose: self-hosted, aws or gcp; plan, migrate, up, status or stop
   plan             Print the app's JSON plan without starting services
-  run [--watch]    Start local services and the app (default port: 9400)
-  test             Check, lint and run Blood and E2E tests with disposable services
+  run [--watch]    Build the dashboard and start local services and the app (default port: 9400)
+  test             Check the dashboard, lint and run Blood and E2E tests with disposable services
   inspect          Print the running app's catalog
   cron NAME        Trigger a job in the running app
 EOF
@@ -186,12 +186,58 @@ cache() {
 
 resources() { "$1" plan | jq -ersf bin/resources.jq; }
 
+dashboard_inputs() {
+    find dashboard \( -name node_modules -o -name .nuxt -o -name .output -o -name dist -o -name .cache \) \
+        -prune -o -type f "$@"
+}
+
+dashboard_output() {
+    find dashboard/.output/public -type f -printf '%p %s %T@\n' | LC_ALL=C sort | sha256sum
+}
+
+prepare_dashboard() (
+    if [[ -v SENKETSU_DASHBOARD ]]; then
+        [[ -n $SENKETSU_DASHBOARD && -s $SENKETSU_DASHBOARD/index.html ]] ||
+            die 'SENKETSU_DASHBOARD must contain a built index.html'
+        exit 0
+    fi
+    local inputs stamp=dashboard/.output/.senketsu-build
+    mkdir -p .senketsu || exit 1
+    exec 8>.senketsu/dashboard.lock || exit 1
+    flock 8 || die 'cannot lock dashboard build'
+    inputs=$(dashboard_inputs -exec sha256sum {} + | LC_ALL=C sort | sha256sum) || exit 1
+    if [[ $command == run && -s $stamp && -s dashboard/.output/public/index.html &&
+          $(<"$stamp") == "$inputs $(dashboard_output)" ]]; then
+        exit 0
+    fi
+    command -v bun >/dev/null || die 'install Bun 1.5.0 to build the dashboard'
+    unset "${!SENKETSU_DB_@}" "${!SENKETSU_CACHE_@}" "${!SENKETSU_SECRET_@}"
+    export NUXT_TELEMETRY_DISABLED=1
+    cd dashboard || exit 1
+    bun install --frozen-lockfile || exit 1
+    if [[ $command == test ]]; then
+        bun run typecheck || exit 1
+        bun test || exit 1
+    fi
+    bun run generate || exit 1
+    cd "$root" || exit 1
+    [[ -s dashboard/.output/public/index.html && -d dashboard/.output/public/_nuxt ]] ||
+        die 'Nuxt did not generate dashboard/.output/public'
+    printf '%s %s\n' "$inputs" "$(dashboard_output)" >"$stamp"
+)
+
 sources() {
-    find . \( -name .git -o -name .senketsu -o -name .terraform -o -name node_modules \
-        -o -samefile "$SENKETSU_STORAGE" \) -prune -o \
-        \( -name '*.blood' -o -name package.lock -o -name '*.sql' -o -name '*.json' \
-        -o -name '*.html' -o -name '*.js' -o -name '*.css' \) -printf '%p %T@\n' |
-        sort | sha256sum
+    {
+        find . \( -name .git -o -name .senketsu -o -name .terraform -o -name node_modules \
+            -o -path ./dashboard -o -samefile "$SENKETSU_STORAGE" \) -prune -o \
+            \( -name '*.blood' -o -name package.lock -o -name '*.sql' -o -name '*.json' \
+            -o -name '*.html' -o -name '*.js' -o -name '*.css' \) -printf '%p %T@\n'
+        if [[ -n ${SENKETSU_DASHBOARD:-} ]]; then
+            find -H "$SENKETSU_DASHBOARD" -type f -printf '%p %T@\n'
+        else
+            dashboard_inputs -printf '%p %T@\n'
+        fi
+    } | sort | sha256sum
 }
 
 scratch=$(mktemp -d)
@@ -204,7 +250,8 @@ fi
 command -v jq >/dev/null || die 'jq is required to read the app plan'
 if [[ $command == test ]]; then
     unset "${!SENKETSU_DB_@}" "${!SENKETSU_CACHE_@}" "${!SENKETSU_SECRET_@}" \
-        SENKETSU_TEST_DATABASE_URL SENKETSU_BIND_ALL SENKETSU_PREVIEW_HOST SENKETSU_SECURITY_PROFILE SENKETSU_TARGET
+        SENKETSU_TEST_DATABASE_URL SENKETSU_BIND_ALL SENKETSU_PREVIEW_HOST SENKETSU_SECURITY_PROFILE SENKETSU_TARGET \
+        SENKETSU_DASHBOARD
     "$blood" --frozen check
     "$blood" --frozen lint
     state=$scratch
@@ -216,6 +263,7 @@ if [[ $command == test ]]; then
     done
 fi
 
+prepare_dashboard
 build "$scratch/app"
 manifest=$(resources "$scratch/app")
 mapfile -t rows <<< "$manifest"
@@ -282,7 +330,7 @@ if [[ ${1:-} == --watch ]]; then
         current=$(sources)
         if [[ $previous != "$current" ]]; then
             previous=$current
-            if build "$scratch/next"; then
+            if prepare_dashboard && build "$scratch/next"; then
                 next=$(resources "$scratch/next")
                 [[ $manifest == "$next" ]] || die 'app, database or cache plan changed; restart bin/senketsu run --watch'
                 stop_app

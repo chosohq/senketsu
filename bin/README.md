@@ -23,6 +23,24 @@ builds and tests run with `--frozen`.
 
 ## Local development
 
+`run` and `test` build the static dashboard with Bun 1.5.0.
+`run` reuses the last successful build until the sources,
+lockfile or generated files change. To build and check the UI independently:
+
+```sh
+cd dashboard
+bun install --frozen-lockfile
+bun run typecheck
+bun test
+bun run generate
+```
+
+Blood serves `dashboard/.output/public` at `/` on the app port; no Bun or
+Node server is needed. To use a trusted prebuilt directory instead, set
+`SENKETSU_DASHBOARD` to the directory containing `index.html` when running
+`bin/senketsu run`. This bypasses the dashboard build. `setup`, `check`,
+`plan`, `build` and the production image don't need frontend tools or assets.
+
 `run` builds the entry and reads its JSON plan. For each `database` it
 creates a database on a shared PostgreSQL 17 server. Each `cache` gets its
 own Redis 7 instance and volume, so reordering or adding caches can't
@@ -40,9 +58,11 @@ location are scoped to the checkout path, Blood entry and plan's app name.
 Keep the generated PostgreSQL password file with its volume. Only one `run`
 per app and checkout may hold the lock.
 
-`--watch` polls Blood sources, lockfiles, JSON, SQL and web assets once per
-second. A successful rebuild restarts the app; a compiler error leaves the
-previous app running. A change to the app name or database/cache list stops
+`--watch` polls Blood sources, lockfiles, JSON, SQL and dashboard sources once
+per second. It ignores generated Nuxt directories and dependencies. With
+`SENKETSU_DASHBOARD`, it watches that prebuilt tree instead. A successful
+rebuild restarts the app; a build error leaves the previous app running.
+A change to the app name or database/cache list stops
 the session with a restart prompt, so it can't run with stale resource URLs.
 In another terminal, talk to the running development server:
 
@@ -66,8 +86,8 @@ bin/senketsu cron NAME             # POST /dev/cron/NAME
 ## Isolated tests
 
 `bin/senketsu test` always uses fresh Docker containers, temporary storage
-and a separate app port, ignoring development URLs, storage, `PORT` and
-inherited `SENKETSU_SECRET_*` values. The storefront gets a fresh reports key
+and a separate app port, ignoring development URLs, storage, `PORT`,
+`SENKETSU_DASHBOARD` and inherited `SENKETSU_SECRET_*` values. The storefront gets a fresh reports key
 for the duration of the end-to-end checks. The CLI runs frozen `check`, `lint`, `build`
 and `test`, disabling cached test verdicts. The broker
 (`SENKETSU_TEST_DATABASE_URL`) and database SDK (`SENKETSU_DB_SDK_TEST`)
