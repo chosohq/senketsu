@@ -6,7 +6,7 @@ Declare services and infrastructure in Blood. Run them with local PostgreSQL, Re
 
 ## Run a service
 
-On Linux x86-64 with an AVX2-capable CPU, Clang 16+, Bash, curl, jq and `flock`:
+On Linux x86-64 with an AVX2-capable CPU, Clang 16+, OpenSSL 3 development headers (`libssl-dev` on Ubuntu), Bash, curl, jq and `flock`:
 
 ```sh
 bin/senketsu setup
@@ -62,6 +62,7 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | [Objects and settings](sdk/storage/README.md) | Binary buckets, preconditions, revisions, scoped secrets, typed configuration |
 | [Caches and jobs](sdk/jobs/README.md) | Redis leases, pipelines, transactions, UTC scheduling |
 | [Tracing](sdk/export/README.md) | Optional bounded OTLP/HTTP export |
+| [External security profile](deploy/secure/README.md) | Mutual TLS, separate database identities and OpenSSL-backed operations |
 | [Deployment](deploy/README.md) · [Release checks](docs/release.md) | Offline AWS/GCP plans, nonroot container, measurements and known gaps |
 
 ## Verify
@@ -74,10 +75,11 @@ BLOOD_CPU=generic bin/senketsu build
 docker build -t senketsu-storefront .
 docker run --rm --read-only senketsu-storefront plan
 bash tests/container.sh
+bash tests/external.sh
 ```
 
 `test` needs Docker. It checks and lints the workspace, builds the selected entry, disables cached test verdicts, and runs the native suite plus a live HTTP exercise with temporary resources. Running plain `blood test` alone does **not** establish integration coverage.
 
 ## Research and scope
 
-Read the [Blood engineering notes](docs/blood.md), [versioned Encore.rs reference](docs/encore-rs.md), [design targets](docs/design.md) and [release gaps](docs/release.md). Blood's maintainers explicitly [warn against production use of its cryptography and TLS](https://github.com/anomalyco/blood/blob/v0.0.25/README.md). This affects more than HTTPS, including database authentication. Do not deploy this stack with customer data.
+Read the [Blood engineering notes](docs/blood.md), [versioned Encore.rs reference](docs/encore-rs.md), [design targets](docs/design.md) and [release gaps](docs/release.md). Blood's maintainers explicitly [warn against production use of its cryptography and TLS](https://github.com/anomalyco/blood/blob/v0.0.25/README.md). The external profile moves the storefront's security boundary to other providers, not the entire compiler or runtime. Do not deploy this stack with customer data.

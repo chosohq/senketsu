@@ -20,21 +20,40 @@ pub fn Database.env_key(db: Database) -> str fails { pg.Error } {
 }
 
 priv fn database_config(db: Database) -> pg.Config needs { std.sys.Env } fails { pg.Error } {
+    validate_security() ?? fail pg.Error.Config("Invalid security profile")
     let key = db.env_key()?
     let url = std.sys.Env.var(key) ?? fail pg.Error.Config("Set $key to a PostgreSQL URL")
-    pg.Config.from_url(url) ?? fail pg.Error.Config("Invalid PostgreSQL URL in $key")
+    let cfg = pg.Config.from_url(url) ?? fail pg.Error.Config("Invalid PostgreSQL URL in $key")
+    if external_security() {
+        if cfg.host != "127.0.0.1" || cfg.port < 1024 || cfg.user.is_empty() || !cfg.password.is_empty()
+            || cfg.database != db.name || !(cfg.sslmode is .Disable)
+            || url != "postgres://${cfg.user}@127.0.0.1:${cfg.port}/${db.name}?sslmode=disable" {
+            fail pg.Error.Config("$key must point to a passwordless loopback PostgreSQL provider")
+        }
+    }
+    cfg
 }
 
 pub fn Database.open(db: Database) -> pg.Conn
     needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { pg.Error } {
-    pg.connect(database_config(db)?)?
+    let conn = pg.connect(database_config(db)?)?
+    errdefer conn.close()
+    if external_security() { verify_database_provider(mut conn)? }
+    move conn
+}
+
+pub fn verify_database_provider(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let result = conn.query(
+        "SELECT 1 FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid() AND ssl AND client_dn IS NOT NULL",
+        [], 0, .None)?
+    if result.rows.len() != 1 { fail pg.Error.Config("PostgreSQL provider requires a client certificate and TLS") }
 }
 
 pub fn Database.pool(db: Database, max_size: u64) -> sql.pg.Pool
     needs { std.sys.Env } fails { pg.Error, sql.Error } {
     let pg_config = database_config(db)?
-    if pg_config.options.is_empty() { pg_config.options = "-c statement_timeout=15000 -c lock_timeout=5000" }
+    if !external_security() && pg_config.options.is_empty() { pg_config.options = "-c statement_timeout=15000 -c lock_timeout=5000" }
     let config = sql.pg.PoolConfig.from_pg(pg_config)
     config.max_size = max_size
     sql.pg.Pool.open(config)?

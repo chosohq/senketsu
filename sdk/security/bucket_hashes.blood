@@ -1,0 +1,72 @@
+namespace senketsu
+
+priv service BucketHashes {
+    fn external() -> bool
+    fn digest(bytes: [u8]) -> str from {} fails { BucketError }
+    fn copy(staged: std.sys.AtomicFile, fd: std.os.Fd, start: u64, size: u64)
+        -> str from {} fails { BucketError, std.sys.IoError }
+}
+
+@inline
+priv fn bucket_copy_chunks(
+    staged: std.sys.AtomicFile,
+    fd: std.os.Fd,
+    start: u64,
+    size: u64,
+    update: [u8] -> () from { update } fails E,
+) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let offset: u64 = 0
+    while offset < size {
+        let count = std.num.min(65536, size - offset)
+        let part = std.sys.Fs.read_exact_at(fd, start + offset, count)?
+        update(part)?
+        staged.write_all(part)?
+        offset += count
+    }
+}
+
+priv fn bucket_copy_local(staged: std.sys.AtomicFile, fd: std.os.Fd, start: u64, size: u64)
+    -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hash = std.hash.Blake3.new()
+    bucket_copy_chunks(staged, fd, start, size) { part => hash.update(part) }?
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn require_local_bucket() needs { std.sys.Env } fails { BucketError } {
+    if external_security() { fail .SecurityProvider }
+}
+
+priv layer LocalBucketHashes: BucketHashes needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
+    let _checked: () = require_local_bucket()?
+
+    fn external() -> bool { false }
+
+    fn digest(bytes: [u8]) -> str { bucket_digest(bytes) }
+
+    fn copy(staged: std.sys.AtomicFile, fd: std.os.Fd, start: u64, size: u64)
+        -> str fails { std.sys.IoError } {
+        bucket_copy_local(staged, fd, start, size)?
+    }
+}
+
+priv layer ProfiledBucketHashes: BucketHashes needs { std.sys.Fs, std.sys.Env, OpenSsl } {
+    let secure: bool = external_security()
+
+    fn external() -> bool { secure }
+
+    fn digest(bytes: [u8]) -> str fails { BucketError } {
+        if !secure { return bucket_digest(bytes) }
+        secure_digest(bytes) ?? fail .SecurityProvider
+    }
+
+    fn copy(staged: std.sys.AtomicFile, fd: std.os.Fd, start: u64, size: u64)
+        -> str fails { BucketError, std.sys.IoError } {
+        if !secure { return bucket_copy_local(staged, fd, start, size)? }
+        let hash = sha256_new() ?? fail .SecurityProvider
+        defer sha256_close(move hash)
+        bucket_copy_chunks(staged, fd, start, size) { part =>
+            sha256_update(mut hash, part) ?? fail BucketError.SecurityProvider
+        }?
+        sha256_finish(mut hash) ?? fail .SecurityProvider
+    }
+}
