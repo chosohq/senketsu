@@ -24,6 +24,25 @@ Each successful inspection prints one JSON value. Missing IDs, metrics or resour
 - The local journal retains up to 200 completed segments and 2 MiB, drops individual records over 256 KiB, and resets on restart. Grouping only joins matching IDs in that journal. It cannot recover evicted spans, fetch a peer's history or infer missing links from timestamps.
 - `metrics list` returns an array of `{name, value}` with a `labels` object on labelled samples. `metrics get NAME` returns a single unlabelled sample or an array for labelled series. For example, `bin/senketsu metrics get orders_created_total` after placing an order returns one series labelled `source=http`. The local request and error counters include background work; `senketsu_trace_bytes` measures retained journal bytes. [Application metrics](../sdk/metrics/README.md) are process-local. For exact 64-bit integer text, scrape `/dev/metrics` directly rather than relying on jq's numeric precision.
 
+## Pub/Sub
+
+With the local storefront running, open `/#pubsub` or use:
+
+```sh
+bin/senketsu pubsub pause issue-receipt
+curl -q --noproxy '*' -fsS --json '{"shopper":"demo","total":6100,"currency":"IDR"}' \
+  "http://127.0.0.1:${PORT:-9400}/orders"
+bin/senketsu pubsub queue issue-receipt
+bin/senketsu pubsub resume issue-receipt
+bin/senketsu pubsub history issue-receipt --limit 10
+bin/senketsu pubsub failed issue-receipt
+```
+
+- `queue` lists outstanding work in queue position order, not necessarily delivery order. `waiting` includes delayed retries; `active` means the lease is live. `failed` lists dead letters, newest failures first.
+- `history` shows recent changes, newest first. `show SUBSCRIPTION ID` includes the current row, if any, before that message's retained transitions. IDs are decimal **strings** so they round-trip through JSON. Entries contain state, attempt, byte count, timestamp and optional trace ID. They omit bodies, attributes, ordering keys and failure reasons. Trace links require the corresponding trace to still be in memory.
+- `pause` stops new claims after the change commits, not publishing, expiry, already-started claims or in-flight work. It persists through app restarts. `resume` allows claims again. `release SUBSCRIPTION ID` only requeues an existing dead letter: same ID, fresh retry budget and retention, at the back of its ordering key. A paused subscription stays paused. Review the original handler's effects first; delivery can duplicate side effects.
+- Controls are disabled whenever `SENKETSU_PREVIEW_HOST` is configured. This does **not** make the rest of the dashboard safe to share. The inspector is for the [local PostgreSQL broker](../sdk/broker/README.md#local-inspection), not a cloud queue.
+
 ## PostgreSQL and objects
 
 `postgres tables DATABASE` lists up to 1,000 public tables. `schema DATABASE TABLE` describes columns and keys; `rows DATABASE TABLE` reads a page in the explorer's physical order. Use simple table identifiers (letters, digits and underscores, not starting with a digit, up to 63 bytes). Results contain `columns`, `rows` (text cells or JSON `null`) and `total`.

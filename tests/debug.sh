@@ -147,6 +147,16 @@ reject postgres tables missing
 reject postgres schema orders 'orders; DELETE'
 reject bucket list '../traces'
 reject bucket list invoices --limit 0
+reject pubsub queue ../traces
+reject pubsub queue unknown
+reject pubsub failed issue-receipt --limit 201
+reject pubsub history issue-receipt --offset 0
+reject pubsub release issue-receipt 9223372036854775808
+reject pubsub show issue-receipt 0001
+reject pubsub show issue-receipt 9223372036854775807
+reject pubsub pause issue-receipt --limit 1
+SENKETSU_TARGET=gcp reject pubsub resume issue-receipt
+SENKETSU_SECURITY_PROFILE=external reject pubsub pause issue-receipt
 reject trace list --limit 201
 reject trace list --limit 1 --limit 2
 reject trace list --status 099
@@ -168,6 +178,52 @@ api /dev/traces | jq -c --arg id "$trace" '
          | .spans[0].parent = $request.spans[0].id | .spans[0].detail = "debug-private"),
        $other, $request]
 ' >"$tmp/journal"
+queue_status() {
+    local code
+    code=$(curl -q --noproxy '*' --max-time 5 -sS -o /dev/null -w '%{http_code}' \
+        "http://127.0.0.1:$PORT/dev/pubsub/issue-receipt" "${@:2}")
+    [[ $code == "$1" ]] || { printf 'Expected queue HTTP %s, got %s\n' "$1" "$code" >&2; exit 1; }
+}
+header='X-Senketsu: dashboard'
+queue_status 403 --json '{"action":"pause"}'
+queue_status 403 --json '{"action":"pause"}' -H "$header" -H 'Origin: https://example.invalid'
+queue_status 413 --data "$(printf '%1025s' '')" -H "$header"
+queue_status 400 --json '{"action":"pause","extra":true}' -H "$header"
+bin/senketsu pubsub history issue-receipt --limit 1 | jq -e --arg id "$trace" '
+    .can_control and (.paused | not) and .entries[0].trace_id==$id and
+    (.entries | length)==1 and .entries[0].state=="acknowledged"
+' >/dev/null
+bin/senketsu pubsub pause issue-receipt | jq -e '.paused' >/dev/null
+api /orders --json '{"shopper":"debug-private","total":3000,"currency":"IDR"}' >"$tmp/paused"
+delivery=$(bin/senketsu pubsub queue issue-receipt | jq -er '
+    select(.waiting==1 and .active==0 and .paused and .entries[0].attempt==0
+           and (.entries[0].id|type)=="string" and (tostring|contains("debug-private")|not))
+    | .entries[0].id')
+reject pubsub release issue-receipt "$delivery"
+docker exec "$pg" psql -X -v ON_ERROR_STOP=1 -U postgres -d orders -qc "
+    UPDATE senketsu_deliveries SET attempt=1,lease_token=123,lease_until=now()+interval '1 min';
+    UPDATE senketsu_deliveries SET dead_at=now(),lease_token=NULL,lease_until=NULL,reason='debug-private';"
+bin/senketsu pubsub failed issue-receipt | jq -e --arg id "$delivery" '
+    .failed==1 and .entries[0].id==$id and .entries[0].state=="failed" and (tostring|contains("debug-private")|not)
+' >/dev/null
+bin/senketsu pubsub release issue-receipt "$delivery" | jq -e '.paused and .waiting==1 and .failed==0' >/dev/null
+reject pubsub release issue-receipt "$delivery"
+bin/senketsu pubsub show issue-receipt "$delivery" | jq -e '
+    [.entries[].state]==["waiting","released","failed","claimed","published"] and (tostring|contains("debug-private")|not)
+' >/dev/null
+bin/senketsu pubsub resume issue-receipt | jq -e '.paused|not' >/dev/null
+deadline=$((SECONDS + 10))
+until api "/receipts/$(jq -er .id "$tmp/paused")" >"$tmp/replayed" 2>/dev/null; do
+    (( SECONDS < deadline )) || exit 1
+    sleep .1
+done
+cmp "$tmp/paused" "$tmp/replayed"
+stop_app
+SENKETSU_PREVIEW_HOST=dashboard.example.invalid start_app 0
+bin/senketsu pubsub queue issue-receipt | jq -e '(.can_control|not) and .entries==[]' >/dev/null
+queue_status 403 --json '{"action":"pause"}' -H "$header"
+queue_status 403 --json '{"action":"resume"}' -H "$header" -H 'Host: dashboard.example.invalid'
+queue_status 403 --json '{"action":"release","id":"1"}' -H "$header"
 stop_app
 start_app 0 --redact
 api /orders --json '{"shopper":"debug-private","total":4200,"currency":"IDR"}' |
@@ -217,5 +273,6 @@ EOF
     reject metrics list
     reject postgres tables orders
     reject bucket list invoices
+    reject pubsub queue issue-receipt
 )
-printf 'Local inspection: native MCP stdio, trace groups, metrics, PostgreSQL reads, buckets and rejection paths passed\n'
+printf 'Local inspection: native MCP stdio, trace groups, metrics, PostgreSQL reads, buckets, queue controls and rejection paths passed\n'

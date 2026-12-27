@@ -25,8 +25,28 @@ Run `broker_schema` and **re-register every subscription** when upgrading, befor
 | `senketsu.Topic.new<T>("events")` | `T: std.Json` | Original JSON bytes, including quotes and escapes for strings |
 | `senketsu.Topic.raw("packets")` | `Vec<u8>` | Exact bytes, including empty payloads, NUL and invalid UTF-8 |
 | `senketsu.Topic.utf8("packets")` | `str` | Unquoted UTF-8 bytes |
+| `senketsu.Topic.protobuf<T>("events")` | `T: senketsu.Protobuf` | One unframed binary Protobuf message |
 
-`raw` and `utf8` are views of the **same** raw encoding. An invalid UTF-8 payload retries and eventually dead-letters on a text subscription, without affecting a byte subscriber. JSON and raw registrations cannot share a topic. Matching wire formats do not prove that two JSON types are compatible. Raw bytes use a PostgreSQL `bytea` parameter, not a JSON byte array or base64 string. The local broker does not generate Protobuf types, interpret schemas or change the cloud bridge.
+`raw` and `utf8` are views of the **same** raw encoding. An invalid UTF-8 payload retries and eventually dead-letters on a text subscription, without affecting a byte subscriber. JSON, raw and Protobuf registrations cannot share a topic. Matching wire formats do not prove that two types or schemas are compatible. Raw and Protobuf bytes use a PostgreSQL `bytea` parameter, not a JSON byte array or base64 string.
+
+### Protobuf
+
+Add `Dep { name: "proto", source: .Blood }` to the caller's package. For [generated messages](../grpc/README.md#generate) in that package, put the adapter **outside** the generated directory. For example, using the [Book fixture](../../codegen/grpc/fixtures/protos/books.proto):
+
+```blood
+impl senketsu.Protobuf for catalog.v1.Book {
+    fn write_proto(value: catalog.v1.Book, mut writer: proto.Writer) {
+        value.write(mut writer)
+    }
+    fn read_proto(mut reader: proto.Reader, data: [u8]) -> catalog.v1.Book fails { proto.Error } {
+        catalog.v1.Book.merge_reader(catalog.v1.Book {}, mut reader, data)?
+    }
+}
+```
+
+Use `senketsu.Topic.protobuf<catalog.v1.Book>("books")` for both publisher and subscriber. No gRPC frame, length prefix or schema ID is added. The broker decodes the encoded bytes before publishing, including during batch validation. The reader must consume the whole message. Empty bytes are valid for an all-default message. The reader caps both message and unknown-field bytes at 8 MiB, with Blood's default depth (100) and field count (1,048,576 per message). A decode failure at claim follows normal retry and dead-letter handling with reason `invalid-payload`.
+
+The generated codec keeps unknown fields. `msg.raw_data` always holds the original input, even if re-encoding would change field order. A hand-written adapter must use the supplied reader and decide how to handle unknown fields. The broker does not check schema compatibility, generate types or change the cloud bridge.
 
 ## Publish with an application write
 
@@ -43,7 +63,7 @@ Use `orders.publish(mut db, event)?` for unordered delivery. A nonempty ordering
 
 ### Filters and context
 
-`sub.register_filtered(mut db, filter)?` sets a `Map<str, str>` equality filter. A message must contain **all** the filter entries. Other attributes are allowed; an empty filter matches everything. `register` clears the filter. Changes affect new publishes only. A topic with subscribers but no matches still returns a message ID. Missing context on legacy deliveries reads as empty context.
+`sub.register_filtered(mut db, filter)?` sets a `Map<str, str>` equality filter. A message must contain **all** the filter entries. Other attributes are allowed; an empty filter matches everything. `register_expression` replaces that map with a checked expression. `register` clears either filter. Changes affect new publishes only, not waiting messages, retries or replays. A topic with subscribers but no matches still returns a message ID. Missing context on legacy deliveries reads as empty context.
 
 ```blood
 let meta = ctx.message()
@@ -52,6 +72,22 @@ let id = orders.publish(mut db, event, meta)?
 ```
 
 `ctx.message()` captures the current W3C trace parent and only fields declared with `pubsub: true`. It does not include the fields in traces. On receipt, pass `msg.meta.traceparent` to `RequestInfo.parent` and call `field.from_message(mut ctx, msg.meta)?` only for explicitly accepted fields. Treat these as data, not authorization. Attributes and field maps are separately capped at 64 entries, 1,024 bytes per value and 8,192 value bytes total. Attribute names use the SDK field-name rules. Metadata lives in the database and on the message, so never put secrets there.
+
+### Checked attribute expressions
+
+```blood
+sub.register_expression(mut db,
+    r#"attrs.region in ["eu-west", "eu-north"] && !attrs.kind.startsWith("test-")"#)?
+```
+
+Only `meta.attributes` is visible, never fields, trace IDs or the message body. The local broker supports this **subset**, not general CEL:
+
+- `attrs.kind == "live"` and `attrs.kind != "draft"` (also with operands reversed), `attrs.kind in ["live", "test"]` and `attrs.kind.startsWith("test-")`. Lists must be nonempty. Comparisons are case-sensitive; prefixes are literal, not wildcard patterns.
+- `has(attrs.kind)` or `"kind" in attrs` tests presence. A missing key acts like `""` in value tests: `attrs.kind != "draft"` also matches a missing `kind`. Use `has(attrs.kind) && attrs.kind != "draft"` to require it. An explicitly empty value is present.
+- `!`, `&&`, `||` in descending precedence, and parentheses. No body access, numbers, regular expressions, arithmetic, arbitrary calls or attribute-to-attribute comparisons.
+- Use `attrs["event-type"]` for hyphens. Keys use 1–63 lowercase ASCII letters, digits or hyphens, starting with a letter and ending with a letter or digit; `senketsu-` is reserved. Use single or double quotes for string literals, 1–1,024 UTF-8 bytes each. No escapes, double quotes, backslashes or control characters inside strings.
+
+Blood checks the complete expression **before** registration: at most 4,096 bytes, 16 nested `!`/parentheses, 64 predicates and 64 comparison values including list entries. Invalid input returns `pg.Error.Config` without installing or clearing a filter. The compiler builds a bounded PostgreSQL JSON path from fixed operators and validated keys; comparison values are separate variables. The same statement checks bindings, evaluates the filters and enqueues the matches. Unknown filter formats fail the publish rather than sending unfiltered. Keep registration writes restricted: filter data is stored in `senketsu_subscriptions`, not encrypted. This does not translate filters to cloud providers or check their limits.
 
 ### Batch outcomes
 
@@ -69,7 +105,7 @@ let status = invoices.deliver(mut db) { mut conn, msg =>
 }?
 ```
 
-`deliver` handles at most one message. It returns `.Idle` (pause before polling again), `.Acked` or `.Stale`. A handler failure schedules a retry and propagates the original failure. If the worker disconnects, the lease expires on the database clock. The caller controls polling and concurrency; there is no automatic worker pool or CEL filter engine.
+`deliver` handles at most one message. It returns `.Idle` (pause before polling again), `.Acked` or `.Stale`. A handler failure schedules a retry and propagates the original failure. If the worker disconnects, the lease expires on the database clock. The caller controls polling and concurrency; there is no automatic worker pool.
 
 For manual control, `invoices.claim(mut db)?` returns an optional `Delivery<OrderPlaced>` with `id`, `data`, `raw_data`, `meta`, `published_ms` (Unix milliseconds), `attempt` (from 1) and `ordering_key` (empty if unordered). Call `msg.ack(mut db)?` or `msg.retry(mut db, "upstream-busy")?`. By default both return `false` for a stale or already resolved lease. Pass only a non-sensitive reason code using the subscription naming rules; invalid codes become `handler-error`.
 
@@ -103,6 +139,20 @@ The renewal task waits about a third of the lease between updates and stops when
 
 On this local backend the broker deletes a delivery and stores its accepted lease token atomically. If the response is lost, retry `ack` with the same delivery on a fresh connection: it returns `true` for that accepted token for 24 hours, never for an earlier attempt. Confirmations contain no body or context. Confirmed acknowledgement calls prune up to 64 expired receipts; a negative result after expiry is not proof that the original acknowledgement failed. This mode needs `SELECT`, `INSERT`, `UPDATE` (for row locks) and `DELETE` on `senketsu_confirmed_acks` in addition to normal worker permissions. The sample's restricted role uses the default mode.
 
+## Local inspection
+
+After `broker_schema`, call `senketsu.broker_inspection_schema(mut db)?` **only on a disposable development database**. It installs a persistent PostgreSQL trigger, not a process-local feature. Never reuse this database for production. The trigger records structural delivery changes in the same transaction and prunes to roughly the last 1,000 event IDs across subscriptions. Rollbacks can leave sequence gaps; locked rows can survive until the next write. Time passing alone doesn't fire a trigger: use live queue and dead-letter views to check lease deadlines.
+
+`sub.set_paused(mut db, true)?` persists the pause in the subscription registration. Re-registering preserves it. Resume with `false`. Pausing doesn't cancel existing leases or extend retention. Scope the `UPDATE` grant accordingly; the isolated deployment roles cannot administer subscriptions. See the [local queue commands](../../docs/inspect.md#pubsub).
+
 ## Tests
 
 Set `SENKETSU_TEST_DATABASE_URL` to a disposable PostgreSQL URL with schema creation rights and run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test sdk/broker`. Without that variable, integration cases report as skipped.
+
+To reproduce the independent wire vector in [protobuf_tests.blood](protobuf_tests.blood) from the repository root, use `protoc` as in the [gRPC setup](../grpc/README.md#setup-and-verification):
+
+```sh
+printf '%s\n' 'title: "É\000" id: 150 tags: "" tags: "b"' |
+  protoc -I codegen/grpc/fixtures/protos -I codegen/grpc/fixtures/shared \
+    --encode=catalog.v1.Book books.proto | od -An -tu1
+```

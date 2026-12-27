@@ -84,6 +84,8 @@ admin <deploy/secure/bootstrap.sql >/dev/null
 "${compose[@]}" run --no-deps --rm migrate
 "${compose[@]}" run --no-deps --rm migrate
 "${compose[@]}" rm -sf migration-provider
+admin -d orders -Atqc "SELECT NOT paused AND to_regclass('senketsu_delivery_history') IS NULL
+    FROM senketsu_subscriptions WHERE topic='order-placed' AND name='issue-receipt'" | grep -qx t
 admin -d orders <deploy/secure/grants.sql >/dev/null
 checksum=$(sha256sum examples/storefront/migrations/1_orders.up.sql | cut -d' ' -f1)
 admin -d orders -Atqc "SELECT checksum FROM senketsu_internal.migrations WHERE resource='orders' AND version=1" |

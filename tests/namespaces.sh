@@ -154,6 +154,7 @@ for project in "$pb" "$pc"; do
     [[ $(sql "$project" 'SELECT count(*) FROM senketsu_deliveries') == 0 ]]
     [[ $(sql "$project" 'SELECT count(*) FROM senketsu_outbox') == 0 ]]
     [[ $(sql "$project" 'SELECT count(*) FROM senketsu_confirmed_acks') == 0 ]]
+    [[ $(sql "$project" 'SELECT count(*) FROM senketsu_delivery_history') == 0 ]]
     [[ $(redis "$project" GET senketsu:sessions:fork-probe) == original ]]
     (( $(redis "$project" TTL senketsu:sessions:fork-probe) > 0 ))
 done
