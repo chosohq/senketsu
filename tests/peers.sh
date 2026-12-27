@@ -3,10 +3,11 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 if [[ $# == 0 ]]; then
-    exec unshare --user --map-root-user --net bash tests/peers.sh isolated
+    exec unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec bash tests/peers.sh isolated'
 fi
 [[ $1 == isolated && $# == 1 ]]
-ip link set lo up
+[[ $(readlink /proc/self/ns/net) != "$(readlink /proc/1/ns/net)" ]]
+[[ $(ip -o link show | cut -d: -f2) == ' lo' ]]
 
 root=$PWD
 tmp=$(mktemp -d)
