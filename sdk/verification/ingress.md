@@ -38,10 +38,10 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-gateway-admin | sdk/access/policy.blood:84 | A private admin action must not overlap any named public destination, including a rewrite or catch-all. |
 | ingress-route-priority | sdk/routing/README.md:22 | Explicit matching is case-sensitive and prefers a complete literal over a parameter over a catch-all, including fallback and a slash-delimited empty tail. |
 | ingress-literal-decoding | sdk/routing/rules.blood:164 | Explicit matching compares decoded literals once without promoting escaped syntax to a capture or decoding forwarded path bytes. |
-| ingress-rewrite-parameters | sdk/routing/rules.blood:207 | Only the selected service receives the rewritten path, pattern and raw capture values in destination order, including empty and multi-segment tails. |
+| ingress-rewrite-parameters | sdk/routing/rules.blood:222 | Only the selected service receives the rewritten path, pattern and raw capture values in destination order, including empty and multi-segment tails. |
 | ingress-rewrite-envelope | sdk/routing/README.md:23 | Rewriting preserves the method, original query including an empty delimiter, headers and body. |
-| ingress-rewrite-extent | sdk/routing/rules.blood:213 | Missing capture data or an unrepresentable 32-bit request span stops rewriting without a target call. |
-| ingress-rewrite-restore | sdk/routing/rules.blood:227 | After forwarding, response hooks and the caller see the original public request rather than the temporary destination view. |
+| ingress-rewrite-extent | sdk/routing/rules.blood:228 | Missing capture data or an unrepresentable 32-bit request span stops rewriting without a target call. |
+| ingress-rewrite-restore | sdk/routing/rules.blood:242 | After forwarding, response hooks and the caller see the original public request rather than the temporary destination view. |
 | ingress-private-context | sdk/routing/edge.blood:56 | A public request bearing any case variant of the internal context header prefix is forbidden before hooks, trace creation or service dispatch. |
 | ingress-browser-ambiguity | sdk/routing/edge.blood:59 | Repeated Origin or Sec-Fetch-Site headers are rejected before dispatch even on safe methods. |
 | ingress-origin-form | sdk/routing/edge.blood:74 | A supplied Origin must be a parseable HTTP or HTTPS origin without path, query, fragment or wildcard, even if trusted by policy. |
@@ -71,12 +71,12 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-client-result | sdk/gateway.blood:91 | A call succeeds only on decodable typed 2xx output, terminates on transport errors or redirects and closes its client span with the result. |
 | ingress-plan-only | sdk/server.blood:32 | Configuration validates catalog and security before emitting a plan or returning a runtime; plan emits only the catalog without serving and other commands fail. |
 | ingress-runtime-endpoint | sdk/server.blood:39 | Serving requires a port from 1 through 65535, default 9400, and forbids a development runtime binding all interfaces. |
-| ingress-dev-visibility | sdk/server.blood:111 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
+| ingress-dev-visibility | sdk/server.blood:114 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
 | ingress-redaction-selection | sdk/server.blood:66 | Only development plus explicit redaction selects the configured redacted gateway telemetry layer. |
-| ingress-probes | sdk/server.blood:140 | While serving, liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
-| ingress-server-limits | sdk/server.blood:186 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
-| ingress-server-drain | sdk/server.blood:191 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
-| ingress-server-release | sdk/server.blood:182 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
+| ingress-probes | sdk/server.blood:143 | While serving, liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
+| ingress-server-limits | sdk/server.blood:189 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
+| ingress-server-drain | sdk/server.blood:194 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
+| ingress-server-release | sdk/server.blood:185 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
 | ingress-dashboard-host | sdk/dashboard.blood:90 | Dashboard-wrapped requests require an exact localhost or IPv4 loopback Host with configured port, or an exact configured preview host. |
 | ingress-dashboard-origin | sdk/dashboard.blood:91 | Except for preview-enabled HTML and assets, the dashboard requires absent, same-origin or none fetch metadata and any Origin must match local HTTP or configured preview HTTPS. |
 | ingress-dashboard-dispatch | sdk/dashboard.blood:38 | Only registered method and path pairs reach their designated developer operations, with matched application routes delegated and no dashboard catch-all. |
