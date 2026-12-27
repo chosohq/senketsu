@@ -1,0 +1,158 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct RecordingField {
+    pub path: str,
+    pub kind: str,
+}
+
+@derive(std.Json)
+pub struct EndpointRecording {
+    pub name: str,
+    pub method: str,
+    pub path: str,
+    pub sensitive: bool,
+    pub request: Vec<RecordingField>,
+    pub response: Vec<RecordingField>,
+}
+
+@derive(std.Json)
+pub struct RecordingPolicy {
+    pub service: str,
+    pub endpoints: Vec<EndpointRecording>,
+}
+
+@derive(Copy)
+pub enum PayloadSide { Request, Response }
+
+priv fn recording_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= 63 && std.text.is_ascii_alpha(name.byte(0)) && capture_name(name)
+}
+
+priv fn valid_projection(fields: [RecordingField]) -> bool {
+    if fields.is_empty() { return true }
+    if fields.len() > 256 || !fields[0].path.is_empty() { return false }
+    let seen: Map<str, str> = Map.new()
+    for field in fields {
+        if field.path.len() > 256 || seen.contains(field.path) { return false }
+        match field.kind {
+            "mask" | "object" | "array" | "string" | "boolean" | "integer" | "number" => ()
+            _ => return false
+        }
+        if !field.path.is_empty() {
+            let parts = field.path.split("/")
+            if parts.len() < 2 || parts.len() > 17 || !parts[0].is_empty() { return false }
+            let key = parts[parts.len() - 1]
+            let parent = seen.get(field.path[..field.path.len() - key.len() - 1]) ?? return false
+            if !(parent == "object" && recording_name(key)) && !(parent == "array" && key == "*") { return false }
+        }
+        seen.insert(field.path.clone(), field.kind.clone())
+    }
+    true
+}
+
+priv fn EndpointRecording.valid(rule: EndpointRecording) -> bool {
+    recording_name(rule.name) && (!rule.sensitive || (rule.request.is_empty() && rule.response.is_empty()))
+        && valid_projection(rule.request) && valid_projection(rule.response)
+}
+
+priv fn validate_recording(policy: RecordingPolicy, owner: Service) fails { InvalidPlan } {
+    if policy.service != owner.name || policy.endpoints.len() > 128 || std.json.encode(policy).len() > 131072 {
+        fail InvalidPlan { reason: "Invalid recording policy for ${owner.name}" }
+    }
+    let names: Set<str> = Set.new()
+    let targets: Set<str> = Set.new()
+    for rule in policy.endpoints {
+        if !rule.valid() || !names.insert(rule.name.clone()) || !targets.insert("${rule.method} ${rule.path}")
+            || !owner.routes.any({ r => r.method == rule.method && r.path == rule.path }) {
+            fail InvalidPlan { reason: "Invalid or ambiguous recording endpoint for ${owner.name}" }
+        }
+    }
+}
+
+priv fn withheld_endpoint() -> EndpointRecording {
+    EndpointRecording { name: "", method: "", path: "", sensitive: true, request: [], response: [] }
+}
+
+priv fn select_recording(policy: RecordingPolicy, request: RequestInfo, destination: str) -> EndpointRecording {
+    if request.service != policy.service || policy.endpoints.len() > 128 { return withheld_endpoint() }
+    let path = if destination.is_empty() { request.pattern } else { destination }
+    let index = policy.endpoints.len()
+    for i in 0..policy.endpoints.len() {
+        let rule = policy.endpoints[i]
+        if rule.method != request.method || rule.path != path { continue }
+        if index != policy.endpoints.len() || !rule.valid() { return withheld_endpoint() }
+        index = i
+    }
+    policy.endpoints.get_cloned(index) ?? withheld_endpoint()
+}
+
+priv fn project_value(fields: [RecordingField], path: str, node: std.json.DocNode, mut out: std.bytes.Bytes) -> bool {
+    if out.len() > 1024 { return false }
+    let kind = ""
+    for field in fields {
+        if field.path == path {
+            kind = field.kind.clone()
+            break
+        }
+    }
+    if kind == "mask" {
+        out.push_str("\"[REDACTED]\"")
+    } else if kind == "object" && node.is_object() {
+        let seen: Set<str> = Set.new()
+        out.push_byte('{')
+        let entries = node.fields()
+        while entries.next(node) is .Some(f) {
+            let key = f.key_str()
+            if !recording_name(key) || !seen.insert(key.clone()) { return false }
+            if seen.len() > 1 { out.push_byte(',') }
+            std.json.push_str(mut out, key)
+            out.push_byte(':')
+            if !project_value(fields, "$path/$key", f.value, mut out) { return false }
+        }
+        out.push_byte('}')
+    } else if kind == "array" && node.is_array() {
+        out.push_byte('[')
+        let start = out.len()
+        let entries = node.elems()
+        while entries.next(node) is .Some(child) {
+            if out.len() != start { out.push_byte(',') }
+            if !project_value(fields, "$path/*", child, mut out) { return false }
+        }
+        out.push_byte(']')
+    } else if (kind == "string" && node.is_str()) || (kind == "boolean" && node.is_bool())
+        || (kind == "number" && node.is_number()) || (kind == "integer" && node.as_i64().is_some()) {
+        out.push_bytes(node.raw_bytes())
+    } else { return false }
+    out.len() <= 1024
+}
+
+priv fn project_json(fields: [RecordingField], data: [u8]) -> str {
+    if fields.is_empty() { return "" }
+    if data.len > 65536 { return "[WITHHELD]" }
+    let doc = std.json.Doc.parse_bytes_with(data, max_depth: 16, surrogates: .Reject) ?? return "[WITHHELD]"
+    let out = std.bytes.Bytes.new()
+    if !project_value(fields, "", doc.root(), mut out) { return "[WITHHELD]" }
+    out.to_str() ?? "[WITHHELD]"
+}
+
+pub fn Context.log_json(mut c: Context, side: PayloadSide, data: [u8]) needs { std.sys.Clock } {
+    let .Some(rule) = c.recording else { return }
+    if rule.sensitive || c.trace.spans.len() >= 128 { return }
+    let detail = match side {
+        .Request => project_json(rule.request, data)
+        .Response => project_json(rule.response, data)
+    }
+    if detail.is_empty() { return }
+    let name = match side { .Request => "request", .Response => "response" }
+    record_log(mut c, "", name, move detail)
+}
+
+priv fn record_log(mut c: Context, service: str, name: str, move detail: str) needs { std.sys.Clock } {
+    let index = c.trace.spans.len()
+    if index >= 128 { return }
+    c.begin(Operation { service: service.clone(), kind: "log", name: "" })
+    c.trace.spans[index].name = name.clone()
+    c.trace.spans[index].detail = move detail
+    c.end(true)
+}

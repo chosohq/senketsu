@@ -452,6 +452,206 @@ priv fn obs_request_plan() -> Catalog {
     }] }
 }
 
+priv fn obs_recording(whole: bool = false) -> RecordingPolicy {
+    let rule = EndpointRecording {
+        name: "purchase", method: "POST", path: "/buy/{id}", sensitive: whole,
+        request: [], response: [],
+    }
+    if !whole {
+        rule.request = [
+            RecordingField { path: "", kind: "object" },
+            RecordingField { path: "/items", kind: "array" },
+            RecordingField { path: "/items/*", kind: "object" },
+            RecordingField { path: "/items/*/card", kind: "mask" },
+            RecordingField { path: "/items/*/title", kind: "string" },
+        ]
+        rule.response = [RecordingField { path: "", kind: "mask" }]
+    }
+    RecordingPolicy { service: "orders", endpoints: [move rule] }
+}
+
+priv fn obs_policy_catalog(i: u64) -> Observation {
+    let plan = obs_request_plan()
+    let policy = obs_recording(i == 1)
+    match i {
+        2 => policy.service = "other"
+        3 => policy.endpoints[0].method = "GET"
+        4 => policy.endpoints[0].path = "/other"
+        5 => policy.endpoints[0].name = "not valid"
+        6 => policy.endpoints[0].sensitive = true
+        7 => policy.endpoints[0].request[1].path = "/missing/child"
+        8 => policy.endpoints[0].request[2].path = "/items/notAnIndex"
+        9 => policy.endpoints[0].response[0].kind = "allow"
+        10 => policy.endpoints[0].request[4].path = "/items/*/card"
+        11 => policy.endpoints[0].request[4].path = "/items/*/card/nested"
+        12 => policy.endpoints[0].request[4].path = "/${"a".repeat(256)}"
+        13 => policy.endpoints[0].request[0].path = "/child"
+        14 | 15 => {
+            plan.services[0].routes.push(Route { method: "GET", path: "/buy/{id}" })
+            let second = policy.endpoints[0].clone()
+            if i == 14 { second.method = "GET" } else { second.name = "other" }
+            policy.endpoints.push(move second)
+        }
+        16 | 17 | 18 => {
+            for j in 1..(if i == 17 { 129u64 } else { 128u64 }) {
+                let path = if i == 18 { "/${"a".repeat(1024)}$j" } else { "/more/$j" }
+                plan.services[0].routes.push(Route { method: "GET", path: path.clone() })
+                policy.endpoints.push(EndpointRecording { name: "item$j", path, method: "GET",
+                    sensitive: true, request: [], response: [] })
+            }
+        }
+        _ => ()
+    }
+    plan.services[0].recording = .Some(move policy)
+    let allowed = i < 2 || i == 16
+    observe((try plan.validate()).is_ok() == allowed, !allowed)
+}
+
+priv fn obs_policy_target(i: u64) -> Observation {
+    let policy = obs_recording()
+    let path = "/${"a".repeat(512)}${if i % 2 == 0 { "one" } else { "two" }}"
+    policy.endpoints[0].path = "/${"a".repeat(512)}one"
+    let rewrite = i >= 16
+    let request = RequestInfo {
+        service: if i % 4 >= 2 { "other" } else { "orders" },
+        method: if i % 8 >= 4 { "GET" } else { "POST" },
+        pattern: if rewrite { "/public" } else { path.clone() },
+    }
+    if i % 16 >= 8 {
+        let repeated = policy.endpoints[0].clone()
+        policy.endpoints.push(move repeated)
+    }
+    let target = if rewrite { path.clone() } else { "" }
+    let rule = select_recording(policy, request, target)
+    let matched = i % 16 == 0
+    observe((rule.name == "purchase") == matched && rule.sensitive != matched
+        && rule.request.is_empty() != matched && rule.response.is_empty() != matched, !matched)
+}
+
+priv fn obs_policy_text(i: u64) -> Observation {
+    let policy = obs_recording(i % 2 == 1)
+    let req = RequestInfo { service: "orders", method: "POST", pattern: "/buy/{id}" }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ctx = Context.start(req, .Some(policy)) ?? return .Violation
+        let kind = if i % 4 >= 2 { "canary" } else { "client" }
+        ctx.begin(Operation { service: "canary", kind, name: "canary", resource: "canary", detail: "canary" })
+        ctx.log("canary", "canary")
+        ctx.end(i < 4)
+        let t = ctx.finish(if i < 4 { 200 } else { 500 })
+        let expected = if i % 4 >= 2 { "other" } else { "client" }
+        observe(!std.json.encode(t).contains("canary") && t.spans.len() == 3 && t.spans[0].name == "purchase"
+            && t.spans[1].kind == expected && t.spans[1].parent == t.spans[0].id && t.spans[1].ok == (i < 4)
+            && t.spans[2].kind == "log" && t.spans[2].parent == t.spans[1].id && t.spans[2].detail.is_empty(), i >= 4)
+    }
+}
+
+priv fn obs_policy_copy(i: u64) -> Observation {
+    let policy = obs_recording()
+    let req = RequestInfo { service: "orders", method: "POST", pattern: "/buy/{id}" }
+    let key = if i % 2 == 0 { "card" } else { r"ca\u0072d" }
+    let secret = if i % 4 < 2 { "\"canary\"" } else { r#"{"more":["canary"]}"# }
+    let data = "{\"items\":[{\"$key\":$secret,\"title\":\"visible\"},{\"card\":\"canary\"}]}"
+    let original = data.clone()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ctx = Context.start(req, .Some(policy)) ?? return .Violation
+        ctx.log_json(if i >= 4 { .Response } else { .Request }, data)
+        let t = ctx.finish(200)
+        let expected = if i >= 4 { "\"[REDACTED]\"" }
+            else { r#"{"items":[{"card":"[REDACTED]","title":"visible"},{"card":"[REDACTED]"}]}"# }
+        observe(t.spans.len() == 2 && t.spans[1].detail == expected && data == original
+            && !std.json.encode(t).contains("canary"), i >= 4)
+    }
+}
+
+priv fn obs_policy_withhold(i: u64) -> Observation {
+    let fields = obs_recording().endpoints[0].request
+    let examples = [r#"{"items":[]}"#, r#"{"items":[]}x"#, r#"{"items":[1]}"#, r#"{"items":[{"title":false}]}"#,
+        r#"{"items":[{"extra":"canary"}]}"#, r#"{"items":[],"it\u0065ms":[]}"#, r#"{"items":[{"title":"\uD800"}]}"#,
+        r#"{"items/*/title":"canary"}"#, "{", "", r#"{"items":[]} {}"#]
+    if i < examples.len() {
+        let expected = if i == 0 { examples[0].clone() } else { "[WITHHELD]" }
+        return observe(project_json(fields, examples[i]) == expected, i != 0)
+    }
+    let scalar = [RecordingField { path: "", kind: "string" }]
+    let data = if i < 13 { "\"${"a".repeat(1022 + i - 11)}\"" } else { "\"a\"${" ".repeat(65533 + i - 13)}" }
+    let expected = if i == 11 { data.clone() } else if i == 13 { "\"a\"" } else { "[WITHHELD]" }
+    observe(project_json(scalar, data) == expected, i == 12 || i == 14)
+}
+
+priv fn obs_policy_limits(i: u64) -> Observation {
+    let policy: Option<RecordingPolicy> = if i % 4 == 0 { .None } else { .Some(obs_recording(i % 4 == 1)) }
+    let req = RequestInfo { service: "orders", method: if i % 4 == 2 { "GET" } else { "POST" }, pattern: "/buy/{id}" }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ctx = Context.start(req, policy) ?? return .Violation
+        if i >= 4 { for _ in 0..127 { ctx.log("orders", "test") } }
+        let before = ctx.traceparent()
+        ctx.log_json(.Request, r#"{"items":[]}"#)
+        let active = ctx.traceparent()
+        let t = ctx.finish(200)
+        let length: u64 = if i >= 4 { 128 } else if i == 3 { 2 } else { 1 }
+        observe(before == active && t.spans.len() == length && t.spans[0].ok, i != 3)
+    }
+}
+
+priv layer ObsRecorded: Application {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        provide { std.sys.Clock.Fixed } {
+            ctx.log(service, req.header("X-Pin") ?? "")
+            ctx.log_json(.Request, req.body_bytes())
+        }
+        http.Response.ok(std.bytes.to_str(req.body_bytes()) ?? "")
+    }
+}
+
+priv fn obs_policy_sinks(i: u64) -> Observation {
+    let plan = obs_request_plan()
+    plan.services[0].recording = .Some(obs_recording(i % 2 == 1))
+    let body = r#"{"items":[{"card":"canary-card","title":"visible"}]}"#
+    provide { EdgeBase, std.sys.Clock.Fixed, std.sys.Random.Fixed, ObsRecorded, Telemetry.Local } {
+        let reply = if i < 2 {
+            obs_default_recording(move plan, body)
+        } else {
+            provide { Telemetry.Redacted } { obs_default_recording(move plan, body) }
+        }
+        let log = Telemetry.recent()
+        let rows = std.json.decode<Vec<Trace>>(log) ?? return .Violation
+        if rows.len() != 1 || log.contains("canary") || log.contains("visible") != (i == 0) { return .Violation }
+        let t = rows[0]
+        let queue = otel.SharedBatchProcessor.new(otel.Resource.empty())
+        defer queue.release()
+        enqueue_spans(queue, t)
+        let wire = otel.encode_spans_proto(queue.resource(), queue.drain_all())
+        let group = otel.decode_export_trace_request(wire) ?? return .Violation
+        let root = group.resource_spans[0].scope_spans[0].spans[0]
+        let route = if i < 2 { "/buy/{id}" } else { "[redacted]" }
+        observe(reply.status == 200 && edge_body(reply) == body && t.id == (reply.header("X-Trace-Id") ?? "")
+            && t.path == route && !t.structural().contains("canary") && std.bytes.rfind(wire, "canary").is_none()
+            && root.attributes.contains(otel.Attribute.str("http.route", route))
+            && root.attributes.contains(otel.Attribute.int("http.response.status_code", 200)), i != 0)
+    }
+}
+
+priv fn obs_default_recording(move plan: Catalog, body: str) -> http.Response
+    needs { http.App, Application, Telemetry, std.sys.Clock, std.sys.Random } {
+    let response = provide { Gateway(move plan) } {
+        http.call(.Post, "/buy/canary-id?tag=canary-tag", "X-Pin: canary-header", body)
+    }
+    if edge_body(http.call(.Get, "/app")) != "app" { return http.Response.status(500) }
+    response
+}
+
+test "proof telemetry-policy-catalog" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("telemetry-policy-catalog", 19, obs_policy_catalog)
+        assert_inputs("telemetry-policy-target", 32, obs_policy_target)
+        assert_inputs("telemetry-policy-text", 8, obs_policy_text)
+        assert_inputs("telemetry-policy-copy", 8, obs_policy_copy)
+        assert_inputs("telemetry-policy-withhold", 15, obs_policy_withhold)
+        assert_inputs("telemetry-policy-limits", 8, obs_policy_limits)
+        assert_inputs("telemetry-policy-sinks", 4, obs_policy_sinks)
+    }
+}
+
 priv fn obs_safe_input(i: u64) -> Observation {
     let param = if i % 2 == 0 { "item" } else { "sensitive-item" }
     let query = if i % 4 < 2 { "" } else { "?arg=sensitive-query" }

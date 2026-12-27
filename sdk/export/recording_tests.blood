@@ -1,0 +1,137 @@
+namespace senketsu
+
+priv fn recording_plan() -> Catalog {
+    let policy = RecordingPolicy { service: "library", endpoints: [
+        EndpointRecording { name: "update", method: "POST", path: "/books/{id}", sensitive: false,
+            request: [
+                RecordingField { path: "", kind: "object" },
+                RecordingField { path: "/title", kind: "string" },
+                RecordingField { path: "/pin", kind: "mask" },
+            ],
+            response: [RecordingField { path: "", kind: "mask" }],
+        },
+        EndpointRecording { name: "private", method: "GET", path: "/books/{id}", sensitive: true,
+            request: [], response: [] },
+    ] }
+    Catalog { app: "shop", services: [
+        Service { name: "caller", calls: ["library"] },
+        Service { name: "library", recording: .Some(move policy), routes: [
+            Route { method: "GET", path: "/books/{id}", public: true },
+            Route { method: "POST", path: "/books/{id}", public: true },
+        ] },
+    ] }
+}
+
+priv const RECORDING_INPUT: str = r#"{"title":"safe sibling","pin":"canary-pin"}"#
+
+priv fn recording_echo(req: http.Request, mut ctx: Context) -> http.Response needs { std.sys.Clock } {
+    ctx.log("library", req.header("X-Private") ?? "canary-log")
+    ctx.begin(Operation { service: "canary-service", name: "canary-name", kind: "canary-kind",
+        resource: "canary-resource", detail: "canary-detail" })
+    ctx.log_json(.Request, req.body_bytes())
+    let result = http.Response.ok(std.bytes.to_str(req.body_bytes()) ?? "").with_header("X-Private", "canary-response")
+    ctx.log_json(.Response, result.body.as_bytes())
+    ctx.end(true)
+    result
+}
+
+priv layer RecordingApp: Application needs { std.sys.Clock } {
+    fn handle(_service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        recording_echo(req, mut ctx)
+    }
+}
+
+priv layer RecordingPeer: PeerApplication needs { std.sys.Clock } {
+    fn handle(_caller: str, req: http.Request, mut ctx: Context) -> http.Response {
+        recording_echo(req, mut ctx)
+    }
+}
+
+test "rewrites bind the service destination before logs, preserving public metadata and wire bytes" {
+    let table = recording_plan().gateway([
+        GatewayRule { service: "library", path: "/public/{id}", rewrite: "/books/{id}" },
+    ])?
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()), RecordingApp,
+        Telemetry.Local, Telemetry.Otlp(otel.Resource.empty(), otel.BatchConfig.default()), Gateway.Explicit(move table) } {
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "")
+        for method in [http.Method.Post, .Get, .Put] {
+            let response = http.call(method, "/public/canary-id?tag=canary-query", "X-Private: canary-header", RECORDING_INPUT)
+            assert response.status == 200 && content(response) == RECORDING_INPUT
+            assert response.header("X-Private") == .Some("canary-response")
+        }
+        let log = Telemetry.recent()
+        assert !log.contains("canary") && !Telemetry.metrics().contains("canary")
+        let rows = std.json.decode<Vec<Trace>>(log)?
+        assert rows.len() == 3
+        assert rows[0].spans[0].name == "server" && rows[0].spans.len() == 3
+        assert rows[1].spans[0].name == "private" && rows[1].spans.len() == 3
+        assert rows[2].spans[0].name == "update" && rows[2].spans.len() == 5
+        assert rows[2].spans[3].detail == r#"{"title":"safe sibling","pin":"[REDACTED]"}"#
+        assert rows[2].spans[4].detail == "\"[REDACTED]\""
+        for row in rows {
+            assert row.path == "/public/{id}" && row.duration_us > 0 && row.status == 200
+            assert !row.structural().contains("canary") && !row.structural().contains("safe sibling")
+        }
+        let exporter = otel.OtlpHttpExporter.new()
+        assert TraceExport.flush(mut exporter)?.exported == 11
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        let .Bytes { data } = requests[0].body else { assert false; return }
+        assert std.bytes.rfind(data, "canary").is_none() && std.bytes.rfind(data, "safe sibling").is_none()
+        let batch = posted_batch()?
+        let spans = batch.scope_spans[0].spans
+        assert spans[0].name == "update" && spans[0].duration_ns() > 0
+        assert spans[0].attributes.contains(otel.Attribute.str("http.route", "/public/{id}"))
+        assert spans[0].attributes.contains(otel.Attribute.str("http.request.method", "POST"))
+        assert spans[0].attributes.contains(otel.Attribute.int("http.response.status_code", 200))
+    }
+}
+
+test "the structural log sink never emits even projected details" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, RecordingApp,
+        Telemetry.Structural, Gateway(recording_plan()) } {
+        let response = http.call(.Post, "/books/canary-id", "", RECORDING_INPUT)
+        assert content(response) == RECORDING_INPUT
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert !text.contains("canary") && !text.contains("safe sibling")
+        assert text.contains(response.header("X-Trace-Id") ?? "missing") && text.contains("library")
+    }
+}
+
+test "private peer and scoped test calls apply the same service policy" {
+    let pin = "aa".repeat(32)
+    let peer = peer_routes(recording_plan(), "library", [PeerIdentity { service: "caller", sha256: pin.clone() }])?
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, Telemetry.Local, RecordingPeer, RecordingApp } {
+        provide { PeerRouter(move peer) } {
+            let response = http.call(.Post, "/books/canary-id", "X-Senketsu-Peer-SHA256: $pin", RECORDING_INPUT)
+            assert content(response) == RECORDING_INPUT
+        }
+        provide { SystemTestPeer(recording_plan(), [fixture_data("skt_a")?]) } {
+            let header = "x-senketsu-meta-ctx-test-id: ${std.enc.base64_str(std.json.encode("skt_a"), .UrlNoPad)}"
+            let response = http.call(.Post, "/books/canary-id", header, RECORDING_INPUT)
+            assert content(response) == RECORDING_INPUT
+        }
+        let log = Telemetry.recent()
+        let rows = std.json.decode<Vec<Trace>>(log)?
+        assert !log.contains("canary") && rows.len() == 2
+        for row in rows {
+            assert row.spans[0].name == "update" && row.spans[3].detail.contains("[REDACTED]")
+        }
+    }
+}
+
+test "explicit JSON logging refuses invalid encodings, excessive nesting and unsupported shapes" {
+    let fields = [RecordingField { path: "", kind: "mask" }]
+    assert project_json(fields, b"\"\xff\"") == "[WITHHELD]"
+    assert project_json(fields, "${"[".repeat(17)}1${"]".repeat(17)}") == "[WITHHELD]"
+    assert project_json(fields, r#"{"title":"ok"}"#) == "\"[REDACTED]\""
+    let numeric = [RecordingField { path: "", kind: "integer" }]
+    assert project_json(numeric, "1") == "1" && project_json(numeric, "\"1\"") == "[WITHHELD]"
+    assert project_json(numeric, "1.5") == "[WITHHELD]"
+    let schema: Vec<RecordingField> = [RecordingField { path: "", kind: "object" }]
+    for i in 1..256 { schema.push(RecordingField { path: "/f$i", kind: "mask" }) }
+    assert valid_projection(schema)
+    schema.push(RecordingField { path: "/excess", kind: "mask" })
+    assert !valid_projection(schema)
+}

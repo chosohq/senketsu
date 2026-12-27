@@ -56,14 +56,14 @@ documented cloud delivery contract, not to specify application business policy.
 | boundary-digest-lifetime | sdk/security/openssl.blood:39 | A digest is returned only after successful creation, update and full 32-byte finalization, releasing every allocated context on success or failure. |
 | boundary-secret-comparison | sdk/security/openssl.c:33 | Accept a secret only after two successful full-input digests of the required size compare equal using the fixed-size native comparison. |
 | boundary-comparison-cleanup | sdk/security/openssl.c:37 | Both temporary digest buffers must be cleansed before a comparison result or failure returns. |
-| boundary-peer-configuration | sdk/peers/peers.blood:20 | Private routes require a valid catalog, a known destination and only known caller services in the pin set. |
-| boundary-peer-pins | sdk/peers/peers.blood:31 | Each pin is exactly 64 lowercase hex digits and unique across all bindings; distinct pins may identify one service during rotation. |
-| boundary-peer-socket | sdk/peers/peers.blood:84 | Listen only under validated external security on a fresh absolute owner-only Unix socket, removing only a successfully bound path on normal teardown. |
+| boundary-peer-configuration | sdk/peers/peers.blood:21 | Private routes require a valid catalog, a known destination and only known caller services in the pin set. |
+| boundary-peer-pins | sdk/peers/peers.blood:32 | Each pin is exactly 64 lowercase hex digits and unique across all bindings; distinct pins may identify one service during rotation. |
+| boundary-peer-socket | sdk/peers/peers.blood:86 | Listen only under validated external security on a fresh absolute owner-only Unix socket, removing only a successfully bound path on normal teardown. |
 | boundary-peer-transport | sdk/peers/README.md:21 | The peer proxies require trusted client and destination certificates with the configured server name, replacing caller-supplied identity with the verified leaf pin. |
-| boundary-peer-header | sdk/peers/peers.blood:41 | A missing, malformed or duplicate fingerprint header yields 401 even when other identity headers look valid. |
-| boundary-peer-authorization | sdk/peers/peers.blood:66 | Only a pinned caller with a directed call edge may reach route matching; all other well-formed pins yield 403 without dispatch or telemetry. |
-| boundary-peer-destination | sdk/peers/peers.blood:56 | Even an authorized caller can dispatch only matching methods and routes of the selected service, including its private routes. |
-| boundary-peer-context | sdk/peers/peers.blood:69 | Each dispatched peer request starts an independent context joined to its valid trace parent and passes the verified caller separately from request fields. |
+| boundary-peer-header | sdk/peers/peers.blood:43 | A missing, malformed or duplicate fingerprint header yields 401 even when other identity headers look valid. |
+| boundary-peer-authorization | sdk/peers/peers.blood:68 | Only a pinned caller with a directed call edge may reach route matching; all other well-formed pins yield 403 without dispatch or telemetry. |
+| boundary-peer-destination | sdk/peers/peers.blood:58 | Even an authorized caller can dispatch only matching methods and routes of the selected service, including its private routes. |
+| boundary-peer-context | sdk/peers/peers.blood:71 | Each dispatched peer request starts an independent context joined to its valid trace parent and passes the verified caller separately from request fields. |
 | boundary-peer-resolution | sdk/peers/client.blood:19 | Peer resolution requires a permitted call, valid external settings, a configured provider and an empty or safe absolute prefix without a trailing slash. |
 | boundary-peer-path | sdk/peers/client.blood:30 | The joined path stays under the resolved prefix using unreserved ASCII and single slashes, with no dot segments, escaped path or absolute URL. |
 | boundary-peer-forwarding | sdk/peers/peers_tests.blood:124 | A peer call sends its child trace and context fields only to the resolved provider, without asserting a fingerprint or following redirects. |
