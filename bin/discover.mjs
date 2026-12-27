@@ -246,6 +246,7 @@ function declaration(item, type, source, service, root) {
       const dir = options.get("migrations")
       if (!within(dir, root) || !statSync(dir, {throwIfNoEntry:false})?.isDirectory() ||
           relative(process.cwd(), realpathSync(dir)) !== dir) fail(at, "expected an existing package migration directory")
+      if (mode === "--locations") resource.migrations = dir
     }
   }
   if (typeof resource.name !== "string") fail(at, "invalid or nonliteral resource name")

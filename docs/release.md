@@ -22,6 +22,7 @@
 
 On pull requests and pushes to `main`, all five [Actions jobs](../.github/workflows/check.yml) must pass.
 `verify` runs `bin/senketsu test` for both storefront and hello, including fresh Blood proofs and live HTTP tests for each.
+It also checks the storefront policy, live debugger and PostgreSQL migration CLI.
 `cli` runs the discovery, generation and local development suites in a separate checkout.
 `isolation` builds the storefront and provider images once on its runner for the role, multi-worker, recovery and managed-data tests.
 `resilience` covers private networks, data services, code generation and workloads; `deployment` validates charts, local ACME and Terraform.

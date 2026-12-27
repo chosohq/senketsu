@@ -1,0 +1,144 @@
+namespace rpcgen
+
+priv fn token(s: Source, mut i: u64) -> str fails { Invalid } {
+    i = trivia(s, i)?
+    if i == s.text.len() { return "" }
+    let start = i
+    if quoted(s.text, i) {
+        i = quote_end(s, i)?
+        return "\""
+    }
+    while i < s.text.len() {
+        let b = s.text.byte(i)
+        if b != '_' && !std.text.is_ascii_alnum(b) { break }
+        i += 1
+    }
+    if start == i {
+        if s.text.byte(i) >= 128 { fail source_error(s, i, "invalid source byte") }
+        i += 1
+    }
+    s.text[start..i].clone()
+}
+
+priv fn declaration_option(scope: str, key: str, value: str) -> bool {
+    let boolean = value is "true" | "false"
+    if key == "deprecated" && scope != "oneof" { return boolean }
+    if scope == "file" {
+        return match key {
+            "java_package" | "java_outer_classname" | "go_package" | "objc_class_prefix" |
+            "csharp_namespace" | "swift_prefix" | "php_class_prefix" | "php_namespace" |
+            "php_metadata_namespace" | "ruby_package" => value == "\"",
+            "java_multiple_files" | "java_generate_equals_and_hash" | "java_string_check_utf8" |
+            "cc_generic_services" | "java_generic_services" | "py_generic_services" |
+            "cc_enable_arenas" => boolean,
+            "optimize_for" => value is "SPEED" | "CODE_SIZE" | "LITE_RUNTIME",
+            _ => false,
+        }
+    }
+    if key == "deprecated_legacy_json_field_conflicts" { return boolean && (scope is "message" | "enum") }
+    if scope == "message" {
+        return (key == "no_standard_descriptor_accessor" && boolean) || (key == "message_set_wire_format" && value == "false")
+    }
+    if scope == "enum" { return key == "allow_alias" && value == "true" }
+    scope == "rpc" && key == "idempotency_level" && (value is "IDEMPOTENCY_UNKNOWN" | "NO_SIDE_EFFECTS" | "IDEMPOTENT")
+}
+
+priv fn field_option(key: str, value: str, typ: str) -> bool {
+    match key {
+        "deprecated" | "debug_redact" | "packed" | "weak" => value is "true" | "false",
+        "lazy" | "unverified_lazy" => value == "false" || (value == "true" && proto.gen.scalar_from_name(typ).is_none()),
+        "json_name" => value == "\"",
+        "ctype" => value is "STRING" | "CORD" | "STRING_PIECE",
+        "jstype" => value == "JS_NORMAL" || ((value is "JS_STRING" | "JS_NUMBER") &&
+            (typ is "int64" | "uint64" | "sint64" | "fixed64" | "sfixed64")),
+        "retention" => value is "RETENTION_UNKNOWN" | "RETENTION_RUNTIME" | "RETENTION_SOURCE",
+        "targets" => value is "TARGET_TYPE_UNKNOWN" | "TARGET_TYPE_FILE" | "TARGET_TYPE_EXTENSION_RANGE" |
+            "TARGET_TYPE_MESSAGE" | "TARGET_TYPE_FIELD" | "TARGET_TYPE_ONEOF" | "TARGET_TYPE_ENUM" |
+            "TARGET_TYPE_ENUM_ENTRY" | "TARGET_TYPE_SERVICE" | "TARGET_TYPE_METHOD",
+        "edition_defaults" | "feature_support" => value == "{",
+        _ => false,
+    }
+}
+
+priv fn option_member(key: str, name: str, value: str) -> bool {
+    let edition = value is "EDITION_UNKNOWN" | "EDITION_LEGACY" | "EDITION_PROTO2" | "EDITION_PROTO3" |
+        "EDITION_2023" | "EDITION_2024" | "EDITION_UNSTABLE" | "EDITION_MAX" |
+        "EDITION_1_TEST_ONLY" | "EDITION_2_TEST_ONLY" | "EDITION_99997_TEST_ONLY" |
+        "EDITION_99998_TEST_ONLY" | "EDITION_99999_TEST_ONLY" | "0" | "1" | "2" | "900" |
+        "998" | "999" | "1000" | "1001" | "9999" | "99997" | "99998" | "99999" | "2147483647"
+    if key == "edition_defaults" { return (name == "edition" && edition) || (name == "value" && value == "\"") }
+    (name == "deprecation_warning" && value == "\"") ||
+        ((name is "edition_introduced" | "edition_deprecated" | "edition_removed") && edition)
+}
+
+priv fn option_value(s: Source, original: Source, mut i: u64, mut seen: Set<str>, scope: str, typ: str)
+    fails { Invalid } {
+    let start = i
+    let key = token(s, mut i)?
+    let sep = token(s, mut i)?
+    let error = "invalid or unsupported $scope option: $key"
+    if sep == "." && key == "feature_support" && scope == "field" {
+        let member = token(s, mut i)?
+        if !seen.insert("$key.$member") || seen.contains(key) || token(s, mut i)? != "=" ||
+            !option_member(key, member, token(s, mut i)?) { fail source_error(original, start, error) }
+        let _ = seen.insert("$key.*")
+        return
+    }
+    if !seen.insert(key.clone()) && !(scope == "field" && (key is "targets" | "edition_defaults")) {
+        fail source_error(original, start, "duplicate option: $key")
+    }
+    if sep != "=" || seen.contains("$key.*") { fail source_error(original, start, error) }
+    let value = token(s, mut i)?
+    let valid = if scope == "field" { field_option(key, value, typ) } else { declaration_option(scope, key, value) }
+    if !valid { fail source_error(original, start, error) }
+    if value == "{" {
+        let members: Set<str> = Set.new()
+        let name = token(s, mut i)?
+        while name != "}" {
+            if !members.insert(name.clone()) || token(s, mut i)? != ":" ||
+                !option_member(key, name, token(s, mut i)?) { fail source_error(original, start, error) }
+            name = token(s, mut i)?
+            if name is "," | ";" { name = token(s, mut i)? }
+        }
+    }
+}
+
+priv struct Scope {
+    priv name: str
+    priv seen: Set<str> = Set.new()
+}
+
+priv fn validate_options(s: Source, original: Source) fails { Invalid } {
+    let stack: Vec<Scope> = []
+    let scope = Scope { name: "file" }
+    let first = ""
+    let i: u64 = 0
+    while i < s.text.len() {
+        let word = token(s, mut i)?
+        if word == "+" { fail source_error(original, i - 1, "unexpected '+'") }
+        if word == "{" {
+            stack.push(move scope)
+            scope = Scope { name: first }
+            first = ""
+        } else if word == "}" {
+            scope = stack.pop() ?? fail source_error(original, i - 1, "unexpected '}'")
+            first = ""
+        } else if word == ";" {
+            first = ""
+        } else if word == "option" && first.is_empty() {
+            let kind = scope.name.clone()
+            option_value(s, original, mut i, mut scope.seen, kind, "")?
+            if token(s, mut i)? != ";" { fail source_error(original, i, "expected ';' after option") }
+        } else if word == "[" {
+            let fields: Set<str> = Set.new()
+            while true {
+                option_value(s, original, mut i, mut fields, "field", first)?
+                let sep = token(s, mut i)?
+                if sep == "]" { break }
+                if sep != "," { fail source_error(original, i, "expected ',' or ']' after field option") }
+            }
+        } else if first.is_empty() || (first is "optional" | "repeated") {
+            first = word
+        }
+    }
+}
