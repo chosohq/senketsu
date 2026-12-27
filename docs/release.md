@@ -20,6 +20,13 @@
 
 ## How to verify
 
+On pull requests and pushes to `main`, all five [Actions jobs](../.github/workflows/check.yml) must pass.
+`verify` runs `bin/senketsu test` for both storefront and hello, including fresh Blood proofs and live HTTP tests for each.
+`cli` runs the discovery, generation and local development suites in a separate checkout.
+`isolation` builds the storefront and provider images once on its runner for the role, multi-worker, recovery and managed-data tests.
+`resilience` covers private networks, data services, code generation and workloads; `deployment` validates charts, local ACME and Terraform.
+No job uses another job's build output or proof results.
+
 Use the [root instructions](../README.md#verify) on a clean checkout. The container smoke test requires local Docker, the image built from this revision, and no external account:
 
 ```sh
