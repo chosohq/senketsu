@@ -195,16 +195,19 @@ priv fn observe_migration_lock(mut observer: pg.Conn, db: Database, url: str)
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.r#test.Asserts }
     fails { pg.Error } {
     let id = observer.backend_pid()
-    let waiting = false
-    for _ in 0..200 {
-        let locks = observer.query("""
-            SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 729 AND objid = $id AND NOT granted
-        """, [], 0, .None)?
-        if !locks.rows.is_empty() { waiting = true; break }
-        let _ = observer.simple_query("SELECT pg_sleep(0.01)")?
-    }
-    let .Some(dirty) = db.dirty_migration()? else { fail pg.Error.Config("Missing in-flight marker") }
-    assert waiting && dirty.version == 10
+    let _ = observer.simple_query("""
+        SET LOCAL statement_timeout = '15s';
+        DO 'BEGIN
+            WHILE NOT EXISTS (
+                SELECT 1 FROM pg_locks
+                WHERE locktype = ''advisory'' AND classid = 729 AND objid = $id AND NOT granted
+            ) LOOP
+                PERFORM pg_sleep(0.01);
+            END LOOP;
+        END'
+    """)?
+    let .Some(dirty) = db.dirty_migration()? else { assert false; return }
+    assert dirty.version == 10
     let joiner = if url.contains("?") { "&" } else { "?" }
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set(db.env_key()?, "$url${joiner}options=-c%20lock_timeout%3D100")
@@ -234,9 +237,12 @@ test "postgres per-file runner holds the shared lock through the dirty window" {
                 let observed = try observe_migration_lock(mut observer, db, url)
                 let unlocked = try observer.simple_query("SELECT pg_advisory_unlock(729, $id)")
                 let result = winner.join_ok()
+                if observed is .Err(.Server(e)) { std.sys.Stdio.eprintln("Lock observer SQLSTATE ${e.code}") }
+                if result is .Err(.Server(e)) { std.sys.Stdio.eprintln("Migration runner SQLSTATE ${e.code}") }
                 let _ = unlocked?
+                let count = result?
                 observed?
-                result?
+                count
             }
             defer {
                 let _ = observer.simple_query("""
