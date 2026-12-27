@@ -1,0 +1,146 @@
+namespace senketsu
+
+pub struct MetricSnapshot {
+    pub name: str,
+    pub definition: Metric,
+    pub recorded_by: Vec<str>,
+    pub series: Vec<MetricPoint>,
+}
+
+pub struct MetricPoint {
+    pub labels: Vec<MetricValue>,
+    pub reading: MetricReading,
+}
+
+pub enum MetricReading {
+    Counter(u64),
+    UpDownCounter(i64),
+    Gauge(f64),
+    Histogram { count: u64, sum: f64, cumulative: Vec<u64> },
+}
+
+priv fn metric_reading(row: MetricRow, kind: MetricKind) -> MetricReading {
+    match kind {
+        .Counter => .Counter(row.count),
+        .UpDownCounter => .UpDownCounter(row.signed),
+        .Gauge => .Gauge(row.value),
+        .Histogram => {
+            let counts = row.buckets.clone()
+            for i in 1..counts.len() { counts[i] += counts[i - 1] }
+            .Histogram { count: row.count, sum: row.value, cumulative: move counts }
+        }
+    }
+}
+
+pub fn MetricRegistry.snapshot(r: MetricRegistry) -> Vec<MetricSnapshot> {
+    if !r.enabled { return [] }
+    let snapshots = Vec.with_capacity<MetricSnapshot>(r.families.len())
+    let names = r.services.keys_view()
+    for i in 0..r.families.len() {
+        let family: view MetricFamily = r.families[i]
+        let kind = family.definition.kind
+        let (series, writers) = family.state.with { store =>
+            let points = Vec.with_capacity<MetricPoint>(store.rows.len())
+            store.positions.for_each { labels, index =>
+                if !store.rows[index].written { return }
+                points.push(MetricPoint {
+                    labels: labels.clone(), reading: metric_reading(store.rows[index], kind),
+                })
+            }
+            (move points, store.writers.to_vec())
+        }
+        let recorded_by = Vec.with_capacity<str>(writers.len())
+        for index in writers { recorded_by.push(names[index].clone()) }
+        recorded_by.sort()
+        snapshots.push(MetricSnapshot {
+            name: family.name.clone(), definition: family.definition.clone(), recorded_by, series,
+        })
+    }
+    snapshots.sort_by { a, b => a.name.cmp(b.name) }
+    snapshots
+}
+
+priv fn metric_labels(m: Metric, point: MetricPoint) -> str {
+    let labels = ""
+    for i in 0..point.labels.len() {
+        if i != 0 { labels.push(",") }
+        labels.push(m.labels[i].0)
+        labels.push("=\"")
+        match point.labels[i] {
+            .Text(v) => labels.push(v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")),
+            .Int(v) => std.text.push_i64(mut labels, v),
+            .Bool(v) => labels.push(if v { "true" } else { "false" }),
+        }
+        labels.push("\"")
+    }
+    labels
+}
+
+priv fn metric_prefix(mut out: str, name: str, suffix: str, labels: str) {
+    out.push(name)
+    out.push(suffix)
+    if !labels.is_empty() {
+        out.push("{")
+        out.push(labels)
+        out.push("}")
+    }
+    out.push(" ")
+}
+
+priv fn push_metric_family(mut out: str, family: MetricSnapshot) {
+    let m: view Metric = family.definition
+    let name = metric_wire_name(family.name, m.kind)
+    let kind = match m.kind {
+        .Counter => "counter",
+        .UpDownCounter | .Gauge => "gauge",
+        .Histogram => "histogram",
+    }
+    out.push("# HELP $name ${family.name}")
+    if !m.unit.is_empty() { out.push(" (${m.unit})") }
+    out.push("\n# TYPE $name $kind\n")
+    for point in family.series {
+        let labels = metric_labels(m, point)
+        if m.kind != .Histogram { metric_prefix(mut out, name, "", labels) }
+        match point.reading {
+            .Counter(n) => std.text.push_u64(mut out, n),
+            .UpDownCounter(n) => std.text.push_i64(mut out, n),
+            .Gauge(n) => std.text.push_f64_shortest_compact(mut out, n),
+            .Histogram { count, sum, cumulative } => {
+                for i in 0..cumulative.len() {
+                    out.push(name)
+                    out.push("_bucket{")
+                    if !labels.is_empty() {
+                        out.push(labels)
+                        out.push(",")
+                    }
+                    out.push("le=\"")
+                    if i == m.bounds.len() { out.push("+Inf") }
+                    else { std.text.push_f64_shortest_compact(mut out, m.bounds[i]) }
+                    out.push("\"} ")
+                    std.text.push_u64(mut out, cumulative[i])
+                    out.push("\n")
+                }
+                metric_prefix(mut out, name, "_sum", labels)
+                std.text.push_f64_shortest_compact(mut out, sum)
+                out.push("\n")
+                metric_prefix(mut out, name, "_count", labels)
+                std.text.push_u64(mut out, count)
+            }
+        }
+        out.push("\n")
+    }
+}
+
+pub fn MetricRegistry.prometheus(r: MetricRegistry) -> str {
+    let out = ""
+    for family in r.snapshot() {
+        if !family.series.is_empty() { push_metric_family(mut out, family) }
+    }
+    out
+}
+
+pub layer Telemetry.WithMetrics(registry: MetricRegistry): Telemetry needs { Telemetry } {
+    fn record(move trace: Trace) { Telemetry.record(move trace) }
+    fn recent() -> str { Telemetry.recent() }
+    fn metrics() -> str { "${Telemetry.metrics()}${registry.prometheus()}" }
+}

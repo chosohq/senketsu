@@ -1,0 +1,291 @@
+namespace senketsu
+
+priv fn metric_catalog() -> Catalog {
+    Catalog { app: "library", services: [Service { name: "catalog" }, Service { name: "reports" }] }
+}
+
+test "metric registry binds a scoped instrument" {
+    let registry = MetricRegistry.new(metric_catalog(), [
+        Metric { scope: .Service("catalog"), name: "created", kind: .Counter },
+    ], true)?
+    defer registry.close()
+    assert (try registry.counter("catalog", "created", [])) is .Err(.NotDeclared)
+    assert (try registry.counter("reports", "catalog.created", [])) is .Err(.WrongScope)
+    assert (try registry.counter("", "catalog.created", [])) is .Err(.WrongScope)
+    assert (try registry.gauge("catalog", "catalog.created", [])) is .Err(.WrongKind)
+    assert registry.prometheus() == ""
+    let created = registry.counter("catalog", "catalog.created", [])?
+    created.inc()?
+    created.add(4)?
+    assert registry.prometheus() == "# HELP catalog_created_total catalog.created\n# TYPE catalog_created_total counter\ncatalog_created_total 5\n"
+}
+
+priv fn validate_metrics(definitions: [Metric]) fails { MetricError } {
+    let registry = MetricRegistry.new(metric_catalog(), definitions, true)?
+    registry.close()
+}
+
+test "metric declarations reject unsafe names, ambiguous exports and impossible budgets" {
+    let invalid = Catalog { app: "library", services: [Service { name: "reports" }, Service { name: "reports" }] }
+    let result = try MetricRegistry.new(invalid, [], false)
+    match move result {
+        .Ok(registry) => {
+            registry.close()
+            assert false
+        }
+        .Err(reason) => assert reason == .InvalidCatalog
+    }
+    let gauge = Metric { scope: .Global, name: "stock", kind: .Gauge }
+    for bad in ["", "__hidden", "2days", "zone.name", "counter\nother", "my key", "path/part"] {
+        assert (try validate_metrics([Metric { name: bad.clone(), ..gauge.clone() }])) is .Err(.InvalidName)
+    }
+    assert (try validate_metrics([Metric { scope: .Service("missing"), ..gauge.clone() }])) is .Err(.WrongScope)
+    assert (try validate_metrics([Metric { unit: "count\n# TYPE f gauge", ..gauge.clone() }])) is .Err(.InvalidUnit)
+    assert (try validate_metrics([Metric { bounds: [1.0], ..gauge.clone() }])) is .Err(.InvalidBounds)
+    assert (try validate_metrics([Metric { name: "senketsu_errors_total", ..gauge.clone() }])) is .Err(.Conflict)
+    assert (try validate_metrics([gauge.clone(), Metric { scope: .Shared, ..gauge.clone() }])) is .Err(.Conflict)
+    assert (try validate_metrics([
+        Metric { scope: .Service("catalog"), ..gauge.clone() }, Metric { name: "catalog_stock", ..gauge.clone() },
+    ])) is .Err(.Conflict)
+    assert (try validate_metrics([
+        Metric { kind: .Counter, ..gauge.clone() }, Metric { name: "stock_total", ..gauge.clone() },
+    ])) is .Err(.Conflict)
+    assert (try validate_metrics([
+        Metric { kind: .Counter, scope: .Service("catalog"), ..gauge.clone() },
+        Metric { name: "catalog_stock", ..gauge.clone() },
+    ])) is .Err(.Conflict)
+    for name in ["stock_bucket", "stock_count", "stock_sum"] {
+        assert (try validate_metrics([
+            Metric { name: name.clone(), ..gauge.clone() }, Metric { kind: .Histogram, ..gauge.clone() },
+        ])) is .Err(.Conflict)
+    }
+    for field in ["", "le", "bad-label", "__name__"] {
+        assert (try validate_metrics([Metric { labels: [(field.clone(), .Int)], ..gauge.clone() }])) is .Err(.InvalidLabels)
+    }
+    assert (try validate_metrics([Metric { labels: [("x", .Bool), ("x", .Int)], ..gauge.clone() }])) is .Err(.InvalidLabels)
+    let limits: Vec<u64> = [0, 1025]
+    for limit in limits {
+        assert (try validate_metrics([Metric { max_series: limit, ..gauge.clone() }])) is .Err(.Cardinality)
+    }
+    assert (try validate_metrics([Metric {
+        kind: .Histogram, max_series: 1024, labels: [("x", .Text)], ..gauge.clone()
+    }])) is .Err(.Cardinality)
+}
+
+test "metric slot indexes survive growth and identical local names stay isolated" {
+    let registry = MetricRegistry.new(metric_catalog(), [
+        Metric { scope: .Service("reports"), name: "region", kind: .Gauge },
+        Metric {
+            scope: .Service("catalog"), name: "region", kind: .Counter,
+            labels: [("region_id", .Int)], max_series: 1024,
+        },
+    ], true)?
+    defer registry.close()
+    let first = registry.counter("catalog", "catalog.region", [("region_id", .Int(1023))])?
+    registry.gauge("reports", "reports.region", [])?.set(0.0)?
+    for i in 0..1024 {
+        let id = 1023 - i.to_i64()
+        registry.counter("catalog", "catalog.region", [("region_id", .Int(id))])?.inc()?
+    }
+    assert (try registry.counter("catalog", "catalog.region", [("region_id", .Int(-1))])) is .Err(.Cardinality)
+    first.inc()?
+    let result = registry.snapshot()
+    assert result.len() == 2 && result[0].series.len() == 1024
+    for i in 0..1024 {
+        assert result[0].series[i].labels[0] == .Int(i.to_i64())
+    }
+    assert result[0].series[1023].reading is .Counter(2)
+    assert result[1].series[0].reading is .Gauge(value) && value == 0.0
+}
+
+test "metric typed label keys ignore binding order, cap combinations and escape text" {
+    let registry = MetricRegistry.new(metric_catalog(), [
+        Metric {
+            scope: .Shared, name: "lookups", kind: .Counter, max_series: 2,
+            labels: [("region", .Text), ("status", .Int), ("cached", .Bool)],
+        },
+    ], true)?
+    defer registry.close()
+    let tags: Vec<(str, MetricValue)> = [("status", .Int(200)), ("region", .Text("z\\\"\nβ")), ("cached", .Bool(true))]
+    assert (try registry.counter("", "lookups", tags)) is .Err(.WrongScope)
+    assert (try registry.counter("unknown", "lookups", tags)) is .Err(.WrongScope)
+    assert (try registry.counter("catalog", "lookups", [])) is .Err(.InvalidLabels)
+    assert (try registry.counter("catalog", "lookups", [
+        ("region", .Text("z")), ("status", .Text("200")), ("cached", .Bool(true)),
+    ])) is .Err(.InvalidLabels)
+    assert (try registry.counter("catalog", "lookups", [
+        ("region", .Text("z")), ("status", .Int(200)), ("status", .Int(404)),
+    ])) is .Err(.InvalidLabels)
+    let large = ""
+    for _ in 0..129 { large.push("a") }
+    for bad in ["\r", large] {
+        assert (try registry.counter("catalog", "lookups", [
+            ("region", .Text(bad.clone())), ("status", .Int(200)), ("cached", .Bool(true)),
+        ])) is .Err(.InvalidLabels)
+    }
+    let late = registry.counter("reports", "lookups", tags)?
+    registry.counter("catalog", "lookups", [
+        ("region", .Text("a")), ("status", .Int(404)), ("cached", .Bool(false)),
+    ])?.inc()?
+    let before = registry.snapshot()
+    assert before[0].series.len() == 1
+    assert before[0].recorded_by == ["catalog"]
+    assert (try registry.counter("catalog", "lookups", [
+        ("region", .Text("b")), ("status", .Int(404)), ("cached", .Bool(true)),
+    ])) is .Err(.Cardinality)
+    late.add(2)?
+    registry.counter("catalog", "lookups", [
+        ("cached", .Bool(true)), ("status", .Int(200)), ("region", .Text("z\\\"\nβ")),
+    ])?.inc()?
+    let result = registry.snapshot()
+    assert result[0].recorded_by == ["catalog", "reports"]
+    assert result[0].series.len() == 2 && before[0].recorded_by.len() == 1
+    assert result[0].series[0].labels[1] is .Int(404)
+    assert result[0].series[1].reading is .Counter(3)
+    let text = registry.prometheus()
+    assert text == "# HELP lookups_total lookups\n# TYPE lookups_total counter\nlookups_total{region=\"a\",status=\"404\",cached=\"false\"} 1\nlookups_total{region=\"z\\\\\\\"\\nβ\",status=\"200\",cached=\"true\"} 3\n"
+    assert registry.prometheus() == text
+}
+
+test "metric overflow and nonfinite values leave counters, gauges and histograms unchanged" {
+    let registry = MetricRegistry.new(metric_catalog(), [
+        Metric { scope: .Global, name: "temp", kind: .Gauge },
+        Metric { scope: .Global, name: "bytes", kind: .Counter },
+        Metric { scope: .Global, name: "delta", kind: .UpDownCounter },
+        Metric { scope: .Global, name: "range", kind: .Histogram },
+    ], true)?
+    defer registry.close()
+    let counter = registry.counter("", "bytes", [])?
+    let gauge = registry.gauge("", "temp", [])?
+    let delta = registry.up_down_counter("", "delta", [])?
+    let histogram = registry.histogram("", "range", [])?
+    counter.add(std.u64.MAX)?
+    gauge.set(7.5)?
+    gauge.set(-0.125)?
+    delta.inc()?
+    delta.dec()?
+    delta.add(std.i64.MIN)?
+    histogram.record(std.f64.MAX)?
+    let before = registry.prometheus()
+    assert (try counter.inc()) is .Err(.Overflow)
+    assert (try delta.dec()) is .Err(.Overflow)
+    assert (try histogram.record(std.f64.MAX)) is .Err(.Overflow)
+    for invalid in [std.f64.NAN, std.f64.NEG_INFINITY, std.f64.INFINITY] {
+        assert (try gauge.set(invalid)) is .Err(.NonFinite)
+        assert (try histogram.record(invalid)) is .Err(.NonFinite)
+    }
+    assert registry.prometheus() == before
+    assert before.contains("bytes_total 18446744073709551615\n")
+    assert before.contains("delta -9223372036854775808\n")
+    assert before.contains("temp -0.125\n")
+    let result = registry.snapshot()
+    assert result[0].name == "bytes" && result[2].name == "range"
+    assert result[2].definition.bounds.len() == 15
+    assert before.contains("range_bucket{le=\"10000\"} 0\nrange_bucket{le=\"+Inf\"} 1\n")
+}
+
+test "metric histogram explicit finite bounds include equality, negatives and overflow" {
+    let histogram = Metric { scope: .Service("catalog"), name: "latency", kind: .Histogram, unit: "ms" }
+    let invalid: Vec<Vec<f64>> = [[1.0, 1.0], [2.0, 1.0], [std.f64.NAN, 0.0], [0.0, std.f64.INFINITY]]
+    for bad in invalid {
+        assert (try validate_metrics([Metric { bounds: bad.clone(), ..histogram.clone() }])) is .Err(.InvalidBounds)
+    }
+    let bounds = Vec.new<f64>()
+    for i in 0..1000 { bounds.push(i.to_f64()) }
+    validate_metrics([Metric { bounds: bounds.clone(), ..histogram.clone() }])?
+    bounds.push(1000.0)
+    assert (try validate_metrics([Metric { bounds, ..histogram.clone() }])) is .Err(.InvalidBounds)
+    let registry = MetricRegistry.new(metric_catalog(), [
+        Metric { labels: [("path", .Text)], bounds: [-1.0, 0.0, 0.5], ..histogram.clone() },
+    ], true)?
+    defer registry.close()
+    let timer = registry.histogram("catalog", "catalog.latency", [("path", .Text("read"))])?
+    let samples: Vec<f64> = [2.0, 0.5, -2.0, -1.0, 0.0, 0.125]
+    for n in samples { timer.record(n)? }
+    let text = registry.prometheus()
+    assert text == """
+        # HELP catalog_latency catalog.latency (ms)
+        # TYPE catalog_latency histogram
+        catalog_latency_bucket{path="read",le="-1"} 2
+        catalog_latency_bucket{path="read",le="0"} 3
+        catalog_latency_bucket{path="read",le="0.5"} 5
+        catalog_latency_bucket{path="read",le="+Inf"} 6
+        catalog_latency_sum{path="read"} -0.375
+        catalog_latency_count{path="read"} 6
+
+        """
+}
+
+test "metric disabled recording validates bindings but creates no series" {
+    let disabled = MetricRegistry.new(metric_catalog(), [
+        Metric { scope: .Shared, name: "sales", kind: .Counter, max_series: 1, labels: [("ok", .Bool)] },
+        Metric { scope: .Global, name: "temp", kind: .Gauge },
+    ], false)?
+    defer disabled.close()
+    assert (try disabled.counter("catalog", "sales", [])) is .Err(.InvalidLabels)
+    assert (try disabled.counter("", "sales", [("ok", .Bool(true))])) is .Err(.WrongScope)
+    for ok in [true, false] {
+        let sales = disabled.counter("catalog", "sales", [("ok", .Bool(ok))])?
+        sales.add(std.u64.MAX)?
+        sales.inc()?
+    }
+    disabled.gauge("", "temp", [])?.set(std.f64.NAN)?
+    assert disabled.snapshot().is_empty() && disabled.prometheus().is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn metric_loop(added: Counter, active: UpDownCounter, size: Gauge, latency: Histogram) fails { MetricError } {
+    for i in 0..10000 {
+        added.inc()?
+        active.dec()?
+        size.set(i.to_f64())?
+        latency.record(i.to_f64())?
+    }
+}
+
+test "metric cached handles reuse series without heap allocation per record" {
+    let registry = MetricRegistry.new(metric_catalog(), [
+        Metric { scope: .Shared, name: "added", kind: .Counter, labels: [("ok", .Bool)] },
+        Metric { scope: .Global, name: "active", kind: .UpDownCounter },
+        Metric { scope: .Global, name: "size", kind: .Gauge },
+        Metric { scope: .Global, name: "latency", kind: .Histogram },
+    ], true)?
+    defer registry.close()
+    let added = registry.counter("catalog", "added", [("ok", .Bool(true))])?
+    let active = registry.up_down_counter("", "active", [])?
+    let size = registry.gauge("", "size", [])?
+    let latency = registry.histogram("", "latency", [])?
+    metric_loop(added, active, size, latency)?
+    let text = registry.prometheus()
+    assert text.contains("added_total{ok=\"true\"} 10000\n")
+    assert text.contains("active -10000\n")
+    assert text.contains("size 9999\n")
+    assert text.contains("latency_sum 49995000\nlatency_count 10000\n")
+}
+
+priv fn record_many(registry: MetricRegistry, service: str) fails { MetricError } {
+    let events = registry.counter(service, "events", [("path", .Text("write"))])?
+    for _ in 0..2000 { events.inc()? }
+}
+
+test "metric shared concurrent writers bind one series without leaking between registries" {
+    provide { std.tasks.PoolTasks } {
+        let definitions = [
+            Metric { scope: .Shared, name: "events", kind: .Counter, labels: [("path", .Text)], max_series: 1 },
+        ]
+        let registry = MetricRegistry.new(metric_catalog(), definitions, true)?
+        defer registry.close()
+        let other = MetricRegistry.new(metric_catalog(), definitions, true)?
+        defer other.close()
+        scope {
+            let first = fork { try record_many(registry, "catalog") }
+            let second = fork { try record_many(registry, "reports") }
+            let left = first.join_ok()
+            second.join_ok()?
+            left?
+        }
+        assert registry.snapshot()[0].recorded_by == ["catalog", "reports"]
+        assert registry.prometheus().contains("events_total{path=\"write\"} 4000\n")
+        assert other.prometheus() == ""
+    }
+}

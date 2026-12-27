@@ -112,6 +112,7 @@ def workload($c; $t; $meta; $placement; $workers; $group):
   ($t.groups[$group] | sort) as $hosted
   | ([$c.services[] | select($placement[.name] == $group) | .calls[]?] | unique) as $calls
   | [$c.uses[] | select($placement[.service] == $group)] as $uses
+  | INDEX($uses[] | select(.kind == "database" and .action == "write"); [.service, .name] | @json) as $writers
   | ($uses | map(if scoped then .scope = .service else . end | del(.service)) | unique) as $grants
   | {
       metadata: ($meta + {workload: $group}),
@@ -128,7 +129,9 @@ def workload($c; $t; $meta; $placement; $workers; $group):
       app_configs: ($t.config | with_entries(select($placement[.key] == $group))),
       runtime_env: ([$uses[] |
         if .kind == "secret" and $target == "self-hosted" then "SENKETSU_SECRET_SERVICE_\(.service | env_key)__\(.name)"
-        elif .kind == "database" then "SENKETSU_DB_\(.name | env_key)"
+        elif .kind == "database" then
+          if $writers[[.service, .name] | @json] then "SENKETSU_DB_\(.name | env_key)"
+          else "SENKETSU_DB__READ_\(.name | env_key)" end
         elif .kind == "cache" then "SENKETSU_CACHE_\(.name | env_key)"
         elif .kind == "bucket" and $target == "self-hosted" then "SENKETSU_STORAGE"
         else empty end] | unique)

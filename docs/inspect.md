@@ -22,7 +22,7 @@ Each successful inspection prints one JSON value. Missing IDs, metrics or resour
 - `trace list` returns `[{id, segment_count, segments}]`, newest completed group first. `--service` and `--status` (100–599) must match the **same** segment. Matching keeps the whole group; the limit counts groups, not segments.
 - `trace get ID` takes a nonzero 32-digit hexadecimal ID, e.g. the `X-Trace-Id` response header. It returns one group with per-segment spans, including span and parent IDs. Segments are ordered by start time. Span times are relative to their own segment, not one shared clock.
 - The local journal retains up to 200 completed segments and 2 MiB, drops individual records over 256 KiB, and resets on restart. Grouping only joins matching IDs in that journal. It cannot recover evicted spans, fetch a peer's history or infer missing links from timestamps.
-- `metrics list` returns an array of `{name, value}` for the dashboard's unlabelled integer samples. `metrics get NAME` returns one sample. The local request and error counters include background work; `senketsu_trace_bytes` measures retained journal bytes.
+- `metrics list` returns an array of `{name, value}` with a `labels` object on labelled samples. `metrics get NAME` returns a single unlabelled sample or an array for labelled series. For example, `bin/senketsu metrics get orders_created_total` after placing an order returns one series labelled `source=http`. The local request and error counters include background work; `senketsu_trace_bytes` measures retained journal bytes. [Application metrics](../sdk/metrics/README.md) are process-local. For exact 64-bit integer text, scrape `/dev/metrics` directly rather than relying on jq's numeric precision.
 
 ## PostgreSQL and objects
 

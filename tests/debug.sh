@@ -98,6 +98,9 @@ bin/senketsu trace get "$trace" | jq -e --arg id "$trace" '
     (tostring | contains("debug-private") | not)
 ' >/dev/null
 bin/senketsu metrics list | jq -e 'any(.[]; .name == "senketsu_requests_total" and .value >= 2)' >/dev/null
+bin/senketsu metrics get orders_created_total | jq -e '
+    . == [{name:"orders_created_total",labels:{source:"http"},value:2}]
+' >/dev/null
 bin/senketsu mcp >"$tmp/replies" <<EOF
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
@@ -198,6 +201,13 @@ EOF
         (tostring | contains("debug-private") | not)
     ' >/dev/null
     response_code=302 reject trace list
+    printf '%s\n' 'orders_latency_bucket{region="a,b",le="1"} 2' 'orders_latency_bucket{region="a,b",le="+Inf"} 3' \
+        'orders_variation -1.5e-2' >"$journal"
+    bin/senketsu metrics list | jq -e '
+        length == 3 and .[0].labels == {region:"a,b",le:"1"} and .[1].labels.le == "+Inf" and .[2].value == -0.015
+    ' >/dev/null
+    printf '%s\n' 'counter{a="1",a="2"} 2' >"$journal"
+    reject metrics list
     printf '[]\000' >"$journal"
     reject trace list
     printf '[]%4194303s' '' >"$journal"

@@ -65,7 +65,8 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | [Objects](sdk/storage/README.md) · [Conditions](sdk/storage/CONDITIONS.md) · [Settings](sdk/storage/CONFIG.md) | Streaming writes, ETags, revisions, retention, scoped secrets and validated configuration reloads |
 | [Redis](sdk/jobs/REDIS.md) · [Cron](sdk/jobs/DURABILITY.md) | Key namespaces, optimistic transactions and PostgreSQL-backed missed runs |
 | [Isolated tests](sdk/testing/README.md) · [Service policy](policy/README.md) | Independent fixtures, explicit event delivery, declared permission checks and removal previews |
-| [Tracing](sdk/export/README.md) | Optional bounded OTLP/HTTP export |
+| [Tracing](sdk/export/README.md) · [Metrics](sdk/metrics/README.md) | Redacted local spans, optional bounded OTLP/HTTP trace export and Prometheus measurements |
+| [Namespaces](docs/namespaces.md) | Fork stopped development data, then smoke-test a checkout |
 | [External security profile](deploy/secure/README.md) | Mutual TLS, separate database identities and OpenSSL-backed operations |
 | [Managed connections](deploy/managed/README.md) · [Recovery drills](deploy/operations/README.md) | Opt-in SCRAM and Redis authentication over TLS, backup, restore and rollback |
 | [Cloud SDK](sdk/cloud/README.md) · [Deployment](deploy/targets.md) | AWS, Google Cloud and self-hosted runtimes, workload identity, automatic HTTPS |
@@ -97,6 +98,7 @@ bash tests/discovery.sh
 bin/senketsu generate grpc setup
 bash tests/grpc.sh
 bash tests/sessions.sh
+bash tests/namespaces.sh
 bash tests/debug.sh
 bash tests/workloads.sh
 bash tests/peers.sh
@@ -118,7 +120,7 @@ bash tests/acme.sh
 
 `test` needs Docker. It typechecks and generates the dashboard, checks and lints the Blood workspace, builds the selected entry, disables cached test verdicts, and runs the native suite plus a live HTTP exercise with temporary resources. Running plain `blood test` alone does **not** establish integration coverage.
 
-The provider build and tests need Go 1.26+; the deployment tests need current Docker Compose, Python 3.10+, OpenSSL 3 and curl 7.88+ with OpenSSL. The peer test uses Linux user/network namespaces, HAProxy with OpenSSL and iproute2. `tests/multiworker.sh` includes `tests/cloud.sh` and `tests/external.sh`. The ClickHouse test that skips in an ordinary workspace run executes in `tests/clickhouse.sh`. These checks use ephemeral databases, certificates, mock cloud transports and a local ACME CA, not cloud accounts or public DNS.
+The provider build and tests need Go 1.26+; the deployment tests need current Docker Compose, Python 3.10+, OpenSSL 3 and curl 7.88+ with OpenSSL. The peer test uses Linux user/network namespaces, HAProxy with OpenSSL and iproute2. For gRPC, install `protobuf-compiler` and curl with HTTP/2 support. `tests/multiworker.sh` includes `tests/cloud.sh` and `tests/external.sh`. The ClickHouse test that skips in an ordinary workspace run executes in `tests/clickhouse.sh`. These checks use ephemeral databases, certificates, mock cloud transports and a local ACME CA, not cloud accounts or public DNS.
 
 ## Research and scope
 

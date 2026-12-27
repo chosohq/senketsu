@@ -39,13 +39,24 @@ def traces:
     | .[:$limit] | map(bundle)
   end;
 
+def metric_labels:
+  "(?<key>[A-Za-z_][A-Za-z0-9_]{0,31})=(?<val>\"(?:[^\"\\\\]|\\\\[\"\\\\n])*\")" as $field
+  | if test("\\A\($field)(?:,\($field))*\\z") then
+      reduce capture($field; "g") as $label ({};
+        if has($label.key) then invalid else .[$label.key] = ($label.val | fromjson) end)
+    else invalid end;
+
 def metrics:
   split("\n")
   | map(select(. != "" and (startswith("#") | not))
-        | (capture("\\A(?<name>[A-Za-z_:][A-Za-z0-9_:]{0,254})[ \\t]+(?<value>[0-9]{1,20})\\z") // invalid)
-        | .value |= tonumber)
-  | if length == 0 or (unique_by(.name) | length) != length then invalid
-    elif $action == "get" then map(select(.name == $name))[0] // fail("metric not found")
+        | (capture("\\A(?<name>[A-Za-z_:][A-Za-z0-9_:]{0,254})(?:\\{(?<labels>.+)\\})?[ \\t]+(?<value>-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\z") // invalid)
+        | if .labels == null then del(.labels) else .labels |= metric_labels end
+        | .value |= tonumber
+        | if .value | isfinite then . else invalid end)
+  | if length == 0 or (unique_by(.name, .labels) | length) != length then invalid
+    elif $action == "get" then map(select(.name == $name))
+        | if length == 0 then fail("metric not found")
+          elif length == 1 and .[0].labels == null then .[0] else . end
     else . end;
 
 def postgres:

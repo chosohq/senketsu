@@ -37,7 +37,12 @@ printf '%s\n' '{"app":"library","rules":[]}' > policy.json
 bin/senketsu policy check policy.json --catalog catalog.json | jq -e '.ok and .findings == []' >/dev/null
 printf '%s\n' '{"groups":{"db":["catalog"],"analytics":["reports"]}}' > topology.json
 bin/senketsu package plan catalog.json topology.json development |
-    jq -e '.workloads.analytics.workload_grants | length == 2 and all(.action == "read")' >/dev/null
+    jq -e '(.workloads.analytics.workload_grants | length == 2 and all(.action == "read"))
+        and .workloads.analytics.runtime_env == ["SENKETSU_DB__READ_BOOKS","SENKETSU_STORAGE"]
+        and .workloads.db.runtime_env == ["SENKETSU_DB_BOOKS","SENKETSU_STORAGE"]' >/dev/null
+printf '%s\n' '{"groups":{"all":["catalog","reports"]}}' > grouped.json
+bin/senketsu package plan catalog.json grouped.json development |
+    jq -e '.workloads.all.runtime_env == ["SENKETSU_DB_BOOKS","SENKETSU_DB__READ_BOOKS","SENKETSU_STORAGE"]' >/dev/null
 mv catalog.json original
 jq '.uses[0].action="read"' original >catalog.json
 if bin/senketsu plan >result 2>diag || [[ -s result ]]; then exit 1; fi
@@ -73,4 +78,20 @@ reject 'indirect service lookup'
 rm "$extra"
 printf '%s\n' 'namespace library' 'fn fact() -> str { "covers().delete(\"no\")" }' >"$extra"
 discover | cmp - original
+cat >"$extra" <<'BLOOD'
+namespace library
+
+fn changes() -> senketsu.Topic<str> { senketsu.Topic.utf8("updates").exactly_once() }
+fn watch() -> senketsu.Subscription<str> { changes().subscription("audit") }
+fn message(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = changes().publish(mut db, "event")?
+    let _ = watch().claim(mut db)?
+}
+BLOOD
+discover | jq -e '
+  any(.resources[]; .kind == "topic" and .name == "updates" and .detail == "raw:confirmed")
+  and any(.resources[]; .kind == "subscription" and .name == "audit" and .detail == "updates")
+  and any(.uses[]; .kind == "topic" and .action == "publish")
+  and any(.uses[]; .kind == "subscription" and .action == "consume")
+' >/dev/null
 printf 'Discovery: compiler bindings, reader grants, catalog agreement and rejected aliases passed\n'

@@ -63,15 +63,16 @@ The runner already scopes its persistent storage and Docker volumes by
 checkout path, entry and app name. A session uses those same development
 resources. Changing `SENKETSU_STORAGE`, `SENKETSU_DB_*`, `SENKETSU_CACHE_*`
 or `SENKETSU_SERVICE_*` to share external state is rejected. A new checkout
-starts empty; stopping does **not** delete persistent data. There is no
-fork of a default namespace, copy-on-write snapshot, cross-checkout queue
-copy or guarantee that a previously used checkout path is empty. Never
-copy live volumes or point a fixture at a developer's database.
+starts empty unless you [fork stopped local data](namespaces.md) before
+the first start. Stopping does **not** delete persistent data. Forking is
+explicit, not automatic copy-on-write. Queues are not copied. There is
+no guarantee that a previously used checkout path is empty. Never copy
+live volumes or point a fixture at a developer's database.
 
 `bash tests/sessions.sh` builds the real Nuxt dashboard with Bun 1.5.0,
 boots two temporary hello checkouts concurrently, checks independent
 storage and ports, disconnects and reattaches, edits a shared SDK dependency
 in one checkout, then checks stop and restart. This tests whole-entry watch
 rebuilds, not selective service rebuilds or database cloning.
-`bin/senketsu check` is a Blood workspace check, not a live checkout-data smoke test;
+`bin/senketsu check` is a Blood workspace check. `bin/senketsu namespace smoke /orders` reads checkout data;
 `bin/senketsu test` uses the [isolated test runner](../bin/README.md#isolated-tests).

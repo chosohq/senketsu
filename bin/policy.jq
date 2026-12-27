@@ -49,13 +49,15 @@ def rules($services; $resources):
   | require(type == "array"; "expected a rules array")
   | to_entries
   | map(.key as $i | .value
-      | require(only(["id","kind","name","action","allow","effect"]) and (.id | valid_label) and valid_action
+      | require(only(["id","kind","name","action","allow","effect","scope"]) and (.id | valid_label) and valid_action
+          and (has("scope") == false or .scope == "workload")
           and (has("effect") == false or .effect == "warn" or .effect == "deny")
           and (.allow | type == "array" and all(.[]; known($services)) and distinct_by(.));
-          "rules[\($i)]: expected id, kind/action, unique allowed services and optional deny/warn effect")
+          "rules[\($i)]: expected id, kind/action, unique allowed services, optional workload scope and deny/warn effect")
       | require(has("name") == false or ([.kind, .name] | @json | known($targets));
           "rules[\($i)]: unknown resource")
       | {id, kind, action, allow: (.allow | sort), effect: (.effect // "deny")}
+        + (if has("scope") then {scope} else {} end)
         + (if has("name") then {name} else {} end))
   | require(distinct_by(.id); "duplicate rule id")
   | sort_by(.id);
@@ -66,12 +68,21 @@ def permissions($workloads; $owners):
   | unique_by(.workload, .kind, .name, .owner, .action);
 
 def selector: [.kind, .action, .name] | @json;
-def findings($rules; $owners):
+def findings($rules; $owners; $workloads; $grants):
   INDEX($rules | map(.members = (.allow | INDEX(.))) | group_by(selector)[]; .[0] | selector) as $by_target
-  | [.[] as $use
-      | ($by_target[$use | selector][]?, $by_target[$use | del(.name) | selector][]?)
+  | ($workloads | INDEX(.name)) as $groups
+  | def matching($use): $by_target[$use | selector][]?, $by_target[$use | del(.name) | selector][]?;
+    [.[] as $use
+      | matching($use)
+      | select(.scope == null)
       | select(.members | has($use.service) | not)
-      | $use + {rule: .id, effect, allow, owner: $owners[$use | resource_id].service}];
+      | $use + {rule: .id, effect, allow, owner: $owners[$use | resource_id].service}]
+    + [$grants[] as $grant
+      | matching($grant)
+      | select(.scope == "workload")
+      | $groups[$grant.workload].services[] as $member
+      | select(.members | has($member) | not)
+      | $grant + {rule: .id, effect, allow, service: $member}];
 
 def model($catalog; $policy):
   $catalog
@@ -105,8 +116,9 @@ def model($catalog; $policy):
       | sort_by(.service, .kind, .name, .action)) as $uses
   | ($policy | groups($services)) as $workloads
   | ($policy | rules($names; $resources)) as $rules
+  | ($uses | permissions($workloads; $owners)) as $permissions
   | {app, services: $services, resources: $resources, uses: $uses, workloads: $workloads,
-     rules: $rules, permissions: ($uses | permissions($workloads; $owners)), findings: ($uses | findings($rules; $owners))};
+     rules: $rules, permissions: $permissions, findings: ($uses | findings($rules; $owners; $workloads; $permissions))};
 
 def allowed: all(.findings[]; .effect == "warn");
 def format_id: "senketsu.policy.v1";

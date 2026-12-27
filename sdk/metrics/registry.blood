@@ -1,0 +1,231 @@
+namespace senketsu
+
+pub enum MetricScope { Service(str), Shared, Global }
+
+@derive(Copy, Eq, Show)
+pub enum MetricKind { Counter, UpDownCounter, Gauge, Histogram }
+
+@derive(Copy, Eq, Show)
+pub enum MetricLabel { Text, Int, Bool }
+
+@derive(Eq, Ord, Show)
+pub enum MetricValue { Text(str), Int(i64), Bool(bool) }
+
+pub struct Metric {
+    pub scope: MetricScope,
+    pub name: str,
+    pub kind: MetricKind,
+    pub unit: str = "",
+    pub labels: Vec<(str, MetricLabel)> = [],
+    pub bounds: Vec<f64> = [],
+    pub max_series: u64 = 16,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetricError {
+    InvalidCatalog, InvalidName, InvalidUnit, InvalidBounds, InvalidLabels, Conflict,
+    NotDeclared, WrongScope, WrongKind, Cardinality, NonFinite, Overflow,
+}
+
+pub struct MetricRegistry {
+    priv enabled: bool,
+    priv services: Map<str, u64>,
+    priv index: Map<str, u64>,
+    priv families: Vec<MetricFamily>,
+}
+
+priv struct MetricFamily {
+    name: str,
+    definition: Metric,
+    state: Mutex<MetricStore>,
+}
+
+priv struct MetricStore {
+    positions: std.BTreeMap<Vec<MetricValue>, u64> = std.BTreeMap.new(),
+    rows: Vec<MetricRow> = [],
+    writers: std.BitSet = std.BitSet.new(),
+}
+
+priv struct MetricRow {
+    written: bool = false,
+    count: u64 = 0,
+    signed: i64 = 0,
+    value: f64 = 0.0,
+    buckets: Vec<u64> = [],
+}
+
+priv fn metric_identifier(name: str, limit: u64) -> bool {
+    if name.is_empty() || name.len() > limit || name.starts_with("__") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if letter(c) || (c >= 'A' && c <= 'Z') || c == '_' { continue }
+        if i == 0 || c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn Metric.validate(m: Metric) fails { MetricError } {
+    if !metric_identifier(m.name, 96) { fail .InvalidName }
+    if m.unit.len() > 32 { fail .InvalidUnit }
+    for i in 0..m.unit.len() {
+        let c = m.unit.byte(i)
+        if c < 33 || c > 126 || c == '\\' { fail .InvalidUnit }
+    }
+    if m.max_series == 0 || m.max_series > 1024 { fail .Cardinality }
+    if m.labels.len() > 8 { fail .InvalidLabels }
+    for i in 0..m.labels.len() {
+        let key: view str = m.labels[i].0
+        if !metric_identifier(key, 32) || key == "le" { fail .InvalidLabels }
+        for j in 0..i {
+            if m.labels[j].0 == key { fail .InvalidLabels }
+        }
+    }
+    if m.bounds.len() > 1000 || (!m.bounds.is_empty() && m.kind != .Histogram) {
+        fail .InvalidBounds
+    }
+    for i in 0..m.bounds.len() {
+        if !m.bounds[i].is_finite() || (i > 0 && m.bounds[i] <= m.bounds[i - 1]) {
+            fail .InvalidBounds
+        }
+    }
+}
+
+priv fn metric_wire_name(name: str, kind: MetricKind) -> str {
+    let wire = name.replace(".", "_").replace("-", "_")
+    if kind == .Counter && !wire.ends_with("_total") { wire.push("_total") }
+    wire
+}
+
+priv fn reserve_metric_names(mut used: Set<str>, name: str, kind: MetricKind) fails { MetricError } {
+    let wire = metric_wire_name(name, kind)
+    if wire.starts_with("senketsu_") || !used.insert(wire.clone()) { fail .Conflict }
+    if kind == .Counter {
+        let base = wire[..wire.len() - "_total".len()]
+        if base.is_empty() { fail .InvalidName }
+        if !used.insert(base.clone()) { fail .Conflict }
+    }
+    if kind == .Histogram {
+        for suffix in ["_bucket", "_sum", "_count"] {
+            if !used.insert("$wire$suffix") { fail .Conflict }
+        }
+    }
+}
+
+pub fn MetricRegistry.new(catalog: Catalog, definitions: [Metric], enabled: bool) -> MetricRegistry
+    fails { MetricError } {
+    catalog.validate() ?? fail .InvalidCatalog
+    if definitions.len() > 256 { fail .Cardinality }
+    let registry = MetricRegistry { enabled, services: Map.new(), index: Map.new(), families: [] }
+    errdefer registry.close()
+    for i in 0..catalog.services.len() {
+        registry.services.insert(catalog.services[i].name.clone(), i)
+    }
+    let used = Set.new<str>()
+    let capacity: u64 = 0
+    for spec in definitions {
+        spec.validate()?
+        let name = match spec.scope {
+            .Service(owner) => {
+                if !registry.services.contains(owner) { fail .WrongScope }
+                "$owner.${spec.name}"
+            }
+            .Shared | .Global => spec.name.clone()
+        }
+        if registry.index.contains(name) { fail .Conflict }
+        reserve_metric_names(mut used, name, spec.kind)?
+        let definition = spec.clone()
+        if definition.kind == .Histogram && definition.bounds.is_empty() {
+            definition.bounds = [
+                0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0,
+                1000.0, 2500.0, 5000.0, 7500.0, 10000.0,
+            ]
+        }
+        let width = if definition.kind == .Histogram { definition.bounds.len() + 3 } else { 1 }
+        capacity += width * (if definition.labels.is_empty() { 1 } else { definition.max_series })
+        if capacity > 16384 { fail .Cardinality }
+        let store = MetricStore {}
+        if enabled && spec.scope is .Shared { store.writers = std.BitSet.with_capacity(registry.services.len()) }
+        registry.index.insert(name.clone(), registry.families.len())
+        registry.families.push(MetricFamily { name, definition, state: Mutex.new(move store) })
+    }
+    registry
+}
+
+pub fn MetricRegistry.close(move registry: MetricRegistry) {
+    let MetricRegistry { families, .. } = move registry
+    for family in move families {
+        let MetricFamily { state, .. } = move family
+        let _ = Mutex.into_inner(move state)
+    }
+}
+
+priv fn MetricValue.valid(v: MetricValue, expected: MetricLabel) -> bool {
+    match v {
+        .Text(text) => {
+            if expected != .Text || text.len() > 128 { return false }
+            for i in 0..text.len() {
+                let c = text.byte(i)
+                if (c < 32 && c != '\n') || c == 127 { return false }
+            }
+            true
+        }
+        .Int(_) => expected == .Int
+        .Bool(_) => expected == .Bool
+    }
+}
+
+priv fn Metric.key(m: Metric, labels: [(str, MetricValue)]) -> Vec<MetricValue> fails { MetricError } {
+    if labels.len() != m.labels.len() { fail .InvalidLabels }
+    let values = Vec.with_capacity<MetricValue>(labels.len())
+    for field in m.labels {
+        for pair in labels {
+            if pair.0 != field.0 { continue }
+            if !pair.1.valid(field.1) { fail .InvalidLabels }
+            values.push(pair.1.clone())
+            break
+        }
+    }
+    if values.len() != labels.len() { fail .InvalidLabels }
+    values
+}
+
+priv fn store_slot(mut store: MetricStore, spec: Metric, move key: Vec<MetricValue>) -> u64
+    fails { MetricError } {
+    if store.positions.get_cloned(key) is .Some(index) { return index }
+    let index = store.rows.len()
+    if index >= spec.max_series { fail .Cardinality }
+    let row = MetricRow {}
+    if spec.kind == .Histogram { row.buckets = Vec.filled(spec.bounds.len() + 1, 0) }
+    store.positions.insert(move key, index)
+    store.rows.push(move row)
+    index
+}
+
+@derive(Copy)
+priv struct MetricSlot {
+    family: view MetricFamily,
+    position: Option<u64>,
+    writer: Option<u64>,
+}
+
+priv fn bind_metric(
+    r: MetricRegistry, caller: str, name: str, kind: MetricKind, labels: [(str, MetricValue)]
+) -> MetricSlot from { r } fails { MetricError } {
+    if name.len() > 160 { fail .NotDeclared }
+    let index = r.index.lookup(name) ?? fail .NotDeclared
+    let family: view MetricFamily = r.families[index]
+    let spec: view Metric = family.definition
+    if caller.len() > 63 { fail .WrongScope }
+    let service = r.services.lookup(caller)
+    if service.is_none() && !(caller.is_empty() && spec.scope is .Global) { fail .WrongScope }
+    if spec.scope is .Service(owner) && owner != caller { fail .WrongScope }
+    if spec.kind != kind { fail .WrongKind }
+    let key = spec.key(labels)?
+    let position: Option<u64> = if r.enabled {
+        let slot: Result<u64, MetricError> = family.state.with { mut store =>
+            try store_slot(mut store, spec, move key)
+        }
+        .Some(slot?)
+    } else { .None }
+    MetricSlot { family, position, writer: if spec.scope is .Shared { service } else { .None } }
+}

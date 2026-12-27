@@ -86,6 +86,8 @@ An explicit execution ID sends an empty POST and `X-Senketsu-Cron-Execution` (1â
 
 `bin/senketsu run --detach` starts a [checkout-local watch session](../docs/sessions.md); `session status` prints the port, `session attach` follows its lifecycle and `session stop` shuts it down.
 
+`bin/senketsu namespace fork SOURCE_CHECKOUT` [copies stopped development data](../docs/namespaces.md) into a fresh matching checkout without transferring queue or acknowledgement state. `namespace smoke /orders` checks the checkout's own app and data on a temporary loopback port.
+
 Use [local inspection](../docs/inspect.md) to query the running process: `trace list`, `trace get ID`, `metrics list`, `postgres tables orders` and `bucket list invoices`. When using a detached session, set `PORT` to the value in its status.
 
 Run `bin/senketsu policy check policy/storefront.json` to check [declared permissions](../policy/README.md). This is an offline review step, not an authorization grant. [OpenAPI generation](../codegen/README.md) writes typed Blood clients to stdout, separately for gateway and internal routes. [GraphQL generation](../codegen/graphql/README.md) validates a schema and named operations, then writes a typed Blood client to a separate source file.

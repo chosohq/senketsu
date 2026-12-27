@@ -54,6 +54,21 @@ jq -e --slurpfile prior "$baseline" '
     .changes.permissions == {added:.permissions,removed:$prior[0].permissions} and
     .changes.uses == {added:[],removed:[]}' "$out" >/dev/null
 
+jq '.rules = [{id:"isolate-writer",scope:"workload",kind:"database",action:"write",allow:["orders","reports"]}]' "$grouped" >"$scratch/workload"
+check 1 "$scratch/workload" --catalog "$catalog" --baseline "$baseline"
+jq -e '.findings == [{rule:"isolate-writer",effect:"deny",workload:"backend",service:"web",
+  kind:"database",name:"orders",action:"write",owner:"orders",allow:["orders","reports"]}]' "$out" >/dev/null
+jq 'del(.workloads)' "$scratch/workload" >"$scratch/split"
+check 0 "$scratch/split" --catalog "$catalog"
+cp "$out" "$scratch/split-report"
+jq '.rules[0].effect="warn" | .rules += [{id:"scope",scope:"workload",kind:"secret",name:"Key",
+  action:"read",allow:["orders","reports"]}]' "$scratch/workload" >"$scratch/scoped"
+check 1 "$scratch/scoped" --catalog "$catalog" --baseline "$scratch/split-report"
+jq -e '(.findings | length) == 3 and ([.findings[] | select(.rule == "scope").owner] | sort) == ["orders","reports"]
+    and all(.findings[]; .service == "web" and .workload == "backend")' "$out" >/dev/null
+jq '.rules[0].scope="invalid"' "$scratch/workload" >"$bad"
+check 2 "$bad" --catalog "$catalog"
+
 jq '.services |= reverse | .resources |= reverse | .uses |= reverse |
     .resources[0].detail = "not-for-report" | .services[0].description = "not-for-report"' "$catalog" >"$scratch/sorted"
 check 0 "$warn" --catalog "$scratch/sorted"

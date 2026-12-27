@@ -14,7 +14,7 @@ const types = {
   },
   Secret: { read: "value optional" },
   Topic: { publish: "publish publish_batch publish_ordered" },
-  Subscription: { consume: "claim deliver dead_letters replay register register_filtered" },
+  Subscription: { consume: "claim deliver deliver_renewing dead_letters replay register register_filtered" },
   Job: { run: "durable manual" },
 }
 const actions = new Map()
@@ -100,7 +100,7 @@ function declaration(item, type, source, service, root) {
   const at = location(item)
   const kind = type === "Job" ? "cron" : type.toLowerCase()
   const fn = item.name.split(".").at(-1)
-  const match = source.match(/^(?:namespace [\w.]+;\s*)?(?:(?:pub|priv) )?fn (\w+)\(\)\s*->\s*senketsu\.(\w+)(?:<[\w.]+>)?\s*\{([\s\S]*)\}$/)
+  const match = source.match(/^(?:namespace [\w.]+;\s*)?(?:(?:pub|priv) )?fn (\w+)\(\)\s*->\s*senketsu\.(\w+)(?:<[\w.]+(?:<u8>)?>)?\s*\{([\s\S]*)\}$/)
   if (item.kind !== "fn" || !match || match[1] !== fn || match[2] !== type) fail(at, "expected a top-level zero-argument resource binding")
   const body = match[3].trim()
   const resource = {kind, name: "", service}
@@ -110,7 +110,9 @@ function declaration(item, type, source, service, root) {
     resource.name = named[1]
     binding.named = true
   } else if (type === "Topic") {
-    resource.name = body.match(/^senketsu\.Topic\.new(?:<[\w.]+>)?\("([\w.-]+)"\)$/)?.[1]
+    const topic = body.match(/^senketsu\.Topic\.(new(?:<[\w.]+>)?|raw|utf8)\("([\w.-]+)"\)(\.exactly_once\(\))?$/)
+    resource.name = topic?.[2]
+    if (topic) resource.detail = `${topic[1].startsWith("new") ? "json" : "raw"}:${topic[3] ? "confirmed" : "standard"}`
   } else if (type === "Subscription") {
     const sub = body.match(/^([\w.]+)\(\)\.subscription\("([\w-]+)"\)$/)
     resource.name = sub?.[2]
@@ -159,7 +161,8 @@ function analyze() {
   const callers = (names, kind) => symbols(names, "--callers", "--kind", kind)
     .flatMap(result => result.callers.filter(c => c.kind !== "test" && within(c.file, root)).map(c => ({...c, target:result.target})))
   const refs = callers(Object.keys(types).map(t => `senketsu.${t}`), "types")
-  const methods = callers([...actions.keys(), "senketsu.Database.named", "senketsu.Topic.new", "senketsu.Topic.subscription",
+  const methods = callers([...actions.keys(), "senketsu.Database.named", "senketsu.Topic.new", "senketsu.Topic.utf8",
+    "senketsu.Topic.raw", "senketsu.Topic.exactly_once", "senketsu.Topic.subscription",
     "senketsu.Catalog.resolve", "senketsu.Catalog.client", "senketsu.Catalog.resolve_peer"], "calls")
   const invoked = new Set(methods.map(m => `${m.name}:${m.target}`))
   const sources = names => new Map(symbols(names).map(x => [x.name, x.text]))
@@ -233,7 +236,7 @@ function analyze() {
   const catalog = {app, services, resources:sorted([...resources.values()].map(b => b.resource)), uses:sorted([...uses.values()])}
   if (mode === "--check") {
     const other = JSON.parse(readFileSync(compiled, "utf8"))
-    const identity = ({kind, name, service, detail}) => ({kind,name,service,detail:["subscription","cron"].includes(kind) ? detail : ""})
+    const identity = ({kind, name, service, detail}) => ({kind,name,service,detail:["subscription","topic","cron"].includes(kind) ? detail : ""})
     const model = c => ({
       app:c.app, services:sorted(c.services.map(s => ({name:s.name, calls:(s.calls ?? []).sort()}))),
       resources:sorted(c.resources.map(identity)), uses:sorted(c.uses.map(({service,kind,name,action}) => ({service,kind,name,action}))),

@@ -112,6 +112,14 @@ within the using service. Subscriptions and cron jobs require their owner.
 The emitted `service_grants` preserve service intent, `workload_grants` are
 their union and `runtime_env` lists variable names, not values.
 
+A service with only `database:read` gets a `SENKETSU_DB__READ_*` reader
+binding in the plan, never the writer variable. If another service in the
+same workload has `write`, both bindings are listed and both are accessible
+to the process. A service with both actions defaults to the writer. The
+catalog does not distinguish `read_primary()` from `read()` or record if
+a writer also uses an explicit reader. Supply any additional or primary-only
+[reader bindings](../../sdk/database/READERS.md) the application uses.
+
 | Kind | Explicit actions |
 | --- | --- |
 | database, cache | `read`, `write` |

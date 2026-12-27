@@ -1,0 +1,192 @@
+namespace senketsu
+
+priv fn broker_read<T>(sub: Subscription<T>, mut db: pg.Conn) -> Delivery<T>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let .Some(msg) = sub.claim(mut db)? else { fail .Codec("expected delivery") }
+    msg
+}
+
+test "broker preserves the difference between JSON strings and raw UTF-8 on the wire" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let json = Topic.new<str>("orders.json")
+            let text = Topic.utf8("orders.raw")
+            let bytes = Topic.raw("orders.raw")
+            let decode_json = json.subscription("json")
+            let decode_text = text.subscription("text")
+            let decode_bytes = bytes.subscription("binary")
+            decode_json.register(mut db)?
+            decode_text.register(mut db)?
+            decode_bytes.register(mut db)?
+            let value = "¿é\"\n\\\0🚀"
+            let id = json.publish(mut db, value)?
+            let raw_id = text.publish_ordered(mut db, value, "A")?
+            let a = broker_read(decode_json, mut peer)?
+            let b = broker_read(decode_text, mut peer)?
+            let c = broker_read(decode_bytes, mut db)?
+            assert a.id == id && b.id == raw_id && c.id == raw_id && id != raw_id
+            assert a.data == value && b.data == value && c.data == std.bytes.of_str(value)
+            assert a.raw_data == std.bytes.of_str(std.json.encode(value))
+            assert b.raw_data == c.data && c.raw_data == c.data && a.raw_data != b.raw_data
+            assert b.ordering_key == "A" && c.ordering_key == "A"
+            assert b.published_ms == c.published_ms && b.published_ms > 0
+            let stored = db.query(r"
+                SELECT encode(raw_payload, 'hex') FROM senketsu_deliveries
+                WHERE topic = 'orders.raw' AND subscription = 'text'", [], 0, .None)?
+            assert broker_column(stored.rows[0], 0)? == std.enc.hex_str(value)
+            assert a.ack(mut peer)? && b.ack(mut peer)? && c.ack(mut db)?
+        }?
+    }
+}
+
+test "broker delivers arbitrary bytes, retries invalid UTF-8 and can replay to a byte consumer" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.raw("packets")
+            let bytes = topic.subscription("store")
+            let text = Topic.utf8("packets").subscription("display")
+            text.policy = .{ max_attempts: 2, retry_ms: 0 }
+            bytes.register(mut db)?
+            text.register(mut db)?
+            let input: Vec<u8> = [0, 255, 128, 92, 1, 10]
+            let id = topic.publish(mut db, input)?
+            let _ = db.simple_query("SET bytea_output = 'escape'")?
+            let copy = broker_read(bytes, mut db)?
+            assert copy.data == input && copy.raw_data == input && copy.ack(mut db)?
+            assert (try text.claim(mut peer)) is .Err(.Codec(_))
+            assert text.dead_letters(mut peer, 1)?.is_empty()
+            assert (try text.claim(mut db)) is .Err(.Codec(_))
+            let dead = text.dead_letters(mut peer, 1)?
+            assert dead.len() == 1 && dead[0].id == id && dead[0].attempt == 2
+            assert dead[0].reason == "invalid-payload"
+            let recovery = topic.subscription("display")
+            recovery.policy = text.policy
+            assert recovery.replay(mut peer, id)?
+            let recovered = broker_read(recovery, mut peer)?
+            assert recovered.id == id && recovered.attempt == 1 && recovered.data == input
+            assert recovered.published_ms == copy.published_ms && recovered.ack(mut peer)?
+            let _ = topic.publish(mut db, [])?
+            let empty = broker_read(text, mut peer)?
+            assert empty.data == "" && empty.raw_data.is_empty() && empty.ack(mut peer)?
+        }?
+    }
+}
+
+test "broker rejects mismatched bindings and invalid policies without consuming a message" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("events")
+            let sub = topic.subscription("audit")
+            assert sub.policy.retention_ms == 604_800_000
+            for p in [
+                DeliveryPolicy { max_attempts: 101 }, DeliveryPolicy { retention_ms: 0 },
+                DeliveryPolicy { retention_ms: 2_678_400_001 }, DeliveryPolicy { lease_ms: 86_400_001 },
+                DeliveryPolicy { retry_ms: -1 }, DeliveryPolicy { max_retry_ms: 86_400_001 }
+            ] {
+                sub.policy = p
+                assert (try sub.register(mut db)) is .Err(.Config(_))
+                assert (try sub.claim(mut db)) is .Err(.Config(_))
+            }
+            assert (try Topic.raw("bad.").subscription("wrong").register(mut db)).is_err()
+            assert (try topic.subscription("bad-").register(mut db)).is_err()
+            assert (try topic.publish(mut db, "not registered")).is_err()
+            sub.policy = .{}
+            sub.register(mut db)?
+            let json = Topic.new<str>("events")
+            let confirmed = topic.exactly_once()
+            assert (try json.subscription("other").register(mut db)) is .Err(.Config(_))
+            assert (try confirmed.subscription("audit").register(mut db)) is .Err(.Config(_))
+            assert (try json.publish(mut db, "not raw")) is .Err(.Config(_))
+            assert (try confirmed.publish(mut db, "wrong mode")) is .Err(.Config(_))
+            let id = topic.publish(mut db, "valid")?
+            assert (try json.subscription("audit").claim(mut peer)) is .Err(.Config(_))
+            assert (try confirmed.subscription("audit").claim(mut peer)) is .Err(.Config(_))
+            sub.policy.max_attempts = 1
+            assert (try sub.claim(mut peer)) is .Err(.Config(_))
+            sub.policy = .{}
+            let msg = broker_read(sub, mut peer)?
+            assert msg.id == id && msg.attempt == 1 && msg.ack(mut peer)?
+            assert sub.claim(mut db)?.is_none()
+        }?
+    }
+}
+
+test "broker preflights raw batch size and skips only a failed ordering key" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("changes")
+            let sub = topic.subscription("audit")
+            sub.register(mut db)?
+            assert topic.publish_batch(mut db, [])?.is_empty()
+            let invalid: Vec<Publication<str>> = [
+                Publication { data: "must-not-send" },
+                Publication { data: std.text.repeat("x", BROKER_MAX_PAYLOAD + 1) },
+            ]
+            assert (try topic.publish_batch(mut db, invalid)) is .Err(.Codec(_))
+            assert sub.claim(mut peer)?.is_none()
+            let _ = db.simple_query(r"
+                ALTER TABLE senketsu_deliveries ADD CONSTRAINT reject_entry
+                CHECK (raw_payload <> convert_to('reject', 'UTF8'))")?
+            let items: Vec<Publication<str>> = [
+                Publication { data: "one", ordering_key: .Some("a") },
+                Publication { data: "reject", ordering_key: .Some("a") },
+                Publication { data: "two", ordering_key: .Some("b") },
+                Publication { data: "blocked", ordering_key: .Some("a") },
+                Publication { data: "reject" }, Publication { data: "three" }
+            ]
+            let results = topic.publish_batch(mut db, items)?
+            assert results.len() == 6
+            assert results[1] is .Err(.Server(error)) && error.code == "23514"
+            assert results[3] is .Err(.Config(_)) && results[4] is .Err(.Server(_))
+            let successes: Vec<u64> = [0, 2, 5]
+            for i in successes {
+                let .Ok(id) = results[i] else { fail pg.Error.Config("missing batch success") }
+                let msg = broker_read(sub, mut peer)?
+                assert msg.id == id && msg.data == items[i].data && msg.ack(mut peer)?
+            }
+            assert sub.claim(mut peer)?.is_none()
+        }?
+    }
+}
+
+test "broker upgrades legacy queued JSON without silently accepting a new wire type" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let _ = db.simple_query(r"
+                ALTER TABLE senketsu_subscriptions DROP COLUMN wire, DROP COLUMN confirmed, DROP COLUMN policy;
+                ALTER TABLE senketsu_deliveries DROP COLUMN raw_payload, DROP COLUMN renew_until, DROP COLUMN expires_at;
+                INSERT INTO senketsu_subscriptions(topic, name) VALUES ('orders', 'process');
+                INSERT INTO senketsu_deliveries(topic, subscription, message_id, position, ordering_key, payload)
+                VALUES ('orders', 'process', 101, 101, '', ' 123 ')")?
+            broker_schema(mut db)?
+            broker_schema(mut peer)?
+            let topic = Topic.new<i64>("orders")
+            let sub = topic.subscription("process")
+            assert (try sub.claim(mut db)) is .Err(.Config(_))
+            assert (try topic.publish(mut peer, 42)) is .Err(.Config(_))
+            assert (try Topic.raw("orders").subscription("other").register(mut db)) is .Err(.Config(_))
+            sub.register(mut db)?
+            let legacy = broker_read(sub, mut peer)?
+            assert legacy.id == 101 && legacy.data == 123 && legacy.raw_data == std.bytes.of_str(" 123 ")
+            assert legacy.ack(mut peer)?
+        }?
+    }
+}
+
+test "broker serializes competing topic registrations before validating their encodings" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let json = Topic.new<str>("payments").subscription("json")
+            let raw = Topic.raw("payments").subscription("raw")
+            let _ = db.simple_query("BEGIN")?
+            json.register(mut db)?
+            let _ = peer.simple_query("SET lock_timeout = '50ms'")?
+            assert (try raw.register(mut peer)) is .Err(.Server(error)) && error.code == "55P03"
+            let _ = db.simple_query("COMMIT")?
+            assert (try raw.register(mut peer)) is .Err(.Config(_))
+            let _ = db.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ")?
+            assert (try json.register(mut db)) is .Err(.Config(_))
+            let _ = db.simple_query("ROLLBACK")?
+        }?
+    }
+}
