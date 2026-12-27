@@ -5,7 +5,16 @@ PostgreSQL and Redis services; `blood test sdk/testing/` alone skips tests
 that need them. Everything below is in the `senketsu` namespace. Use only
 trusted tests, local disposable services and synthetic data.
 
-## Data and fixtures
+## Named fixtures
+
+Use [a fixture suite](fixtures.md) for reusable, named snapshots. The first
+loader runs setup on real local stores. Other tests, including other binaries
+in that run, receive independent copies. Use module defaults, override the
+default or start empty. `bash tests/fixtures.sh` exercises all four stores,
+concurrent loaders, interruption, invalidation and cleanup on disposable
+infrastructure.
+
+## Single-owner setup
 
 ```blood
 provide { std.sys.Host } {

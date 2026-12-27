@@ -50,10 +50,10 @@ IAM or cloud-provider enforcement. See docs/release.md:17 and deploy/isolated/RE
 | workloads-peer-address | sdk/workloads/bindings.blood:89 | Every discovered peer uses its normalized SENKETSU_SERVICE_ key and an origin accepted for the declared client edge. |
 | workloads-worker-placement | sdk/workloads/bindings.blood:102 | Workers are distinct service.worker pairs with a hosted service and a valid service-style worker name. |
 | workloads-load | sdk/workloads/bindings.blood:109 | Missing, unreadable, malformed or inconsistent bindings fail loading rather than yielding a partial or permissive workload. |
-| workloads-target | sdk/workloads/bindings.blood:127 | The binding must match the resolved deployment target including the self-hosted default; an invalid target fails closed. |
-| workloads-listen-gate | sdk/server.blood:85 | A configured runtime must decode its path and validate the selected binding before exposing the catalog or listening; absent configuration preserves the full plan. |
+| workloads-target | sdk/workloads/bindings.blood:128 | The binding must match the resolved deployment target including the self-hosted default; an invalid target fails closed. |
+| workloads-listen-gate | sdk/server.blood:42 | A configured runtime must decode its path and validate the selected binding before exposing the catalog or listening; absent configuration preserves the full plan. |
 | workloads-gateway-placement | sdk/routing/exposure.blood:257 | A named gateway requires both that gateway and every service targeted by its table to be hosted locally, even without documented routes. |
-| workloads-route-projection | sdk/workloads/bindings.blood:137 | Restriction removes only unhosted services' routes, preserving hosted routes, service identities, resources and call edges. |
+| workloads-route-projection | sdk/workloads/bindings.blood:138 | Restriction removes only unhosted services' routes, preserving hosted routes, service identities, resources and call edges. |
 | workloads-mount-file | sdk/workloads/mount.blood:33 | Native JSON launcher inputs must be readable regular files at the fixed paths, not final symlinks, invalid UTF-8, malformed documents or files over 16 MiB. |
 | workloads-mount-pin | sdk/workloads/mount.blood:89 | Only the exact independently pinned bytes can start, including fields outside the SDK projection; a missing or stale digest fails. |
 | workloads-mount-target | sdk/workloads/mount.blood:101 | Mounted startup requires a valid security profile, the fixed runtime path and the binding's matching deployment target. |

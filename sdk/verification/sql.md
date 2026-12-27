@@ -10,6 +10,8 @@ State machines use one pool slot and two borrowers, one reader reuse, two compet
 
 PostgreSQL per-file proofs combine the real file selector, simulated driver exchanges and a two-file protocol. The protocol separates the dirty insert, implicit script batch and transactional history change, with crashes at each boundary. It permits effects before an error for self-committing scripts. Reconciliation of those effects is an operator precondition, not an SDK rollback. The attempt counter is unique within one resource's uninterrupted history. Lock probes model finite sequences of busy replies, grants, deadlines and failures, not PostgreSQL snapshot internals, scheduler fairness or network timing. The live [restart fixture](../../tests/postgres-migrations.sh) also exercises session and transaction contenders during concurrent index creation, implicit rollback, explicit commits and standalone versus batched concurrent index creation.
 
+Reversible migration models check the native selector, sparse step planner, prefix/head comparison, read-only status projections, repair, review material and transaction requests. They use versions 0, 2 and 10, gap and overflow targets, typed PostgreSQL frames and injected publication failures. Review equality assumes server digest equality stands for the exact reviewed material. CLI, namespace, watcher and MCP models cover decision partitions, not Bash, Docker, process identity, MCP transport, database correctness or authentication. [The local CLI fixture](../../tests/postgres-cli.sh) runs the actual commands and inspects PostgreSQL independently. Assume trusted checked-out programs and scripts, stable private namespace state, a local Docker daemon, session affinity and no non-cooperating changes to bookkeeping. No model certifies manual repairs or role permissions.
+
 | Rule | Source | Safety contract |
 | --- | --- | --- |
 | sql-pg-key | sdk/database/database.blood:12 | Only 1–63 byte lowercase ASCII names starting with a letter, ending alphanumeric and otherwise containing letters, digits or underscores produce a SENKETSU_DB_ key with the uppercase name, never the URL. |
@@ -33,27 +35,45 @@ PostgreSQL per-file proofs combine the real file selector, simulated driver exch
 | sql-query-cardinality | sdk/database/reader_query.blood:24 | Zero rows yield None for query_opt and NoRows for query_one, exactly one enters decoding and more than one fails TooManyRows before decoding. |
 | sql-query-decoding | sdk/database/reader_query.blood:6 | Single-row conversion preserves NULL and typed text-format values by column name and rejects invalid encodings, shape or target type as Decode. |
 | sql-query-server-error | sdk/database/reader_query.blood:22 | PostgreSQL failures retain their original error and SQLSTATE instead of appearing as empty or malformed results. |
-| sql-pg-migration-files | sdk/database/migrations.blood:8 | Omitted migrations do nothing, and only regular .up.sql files with distinct numeric versions fitting signed bigint run, in numeric order. |
+| sql-pg-migration-files | sdk/database/migrations.blood:9 | Omitted migrations do nothing, and only regular .up.sql files with distinct numeric versions fitting signed bigint run, in numeric order. |
 | sql-pg-migration-lock | sdk/database/migration_lock.blood:84 | The default runner obtains the transaction advisory lock before consulting history and holds it through transaction completion. |
 | sql-pg-lock-probe | sdk/database/migration_lock.blood:8 | Only one valid grant in the correct transaction state admits a writer. A malformed reply or server error stops admission without replay. |
 | sql-pg-lock-wait | sdk/database/migration_lock.blood:47 | Session and transaction contenders use nonblocking probes. A busy reply leaves no open transaction across the wait and no migration SQL runs before a grant. |
 | sql-pg-lock-budget | sdk/database/migration_lock.blood:55 | Busy probes share a single admission deadline. A disabled limit permits further probes, an expired limit yields its corresponding SQLSTATE, and invalid settings fail closed. |
-| sql-pg-migration-drift | sdk/database/migrations.blood:88 | Each resource's ordered history must match a prefix of readable UTF-8 files by filename and server SHA-256 before new scripts run. |
-| sql-pg-migration-replay | sdk/database/migrations.blood:179 | A successful run executes and records only the missing suffix once and returns its length, including zero on restart. |
+| sql-pg-migration-drift | sdk/database/migrations.blood:96 | Each resource's ordered history must match a prefix of readable UTF-8 files by filename and server SHA-256 before new scripts run. |
+| sql-pg-migration-replay | sdk/database/migrations.blood:212 | A successful run executes and records only the missing suffix once and returns its length, including zero on restart. |
 | sql-pg-migration-atomicity | sdk/database/migration_lock.blood:84 | By default all pending scripts and history inserts share a transaction so a failed batch leaves neither pending changes nor new records. |
-| sql-pg-migration-status | sdk/database/migrations.blood:188 | A script that leaves the default runner outside an active transaction cannot receive a migration record. |
-| sql-pg-file-selection | sdk/database/migrations.blood:12 | Omitted directories are a no-op. Per-file mode orders regular numbered up and down SQL files by nonnegative bigint version, rejects duplicate directions or overflow, and stops before executing a down-only version. |
-| sql-pg-file-prefix | sdk/database/migrations.blood:99 | Both modes and repair compare the server version as well as the name and digest of each applied file; none may advance past a mismatch. |
-| sql-pg-file-inspection | sdk/database/migrations.blood:62 | Inspection reads the marker for the bound resource without creating a table or changing state. No table or no row means clean; query errors, duplicates and undecodable rows fail closed. |
-| sql-pg-file-admission | sdk/database/migrations.blood:142 | Both runners acquire the shared lock before inspecting markers and refuse a dirty resource before consulting its applied prefix. |
+| sql-pg-migration-status | sdk/database/migrations.blood:226 | A script that leaves the default runner outside an active transaction cannot receive a migration record. |
+| sql-pg-file-selection | sdk/database/migrations.blood:13 | Omitted directories are a no-op. Per-file mode orders regular numbered up and down SQL files by nonnegative bigint version, rejects duplicate directions or overflow, and stops before executing a down-only version. |
+| sql-pg-file-prefix | sdk/database/migrations.blood:108 | Both modes and repair compare the server version as well as the name and digest of each applied file; none may advance past a mismatch. |
+| sql-pg-file-inspection | sdk/database/migrations.blood:66 | Inspection reads the marker for the bound resource without creating a table or changing state. No table or no row means clean; query errors, duplicates and undecodable rows fail closed. |
+| sql-pg-file-admission | sdk/database/migrations.blood:156 | Both runners acquire the shared lock before inspecting markers and refuse a dirty resource before consulting its applied prefix. |
 | sql-pg-file-lock | sdk/database/migration_lock.blood:10 | Per-file runs acquire a session lock on the same key used for the atomic and repair transactions. A contender cannot interleave while the holder is applying files. |
-| sql-pg-file-marker | sdk/database/migrations.blood:124 | A file is sent as one batch only after an acknowledged one-row dirty insert, before starting the transaction to publish history. |
-| sql-pg-file-batch | sdk/database/migrations.blood:129 | SQL failure, an unfinished transaction, rollback or a prepared transaction prevents promotion to clean history. |
-| sql-pg-file-publish | sdk/database/migrations.blood:132 | Success requires the clean insert and matching dirty removal to each affect one row in a single committed transaction. |
-| sql-pg-file-progress | sdk/database/migrations.blood:185 | A later implicit batch failure preserves earlier clean files and rolls back the failing batch. A self-commit can survive; neither failure advances history or starts a later file. |
-| sql-pg-file-restart | sdk/database/migrations.blood:175 | An outstanding marker blocks normal runs in either mode even after connection loss, including when the file already committed before history publication. |
-| sql-pg-file-review | sdk/database/migrations.blood:215 | Repair requires the exact reviewed resource, version, filename, original digest and attempt, with the same next up file after the clean prefix. |
-| sql-pg-file-repair | sdk/database/migrations.blood:229 | Explicit repair clears only a matching marker, never runs SQL files or advances history, and allows a separate retry from the last clean file. |
+| sql-pg-file-marker | sdk/database/migrations.blood:132 | A file is sent as one batch only after an acknowledged one-row dirty insert, before starting the transaction to publish history. |
+| sql-pg-file-batch | sdk/database/migrations.blood:137 | SQL failure, an unfinished transaction, rollback or a prepared transaction prevents promotion to clean history. |
+| sql-pg-file-publish | sdk/database/migrations.blood:138 | Success requires the clean insert and matching dirty removal to each affect one row in a single committed transaction. |
+| sql-pg-file-progress | sdk/database/migrations.blood:223 | A later implicit batch failure preserves earlier clean files and rolls back the failing batch. A self-commit can survive; neither failure advances history or starts a later file. |
+| sql-pg-file-restart | sdk/database/migrations.blood:209 | An outstanding marker blocks normal runs in either mode even after connection loss, including when the file already committed before history publication. |
+| sql-pg-file-review | sdk/database/migrations.blood:255 | Repair requires the exact reviewed resource, version, filename, original digest and attempt, with the same next up file or last applied down file. |
+| sql-pg-file-repair | sdk/database/migrations.blood:269 | Explicit repair clears only a matching marker, never runs SQL files or advances history, and allows a separate retry from the last clean file. |
+| sql-pg-pairs | sdk/database/migrations.blood:35 | Pair by numeric version independently of padding and description. Only the requested direction is read and a missing direction fails before its batch. |
+| sql-pg-steps | sdk/database/migration_actions.blood:76 | Up and down select a bounded prefix of pending or reversed applied versions, with zero meaning all and no underflow at base. |
+| sql-pg-target | sdk/database/migration_actions.blood:93 | Targeted moves execute only steps between current and target; each down publishes the preceding source version or base, never an invented gap. |
+| sql-pg-head | sdk/database/migration_actions.blood:67 | Only a reviewed set may leave a version above the applied prefix, and no normal runner may skip a backfill below it. |
+| sql-pg-history | sdk/database/migration_actions.blood:40 | An existing event supplies the recorded version and revision; a legacy ledger uses its highest version, a new one starts at base, and query errors fail closed. |
+| sql-pg-pending | sdk/database/migration_status.blood:76 | Status counts up files above the reported version plus that version when dirty, preserving the clean prefix and listing down-only files separately. |
+| sql-pg-version | sdk/database/migration_status.blood:32 | Inspection reports a failed step's destination, retaining the source marker separately and making no writes. |
+| sql-pg-down-publish | sdk/database/migrations.blood:139 | Down requires a durable marker before the batch and atomically removes just the applied source and marker after success. |
+| sql-pg-event | sdk/database/migrations.blood:147 | A clean step records one event for its destination in the same transaction before removing the marker; rejected or missing publication blocks commit. |
+| sql-pg-direction | sdk/database/migration_actions.blood:113 | A failed down is reviewable only against the matching down file of the last applied source, and a failed up only against the next up file. |
+| sql-pg-set-review | sdk/database/migration_status.blood:131 | Reviewed force binds scope, database, directory, destination, clean state, revision, exact dirty attempt, correction and newly assumed checksums. |
+| sql-pg-set-prefix | sdk/database/migration_status.blood:136 | Force removes only the suffix above the target, preserving the applied prefix and stamping only missing up files at or below the target. |
+| sql-pg-set-publish | sdk/database/migration_status.blood:185 | Only a matching review can publish bookkeeping with one event and exact dirty deletion in a single transaction; no migration scripts run. |
+| sql-pg-cli-action | bin/postgres:41 | One database and exactly one action for migrate, no actions for inspection, counts only by equals, bounded targets and review tokens only for set. |
+| sql-pg-cli-scope | bin/postgres:65 | Only loopback checkout-managed declared databases and local namespace targets are admitted; no arbitrary connection, database or migration-directory overrides. |
+| sql-pg-cli-ownership | bin/postgres:114 | A stopped namespace requires exclusive run ownership and an unused local volume; a running one requires a matching managed session and database. |
+| sql-pg-cli-pending | bin/senketsu:357 | Merely adding up or down SQL cannot trigger a watched restart and thereby apply pending migrations. |
+| sql-pg-cli-mcp | sdk/cmd/pgcli/mcp.blood:31 | The opt-in stdio server scopes status and mutation to its selected database, requires confirmation for mutation and preserves target and review requirements. |
 | sql-explorer-input | sdk/database/explorer.blood:141 | Invalid JSON requests and bodies over 1 MiB return an error without executing database actions. |
 | sql-explorer-actions | sdk/database/explorer.blood:113 | Only tables, structure and rows are available by default, query and insert require allow_sql and unknown actions always fail. |
 | sql-explorer-transaction | sdk/database/explorer.blood:116 | Explorer work uses a transaction with a local five-second statement timeout and only insert may request write mode. |
@@ -66,13 +86,13 @@ PostgreSQL per-file proofs combine the real file selector, simulated driver exch
 | sql-explorer-errors | sdk/database/explorer.blood:146 | Connection and protocol failures expose only generic errors while server failures retain SQLSTATE and message. |
 | sql-ch-endpoint | sdk/clickhouse/clickhouse.blood:52 | Only a nonzero port and a valid database name with internal hyphens allowed and senketsu_, senketsu-, encore_ and encore- prefixes reserved may target HTTP on 127.0.0.1. |
 | sql-ch-request-bounds | sdk/clickhouse/clickhouse.blood:56 | Reject blank, NUL-containing or over-256-KiB SQL, over 32 parameters, or a value or encoded URL over 8192 bytes before transport. |
-| sql-ch-parameters | sdk/clickhouse/clickhouse.blood:63 | Bind NUL-free scalar values outside the SQL body as escaped URL components under unique ASCII identifiers of at most 64 bytes starting with a letter or underscore. |
-| sql-ch-mode | sdk/clickhouse/clickhouse.blood:61 | Queries request readonly=2 while writes disable async inserts and require synchronous mutations and alters. |
+| sql-ch-parameters | sdk/clickhouse/clickhouse.blood:67 | Bind NUL-free scalar values outside the SQL body as escaped URL components under unique ASCII identifiers of at most 64 bytes starting with a letter or underscore. |
+| sql-ch-mode | sdk/clickhouse/clickhouse.blood:65 | Queries request readonly=2 while writes disable async inserts and require synchronous mutations and alters. |
 | sql-ch-budget | sdk/clickhouse/clickhouse.blood:58 | Require completion with a 10-second server limit, 15-second total client timeout, throwing result overflow, at most 4096 rows and 1 MiB response data. |
 | sql-ch-no-replay | sdk/clickhouse/README.md:26 | Each accepted operation sends one independent POST and does not automatically retry an uncertain write. |
-| sql-ch-response | sdk/clickhouse/clickhouse.blood:80 | Only HTTP 200 with no exception-code header and a nonempty query ID permits response decoding. |
-| sql-ch-query-result | sdk/clickhouse/clickhouse.blood:90 | A query must decode typed JSON data with no exception and a matching row count within the limit. |
-| sql-ch-exec-result | sdk/clickhouse/clickhouse.blood:99 | An exec response with any body is not success. |
+| sql-ch-response | sdk/clickhouse/clickhouse.blood:84 | Only HTTP 200 with no exception-code header and a nonempty query ID permits response decoding. |
+| sql-ch-query-result | sdk/clickhouse/clickhouse.blood:94 | A query must decode typed JSON data with no exception and a matching row count within the limit. |
+| sql-ch-exec-result | sdk/clickhouse/clickhouse.blood:103 | An exec response with any body is not success. |
 | sql-ch-migration-files | sdk/clickhouse/scripts.blood:55 | Only digits_description.up.sql names participate, numeric overflow and duplicate versions fail and execution order is numeric. |
 | sql-ch-migration-input | sdk/clickhouse/scripts.blood:65 | Before acquiring a lock require at most 1024 regular, non-symlink UTF-8 files, each at most 256 KiB, totaling at most 16 MiB, with digests available. |
 | sql-ch-migration-split | sdk/clickhouse/scripts.blood:10 | Split only unquoted, uncommented semicolons, require 1–256 nonempty SQL statements and reject NUL, bare dollar syntax, nested blocks and unterminated quotes or blocks. |

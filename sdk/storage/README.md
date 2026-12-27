@@ -39,6 +39,8 @@ The private example looks up `SENKETSU_SECRET_SERVICE_BILLING__ApiKey`. Use `sco
 
 `optional()` returns `None` only for an unset variable; `value()` fails when unset. An explicitly empty string counts as set. Values are `std.Redacted<str>`: interpolation is redacted and there is no JSON encoder. Call `.expose()` only at the point of use. Requires `std.sys.Env`; failures are `SecretError`.
 
+Those are low-level lookups. For validated per-service access, cached reads, optional deployment requirements and isolated unit overrides, use a [secret store](CONFIG.md#secrets).
+
 ## Typed JSON
 
 ```blood
