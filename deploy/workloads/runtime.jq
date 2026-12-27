@@ -22,5 +22,10 @@
             ({PORT:"9400",SENKETSU_BIND_ALL:"1",SENKETSU_DEV:"0"};
              .[$peer.env] = $peer.base_url)),
           ports: (if $runtime.hosted_gateways != [] then ["127.0.0.1::9400"] else [] end)
-        }))
+        }
+      | if $images[0][$group].runtime_sha256 then
+          .[$group].environment.SENKETSU_RUNTIME_SHA256 = $images[0][$group].runtime_sha256
+          | .[$group].volumes = [{type:"bind", source:("./" + $group + ".runtime.json"),
+              target:"/app/runtime.json", read_only:true, bind:{create_host_path:false}}]
+        else . end))
   }

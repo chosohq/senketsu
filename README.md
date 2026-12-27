@@ -40,7 +40,7 @@ The order ID is in the response. Read `/orders/{id}` twice to see a database loo
 | --- | --- |
 | `/#requests` | Send a request to a public route and follow its trace. |
 | `/#traces` | Inspect parent/child timing, resource names, SQL templates and logs. |
-| `/#pubsub` | Follow deliveries to traces, pause and resume a local subscription, or requeue a dead letter. |
+| `/#pubsub` | Follow deliveries to traces, pause or resume a subscription, and release delayed retries or dead letters under the current filter. |
 | `/#databases` | Browse live PostgreSQL rows and structure. `SENKETSU_SQL=1 bin/senketsu run` also enables the query console and inserts. Use only with disposable local data. |
 | `/#catalog` | Filter services, group by domain or folder, and expand the directed architecture map. |
 | `/#buckets`, `/#cron` | Inspect generated receipts or trigger the daily summary manually. |

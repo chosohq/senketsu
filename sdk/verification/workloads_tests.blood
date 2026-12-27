@@ -896,3 +896,170 @@ test "proof workloads-api-consumption" {
         assert_rule<WorkloadTicks, WorkloadTickState, bool>("workloads-api-consumption", WorkloadTicks {})
     }
 }
+
+priv fn mount_binding(grouped: bool) -> Workload {
+    let w = workload_fixture(grouped)
+    w.metadata.environment.name = "development"
+    w.hosted_workers.push("web.index")
+    move w
+}
+
+priv fn mount_placement(grouped: bool) -> ImagePlacement {
+    let c = workload_catalog()
+    let services: Vec<Service> = [Service { name: "web", calls: ["data-hub"] }]
+    if grouped { services.push(Service { name: "data-hub" }) }
+    ImagePlacement {
+        app: "shop", workload: "api", services,
+        uses: c.uses.clone(), hosted_workers: ["web.index"], hosted_gateways: ["edge"],
+    }
+}
+
+priv fn mount_stage(w: Workload, grouped: bool)
+    needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/app")?
+    std.sys.write_text("/app/placement.json", std.json.encode(mount_placement(grouped)))?
+    let text = std.json.encode(w)
+    std.sys.write_text("/app/runtime.json", text)?
+    std.sys.Env.Test.set("SENKETSU_RUNTIME", "/app/runtime.json")
+    std.sys.Env.Test.set("SENKETSU_RUNTIME_SHA256", text)
+}
+
+priv fn mount_accepts() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let text = mounted_file("/app/runtime.json") ?? return false
+    (try check_mounted_workload(text, text)).is_ok()
+}
+
+priv fn mount_file(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let w = mount_binding(false)
+        mount_stage(w, false) ?? return .Violation
+        let path = if i % 2 == 0 { "/app/runtime.json" } else { "/app/placement.json" }
+        let bytes = std.sys.Fs.read(path) ?? return .Violation
+        if i >= 2 { std.sys.Fs.remove(path) ?? return .Violation }
+        if i >= 12 {
+            std.sys.Fs.write(path, Vec.filled<u8>(16_777_216 + i - 12, 32)) ?? return .Violation
+            let file: Option<str> = try mounted_file(path)
+            return observe(file.is_some() == (i == 12), i == 13)
+        }
+        match i / 2 {
+            2 => {
+                std.sys.Fs.write("/actual", bytes) ?? return .Violation
+                std.sys.Fs.symlink("/actual", path) ?? return .Violation
+            }
+            3 => std.sys.Fs.make_dir_all(path) ?? return .Violation
+            4 => std.sys.Fs.write_atomic(path, b"\xff") ?? return .Violation
+            5 => {
+                std.sys.write_text(path, "{") ?? return .Violation
+                if i % 2 == 0 { std.sys.Env.Test.set("SENKETSU_RUNTIME_SHA256", "{") }
+            }
+            _ => ()
+        }
+        let ok = mount_accepts()
+        observe(ok == (i < 2), !ok)
+    }
+}
+
+priv fn mount_pin(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let w = mount_binding(i % 2 == 1)
+        mount_stage(w, i % 2 == 1) ?? return .Violation
+        let key = "SENKETSU_RUNTIME_SHA256"
+        let text = std.json.encode(w)
+        let changed = text.replace("\"colocated\":", "\"app_configs\":{},\"colocated\":")
+        if i / 2 == 1 || i / 2 == 2 { std.sys.write_text("/app/runtime.json", changed) ?? return .Violation }
+        if i / 2 == 1 { std.sys.Env.Test.set(key, changed) }
+        if i / 2 == 3 { std.sys.Env.Test.unset(key) }
+        if i / 2 == 4 { std.sys.Env.Test.set(key, "") }
+        if i / 2 == 5 { std.sys.Env.Test.set(key, "$text\n") }
+        let ok = mount_accepts()
+        observe(ok == (i < 4), !ok)
+    }
+}
+
+priv fn mount_target(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let targets = ["self-hosted", "aws", "gcp", "other"]
+        let w = mount_binding(true)
+        w.metadata.target = targets[i % 4].clone()
+        mount_stage(w, true) ?? return .Violation
+        std.sys.Env.Test.set("SENKETSU_TARGET", targets[i / 4 % 4])
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", ["external", "local", "bad"][i / 16 % 3])
+        if i / 48 == 1 { std.sys.Env.Test.unset("SENKETSU_RUNTIME") }
+        if i / 48 == 2 { std.sys.Env.Test.set("SENKETSU_RUNTIME", "/other") }
+        let ok = mount_accepts()
+        observe(ok == (i == 0 || i == 5 || i == 10 || i == 16), !ok)
+    }
+}
+
+priv fn mount_environment(i: u64) -> Observation {
+    let w = mount_binding(false)
+    w.metadata.environment.name = ["development", "pr-42", "", "pr--42", "Upper", "a".repeat(64)][i / 3].clone()
+    w.metadata.environment.type = ["development", "ephemeral", "preview"][i % 3].clone()
+    let ok = (try check_placement(mount_placement(false), w)).is_ok()
+    observe(ok == (i == 0 || i == 4), !ok)
+}
+
+priv fn mount_match(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let grouped = i % 2 == 1
+        let w = mount_binding(grouped != (i / 2 == 3))
+        match i / 2 {
+            1 => w.metadata.app = "foreign"
+            2 => w.metadata.workload = "another"
+            4 => w.hosted_workers.clear()
+            5 => w.hosted_workers[0] = "web.sync"
+            6 => w.hosted_gateways.clear()
+            7 => w.hosted_gateways.push("other")
+            8 => w.hosted_services[0] = "other"
+            _ => ()
+        }
+        mount_stage(w, grouped) ?? return .Violation
+        let ok = mount_accepts()
+        observe(ok == (i < 2), !ok)
+    }
+}
+
+priv fn mount_edges(i: u64) -> Observation {
+    let grouped = i % 2 == 1
+    let w = mount_binding(grouped)
+    if i / 2 == 1 { w.service_grants.insert("web", []) }
+    if i / 2 == 2 { w.service_grants.insert("web", [workload_grant("read"), workload_grant("write")]) }
+    if i / 2 == 3 { w.colocated.clear(); w.service_discovery = Map.new() }
+    if i / 2 == 4 { w.service_discovery.insert("data-hub", WorkloadPeer { env: "OTHER", base_url: "http://data" }) }
+    if i / 2 == 5 { w.colocated.push("other") }
+    let ok = (try check_placement(mount_placement(grouped), w)).is_ok()
+    observe(ok == (i < 2), !ok)
+}
+
+priv fn mount_exec(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let w = mount_binding(false)
+        if i % 2 == 1 { w.metadata.app = "other" }
+        mount_stage(w, false) ?? return .Violation
+        std.sys.Env.Test.set("PORT", "8111")
+        if i >= 4 { std.sys.Env.Test.push_arg("index") }
+        let mut_args: Vec<str> = []
+        let started = false
+        if mount_accepts() {
+            mut_args.push("/app/app")
+            for arg in std.os.args() { mut_args.push(arg.clone()) }
+            let env = std.sys.Env.snapshot()
+            if env.get("PORT") != .Some("8111") { return .Violation }
+            started = i % 4 < 2
+        }
+        let expected: Vec<str> = if i % 2 == 1 { [] } else if i >= 4 { ["/app/app", "index"] } else { ["/app/app"] }
+        observe(mut_args == expected && started == (i == 0 || i == 4), !started)
+    }
+}
+
+test "proof workloads-mount-file" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("workloads-mount-file", 14, mount_file)
+        assert_inputs("workloads-mount-pin", 12, mount_pin)
+        assert_inputs("workloads-mount-target", 144, mount_target)
+        assert_inputs("workloads-mount-environment", 18, mount_environment)
+        assert_inputs("workloads-mount-placement", 18, mount_match)
+        assert_inputs("workloads-mount-edges", 12, mount_edges)
+        assert_inputs("workloads-mount-exec", 8, mount_exec)
+    }
+}

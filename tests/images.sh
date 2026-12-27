@@ -48,3 +48,4 @@ chmod 0444 "$tmp/bad"
 if timeout 12 docker run --rm --network none --read-only -v "$tmp/bad:/app/runtime.json:ro" "$image" >"$tmp/rejected" 2>&1; then exit 1; fi
 grep -qx 'blood failure: std.sys.IoError' "$tmp/rejected"
 printf 'Generic packages: independent Blood entry, locked image, loopback gateway and binding drift passed\n'
+bash tests/promotion.sh

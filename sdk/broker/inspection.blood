@@ -25,7 +25,11 @@ pub fn broker_inspection_schema(mut db: pg.Conn) needs { std.sys.Net, std.sys.Po
             IF TG_OP = 'DELETE' THEN
                 item := OLD;
                 event := CASE WHEN OLD.lease_token IS NOT NULL AND OLD.lease_until > statement_timestamp()
-                              THEN 'acknowledged' ELSE 'expired' END;
+                              THEN 'acknowledged'
+                              WHEN OLD.dead_at <= statement_timestamp()
+                                OR (OLD.attempt > 0 AND OLD.available_at > statement_timestamp()
+                                    AND (OLD.expires_at IS NULL OR OLD.expires_at > statement_timestamp()))
+                              THEN 'discarded' ELSE 'expired' END;
             ELSE
                 item := NEW;
                 IF TG_OP = 'INSERT' THEN event := 'published';
@@ -83,6 +87,8 @@ pub struct QueueSnapshot {
     pub active: u64,
     pub failed: u64,
     pub entries: Vec<QueueEntry>,
+    @std.Json(omit_empty)
+    pub release: str = "",
 }
 
 pub fn Subscription.set_paused<T>(sub: Subscription<T>, mut db: pg.Conn, paused: bool)
@@ -159,6 +165,7 @@ pub fn Subscription.inspect<T>(sub: Subscription<T>, mut db: pg.Conn, body: str,
         if !req.id.is_empty() { return http.Response.status_json(400) }
         0
     }
+    let release = ""
     match req.action {
         "queue" | "history" | "failed" | "show" => ()
         "pause" | "resume" => {
@@ -167,11 +174,17 @@ pub fn Subscription.inspect<T>(sub: Subscription<T>, mut db: pg.Conn, body: str,
         }
         "release" => {
             if !control { return http.Response.status_json(403) }
-            if !(sub.replay(mut db, id) ?? return http.Response.status_json(503)) { return http.Response.status_json(409) }
+            release = match sub.release(mut db, id) ?? return http.Response.status_json(503) {
+                .Ineligible => return http.Response.status_json(409),
+                .Woken => "woken",
+                .Requeued => "requeued",
+                .Discarded => "discarded",
+            }
         }
         _ => return http.Response.status_json(400)
     }
     let snapshot = queue_snapshot(sub, mut db, req, control) ?? return http.Response.status_json(503)
     if req.action == "show" && snapshot.entries.is_empty() { return http.Response.status_json(404) }
+    snapshot.release = move release
     http.Response.json(200, snapshot)
 }
