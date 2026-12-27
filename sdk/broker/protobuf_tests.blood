@@ -1,0 +1,101 @@
+namespace senketsu
+
+priv struct BrokerProtoRecord {
+    pub title: str = "",
+    pub id: u64 = 0,
+    pub tags: Vec<str> = [],
+    pub unknown: proto.UnknownFields = proto.UnknownFields.empty(),
+}
+
+impl Protobuf for BrokerProtoRecord {
+    fn write_proto(value: BrokerProtoRecord, mut writer: proto.Writer) {
+        writer.string(1, value.title)
+        writer.uint64(2, value.id)
+        for tag in value.tags { writer.present_string(3, tag) }
+        writer.unknown_fields(value.unknown)
+    }
+
+    fn read_proto(mut reader: proto.Reader, data: [u8]) -> BrokerProtoRecord fails { proto.Error } {
+        let value = BrokerProtoRecord {}
+        while reader.next(data)? is .Some(field) {
+            match field.number() {
+                1 if field.wire() is .LengthDelimited => value.title = reader.string(data, field)?,
+                2 if field.wire() is .Varint => value.id = reader.uint64(data, field)?,
+                3 if field.wire() is .LengthDelimited => value.tags.push(reader.string(data, field)?),
+                _ => reader.keep_unknown(data, field, mut value.unknown)?,
+            }
+        }
+        value
+    }
+}
+
+test "broker protobuf agrees with protoc for strings, multibyte varints and repeated fields" {
+    let topic = Topic.protobuf<BrokerProtoRecord>("records")
+    let record = BrokerProtoRecord { title: "É\0", id: 150, tags: ["", "b"] }
+    let wire: Vec<u8> = [10, 3, 195, 137, 0, 16, 150, 1, 26, 0, 26, 1, 98]
+    assert broker_payload(topic, record)? == wire
+    let .Some(copy) = broker_decode_proto<BrokerProtoRecord>(wire) else { fail pg.Error.Codec("missing record") }
+    assert copy.title == record.title && copy.id == 150 && copy.tags == record.tags
+    assert broker_payload(topic, BrokerProtoRecord {})?.is_empty()
+    assert broker_decode_proto<BrokerProtoRecord>([0]).is_none()
+    assert broker_decode_proto<BrokerProtoRecord>([10, 1, 255]).is_none()
+    assert broker_decode_proto<BrokerProtoRecord>([16, 128]).is_none()
+}
+
+test "broker binds protobuf independently of raw and JSON and preserves unknown fields and confirmed acks" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.protobuf<BrokerProtoRecord>("records").exactly_once()
+            let sub = topic.subscription("archive")
+            sub.register(mut db)?
+            let raw = Topic.raw("records").exactly_once()
+            let json = Topic.new<str>("records").exactly_once()
+            assert (try raw.subscription("other").register(mut peer)) is .Err(.Config(_))
+            assert (try json.subscription("archive").register(mut peer)) is .Err(.Config(_))
+            assert (try raw.publish(mut peer, [16, 1])) is .Err(.Config(_))
+            let record = BrokerProtoRecord { id: 150 }
+            record.unknown.push_raw([80, 1])
+            let id = topic.publish_ordered(mut db, record, "key")?
+            assert (try raw.subscription("archive").claim(mut peer)) is .Err(.Config(_))
+            assert (try Topic.protobuf<BrokerProtoRecord>("records").subscription("archive").claim(mut peer)) is .Err(.Config(_))
+            let _ = peer.simple_query("SET bytea_output = 'escape'")?
+            let msg = broker_read(sub, mut peer)?
+            assert msg.id == id && msg.attempt == 1 && msg.ordering_key == "key"
+            assert msg.data.id == 150 && msg.raw_data == [16, 150, 1, 80, 1]
+            assert broker_payload(topic, msg.data)? == msg.raw_data
+            assert msg.ack(mut peer)? && msg.ack(mut db)?
+            let _ = topic.publish(mut db, BrokerProtoRecord {})?
+            let empty = broker_read(sub, mut peer)?
+            assert empty.raw_data.is_empty() && empty.data.id == 0 && empty.ack(mut peer)?
+        }?
+    }
+}
+
+test "broker preflights protobuf batches and retries invalid wire data without exposing it" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.protobuf<BrokerProtoRecord>("records")
+            let sub = topic.subscription("archive")
+            sub.policy = .{ max_attempts: 2, retry_ms: 0 }
+            sub.register(mut db)?
+            let invalid = BrokerProtoRecord {}
+            invalid.unknown.push_raw([16, 128])
+            let items: Vec<Publication<BrokerProtoRecord>> = [
+                Publication { data: BrokerProtoRecord {} },
+                Publication { data: move invalid },
+            ]
+            assert (try topic.publish_batch(mut db, items)) is .Err(.Codec(_))
+            let oversized = BrokerProtoRecord { title: std.text.repeat("x", BROKER_MAX_PAYLOAD) }
+            assert (try topic.publish(mut db, oversized)) is .Err(.Codec(_))
+            assert sub.claim(mut peer)?.is_none()
+            let id = topic.publish(mut db, BrokerProtoRecord { id: 1 })?
+            let _ = db.simple_query("UPDATE senketsu_deliveries SET raw_payload = decode('1080', 'hex')")?
+            assert (try sub.claim(mut peer)) is .Err(.Codec(_))
+            assert sub.dead_letters(mut peer, 1)?.is_empty()
+            assert (try sub.claim(mut db)) is .Err(.Codec(_))
+            let dead = sub.dead_letters(mut peer, 1)?
+            assert dead.len() == 1 && dead[0].id == id && dead[0].attempt == 2
+            assert dead[0].reason == "invalid-payload"
+        }?
+    }
+}

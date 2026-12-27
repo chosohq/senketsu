@@ -46,16 +46,27 @@ pub fn Subscription.register<T>(sub: Subscription<T>, mut db: pg.Conn)
 
 pub fn Subscription.register_filtered<T>(sub: Subscription<T>, mut db: pg.Conn, filter: Map<str, str>)
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    broker_validate(sub)?
     if !message_map_valid(filter) { fail .Config("invalid subscription filter") }
+    sub.register_filter(mut db, filter, "")?
+}
+
+pub fn Subscription.register_expression<T>(sub: Subscription<T>, mut db: pg.Conn, expression: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let (path, variables) = broker_filter(expression)?
+    sub.register_filter(mut db, variables, path)?
+}
+
+priv fn Subscription.register_filter<T>(sub: Subscription<T>, mut db: pg.Conn, values: Map<str, str>, path: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    broker_validate(sub)?
     if db.tx_status() == .Idle {
-        db.tx { mut tx => sub.install(mut tx, filter)? }?
+        db.tx { mut tx => sub.install(mut tx, values, path)? }?
     } else {
-        sub.install(mut db, filter)?
+        sub.install(mut db, values, path)?
     }
 }
 
-priv fn Subscription.install<T>(sub: Subscription<T>, mut db: pg.Conn, filter: Map<str, str>)
+priv fn Subscription.install<T>(sub: Subscription<T>, mut db: pg.Conn, values: Map<str, str>, path: str)
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let lock = db.query(r"
         SELECT pg_advisory_xact_lock(1838572809, hashtext($1))
@@ -64,15 +75,18 @@ priv fn Subscription.install<T>(sub: Subscription<T>, mut db: pg.Conn, filter: M
     if lock.rows.is_empty() { fail .Config("subscription registration requires read committed isolation") }
     let count = db.exec(r"
         INSERT INTO senketsu_subscriptions(topic, name, filter_by, wire, confirmed, policy)
-        SELECT $1, $2, $3::jsonb, $4, $5::boolean, $6::jsonb
+        SELECT $1, $2, CASE WHEN $7::text = '' THEN $3::jsonb
+                            ELSE jsonb_build_array('attrs-v1', $7::jsonpath::text, $3::jsonb) END,
+               $4, $5::boolean, $6::jsonb
         WHERE NOT EXISTS (
             SELECT FROM senketsu_subscriptions WHERE topic = $1 AND (wire <> $4 OR confirmed <> $5)
         )
         ON CONFLICT (topic, name) DO UPDATE SET filter_by = excluded.filter_by, policy = excluded.policy
         WHERE senketsu_subscriptions.wire = excluded.wire AND senketsu_subscriptions.confirmed = excluded.confirmed",
         [
-            pg.Param.text(sub.topic.name), pg.Param.text(sub.name), pg.Param.text(std.json.encode(filter)),
-            pg.Param.text(sub.topic.wire), pg.Param.text("${sub.topic.confirmed}"), pg.Param.text(std.json.encode(sub.policy))
+            pg.Param.text(sub.topic.name), pg.Param.text(sub.name), pg.Param.text(std.json.encode(values)),
+            pg.Param.text(sub.topic.wire), pg.Param.text("${sub.topic.confirmed}"), pg.Param.text(std.json.encode(sub.policy)),
+            pg.Param.text(path)
         ], 0, .None)?
     if count != 1 { fail .Config("incompatible topic encoding or delivery guarantee") }
 }
@@ -140,19 +154,29 @@ priv fn Topic.enqueue<T>(topic: Topic<T>, mut db: pg.Conn, move payload: Vec<u8>
             SELECT CASE WHEN $2::text <> '' THEN
                 pg_advisory_xact_lock(hashtextextended($1, hashtextextended($2, 0))) END
         ), subscribers AS MATERIALIZED (
-            SELECT name, filter_by, policy, wire, confirmed FROM senketsu_subscriptions WHERE topic = $1
+            SELECT name, policy, wire, confirmed,
+                   CASE jsonb_typeof(filter_by)
+                       WHEN 'object' THEN ($4::jsonb -> 'attributes') @> filter_by
+                       WHEN 'array' THEN CASE WHEN jsonb_array_length(filter_by) = 3
+                           AND filter_by ->> 0 = 'attrs-v1' AND jsonb_typeof(filter_by -> 1) = 'string'
+                           AND jsonb_typeof(filter_by -> 2) = 'object'
+                           THEN jsonb_path_match($4::jsonb -> 'attributes', (filter_by ->> 1)::jsonpath, filter_by -> 2)
+                       END
+                   END AS matches
+            FROM senketsu_subscriptions WHERE topic = $1
         ), message AS MATERIALIZED (
             SELECT nextval('senketsu_broker_seq') AS id,
                    CASE WHEN $5 = 'json' THEN convert_from($3::bytea, 'UTF8')::json ELSE 'null'::json END AS payload,
                    CASE WHEN $5 <> 'json' THEN $3::bytea END AS raw_payload
             FROM gate WHERE EXISTS (SELECT FROM subscribers)
-              AND NOT EXISTS (SELECT FROM subscribers WHERE wire <> $5 OR confirmed <> $6::boolean OR policy IS NULL)
+              AND NOT EXISTS (SELECT FROM subscribers WHERE wire <> $5 OR confirmed <> $6::boolean
+                               OR policy IS NULL OR matches IS NULL)
         ), queued AS (
             INSERT INTO senketsu_deliveries(topic, subscription, message_id, position, ordering_key,
                                              payload, raw_payload, context, expires_at)
             SELECT $1, s.name, m.id, m.id, $2, m.payload, m.raw_payload, $4::json,
                    statement_timestamp() + (s.policy ->> 'retention_ms')::bigint * interval '1 millisecond'
-            FROM message m CROSS JOIN subscribers s WHERE ($4::jsonb -> 'attributes') @> s.filter_by
+            FROM message m CROSS JOIN subscribers s WHERE s.matches
         )
         SELECT id FROM message",
         [

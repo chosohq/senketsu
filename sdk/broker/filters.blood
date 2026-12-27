@@ -1,0 +1,183 @@
+namespace senketsu
+
+priv struct BrokerFilter {
+    priv source: str,
+    priv at: u64 = 0,
+    priv tests: u64 = 0,
+    priv variables: Map<str, str> = Map.new(),
+}
+
+priv fn broker_filter(source: str) -> (str, Map<str, str>) fails { pg.Error } {
+    if source.len() > 4096 { fail .Config("subscription expression exceeds 4096 bytes") }
+    let parser = BrokerFilter { source: source.clone() }
+    let path = parser.expression(0)?
+    parser.space()
+    if parser.at != source.len() { fail parser.invalid("unexpected token") }
+    (move path, move parser.variables)
+}
+
+priv fn BrokerFilter.invalid(p: BrokerFilter, reason: str) -> pg.Error {
+    .Config("subscription expression at byte ${p.at}: $reason")
+}
+
+priv fn BrokerFilter.space(mut p: BrokerFilter) {
+    while p.at < p.source.len() {
+        let c = p.source.byte(p.at)
+        if c != 32 && c != 9 && c != 10 && c != 13 { break }
+        p.at += 1
+    }
+}
+
+priv fn broker_identifier(c: u8) -> bool {
+    letter(c) || (c >= 48 && c <= 57)
+}
+
+priv fn BrokerFilter.take(mut p: BrokerFilter, token: str) -> bool {
+    p.space()
+    if !p.source[p.at..].starts_with(token) { return false }
+    let end = p.at + token.len()
+    if letter(token.byte(0)) && end < p.source.len() && broker_identifier(p.source.byte(end)) { return false }
+    p.at = end
+    true
+}
+
+priv fn BrokerFilter.expect(mut p: BrokerFilter, token: str) fails { pg.Error } {
+    if !p.take(token) { fail p.invalid("expected $token") }
+}
+
+priv fn BrokerFilter.literal(mut p: BrokerFilter) -> str fails { pg.Error } {
+    p.space()
+    if p.at == p.source.len() { fail p.invalid("expected a string") }
+    let quote = p.source.byte(p.at)
+    if quote != 34 && quote != 39 { fail p.invalid("expected a string") }
+    p.at += 1
+    let start = p.at
+    while p.at < p.source.len() && p.source.byte(p.at) != quote { p.at += 1 }
+    if p.at == p.source.len() { fail p.invalid("unterminated string") }
+    if p.at == start || p.at - start > 1024 { fail p.invalid("string must contain 1 to 1024 bytes") }
+    let value = p.source[start..p.at].clone()
+    for c in value.chars() {
+        if c < 32 || c == 34 || c == 92 || (c >= 127 && c <= 159) { fail p.invalid("unsupported string character") }
+    }
+    p.at += 1
+    value
+}
+
+priv fn BrokerFilter.attribute(p: BrokerFilter, key: str) -> str fails { pg.Error } {
+    if !valid_name(key, "field") || key.starts_with("senketsu-") { fail p.invalid("invalid attribute name") }
+    let path = r"$."
+    path.push(std.json.encode(key))
+    path
+}
+
+priv fn BrokerFilter.selector(mut p: BrokerFilter) -> str fails { pg.Error } {
+    if p.take("[") {
+        let key = p.literal()?
+        p.expect("]")?
+        return p.attribute(key)?
+    }
+    p.expect(".")?
+    p.space()
+    let start = p.at
+    while p.at < p.source.len() && broker_identifier(p.source.byte(p.at)) { p.at += 1 }
+    p.attribute(p.source[start..p.at])?
+}
+
+priv fn BrokerFilter.bind(mut p: BrokerFilter, move value: str) -> str fails { pg.Error } {
+    if p.variables.len() >= 64 { fail p.invalid("too many values") }
+    let name = "v${p.variables.len()}"
+    p.variables.insert(name.clone(), move value)
+    let variable = r"$"
+    variable.push(name)
+    variable
+}
+
+priv fn BrokerFilter.negative(mut p: BrokerFilter) -> bool fails { pg.Error } {
+    if p.take("==") { return false }
+    p.expect("!=")?
+    true
+}
+
+priv fn broker_comparison(key: str, variable: str, negative: bool) -> str {
+    if negative { "!($key == $variable)" } else { "($key == $variable)" }
+}
+
+priv fn BrokerFilter.predicate(mut p: BrokerFilter) -> str fails { pg.Error } {
+    if p.tests >= 64 { fail p.invalid("too many predicates") }
+    p.tests += 1
+    if p.take("has") {
+        p.expect("(")?
+        p.expect("attrs")?
+        let key = p.selector()?
+        p.expect(")")?
+        return "exists($key)"
+    }
+    if !p.take("attrs") {
+        let value = p.literal()?
+        if p.take("in") {
+            p.expect("attrs")?
+            let key = p.attribute(value)?
+            return "exists($key)"
+        }
+        let negative = p.negative()?
+        p.expect("attrs")?
+        let key = p.selector()?
+        return broker_comparison(key, p.bind(move value)?, negative)
+    }
+    let key = p.selector()?
+    if p.take("in") {
+        p.expect("[")?
+        let options: Vec<str> = []
+        loop {
+            let value = p.literal()?
+            options.push(broker_comparison(key, p.bind(move value)?, false))
+            if !p.take(",") { break }
+        }
+        p.expect("]")?
+        let choices = std.text.join(options, " || ")
+        return "($choices)"
+    }
+    if p.take(".") {
+        p.expect("startsWith")?
+        p.expect("(")?
+        let value = p.literal()?
+        p.expect(")")?
+        let variable = p.bind(move value)?
+        return "($key starts with $variable)"
+    }
+    let negative = p.negative()?
+    let value = p.literal()?
+    broker_comparison(key, p.bind(move value)?, negative)
+}
+
+priv fn BrokerFilter.unary(mut p: BrokerFilter, depth: u64) -> str fails { pg.Error } {
+    if depth > 16 { fail p.invalid("too much nesting") }
+    if p.take("!") {
+        let inner = p.unary(depth + 1)?
+        return "!($inner)"
+    }
+    if p.take("(") {
+        let inner = p.expression(depth + 1)?
+        p.expect(")")?
+        return "($inner)"
+    }
+    p.predicate()?
+}
+
+priv fn BrokerFilter.conjunction(mut p: BrokerFilter, depth: u64) -> str fails { pg.Error } {
+    let path = p.unary(depth)?
+    while p.take("&&") {
+        path.push(" && ")
+        path.push(p.unary(depth)?)
+    }
+    path
+}
+
+priv fn BrokerFilter.expression(mut p: BrokerFilter, depth: u64) -> str fails { pg.Error } {
+    let path = p.conjunction(depth)?
+    while p.take("||") {
+        path.push(" || ")
+        path.push(p.conjunction(depth)?)
+    }
+    path
+}

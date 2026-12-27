@@ -101,6 +101,28 @@ discover | jq -e '
   and any(.uses[]; .kind == "topic" and .action == "publish")
   and any(.uses[]; .kind == "subscription" and .action == "consume")
 ' >/dev/null
+cat >"$extra" <<'BLOOD'
+namespace library
+
+struct Event { id: u64 = 0 }
+impl senketsu.Protobuf for Event {
+    fn write_proto(value: Event, mut writer: proto.Writer) { writer.uint64(1, value.id) }
+    fn read_proto(mut reader: proto.Reader, data: [u8]) -> Event fails { proto.Error } {
+        let value = Event {}
+        while reader.next(data)? is .Some(field) { value.id = reader.uint64(data, field)? }
+        value
+    }
+}
+fn updates() -> senketsu.Topic<Event> { senketsu.Topic.protobuf<Event>("events").exactly_once() }
+fn filtered() -> senketsu.Subscription<Event> { updates().subscription("local") }
+fn register(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    filtered().register_expression(mut db, "has(attrs.source)")?
+}
+BLOOD
+discover --locations | jq -e '
+  any(.resources[]; .kind == "topic" and .name == "events" and .detail == "protobuf:confirmed")
+  and any(.sites[]; .operation == "register_expression" and .name == "local" and .action == "consume")
+' >/dev/null
 printf 'Discovery: compiler bindings, reader grants, catalog agreement and rejected aliases passed\n'
 
 root=apps
