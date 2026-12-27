@@ -21,6 +21,12 @@ checks its pinned SHA-256 before extraction and installs it under
 against `package.lock`. Repeat `setup` after dependency changes. Checks,
 builds and tests run with `--frozen`.
 
+## Starting a Blood app
+
+`bin/senketsu app new book-shop` creates `examples/book-shop` with an editable `greeter/handler.blood`, `main.blood`, package and discovery manifests, and a generated `registry.blood`. It prints the exact entry and source root to run. `bin/senketsu service new catalog --app examples/book-shop` adds `catalog/handler.blood` and updates registration. Start the app with `SENKETSU_ENTRY=app_book_shop.main SENKETSU_SOURCES=examples/book-shop bin/senketsu run`. A name such as `book-shop` becomes `app_book_shop` in Blood; registered service names and paths retain their hyphens.
+
+`service new` is for generated starters. It doesn't overwrite existing services or replace hand-edited registry or manifest contents. Once you customize registration, declare additional services manually. For an existing member, `bin/senketsu app init ROOT APP SERVICE DIR` writes only a `senketsu.app.json` for `SERVICE` at the existing subdirectory `ROOT/DIR`. It never rewrites the package, application or workspace; follow up with `bin/senketsu discover ROOT --locations` to verify the compiler can resolve it.
+
 ## Local development
 
 `bin/senketsu discover ROOT --locations` prints a [static infrastructure catalog](../codegen/discovery/README.md) for a package with service roots. Use `SENKETSU_SOURCES=ROOT` to cross-check a compiled plan. The ordinary explicit-catalog workflow does not require a manifest.
@@ -85,6 +91,7 @@ bin/senketsu cron trigger daily-summary --execution-id replay-42
 An explicit execution ID sends an empty POST and `X-Senketsu-Cron-Execution` (1–128 printable ASCII characters, no spaces). Implement `CronReplay` and call `runtime.run_with_replay()` to support it. The storefront deduplicates a repeated ID in PostgreSQL and reserves the `daily-summary:` prefix for scheduled runs. Use `cron NAME` without the flag to generate a fresh ID.
 
 `bin/senketsu run --detach` starts a [checkout-local watch session](../docs/sessions.md); `session status` prints the port, `session attach` follows its lifecycle and `session stop` shuts it down.
+`run list`, `run status`, `run attach` and `run stop` are aliases for the corresponding session commands.
 
 `bin/senketsu namespace fork SOURCE_CHECKOUT` [copies stopped development data](../docs/namespaces.md) into a fresh matching checkout without transferring queue or acknowledgement state. `namespace smoke /orders` checks the checkout's own app and data on a temporary loopback port.
 

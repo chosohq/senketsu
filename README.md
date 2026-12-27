@@ -47,6 +47,17 @@ The developer plane is loopback-only by default. Don't proxy it to an untrusted 
 
 ## Build your own application
 
+Create a local Blood workspace member and add a second service:
+
+```sh
+bin/senketsu app new book-shop
+bin/senketsu service new catalog --app examples/book-shop
+export SENKETSU_ENTRY=app_book_shop.main SENKETSU_SOURCES=examples/book-shop
+bin/senketsu run --watch
+```
+
+Open `/greeter/Ada` and `/catalog/Ada` on the local app. The [starter](bin/README.md#starting-a-blood-app) creates editable handlers, a registry and a discovery manifest. No cloud account is involved. Unset `SENKETSU_ENTRY` and `SENKETSU_SOURCES` to return to the storefront.
+
 Use `examples/hello` as a workspace member template. Choose a new package name, namespace and entry in `package.blood` and `main.blood`. Select it with `SENKETSU_ENTRY=<namespace>.main`. The only entry-specific instruction to the runner is `plan`: the app must be able to validate and print a JSON catalog **without** connecting to infrastructure.
 
 1. Return a `senketsu.Catalog` from Blood. Declare service names, domains, downstream calls and routes. A route is private unless `public: true`. `senketsu.configure` validates the plan before acquiring resources.
@@ -96,6 +107,7 @@ bash tests/policy.sh
 bash tests/codegen.sh
 bash tests/graphql.sh
 bash tests/discovery.sh
+bash tests/scaffold.sh
 bin/senketsu generate grpc setup
 bash tests/grpc.sh
 bash tests/grpc-streaming.sh
@@ -116,6 +128,7 @@ bin/senketsu provider
 (cd providers/bridge && go mod verify && go vet ./... && go test -race ./...)
 bash tests/multiworker.sh
 bash tests/roles.sh
+bash tests/permissions.sh
 bash tests/isolated-cloud.sh
 bash tests/managed.sh
 bash tests/recovery.sh
