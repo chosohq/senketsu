@@ -1,0 +1,99 @@
+namespace rpcgen
+
+priv struct Inputs {
+    priv sources: Vec<proto.gen.SourceFile> = []
+    priv originals: Map<str, Source> = Map.new()
+    priv references: Map<str, Vec<Reference>> = Map.new()
+    priv bytes: u64 = 0
+}
+
+priv fn Inputs.diagnostic(inputs: Inputs, diagnostics: Vec<proto.gen.Diagnostic>) -> Invalid {
+    let d = diagnostics[0].clone()
+    if inputs.originals.get_view(d.file) is .Some(source) {
+        d.span = position(source, d.span.offset)
+    }
+    if d.related is .Some(note) {
+        if inputs.originals.get_view(note.file) is .Some(source) {
+            let updated = note.clone()
+            updated.span = position(source, note.span.offset)
+            d.related = .Some(move updated)
+        }
+    }
+    Invalid { reason: d.render() }
+}
+
+priv fn Inputs.load(mut inputs: Inputs, spec: Selection, path: str)
+    needs { std.sys.Fs } fails { Invalid } {
+    if inputs.originals.contains(path) { return }
+    let text = std.sys.Fs.read_text("schemas/$path") ?? fail Invalid { reason: "$path: expected UTF-8 source" }
+    inputs.bytes += text.len()
+    if inputs.bytes > 4194304 || inputs.sources.len() >= 256 {
+        fail Invalid { reason: "compiled sources exceed 4 MiB or 256 files" }
+    }
+    let source = Source { path: path.clone(), text }
+    let (normalized, edits) = normalize(source)?
+    source.edits = move edits
+    let parsed = proto.gen.parse_proto(path, normalized)
+    if !parsed.diagnostics.is_empty() {
+        inputs.originals.insert(path.clone(), move source)
+        fail inputs.diagnostic(parsed.diagnostics)
+    }
+    let .Some(raw) = parsed.raw else { fail Invalid { reason: "$path: invalid schema" } }
+    validate_options(Source { path: path.clone(), text: normalized.clone() }, source)?
+    let refs = references(raw, source)?
+    if !refs.is_empty() { inputs.references.insert(path.clone(), move refs) }
+    inputs.originals.insert(path.clone(), move source)
+    inputs.sources.push(proto.gen.SourceFile { path: path.clone(), source: normalized })
+    let imported: Set<str> = Set.new()
+    for dep in raw.imports {
+        let declared = spec.roots.contains(dep.path) || spec.shared.contains(dep.path)
+        if !declared || !imported.insert(dep.path.clone()) {
+            let what = if declared { "duplicate import" } else { "import not found in declared roots" }
+            let name = std.json.encode(dep.path)
+            fail inputs.diagnostic([proto.gen.Diagnostic {
+                file: path.clone(), span: dep.span, code: .InvalidImport, message: "$what: $name",
+            }])
+        }
+        inputs.load(spec, dep.path)?
+    }
+}
+
+priv fn fingerprint(mut schema: proto.gen.Schema) fails { Invalid } {
+    let bytes = proto.gen.encode_descriptor_set(schema, proto.gen.EmitProtoOptions {})
+    if bytes.len() > 4194304 { fail Invalid { reason: "descriptor set exceeds 4 MiB" } }
+    let reader = proto.Reader.new(bytes, proto.Options.standard()) ?? fail Invalid { reason: "invalid descriptor set" }
+    for file in mut schema.files {
+        let next = reader.next(bytes) ?? fail Invalid { reason: "invalid descriptor set" }
+        let .Some(field) = next else { fail Invalid { reason: "missing file descriptor" } }
+        file.source_sha256 = std.enc.hex_32(std.crypto.sha256(field.payload(bytes)))
+    }
+}
+
+priv fn compile_sources(spec: Selection) -> proto.gen.Schema needs { std.sys.Fs } fails { Invalid } {
+    let inputs = Inputs {}
+    for path in spec.roots { inputs.load(spec, path)? }
+    let sources = std.mem.replace(mut inputs.sources, [])
+    let parsed = proto.gen.build_schema_grpc(move sources)
+    let .Some(schema) = parsed.schema else { fail inputs.diagnostic(parsed.diagnostics) }
+    validate_names(inputs, schema)?
+    fingerprint(mut schema)?
+    schema
+}
+
+priv fn check_outputs(files: Vec<proto.gen.GeneratedFile>) fails { Invalid } {
+    let paths: Set<str> = Set.new()
+    let _ = paths.insert("methods.json")
+    for file in files {
+        if !paths.insert(file.output_path.clone()) {
+            fail Invalid { reason: "duplicate generated path: ${file.output_path}" }
+        }
+    }
+    for file in files {
+        let path = file.output_path
+        for i in 0..path.len() {
+            if path.byte(i) == '/' && paths.contains(path[0..i]) {
+                fail Invalid { reason: "generated path collision: $path" }
+            }
+        }
+    }
+}

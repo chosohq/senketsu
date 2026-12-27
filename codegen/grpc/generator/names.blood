@@ -1,0 +1,156 @@
+namespace rpcgen
+
+priv struct Reference {
+    priv scope: str
+    priv name: str
+    priv span: proto.gen.Span
+}
+
+priv fn reference(mut refs: Vec<Reference>, scope: str, name: str, span: proto.gen.Span) {
+    if !name.starts_with(".") && name.contains(".") {
+        refs.push(Reference { scope: scope.clone(), name: name.clone(), span })
+    }
+}
+
+priv fn message_refs(mut refs: Vec<Reference>, parent: str, msg: proto.gen.RawMessage) {
+    let scope = if parent.is_empty() { msg.name.clone() } else { "$parent.${msg.name}" }
+    for member in msg.members {
+        match member {
+            .Field { field } => {
+                let name = if field.is_map { field.map_value } else { field.type_name }
+                reference(mut refs, scope, name, field.span)
+            },
+            .Oneof { oneof } => {
+                for field in oneof.fields { reference(mut refs, scope, field.type_name, field.span) }
+            },
+        }
+    }
+    for child in msg.nested_messages { message_refs(mut refs, scope, child) }
+}
+
+priv fn references(raw: proto.gen.RawFile, source: Source) -> Vec<Reference> fails { Invalid } {
+    let refs: Vec<Reference> = []
+    for msg in raw.messages { message_refs(mut refs, raw.package, msg) }
+    for service in raw.services {
+        let methods: Set<str> = Set.new()
+        for method in service.methods { let _ = methods.insert(method.name.clone()) }
+        for method in service.methods {
+            if methods.contains(method.input) || methods.contains(method.output) {
+                fail source_error(source, method.span.offset, "method shadows RPC message type; use an absolute type")
+            }
+            reference(mut refs, raw.package, method.input, method.span)
+            reference(mut refs, raw.package, method.output, method.span)
+        }
+    }
+    refs
+}
+
+priv fn check_names(source: Source, names: Vec<proto.gen.ReservedName>) fails { Invalid } {
+    let seen: Set<str> = Set.new()
+    for name in names {
+        if !seen.insert(name.name.clone()) {
+            fail source_error(source, name.span.offset, "duplicate reserved name: ${name.name}")
+        }
+    }
+}
+
+priv fn visible_types(files: Vec<proto.gen.FileModel>, entry: proto.gen.FileModel) -> Set<str> {
+    let types: Set<str> = Set.new()
+    let pending: Vec<str> = [entry.path.clone()]
+    let seen: Set<str> = Set.new()
+    while !pending.is_empty() {
+        let path = pending.pop() ?? break
+        if !seen.insert(path.clone()) { continue }
+        for file in files {
+            if file.path != path { continue }
+            for dep in file.imports {
+                if dep.public || path == entry.path { pending.push(dep.path.clone()) }
+            }
+            let pkg = file.package
+            for i in 0..pkg.len() {
+                if pkg.byte(i) == '.' { let _ = types.insert(pkg[0..i].clone()) }
+            }
+            if !pkg.is_empty() { let _ = types.insert(pkg.clone()) }
+            for msg in file.messages { let _ = types.insert(msg.full_name.clone()) }
+            for en in file.enums { let _ = types.insert(en.full_name.clone()) }
+            for svc in file.services { let _ = types.insert(svc.full_name.clone()) }
+            break
+        }
+    }
+    types
+}
+
+priv fn validate_names(inputs: Inputs, schema: proto.gen.Schema) fails { Invalid } {
+    let packages: Set<str> = Set.new()
+    for file in schema.files {
+        let name = file.package
+        for i in 0..name.len() {
+            if name.byte(i) == '.' { let _ = packages.insert(name[0..i].clone()) }
+        }
+        let _ = packages.insert(name.clone())
+    }
+    for file in schema.files {
+        let .Some(s) = inputs.originals.get_view(file.path) else { fail Invalid { reason: "undeclared file" } }
+        for service in file.services {
+            if packages.contains(service.full_name) {
+                fail source_error(s, service.span.offset, "service conflicts with package: ${service.full_name}")
+            }
+        }
+        for msg in file.messages {
+            if packages.contains(msg.full_name) {
+                fail source_error(s, msg.span.offset, "message conflicts with package: ${msg.full_name}")
+            }
+            check_names(s, msg.reserved_names)?
+        }
+        for en in file.enums {
+            if packages.contains(en.full_name) {
+                fail source_error(s, en.span.offset, "enum conflicts with package: ${en.full_name}")
+            }
+            check_names(s, en.reserved_names)?
+            if en.allow_alias {
+                let numbers: Set<i32> = Set.new()
+                for val in en.values { let _ = numbers.insert(val.number) }
+                if numbers.len() == en.values.len() {
+                    fail source_error(s, en.span.offset, "allow_alias requires at least one alias")
+                }
+            }
+        }
+        let .Some(refs) = inputs.references.get_view(file.path) else { continue }
+        let types = visible_types(schema.files, file)
+        for ref in refs {
+            let dot = ref.name.find(".") ?? continue
+            let first = ref.name[0..dot]
+            let scope = ref.scope.clone()
+            while !scope.is_empty() {
+                if types.contains("$scope.$first") {
+                    if !types.contains("$scope.${ref.name}") {
+                        fail source_error(s, ref.span.offset, "unknown type $scope.${ref.name}; use an absolute type")
+                    }
+                    break
+                }
+                let i = scope.len()
+                while i > 0 && scope.byte(i - 1) != '.' { i -= 1 }
+                if i == 0 { break }
+                scope = scope[0..i - 1].clone()
+            }
+        }
+    }
+}
+
+priv fn isolate_runtime_namespaces(mut schema: proto.gen.Schema) {
+    let occupied: Set<str> = Set.new()
+    for file in schema.files {
+        for segment in file.package.split(".") { let _ = occupied.insert(segment.clone()) }
+        for msg in file.messages { let _ = occupied.insert(msg.blood_name.clone()) }
+        for en in file.enums { let _ = occupied.insert(en.blood_name.clone()) }
+    }
+    let prefix = "rpcschema"
+    while occupied.contains(prefix) { prefix.push("_") }
+    for file in mut schema.files {
+        if file.package.is_empty() { continue }
+        let top = file.package.split(".")[0].clone()
+        if top is "grpc" | "proto" | "std" | "http" {
+            file.package = "$prefix.${file.package}"
+        }
+    }
+}

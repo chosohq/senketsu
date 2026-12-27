@@ -105,7 +105,7 @@ Use [local inspection](../docs/inspect.md) to query the running process: `trace 
 
 Run `bin/senketsu policy check policy/storefront.json` to check [declared permissions](../policy/README.md). This is an offline review step, not an authorization grant. [OpenAPI generation](../codegen/README.md) writes typed Blood clients to stdout, separately for gateway and internal routes; `generate recording` emits a server-side telemetry policy instead. [GraphQL generation](../codegen/graphql/README.md) validates a schema and named operations, then writes a typed Blood client to a separate source file.
 
-For [gRPC](../sdk/grpc/README.md), install `protoc`, run `bin/senketsu generate grpc setup`, then `bin/senketsu generate grpc --protos DIR --out DIR`. Add `--streaming` to opt into server, client and bidirectional streams. The generator and consumer have a separate locked Blood workspace. Exposing methods in a generated client does not configure a public listener.
+For [gRPC](../sdk/grpc/README.md), run `bin/senketsu generate grpc setup`, then `bin/senketsu generate grpc --protos DIR --out DIR` or `bin/senketsu generate grpc --spec SERVICE.json --app APP.json --out DIR`. Only the independent wire tests use `protoc`. Add `--streaming` to opt into server, client and bidirectional streams. The generator and consumer have a separate locked Blood workspace. Exposing methods in a generated client does not configure a public listener.
 
 ## Deployment
 
