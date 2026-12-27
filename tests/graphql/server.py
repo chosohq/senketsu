@@ -3,6 +3,7 @@ import collections
 import hashlib
 import json
 import os
+import socketserver
 import ssl
 import struct
 import subprocess
@@ -72,9 +73,9 @@ class Service(BaseHTTPRequestHandler):
             self.check_tls()
             assert self.headers["x-senketsu-meta-ctx-tenant"] == "InRlc3Qi"
             assert self.rfile.read(int(self.headers["Content-Length"])) == b"[]"
-            self.case = "openapi"
-            self.reply(200, [42])
-            done[self.case] += 1
+            self.server.pooled = self.request
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n[42]")
+            done["openapi"] += 1
             return
         if self.path == "/base/pool":
             self.check_tls()
@@ -181,7 +182,7 @@ class Service(BaseHTTPRequestHandler):
             if self.path not in ("/base/batch", "/outside", "/base/idle", "/base/tiny"):
                 assert self.headers["x-senketsu-meta-ctx-tenant"] == "InRlc3Qi"
             if self.path == "/base/pool":
-                self.server.pooled = self.request
+                assert self.request is self.server.pooled
                 self.wfile.write(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n42")
             elif self.path == "/base/truncated":
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n42")
@@ -340,13 +341,23 @@ class Server(ThreadingHTTPServer):
         failures.append(traceback.format_exc())
 
 
-with Server(("127.0.0.1", 0), Service) as plain, Server(("127.0.0.1", 0), Service) as secure:
+class StalledHandshake(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(3)
+        assert self.request.recv(16384)
+        while self.request.recv(16384):
+            pass
+        done["handshake-timeout"] += 1
+
+
+with (Server(("127.0.0.1", 0), Service) as plain, Server(("127.0.0.1", 0), Service) as secure,
+      Server(("127.0.0.1", 0), StalledHandshake) as stalled):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain("server.pem", "server.key")
     tls.set_alpn_protocols(["http/1.1"])
     tls.set_servername_callback(lambda conn, name, ctx: setattr(conn, "fixture_name", name))
     secure.socket = tls.wrap_socket(secure.socket, server_side=True)
-    for service in (plain, secure):
+    for service in (plain, secure, stalled):
         threading.Thread(target=service.serve_forever, daemon=True).start()
     try:
         client = subprocess.run(["./caller"], timeout=45, env={
@@ -354,10 +365,11 @@ with Server(("127.0.0.1", 0), Service) as plain, Server(("127.0.0.1", 0), Servic
             "SENKETSU_SERVICE_SECURE": f"https://127.0.0.1:{secure.server_port}/base",
             "SENKETSU_SERVICE_BOOK_STORE": f"https://api.test:{secure.server_port}/base",
             "HTTPS_PORT": str(secure.server_port),
+            "STALL_PORT": str(stalled.server_port),
             "SSL_CERT_FILE": "ca.pem",
         })
     finally:
-        for service in (plain, secure):
+        for service in (plain, secure, stalled):
             service.shutdown()
 
 expected = """query mutation raw-query raw-mutation partial unknown status plain-error empty invalid normal iter raw
@@ -367,7 +379,7 @@ no-protocol wrong-protocol bad-ack timeout upgrade-timeout rejected ack-close re
 expected += """query mutation raw-query raw-mutation partial unknown status plain-error empty invalid
 /base/gql /base/next /base/pool reuse /base/truncated /base/oversized /base/lost-eof /base/slow /base/downgrade
 /base/upload/303 /base/upload/307 /base/done /base/done producer /base/batch
-openapi /base/cross /outside /base/idle /base/tiny
+handshake-timeout openapi /base/cross /outside /base/idle /base/tiny
 wrong-protocol timeout rejected raw close silent recovered tls""".split()
 assert not failures, failures
 assert client.returncode == 0 and done == collections.Counter(expected), done
