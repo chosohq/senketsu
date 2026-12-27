@@ -44,6 +44,11 @@ instrumentation, worker capture and checkout recording. The Vue selections
 are translations over representative data, not a check that the JavaScript
 and Blood implementations cannot drift. Real receiver behavior, OS writes,
 application wiring and dashboard code still need the integration tests.
+Recording models include the generated portal policy, synthetic delivery
+receipts and a bounded queue with a failed first flush. The separate
+sdk/export/recording_flow_tests.blood fixture runs real loopback listeners,
+PostgreSQL publication and retries, and a rejecting then accepting OTLP
+receiver. Neither the proofs nor the fixture certify an arbitrary collector.
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
@@ -74,6 +79,9 @@ application wiring and dashboard code still need the integration tests.
 | telemetry-policy-withhold | sdk/export/recording.blood:130 | Withhold malformed JSON, unknown fields, duplicate traversed keys, shape mismatches, input above 64 KiB and projections exceeding 1024 bytes, never a raw or partial fallback. |
 | telemetry-policy-limits | sdk/export/recording.blood:139 | No JSON log span without a policy and direction shape, on a sensitive endpoint or after 128 spans; skipped logs do not change the active span. |
 | telemetry-policy-sinks | sdk/trace.blood:75 | Gateway replies retain original bytes and metadata; journal, structural and OTLP projections exclude marked values, with stricter redaction still removing all details. |
+| telemetry-policy-miss | sdk/export/recording.blood:160 | An unresolved or ambiguous protected target emits no path or OTLP route, and uses the method alone or HTTP for an unknown method as its span name. |
+| telemetry-policy-consumer | sdk/export/recording.blood:174 | Delivery.context joins both initial and repeat claims to the publish span using the subscription name, not the message body, fields, attributes, ordering key or application text. |
+| telemetry-policy-backpressure | sdk/export/recording_flow_tests.blood:128 | Queue overflow, failed flush and recovery never expose protected input in the journal or OTLP bytes, including the rejected batch. |
 | telemetry-journal-oversize | sdk/trace.blood:167 | An encoded segment over 256 KiB is not retained and cannot evict existing records. |
 | telemetry-journal-retention | sdk/trace.blood:168 | Each local journal retains the newest eligible records first, evicting oldest records until both 200 entries and 2 MiB fit. |
 | telemetry-journal-totals | sdk/trace.blood:163 | Every completion, including background, unsampled and unretained work, contributes once to count and duration, and only statuses at least 500 increment errors. |

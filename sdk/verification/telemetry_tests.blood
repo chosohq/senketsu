@@ -652,6 +652,112 @@ test "proof telemetry-policy-catalog" {
     }
 }
 
+priv fn obs_policy_miss(i: u64) -> Observation {
+    let policy = obs_recording()
+    if i % 4 == 1 {
+        let duplicate = policy.endpoints[0].clone()
+        policy.endpoints.push(move duplicate)
+    }
+    let request = RequestInfo {
+        service: if i % 4 == 2 { "canary-owner" } else { "orders" },
+        method: if i >= 4 { "canary-method" } else { "POST" },
+        pattern: if i % 4 == 3 { "/canary-path" } else { "/buy/{id}" },
+    }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ctx = Context.start(request, .Some(policy)) ?? return .Violation
+        ctx.log_json(.Request, r#"{"items":[{"card":"canary-card"}]}"#)
+        let trace = ctx.finish(200)
+        let queue = otel.SharedBatchProcessor.new(otel.Resource.empty())
+        defer queue.release()
+        enqueue_spans(queue, trace)
+        let bytes = otel.encode_spans_proto(queue.resource(), queue.drain_all())
+        let decoded = otel.decode_export_trace_request(bytes) ?? return .Violation
+        let root = decoded.resource_spans[0].scope_spans[0].spans[0]
+        let name = if i == 0 { "purchase" } else if i < 4 { "POST" } else { "HTTP" }
+        observe(!std.json.encode(trace).contains("canary") && std.bytes.rfind(bytes, "canary").is_none()
+            && trace.path.is_empty() == (i != 0) && root.name == name
+            && root.attributes.len() == (if i == 0 { 5 } else { 4 })
+            && root.attributes.contains(otel.Attribute.str("http.route", "/buy/{id}")) == (i == 0), i != 0)
+    }
+}
+
+priv fn obs_policy_consumer(i: u64) -> Observation {
+    let policy = senketsu.portal_policy.policy() ?? return .Violation
+    let request = RequestInfo { service: "portal", method: "POST", pattern: "/submit/{id}" }
+    let data = r#"{"featured":{"title":"visible","pin":"canary"}}"#
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let sender = Context.start(request, .Some(policy)) ?? return .Violation
+        sender.log_json(.Request, data)
+        sender.begin(Operation { service: "portal", kind: "pubsub", name: data.clone() })
+        let meta = sender.message()
+        meta.attributes.insert("note", "canary")
+        meta.fields.insert("key", "canary")
+        let published = sender.finish(200)
+        if published.spans.len() != 3 || !published.spans[1].detail.contains("visible")
+            || std.json.encode(published).contains("canary") { return .Violation }
+        let sub = if i < 4 { "archive" } else { "indexer" }
+        let msg = Delivery<str> {
+            id: 1, published_ms: 0, attempt: 1 + (i % 2).to_i64(), data: data.clone(),
+            raw_data: std.bytes.of_str(data), ordering_key: "canary", meta,
+            receipt: BrokerReceipt { topic: "books", subscription: sub.clone(), id: 1, token: 2, lease_ms: 1000, confirmed: false },
+        }
+        let ctx = msg.context(if i % 4 < 2 { "jobs" } else { "canary!" }) ?? return .Violation
+        ctx.log("jobs", msg.data)
+        ctx.log_json(.Response, msg.raw_data)
+        let t = ctx.finish(if msg.attempt == 1 { 503 } else { 200 })
+        observe(!std.json.encode(t).contains("canary") && t.id == published.id && t.spans.len() == 2
+            && t.spans[0].kind == "consumer" && t.spans[0].parent == published.spans[2].id
+            && t.spans[0].ok == (i % 2 == 1) && t.path == sub && t.spans[1].parent == t.spans[0].id
+            && t.service == (if i % 4 < 2 { "jobs" } else { "unknown" }) && msg.data == data, i % 2 == 0)
+    }
+}
+
+priv fn obs_policy_pressure(i: u64) -> Observation {
+    let overflow = i % 2 == 1
+    let reject = i % 4 >= 2
+    let policy = obs_recording(i >= 4)
+    let config = otel.BatchConfig { max_queue_size: 3, max_export_batch_size: 1 }
+    let queue = otel.SharedBatchProcessor.new(otel.Resource.empty(), config)
+    defer queue.release()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Telemetry.Local } {
+        let input = RequestInfo { service: "orders", method: "POST", pattern: "/buy/{id}" }
+        let copies: u64 = if overflow { 2 } else { 1 }
+        for _ in 0..copies {
+            let ctx = Context.start(input, .Some(policy.clone())) ?? return .Violation
+            ctx.log("canary", "canary")
+            ctx.log_json(.Request, r#"{"items":[{"card":"canary"}]}"#)
+            let t = ctx.finish(200)
+            enqueue_spans(queue, t)
+            Telemetry.record(move t)
+        }
+        let full = queue.stats()
+        let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { max_retries: 0 })
+        http.ClientStubCtrl.on_post("/v1/traces", if reject { 503 } else { 200 }, "")
+        let first = try exporter.flush_shared_all(queue)
+        if first.is_err() != reject { return .Violation }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "")
+        let final = exporter.flush_shared_all(queue) ?? return .Violation
+        let requests = http.ClientStubCtrl.requests()
+        if requests.len() != full.queued || requests.is_empty() { return .Violation }
+        for request in requests {
+            let .Bytes { data } = request.body else { return .Violation }
+            if std.bytes.rfind(data, "canary").is_some() { return .Violation }
+        }
+        observe(!Telemetry.recent().contains("canary") && (full.dropped > 0) == overflow
+            && final.queued == 0 && final.exported + final.export_errors == requests.len()
+            && final.export_errors == (if reject { 1 } else { 0 }), overflow || reject)
+    }
+}
+
+test "proof telemetry-policy-miss" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("telemetry-policy-miss", 8, obs_policy_miss)
+        assert_inputs("telemetry-policy-consumer", 8, obs_policy_consumer)
+        assert_inputs("telemetry-policy-backpressure", 8, obs_policy_pressure)
+    }
+}
+
 priv fn obs_safe_input(i: u64) -> Observation {
     let param = if i % 2 == 0 { "item" } else { "sensitive-item" }
     let query = if i % 4 < 2 { "" } else { "?arg=sensitive-query" }

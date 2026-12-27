@@ -42,7 +42,7 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-preflight | sdk/routing/edge.blood:155 | With CORS enabled, matched OPTIONS with valid Origin returns a gateway preflight without starting a trace or invoking hooks or service; disabled CORS delegates it. |
 | ingress-fresh-context | docs/runtime.md:25 | Public calls start a new root with no caller-supplied trace parent, identity or inherited request-local fields. |
 | ingress-context-failure | sdk/routing/edge.blood:159 | Failure to establish the root trace returns 503 without running hooks or service code. |
-| ingress-trace-attribution | sdk/routing/edge.blood:164 | Each started request records one completion with selected service, method, public template rather than raw input, final status and the same ID returned in X-Trace-Id. |
+| ingress-trace-attribution | sdk/routing/edge.blood:164 | Each started request records one completion with selected service, method, public template rather than raw input (no route on a protected policy miss), final status and the same ID returned in X-Trace-Id. |
 | ingress-hook-order | sdk/routing/edge.blood:117 | Request hooks share request-local state in registration order and only unanimous Proceed invokes the target once, regardless of response policy or outcome. |
 | ingress-hook-unwind | sdk/routing/edge.blood:183 | Target replies and Respond short-circuits unwind only the proceeded prefix in reverse. Under DropFailedEdits a failed callback neither stops the unwind nor hides valid edits from earlier callbacks. |
 | ingress-hook-failure | sdk/routing/edge.blood:130 | Failed and Unavailable terminate the request chain under either policy with 500 and 503 respectively without invoking target or response hooks. |

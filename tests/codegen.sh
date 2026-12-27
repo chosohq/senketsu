@@ -169,6 +169,10 @@ jq '
 recording() { generate recording "$plan" book-store "$1" hello.recording; }
 recording "$scratch/marked.json" >"$package/recording.blood"
 recording "$scratch/marked.yaml" | cmp "$package/recording.blood" -
+for service in portal library; do
+    generate recording "$fixtures/privacy-plan.json" "$service" "$fixtures/$service.yaml" "senketsu.${service}_policy" \
+        | cmp "sdk/export/${service}_policy_tests.blood" -
+done
 grep -Fq '"name":"restock","method":"PATCH","path":"/shelves/{shelf}/books/{id}","sensitive":false' "$package/recording.blood"
 jq '.["x-encore"].sensitive = true | .paths["/books"].post["x-encore"].sensitive = false
     | .components.schemas.Book.properties.authors.items["x-encore"].sensitive = true' "$spec" >"$scratch/ref-mark.json"
@@ -253,7 +257,7 @@ curl -qfsS --noproxy '*' "$origin/observations" >journal
 if grep -Fq 'canary-' journal capture.log capture.port; then exit 1; fi
 jq -e '
     length == 4 and all(.[]; .status == 200 and .duration_us >= 0 and .service == "book-store")
-    and .[0].spans[0].name == "server" and .[1].spans[0].name == "get_book"
+    and .[0].spans[0].name == "GET" and .[0].path == "" and .[1].spans[0].name == "get_book"
     and .[1].path == "/shelves/{shelf}/books/{id}" and .[1].method == "GET"
     and all(.[0:2][].spans[]; .detail == "" and .resource == "")
     and ([.[2].spans[].detail | select(. == "[WITHHELD]")] | length == 2)
