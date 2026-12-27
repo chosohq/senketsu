@@ -40,7 +40,7 @@ Base64 is a wire encoding, not protection.
 
 ## Operations and limits
 
-Names are case-sensitive, at most 63 ASCII bytes. Buckets, subscriptions and
+Names are case-sensitive, at most 63 ASCII bytes per component. Buckets, subscriptions and
 topics start with a lowercase letter, end with a lowercase letter or digit,
 and allow lowercase letters, digits and internal hyphens. Topics also allow
 internal periods. A secret name matches `[A-Za-z_][A-Za-z0-9_]{0,62}`.
@@ -145,6 +145,8 @@ if work.pull()? is .Some(msg) {
 `publish` returns a provider ID (`str`); serialized JSON is limited to
 **256 KiB** before base64. `pull()` requests one message without long polling.
 `.None` means no delivery (HTTP 404); back off before polling again. A
+Use the exact logical binding key in `CloudSubscription.name`. If several topics declare the same subscription name, use `orders.created.notify` or `orders.paid.notify`, not `notify`. Only the last period separates the two components. Keep distinct physical targets and do not mix a bare name with its qualified form.
+
 `CloudMessage<T>` keeps the original subscription and opaque receipt private.
 Call `ack()` or `retry()` once per delivery. A malformed payload fails without
 acknowledgment; configure provider-side redelivery and dead-letter handling.

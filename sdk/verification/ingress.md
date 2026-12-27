@@ -16,7 +16,7 @@ The access example's startup options and strict JSON queue handler are modeled i
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| ingress-public-mount | sdk/catalog.blood:185 | The default gateway mounts only public routes and dispatches a match to its declaring service, including when another service has private routes. |
+| ingress-public-mount | sdk/catalog.blood:200 | The default gateway mounts only public routes and dispatches a match to its declaring service, including when another service has private routes. |
 | ingress-method-match | sdk/gateway.blood:15 | A default gateway miss returns 404 and a method mismatch returns 405 with the allowed methods, without invoking the application. |
 | ingress-reserved-paths | sdk/routing/paths.blood:50 | Neither public gateway forwards /healthz, /readyz, /dev or its descendants to application code, even through a wildcard. |
 | ingress-path-form | sdk/routing/paths.blood:46 | Both gateways reject non-origin-form, non-ASCII, control, space, backslash, fragment, duplicate-separator or dot-segment paths before hooks and handlers. |
@@ -61,12 +61,12 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-client-result | sdk/gateway.blood:91 | A call succeeds only on decodable typed 2xx output, terminates on transport errors or redirects and closes its client span with the result. |
 | ingress-plan-only | sdk/server.blood:32 | Configuration validates catalog and security before emitting a plan or returning a runtime; plan emits only the catalog without serving and other commands fail. |
 | ingress-runtime-endpoint | sdk/server.blood:39 | Serving requires a port from 1 through 65535, default 9400, and forbids a development runtime binding all interfaces. |
-| ingress-dev-visibility | sdk/server.blood:83 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
+| ingress-dev-visibility | sdk/server.blood:85 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
 | ingress-redaction-selection | sdk/server.blood:66 | Only development plus explicit redaction selects the configured redacted gateway telemetry layer. |
-| ingress-probes | sdk/server.blood:105 | Liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
-| ingress-server-limits | sdk/server.blood:122 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
-| ingress-server-drain | sdk/server.blood:127 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
-| ingress-server-release | sdk/server.blood:119 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
+| ingress-probes | sdk/server.blood:107 | Liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
+| ingress-server-limits | sdk/server.blood:124 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
+| ingress-server-drain | sdk/server.blood:129 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
+| ingress-server-release | sdk/server.blood:121 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
 | ingress-dashboard-host | sdk/dashboard.blood:90 | Dashboard-wrapped requests require an exact localhost or IPv4 loopback Host with configured port, or an exact configured preview host. |
 | ingress-dashboard-origin | sdk/dashboard.blood:91 | Except for preview-enabled HTML and assets, the dashboard requires absent, same-origin or none fetch metadata and any Origin must match local HTTP or configured preview HTTPS. |
 | ingress-dashboard-dispatch | sdk/dashboard.blood:38 | Only registered method and path pairs reach their designated developer operations, with matched application routes delegated and no dashboard catch-all. |
@@ -75,6 +75,8 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-database-body | sdk/dashboard.blood:63 | Database inspection rejects bodies over 65536 bytes or invalid UTF-8 before invoking the inspector. |
 | ingress-queue-body | sdk/dashboard.blood:79 | Reject invalid UTF-8 and more than 1024 bytes before dispatching to the queue inspector. |
 | ingress-queue-control | sdk/dashboard.blood:131 | Only local dashboard intent permits a queue call. Configuring a preview host removes mutation authority even from loopback requests. |
+| ingress-queue-identity | sdk/dashboard.blood:140 | Reject undeclared or ambiguous queue requests before dispatch; qualified keys select only their declared queue, retaining bare single-queue inspector callbacks. |
+| ingress-queue-workload | sdk/dashboard.blood:150 | Mounted workload grants further restrict inspector access without making a shared short name unambiguous. |
 | ingress-sql-permission | examples/storefront/runtime.blood:35 | The reference inspector selects only the configured database and permits custom SQL or inserts only with explicit SENKETSU_SQL=1. |
 | ingress-cron-replay | sdk/dashboard.blood:69 | An execution header selects replay, never a fresh trigger, and requires an empty body and 1 to 128 printable non-space ASCII bytes. |
 | ingress-asset-admission | sdk/dashboard_assets.blood:47 | Dashboard snapshots exclude hidden or unsafe names, the top-level dev tree, non-regular entries and media outside the static allowlist, including arbitrary JSON. |

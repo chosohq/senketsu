@@ -2,7 +2,7 @@
 
 ## Assumptions and limits
 
-The boundary is the local projection in bin/permissions.jq, reached through bin/package:69. The packager has selected AWS or GCP, checked JSON file size, syntax and unique keys, validated identifiers, and built a plan with workload grants and filtered bindings. The model uses the SDK's workload grant lookup over hosted services to represent the union in bin/package.jq:122. A permission is evaluated for the whole workload, not one HTTP caller. The reviewed storefront operation map is narrower than those declarations.
+The boundary is the local projection in bin/permissions.jq, reached through bin/package:69. The packager has selected AWS or GCP, checked JSON file size, syntax and unique keys, validated identifiers, and built a plan with workload grants and filtered bindings. The model uses the SDK's workload grant lookup over hosted services to represent the union in bin/package.jq:125. A permission is evaluated for the whole workload, not one HTTP caller. The reviewed storefront operation map is narrower than those declarations.
 
 The pure Blood model represents jq objects as collections of logical requests, bindings and per-resource decisions. It explores finite role, kind, name, action and grant partitions, and histories of up to three operations in varying orders before publishing or rejecting the preview. Provider checks compare exact actions, conditions and resource identifiers, including leading-zero account numbers. The storefront check decodes an embedded copy of deploy/roles/grants.json and checks it against an independent role matrix. Keep that fixture synchronized when the reviewed map changes.
 
@@ -18,6 +18,7 @@ No real identities, provider calls or credentials are inputs. Preview generation
 | permissions-workload-grants | bin/permissions.jq:25 | Every requested operation must be authorized by a matching kind, logical name and translated action in the same workload's declared uses. |
 | permissions-binding | bin/permissions.jq:22 | Resolve each operation to its own role's exact kind and logical name, rejecting missing bindings rather than falling back to another role or target. |
 | permissions-alias | bin/permissions.jq:62 | Reject two logical names bound to the same physical identifier within any one workload and kind, even for bindings not requested in the grant map. |
+| permissions-subscription-target | bin/package.jq:163 | Distinct subscription grants cannot share one physical queue even across workloads; pull, ack and retry must resolve the requested qualified key in that role. |
 | permissions-atomic-preview | tests/permissions.sh:31 | A malformed or unauthorized role invalidates the entire preview without emitting a partial role document or exposing raw input in diagnostics. |
 | permissions-canonical-operations | tests/permissions.sh:61 | Preserve plan metadata and emit exactly the requested operations sorted by kind, name and action with deterministic provider output independent of input order. |
 | permissions-storefront-roles | deploy/roles/README.md:7 | The reviewed API map grants only report-secret and invoice reads; the worker map grants invoice get and create, order publication and receipt pull, ack and retry only. |
@@ -29,7 +30,7 @@ No real identities, provider calls or credentials are inputs. Preview generation
 | permissions-gcp-resources | bin/permissions.jq:52 | GCP permissions target only the corresponding full Storage, Secret Manager or Pub/Sub resource names with no unrelated bindings. |
 | permissions-gcp-replace | bin/permissions.jq:74 | A replacing GCS put requires explicit delete on the same bucket in the same role; create alone grants no delete permission. |
 | permissions-gcp-grouping | bin/permissions.jq:77 | Emit one unique permission set per physical resource, collapsing subscriber pull, ack and retry into consume while preserving each requested bridge operation. |
-| permissions-object-binding | bin/package.jq:112 | Retain each optional action only for an exact bucket identifier and an authorized workload use, never from another role or another name. |
+| permissions-object-binding | bin/package.jq:115 | Retain each optional action only for an exact bucket identifier and an authorized workload use, never from another role or another name. |
 | permissions-object-request | bin/permissions.jq:23 | A base bucket alone, a mismatched identifier or a different action binding cannot authorize an optional operation. |
 | permissions-conditional-read | bin/permissions.jq:64 | Every AWS match condition and GCS metadata replacement needs an explicit read of the live object in the same bucket and role. A version read is insufficient. |
 | permissions-object-aws | bin/permissions.jq:35 | Project archive and live actions to their respective object or bucket ARNs, require the appropriate conditional header, and never imply live listing for a version read. |

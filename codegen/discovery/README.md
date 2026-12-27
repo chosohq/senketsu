@@ -38,6 +38,14 @@ SENKETSU_SOURCES=apps SENKETSU_ENTRY=analytics.main bin/senketsu plan
 
 `SENKETSU_SOURCES` checks app and service identity, service calls, resource ownership, subscriptions, cron schedules and grants against the compiled catalog during `plan`, `run` (also on rebuild) and `test`. A mismatch prevents the runner from starting infrastructure. Only `discover` is static: a compiled `plan` still invokes trusted application code. The runner does not apply IAM or automatically rewrite your application. Keep route metadata and application validation in the SDK.
 
+### Reusing a subscription name
+
+The [alerts fixture](subscriptions/) binds `created().subscription("notify")` and `paid().subscription("notify")` to `orders.created` and `orders.paid`. The compiler's resolved **topic**, not the function or consumer service name, determines uniqueness. Repeating `notify` on one topic fails with both source locations. A different service may subscribe using the topic's binding; the subscription's own service must perform the consume operations.
+
+Each subscription resource retains `name: "notify"` and the topic in `detail`. With a repeated name, the corresponding `ResourceUse.name`, policy selector, generated grants, provider keys and `QueueInspector.queue` callback use `orders.created.notify` or `orders.paid.notify`. Only the final period separates the subscription. A name declared on just one topic keeps its original short key. When introducing or removing a namesake, regenerate grants and review [provider address changes](../../deploy/README.md) before rollout. Bare references cannot select a shared name, even when a workload hosts just one receiver.
+
+Run `bash tests/subscriptions.sh` with Docker to check the compiled catalog, source locations, policy, split and grouped plans, queue controls, delivery and replay on PostgreSQL. See [Encore's identity rule](https://encore.dev/docs/errors/ENC0005), [Rust subscriptions](https://encore.dev/docs/rs/primitives/pubsub#subscribing-to-messages) and the [v2.0.6 receive key](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_parser/src/usage.rs#L1277-L1335). Senketsu keeps direct binding functions and explicit operation-based grants; this is not a general `Topic::named` resolver or automatic handler registration.
+
 ## Supported subset
 
 - Use a top-level, zero-argument function with its explicit `senketsu` return type and a single literal constructor. `Database` (including `.named`), `Cache`, `Bucket`, private `Secret`, `Job`, `Topic.new`, `Topic.raw`, `Topic.utf8`, `Topic.protobuf` and `topic().subscription` have direct forms. A topic may end in `.exactly_once()`; its catalog detail records `json`, `raw` or `protobuf` plus `:standard` or `:confirmed`. Keep settings literal. Use workspace-relative paths for migrations.

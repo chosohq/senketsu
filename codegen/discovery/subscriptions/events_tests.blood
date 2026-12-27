@@ -1,0 +1,52 @@
+namespace alerts
+
+fn exhaust_retries(mut db: pg.Conn, sub: senketsu.Subscription<str>) needs { std.sys.Net, std.sys.Poll }
+    fails { pg.Error } {
+    for attempt in 1..100 {
+        let .Some(msg) = sub.claim(mut db)? else { fail pg.Error.Config("missing retry") }
+        if msg.attempt != attempt.to_i64() || !msg.retry(mut db, "failed")? { fail pg.Error.Config("stale retry") }
+        let _ = db.exec("UPDATE senketsu_deliveries SET available_at=now() WHERE topic=$1 AND subscription=$2",
+            [pg.Param.text(sub.topic.name), pg.Param.text(sub.name)], 0, .None)?
+    }
+}
+
+test "exhaust the last attempt independently" {
+    provide { std.sys.Host } {
+        let db = database()?
+        defer pg.Conn.close(move db)
+        assert created_alerts().claim(mut db)?.is_none()
+        exhaust_retries(mut db, paid_alerts())?
+        let .Some(msg) = paid_alerts().claim(mut db)? else { fail pg.Error.Config("missing paid") }
+        assert msg.data == "paid" && msg.attempt == 100 && msg.retry(mut db, "failed")?
+        assert !created_alerts().replay(mut db, msg.id)?
+        assert created_alerts().dead_letters(mut db, 1)?.is_empty()
+        assert paid_alerts().dead_letters(mut db, 1)?.len() == 1
+    }
+}
+
+test "resume the other topic and replay without touching paid" {
+    provide { std.sys.Host } {
+        let db = database()?
+        defer pg.Conn.close(move db)
+        exhaust_retries(mut db, created_alerts())?
+        let .Some(msg) = created_alerts().claim(mut db)? else { fail pg.Error.Config("missing created") }
+        assert msg.data == "created" && msg.attempt == 100 && msg.retry(mut db, "failed")?
+        assert created_alerts().replay(mut db, msg.id)?
+        assert !created_alerts().replay(mut db, msg.id)?
+        let .Some(replay) = created_alerts().claim(mut db)? else { fail pg.Error.Config("missing replay") }
+        assert replay.id == msg.id && replay.attempt == 1 && replay.data == "created"
+        assert !msg.ack(mut db)? && replay.ack(mut db)? && replay.ack(mut db)?
+        assert paid_alerts().dead_letters(mut db, 1)?.len() == 1 && paid_alerts().claim(mut db)?.is_none()
+    }
+}
+
+test "acknowledge only the released topic" {
+    provide { std.sys.Host } {
+        let db = database()?
+        defer pg.Conn.close(move db)
+        assert created_alerts().claim(mut db)?.is_none()
+        let .Some(msg) = paid_alerts().claim(mut db)? else { fail pg.Error.Config("missing paid replay") }
+        assert msg.data == "paid" && msg.attempt == 1 && msg.ack(mut db)? && msg.ack(mut db)?
+        assert paid_alerts().claim(mut db)?.is_none()
+    }
+}

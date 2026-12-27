@@ -14,6 +14,123 @@ priv fn decl_check(c: Catalog, expected: bool) -> Observation {
     decl_gate((try c.validate()).is_ok(), expected)
 }
 
+priv fn queue_pair(shared: bool, same_owner: bool) -> Catalog {
+    let c = decl_catalog()
+    for topic in ["orders.created", "orders.paid"] {
+        c.resources.push(Resource { kind: "topic", name: topic.clone(), service: "store" })
+    }
+    c.resources.push(Resource { kind: "subscription", name: "notify", service: "store", detail: "orders.created" })
+    if shared {
+        c.resources.push(Resource { kind: "subscription", name: "notify", service: if same_owner { "store" } else { "web" },
+            detail: "orders.paid" })
+    }
+    c
+}
+
+priv fn queue_use(owner: str, name: str) -> ResourceUse {
+    ResourceUse { kind: "subscription", service: owner.clone(), name: name.clone(), action: "consume" }
+}
+
+priv fn queue_identity(i: u64) -> Observation {
+    let c = queue_pair(true, decl_bit(i, 1))
+    if decl_bit(i, 2) { c.resources[3].detail = "orders.created" }
+    if decl_bit(i, 4) { c.resources[3].name = "archive" }
+    if decl_bit(i, 8) { c.resources.reverse() }
+    decl_check(c, i % 8 != 2 && i % 8 != 3)
+}
+
+priv fn queue_lookup(i: u64) -> Observation {
+    let shared = decl_bit(i, 1)
+    let owner = if decl_bit(i, 2) { "web" } else { "store" }
+    let names = ["notify", "orders.created.notify", "orders.paid.notify", "paid.notify", "orders.created.other"]
+    let found = queue_pair(shared, false).has(owner, "subscription", names[i / 4])
+    decl_gate(found, i == 0 || i == 4 || i == 5 || i == 11)
+}
+
+priv fn queue_consume(i: u64) -> Observation {
+    let c = queue_pair(true, decl_bit(i, 1))
+    c.uses.push(queue_use("store", "orders.created.notify"))
+    let key = ["orders.paid.notify", "orders.created.notify", "notify", "other.notify"][i / 4]
+    c.uses.push(queue_use(if decl_bit(i, 2) { "web" } else { "store" }, key))
+    decl_check(c, i == 1 || i == 2)
+}
+
+priv fn queue_source_key(i: u64) -> Observation {
+    let edges: Vec<str> = ["orders.created", "orders.paid"]
+    let resolved: Vec<str> = match i % 4 {
+        0 => [edges[0].clone()], 1 => [edges[1].clone()], 2 => edges.clone(), _ => [],
+    }
+    let first = if decl_bit(i, 4) { "qualified.created" } else { "created" }
+    let symbols: Vec<str> = [first.clone(), "other_binding"]
+    let sites: Vec<str> = []
+    let diagnostics: Vec<str> = []
+    let seen = Set.new<str>()
+    for j in 0..2 {
+        if j == 1 && resolved.len() != 1 { diagnostics.push(symbols[j].clone()); continue }
+        let topic = if j == 0 { edges[0].clone() } else { resolved[0].clone() }
+        let key = "$topic.notify"
+        if !seen.insert(key.clone()) { diagnostics = symbols.clone(); break }
+        sites.push("$key:${symbols[j]}")
+    }
+    let valid = match i % 4 {
+        0 => diagnostics == symbols,
+        1 => diagnostics.is_empty() && sites == ["orders.created.notify:$first", "orders.paid.notify:other_binding"],
+        _ => diagnostics == ["other_binding"],
+    }
+    observe(valid, i % 4 != 1)
+}
+
+priv fn queue_removals(i: u64) -> Observation {
+    let prior = queue_pair(true, false)
+    let next = queue_pair(true, decl_bit(i, 4))
+    if decl_bit(i, 1) { next.resources[2].detail = "replacement" }
+    if decl_bit(i, 2) { next.resources[3].name = "different" }
+    let names = prior.queue_names()
+    let missing: Vec<str> = []
+    for r in prior.resources {
+        if r.kind != "subscription" { continue }
+        if !next.resources.any({ s => s.kind == r.kind && s.name == r.name && s.detail == r.detail }) {
+            missing.push(names.lookup("${r.detail}.${r.name}") ?? return .Violation)
+        }
+    }
+    let expected: Vec<Vec<str>> = [[], ["orders.created.notify"], ["orders.paid.notify"], ["orders.created.notify", "orders.paid.notify"]]
+    observe(missing == expected[i % 4], !missing.is_empty())
+}
+
+priv fn queue_workload(grouped: bool, first: str, second: str) -> Workload {
+    let grants = Map.new<str, Vec<WorkloadGrant>>()
+    grants.insert("store", [WorkloadGrant { kind: "subscription", name: first.clone(), action: "consume" }])
+    if grouped { grants.insert("web", [WorkloadGrant { kind: "subscription", name: second.clone(), action: "consume" }]) }
+    Workload {
+        metadata: WorkloadMetadata { app: "books", workload: "backend", target: "self-hosted",
+            environment: WorkloadEnvironment { name: "development", type: "development" } },
+        hosted_services: if grouped { ["store", "web"] } else { ["store"] }, hosted_workers: [], hosted_gateways: [],
+        service_grants: move grants, service_discovery: Map.new(), colocated: [],
+    }
+}
+
+priv fn queue_package(i: u64) -> Observation {
+    let names = ["orders.created.notify", "orders.paid.notify", "notify", "missing.notify"]
+    let c = queue_pair(true, false)
+    c.uses = [queue_use("store", names[0]), queue_use("web", names[1])]
+    let w = queue_workload(i >= 16, names[i % 4], names[i / 4 % 4])
+    let expected = (i < 16 && i % 4 == 0) || i == 20
+    if (try w.check(c)).is_ok() != expected { return .Violation }
+    observe(!expected || (w.allows(c.uses[0]) && w.allows(c.uses[1]) == (i >= 16) &&
+        !w.allows(queue_use("store", names[1])) && !w.allows(queue_use("web", names[0]))), !expected)
+}
+
+test "proof declaration-subscription-identity" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("declaration-subscription-identity", 16, queue_identity)
+        assert_inputs("declaration-subscription-lookup", 20, queue_lookup)
+        assert_inputs("declaration-subscription-consume", 16, queue_consume)
+        assert_inputs("declaration-source-queue-key", 8, queue_source_key)
+        assert_inputs("declaration-policy-subscription", 8, queue_removals)
+        assert_inputs("declaration-package-subscription", 32, queue_package)
+    }
+}
+
 priv fn decl_long(n: u64) -> str {
     let s = ""
     for _ in 0..n { s.push("a") }
