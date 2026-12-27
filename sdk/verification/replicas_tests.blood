@@ -1,0 +1,694 @@
+namespace senketsu
+
+priv const REPLICA_LIST: str = "SENKETSU_DB__REPLICAS_BOOKS"
+
+priv fn replica_url(node: u64) -> str { "postgres://reader@127.0.0.1:640$node/books?sslmode=disable" }
+
+priv fn replica_handle(primary: bool) -> DatabaseReader {
+    let db = Database.named("books")
+    if primary { db.read_primary() } else { db.read() }
+}
+
+priv fn replica_fixture(primary: bool, count: u64) -> ReplicaReader
+    needs { std.sys.Env, std.sys.Env.TestControl } fails { pg.Error } {
+    let reader = replica_handle(primary)
+    std.sys.Env.Test.set(reader.env_key()?, replica_url(0))
+    let urls: Vec<str> = []
+    for n in 1..count { urls.push(replica_url(n)) }
+    std.sys.Env.Test.set(REPLICA_LIST, std.json.encode(urls))
+    reader.with_replicas()?
+}
+
+priv fn replicas_list(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let primary = i % 2 == 1
+        let reader = replica_handle(primary)
+        let case = i / 2
+        let first = std.json.encode<Vec<str>>([replica_url(1)])
+        let key = reader.env_key() ?? return .Violation
+        std.sys.Env.Test.set("SENKETSU_DB_BOOKS", "postgres://writer@127.0.0.1:6409/books?sslmode=disable")
+        std.sys.Env.Test.set(replica_handle(!primary).env_key() ?? return .Violation, replica_url(3))
+        if case != 0 { std.sys.Env.Test.set(key, replica_url(0)) }
+        let urls: Vec<str> = []
+        if case <= 4 { for n in 1..=case { urls.push(replica_url(n)) } }
+        let raw = match case {
+            0 | 6 => first.clone(),
+            7 | 8 => "$first${" ".repeat(16384 - first.len() + (case - 7))}",
+            9 => "[", 10 => "{}", 11 => "[1]", 12 => "[\"not-a-url\"]",
+            _ => std.json.encode(urls),
+        }
+        if case != 6 { std.sys.Env.Test.set(REPLICA_LIST, raw) }
+        let valid = case == 1 || case == 2 || case == 3 || case == 7
+        let route = reader.with_replicas() ?? return observe(!valid, true)
+        if !valid || route.identity.primary != primary || route.endpoints.len() != (if case == 7 { 2 } else { case + 1 }) {
+            return .Violation
+        }
+        for n in 0..route.endpoints.len() { if route.endpoints[n].url.expose() != replica_url(n) { return .Violation } }
+        .Normal
+    }
+}
+
+priv fn replicas_identity(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let base = if i % 2 == 0 { "reader:fixture" } else { "reader" }
+        let logins = ["reader:other", "reader", "writer:fixture", "writer"]
+        let tails = ["books?sslmode=disable", "other?sslmode=disable", "books?sslmode=require", "books?sslmode=disable&options=-c%20role%3Downer"]
+        let candidate = "postgres://${logins[i / 2 % 4]}@127.0.0.1:6403/${tails[i / 8]}"
+        std.sys.Env.Test.set("SENKETSU_DB__READ_BOOKS", "postgres://$base@127.0.0.1:6400/books?sslmode=disable")
+        std.sys.Env.Test.set(REPLICA_LIST, std.json.encode<Vec<str>>(["postgres://$base@127.0.0.1:6401/books?sslmode=disable", candidate]))
+        let result = try replica_handle(false).with_replicas()
+        let valid = i == 0 || i == 3
+        observe(if valid { result is .Ok(r) && r.endpoints.len() == 3 } else {
+            result is .Err(.Config(e)) && !e.contains("fixture") && !e.contains("other") && !e.contains("postgres://") && !e.contains("127.0.0.1")
+        }, !valid)
+    }
+}
+
+priv fn replicas_distinct(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let hosts = ["127.0.0.1", "127.0.0.2"]
+        let last = "postgres://reader:third@${hosts[i / 3]}:${6400 + i % 3}/db?sslmode=require"
+        let first = "postgres://reader:second@127.0.0.1:6401/db?sslmode=require"
+        std.sys.Env.Test.set("SENKETSU_DB__READ_BOOKS", "postgres://reader:first@127.0.0.1:6400/db?sslmode=require")
+        std.sys.Env.Test.set(REPLICA_LIST, std.json.encode<Vec<str>>([first, last.clone()]))
+        let route = replica_handle(false).with_replicas() ?? return observe(i < 2, true)
+        let passwords = ["first", "second", "third"]
+        for n in 0..3 {
+            let endpoint = route.endpoints[n]
+            if endpoint.config.password != passwords[n] || "${endpoint.url}".contains(passwords[n]) { return .Violation }
+        }
+        observe(i >= 2 && route.endpoints[2].url.expose() == last, false)
+    }
+}
+
+priv fn replicas_transport(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let external = i % 2 == 1
+        let base = i % 4 >= 2
+        let hosts = ["127.0.0.1", "127.0.0.2", "db", "[::1]"]
+        let modes = ["disable", "require", "prefer", "verify-full", "disable&application_name=app", "disable"]
+        let mode = modes[i / 16]
+        let port: u16 = if i >= 80 { 1023 } else { 6402 }
+        let target = "postgres://reader@${hosts[i / 4 % 4]}:$port/books?sslmode=$mode"
+        let other = if i >= 64 { replica_url(0) } else { "postgres://reader@127.0.0.1:6400/books?sslmode=$mode" }
+        if external { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+        std.sys.Env.Test.set("SENKETSU_DB__READ_BOOKS", if base { target } else { other })
+        std.sys.Env.Test.set(REPLICA_LIST, std.json.encode<Vec<str>>([if base { other } else { target }]))
+        let loopback = i / 4 % 4 == 0
+        let valid = if external { i < 4 } else if mode == "require" { i / 4 % 4 < 2 } else {
+            loopback && mode.starts_with("disable")
+        }
+        observe((try replica_handle(false).with_replicas()).is_ok() == valid, !valid)
+    }
+}
+
+priv fn replicas_startup(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let options = ["", "&connect_timeout=0", "&connect_timeout=1", "&connect_timeout=999"]
+        let base = "${replica_url(0)}${options[i % 4]}"
+        let other = "${replica_url(1)}${options[i / 4]}"
+        std.sys.Env.Test.set("SENKETSU_DB__READ_BOOKS", base)
+        std.sys.Env.Test.set(REPLICA_LIST, std.json.encode<Vec<str>>([other.clone()]))
+        let route = replica_handle(false).with_replicas() ?? return .Violation
+        observe(route.endpoints[0].config.connect_timeout_ms == 1000 && route.endpoints[1].config.connect_timeout_ms == 1000
+            && route.endpoints[0].url.expose() == base && route.endpoints[1].url.expose() == other, i % 2 == 1 || i / 4 % 2 == 1)
+    }
+}
+
+test "proof replicas-list" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("replicas-list", 26, replicas_list)
+        assert_inputs("replicas-identity", 32, replicas_identity)
+        assert_inputs("replicas-distinct", 6, replicas_distinct)
+        assert_inputs("replicas-transport", 96, replicas_transport)
+        assert_inputs("replicas-startup", 16, replicas_startup)
+    }
+}
+
+priv fn replicas_deadline(i: u64) -> Observation {
+    provide { std.sys.Clock.Test, std.sys.Poll.Test } {
+        let elapsed = [0u64, 999_999_999, 1_000_000_000, 1_000_000_001]
+        std.sys.Clock.Test.advance(std.time.nanos(elapsed[i / 5]))
+        replica_wait(i)
+    }
+}
+
+priv fn replica_wait(i: u64) -> Observation needs { std.sys.Clock, std.sys.Poll } {
+    provide { ReplicaPoll(1_000_000_000) } {
+        let requests: Vec<Option<u64>> = [.None, .Some(0), .Some(1), .Some(500_000_000), .Some(2_000_000_000)]
+        let p = std.sys.test_poller()
+        let events: Vec<std.sys.PollEvent> = []
+        let wait = try std.sys.Poll.wait(mut p, mut events, requests[i % 5])
+        if i >= 10 {
+            return observe(wait is .Err(e) && e.kind == .TimedOut && std.sys.test_poll_last_timeout(p).is_none(), true)
+        }
+        let limits = [1_000_000_000u64, 0, 1, 500_000_000, 1_000_000_000, 1, 0, 1, 1, 1]
+        observe(wait.is_ok() && std.sys.test_poll_last_timeout(p) == .Some(limits[i]), false)
+    }
+}
+
+priv fn replicas_failures(i: u64) -> Observation {
+    let codes = ["57P01", "57P02", "57P03", "53300", "57P04", "53301", "08006", "28P01", "42501", ""]
+    let error: pg.Error = match i {
+        0 => .Closed, 1 => .Io("fixture"), 2 => .Auth("fixture"), 3 => .Tls("fixture"),
+        4 => .Config("fixture"), 5 => .Protocol("fixture"), 6 => .Codec("fixture"), 7 => .Unsupported("fixture"),
+        _ => .Server(pg.ServerError { code: codes[i - 8].clone(), message: "fixture" }),
+    }
+    let retry = i < 2 || (i >= 8 && i < 12)
+    let result = try replica_unavailable(error)
+    observe(if retry { result.is_ok() } else {
+        result is .Err(.Config(msg)) && msg == "PostgreSQL reader authentication or verification failed"
+    }, !retry)
+}
+
+test "proof replicas-deadline" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("replicas-deadline", 20, replicas_deadline)
+        assert_inputs("replicas-failures", 18, replicas_failures)
+    }
+}
+
+priv shareable service ReplicaScript {
+    fn set(node: u64, answer: str)
+    fn reply(node: u64) -> str
+    fn record(event: str)
+    fn trace() -> str
+    fn block_next(block: bool) -> bool
+}
+
+priv layer ReplicaAnswers: ReplicaScript {
+    let nodes: Mutex<Vec<str>> = Mutex.new(Vec.filled<str>(4, "t"))
+    let log: Mutex<str> = Mutex.new("")
+    let blocked: Mutex<bool> = Mutex.new(false)
+    fn set(node: u64, answer: str) { nodes.with { mut n => n[node] = answer.clone() } }
+    fn reply(node: u64) -> str { nodes.with { n => n[node].clone() } }
+    fn record(event: str) { log.with { mut value => value.push(event) } }
+    fn trace() -> str { log.with { value => value.clone() } }
+    fn block_next(block: bool) -> bool { blocked.with { mut value => std.mem.replace(mut value, block) } }
+}
+
+priv fn replica_close_peer(move peer: Mutex<Option<std.os.Fd>>) needs { std.sys.Net } {
+    if move peer.into_inner() is .Some(socket) { std.sys.Net.close_quiet(move socket) }
+}
+
+priv fn replica_reply(socket: std.os.Fd) needs { std.sys.Net, ReplicaScript, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let node = std.sys.Net.local_port(socket)?.to_u64() - 6400
+    let state = ReplicaScript.reply(node)
+    let wire = sql_sent(socket)?
+    let reply: Vec<u8> = []
+    if wire.contains("pg_stat_ssl") {
+        let cert = wire.contains("client_dn IS NOT NULL")
+        let managed = wire.contains("system_user = 'scram-sha-256:' || current_user")
+        let tls = wire.contains("pid = pg_backend_pid() AND ssl AND")
+        ReplicaScript.record(if tls && cert != managed { if cert { "C" } else { "S" } } else { "?" })
+        sql_rows(mut reply, "tls", pg.INT4, .Some("1"), if state == "tls" { 0 } else { 1 }, 'I')
+        if state.starts_with("wait-") {
+            std.sim.ClockCtrl.advance(match state { "wait-before" => 999_999_999, "wait-at" => 1_000_000_000, _ => 1_000_000_001 })
+            ReplicaScript.set(node, "t")
+            let _ = ReplicaScript.block_next(true)
+        }
+    } else if wire.contains("pg_is_in_recovery()") {
+        ReplicaScript.record("R$node")
+        if state == "shutdown" { sql_fail(mut reply, "57P03", 'I') }
+        else if state == "timeout" { fail std.sys.io(.TimedOut, "probe") }
+        else if state == "empty" {
+            sql_frame(mut reply, '1', [])
+            sql_frame(mut reply, '2', [])
+            sql_frame(mut reply, 'T', [0, 0])
+            sql_frame(mut reply, 'D', [0, 0])
+            sql_done(mut reply, "SELECT 1", 'I')
+        } else {
+            let rows: u64 = match state { "denied" => 0, "many" => 2, _ => 1 }
+            let flag: Option<str> = match state {
+                "null" => .None, "stale-t" => .Some("t"), "stale-f" => .Some("f"), "invalid-utf8" => .Some("~"), _ => .Some(state.clone()),
+            }
+            sql_rows(mut reply, "recovery", pg.BOOL, flag, rows, 'I')
+            if state == "invalid-utf8" { for n in 0..reply.len() { if reply[n] == '~' { reply[n] = 255 } } }
+        }
+    } else if wire.contains("SELECT application_once()") {
+        ReplicaScript.record("Q$node")
+        match state {
+            "lost" => std.sys.Net.shutdown_write(socket)?,
+            "active" => sql_rows(mut reply, "n", pg.INT4, .Some("1"), 1, 'T'),
+            "failed" => sql_fail(mut reply, "23505", 'E'),
+            "ok" => sql_rows(mut reply, "n", pg.INT4, .Some("1"), 1, 'I'),
+            code => sql_fail(mut reply, code, 'I'),
+        }
+    } else {
+        if state == "auth" { sql_fail(mut reply, "28P01", 'I') } else {
+            sql_frame(mut reply, 'R', [0, 0, 0, 0])
+            sql_frame(mut reply, 'Z', ['I'])
+        }
+    }
+    if !reply.is_empty() { std.sys.Net.send(socket, reply)? }
+    if state.starts_with("stale-") && wire.contains("pg_is_in_recovery()") { std.sys.Net.shutdown_write(socket)? }
+}
+
+priv layer ReplicaPeer: std.sys.Net needs { std.sys.Net, ReplicaScript, std.sim.ClockCtrl } {
+    let peer: Mutex<Option<std.os.Fd>> = Mutex.new(Option<std.os.Fd>.None)
+    defer replica_close_peer(move peer)
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let node = addr.port().to_u64() - 6400
+        ReplicaScript.record("D$node")
+        if ReplicaScript.reply(node) == "down" { fail std.sys.io(.TimedOut, "dial") }
+        if ReplicaScript.reply(node).starts_with("wait-") { std.sim.ClockCtrl.advance(500_000_000) }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(addr, timeout)?
+        errdefer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        peer.with { mut slot =>
+            if move std.mem.replace(mut slot, .Some(move server)) is .Some(old) {
+                ReplicaScript.record("overlap")
+                std.sys.Net.close_quiet(move old)
+            }
+        }
+        move client
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        if ReplicaScript.block_next(false) { fail std.sys.io(.WouldBlock, "probe") }
+        let n = std.sys.Net.send_vectored2(fd, a, b)?
+        let result: Result<(), std.sys.IoError> = peer.with { slot =>
+            if slot is .Some(server) { try replica_reply(server) } else { .Err(std.sys.io(.Invalid, "peer")) }
+        }
+        result?
+        n
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        peer.with { mut slot =>
+            if move std.mem.replace(mut slot, .None) is .Some(server) { std.sys.Net.close_quiet(move server) }
+        }
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+priv bundle ReplicaLab = { std.sys.Env, std.sys.Env.TestControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+    std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, ReplicaScript, std.sim.ClockCtrl, std.sim.NetCtrl }
+
+@derive(Copy)
+priv enum ReplicaCheck {
+    Profile, Budget, Evidence, Provider, Read, Primary, Fallback(ReplicaPath), Export, Query,
+    Options, Capacity, Reservation, Recheck, Expiry, Return, Shutdown,
+}
+
+priv fn replicas_sim(check: ReplicaCheck, i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.tasks.Tasks.Deterministic, ReplicaAnswers } {
+        let result = replica_check(check, i) ?? return .Violation
+        if std.sim.NetCtrl.open_socket_count() != 0 { return .Violation }
+        result
+    }
+}
+
+priv fn replica_check(check: ReplicaCheck, i: u64) -> Observation needs { ReplicaLab } fails { pg.Error, sql.Error } {
+    provide { ReplicaPeer } {
+        match check {
+            .Profile => replica_profile_check(i)?,
+            .Budget => replica_budget_check(i)?,
+            .Evidence | .Provider => replica_evidence_check(i, check is .Provider)?,
+            .Read | .Primary => replica_order_check(i, check is .Primary)?,
+            .Fallback(path) => replica_path_check(path)?,
+            .Export => replica_export_check(i)?,
+            .Query => replica_query_check(i)?,
+            .Options => replica_options_check(i)?,
+            .Capacity => replica_capacity_check(i)?,
+            .Reservation => replica_reservation_check(i)?,
+            .Recheck => replica_recheck(i)?,
+            .Expiry => replica_expiry_check(i)?,
+            .Return => replica_return_check(i)?,
+            .Shutdown => replica_shutdown_check(i)?,
+        }
+    }
+}
+
+priv fn replica_mode(mode: u64) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", if mode == 0 { "local" } else { "external" })
+    std.sys.Env.Test.set("SENKETSU_DATA_MODE", if mode == 2 { "managed" } else { "mtls" })
+    if mode == 3 { std.sys.Env.Test.set("SENKETSU_BIND_ALL", "1") }
+}
+
+priv fn replica_profile_check(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error, sql.Error } {
+    let original = i % 3
+    let current = i / 3 % 4
+    replica_mode(original)
+    let reader = replica_fixture(false, 2)?
+    replica_mode(current)
+    let denied = try {
+        if i < 12 {
+            let conn = reader.open()?
+            conn.close()
+        } else if i < 24 {
+            let _ = reader.connection_string()?
+        } else {
+            let p = reader.pool(1)?
+            defer p.close()
+            replica_checkout(p)?
+        }
+        false
+    } catch { pg.Error.Config(_) => true, _ => ? }
+    let changed = original != current
+    observe(denied == changed && ReplicaScript.trace().is_empty() == changed, changed)
+}
+
+priv fn replica_budget_check(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error } {
+    replica_mode(1)
+    let reader = replica_fixture(false, 2)?
+    let waits = ["wait-before", "wait-at", "wait-after"]
+    ReplicaScript.set(1, waits[i])
+    let url = reader.connection_string()?
+    let expected = if i == 0 { "D1CR1" } else { "D1CD0CR0" }
+    observe(ReplicaScript.trace() == expected && url.expose() == replica_url(if i == 0 { 1 } else { 0 }), i != 0)
+}
+
+priv fn replica_evidence_check(i: u64, provider: bool) -> Observation needs { ReplicaLab } fails { pg.Error } {
+    let states = ["t", "f", "denied", "many", "null", "unexpected", "empty", "invalid-utf8"]
+    if provider { replica_mode(1 + i % 2) }
+    let reader = replica_fixture(false, 2)?
+    let rejected = i >= 2
+    ReplicaScript.set(1, if !provider { states[i] } else if rejected { "tls" } else { "t" })
+    let result = try reader.connection_string()
+    let expected = if provider {
+        let auth = if i % 2 == 0 { "C" } else { "S" }
+        if rejected { "D1$auth" } else { "D1${auth}R1" }
+    } else if i == 1 { "D1R1D0R0" } else { "D1R1" }
+    observe(ReplicaScript.trace() == expected && (if !rejected { result.is_ok() } else {
+        result is .Err(.Config(msg)) && !msg.contains("unexpected")
+    }), rejected)
+}
+
+priv fn replica_order_check(i: u64, primary: bool) -> Observation needs { ReplicaLab } fails { pg.Error } {
+    let (count, mask) = if i < 4 { (2u64, i) } else if i < 12 { (3u64, i - 4) } else { (4u64, i - 12) }
+    let reader = replica_fixture(primary, count)?
+    let preference = if primary { [0u64, 1, 2, 3] } else { [1u64, 2, 3, 0] }
+    let expected = ""
+    let winner = count
+    for node in preference {
+        if node >= count { continue }
+        let standby = mask & (1u64 << node) != 0
+        ReplicaScript.set(node, if standby { "t" } else { "f" })
+        if winner != count { continue }
+        expected.push("D${node}R$node")
+        if standby != primary || (!primary && node == 0) { winner = node }
+    }
+    let result = try reader.connection_string()
+    let selected = if winner == count { result is .Err(.Io(_)) } else {
+        result is .Ok(url) && url.expose() == replica_url(winner)
+    }
+    observe(selected && ReplicaScript.trace() == expected, winner != preference[0])
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ReplicaFault { Down, Shutdown, Timeout, Auth, Denied, Ready }
+
+@derive(Copy, Eq, Hash)
+priv struct ReplicaPath {
+    primary: bool,
+    turns: u64 = 0,
+    replies: [ReplicaFault; 4] = [.Down; 4],
+}
+
+@derive(Copy)
+priv struct ReplicaFallback {}
+
+priv fn replica_complete(s: ReplicaPath) -> bool {
+    s.turns == 4 || (s.turns > 0 && s.replies[s.turns - 1] is .Auth | .Denied | .Ready)
+}
+
+impl SafetyRule<ReplicaPath, ReplicaFault> for ReplicaFallback {
+    fn init(_m: Self, mut out: Vec<ReplicaPath>) {
+        for primary in [false, true] { out.push(ReplicaPath { primary }) }
+    }
+    fn actions(_m: Self, s: ReplicaPath, mut out: Vec<ReplicaFault>) {
+        if replica_complete(s) { return }
+        out.push(.Down); out.push(.Shutdown); out.push(.Timeout)
+        out.push(.Auth); out.push(.Denied); out.push(.Ready)
+    }
+    fn step(_m: Self, s: ReplicaPath, a: ReplicaFault) -> Option<ReplicaPath> {
+        let n = s
+        n.replies[s.turns] = a
+        n.turns += 1
+        .Some(n)
+    }
+    fn audit(_m: Self, s: ReplicaPath) -> Observation {
+        if !replica_complete(s) { return .Pending }
+        replicas_sim(.Fallback(s), 0)
+    }
+}
+
+priv fn replica_path_check(s: ReplicaPath) -> Observation needs { ReplicaLab } fails { pg.Error } {
+    let reader = replica_fixture(s.primary, 4)?
+    let order = if s.primary { [0u64, 1, 2, 3] } else { [1u64, 2, 3, 0] }
+    let trace = ""
+    for turn in 0..s.turns {
+        let node = order[turn]
+        let reply = s.replies[turn]
+        ReplicaScript.set(node, match reply {
+            .Down => "down", .Shutdown => "shutdown", .Timeout => "timeout", .Auth => "auth",
+            .Denied => "denied", .Ready => if s.primary { "f" } else { "t" },
+        })
+        trace.push("D$node")
+        if !(reply is .Down | .Auth) { trace.push("R$node") }
+    }
+    let last = s.replies[s.turns - 1]
+    let valid = match move (try reader.open()) {
+        .Ok(conn) => { conn.close(); last is .Ready },
+        .Err(.Config(msg)) => last is .Auth | .Denied && msg == "PostgreSQL reader authentication or verification failed",
+        .Err(.Io(msg)) => last is .Down | .Shutdown | .Timeout && s.turns == 4 && msg == "No eligible PostgreSQL reader available",
+        .Err(_) => false,
+    }
+    observe(valid && ReplicaScript.trace() == trace, !(last is .Ready))
+}
+
+priv fn replica_export_check(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error } {
+    let reader = replica_fixture(false, 3)?
+    if i >= 1 { ReplicaScript.set(1, "down") }
+    if i >= 2 { ReplicaScript.set(2, "f") }
+    if i >= 3 { ReplicaScript.set(0, if i == 3 { "denied" } else { "down" }) }
+    let winner = [1u64, 2, 0]
+    let result = try reader.connection_string()
+    let ok = if i < 3 {
+        result is .Ok(url) && url.expose() == replica_url(winner[i]) && !"$url".contains("127.0.0.1")
+    } else { result.is_err() }
+    observe(ok, i >= 3)
+}
+
+priv fn replica_application(mut conn: pg.Conn, node: u64, outcome: str) -> bool needs { std.sys.Net, std.sys.Poll, ReplicaScript } {
+    ReplicaScript.set(node, outcome)
+    let reply = try conn.query("SELECT application_once()", [], 0, .None)
+    match outcome {
+        "ok" | "active" => reply is .Ok(result) && result.rows.len() == 1,
+        "lost" => reply.is_err() && conn.is_closed(),
+        "failed" => reply is .Err(.Server(e)) && e.code == "23505",
+        _ => reply is .Err(.Server(e)) && e.code == outcome,
+    }
+}
+
+priv fn replica_query_check(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error, sql.Error } {
+    let reader = replica_fixture(false, 3)?
+    ReplicaScript.set(1, "down")
+    let outcomes = ["ok", "08006", "57P03", "lost"]
+    let ok = if i % 2 == 0 {
+        let conn = reader.open()?
+        defer conn.close()
+        replica_application(mut conn, 2, outcomes[i / 2])
+    } else {
+        let p = reader.pool(1)?
+        defer p.close()
+        let lease = p.acquire()?
+        defer lease.release()
+        replica_application(mut lease.conn, 2, outcomes[i / 2])
+    }
+    observe(ok && ReplicaScript.trace() == "D1D2R2Q2", i >= 2)
+}
+
+priv fn replicas_profile(i: u64) -> Observation { replicas_sim(.Profile, i) }
+priv fn replicas_probe_budget(i: u64) -> Observation { replicas_sim(.Budget, i) }
+priv fn replicas_evidence(i: u64) -> Observation { replicas_sim(.Evidence, i) }
+priv fn replicas_provider(i: u64) -> Observation { replicas_sim(.Provider, i) }
+priv fn replicas_read(i: u64) -> Observation { replicas_sim(.Read, i) }
+priv fn replicas_primary(i: u64) -> Observation { replicas_sim(.Primary, i) }
+priv fn replicas_export(i: u64) -> Observation { replicas_sim(.Export, i) }
+priv fn replicas_no_replay(i: u64) -> Observation { replicas_sim(.Query, i) }
+
+test "proof replicas-profile" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("replicas-profile", 36, replicas_profile)
+        assert_inputs("replicas-probe-budget", 3, replicas_probe_budget)
+        assert_inputs("replicas-evidence", 8, replicas_evidence)
+        assert_inputs("replicas-provider", 4, replicas_provider)
+        assert_inputs("replicas-read-order", 28, replicas_read)
+        assert_inputs("replicas-primary-order", 28, replicas_primary)
+        assert_rule<ReplicaFallback, ReplicaPath, ReplicaFault>("replicas-fallback", ReplicaFallback {})
+        assert_inputs("replicas-export", 5, replicas_export)
+        assert_inputs("replicas-no-replay", 8, replicas_no_replay)
+    }
+}
+
+priv fn replica_options_check(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error } {
+    replica_mode(i % 3)
+    let p = replica_fixture(i >= 3, 4)?.pool(2)?
+    defer p.close()
+    let expected = if i % 3 == 0 { "-c statement_timeout=15000 -c lock_timeout=5000" } else { "" }
+    for endpoint in p.reader.endpoints {
+        if endpoint.config.options != expected { return .Violation }
+    }
+    observe(p.stats().max_size == 2 && ReplicaScript.trace().is_empty(), i % 3 != 0)
+}
+
+priv fn replica_capacity_check(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error, sql.Error } {
+    let reader = replica_fixture(false, 3)?
+    if i == 4 {
+        return match move (try reader.pool(0)) {
+            .Ok(p) => { p.close(); .Violation },
+            .Err(error) => observe(error is .Config(_), true),
+        }
+    }
+    if i >= 2 { ReplicaScript.set(1, "down") }
+    let p = reader.pool(1)?
+    defer p.close()
+    if p.stats().idle != 0 || p.stats().in_use != 0 || !ReplicaScript.trace().is_empty() { return .Violation }
+    let compete = i % 2 == 1
+    let held = {
+        let first = p.acquire()?
+        defer first.release()
+        let trace = ReplicaScript.trace()
+        if compete {
+            let busy = try { replica_checkout(p)?; false } catch { sql.Error.Busy => true, _ => ? }
+            if !busy || ReplicaScript.trace() != trace { return .Violation }
+        }
+        let stats = p.stats()
+        stats.in_use == 1 && stats.idle == 0 && stats.rejected_full == (if compete { 1 } else { 0 })
+    }
+    observe(held && p.stats().idle == 1 && p.stats().in_use == 0, compete)
+}
+
+priv fn replica_reservation_check(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error, sql.Error } {
+    let p = replica_fixture(false, 2)?.pool(1)?
+    defer p.close()
+    if i % 2 == 1 { replica_checkout(p)? }
+    let replies = ["t", "denied", "timeout", "shutdown"]
+    ReplicaScript.set(1, replies[i / 2])
+    ReplicaScript.set(0, "down")
+    let outcome = try { replica_checkout(p)?; "ok" } catch {
+        pg.Error.Config(_) => "config", pg.Error.Io(_) => "io", _ => ?
+    }
+    let failed = i >= 2
+    let expected = if !failed { "ok" } else if i < 4 { "config" } else { "io" }
+    let stats = p.stats()
+    if outcome != expected || stats.in_use != 0 || stats.idle != (if failed { 0 } else { 1 })
+        || stats.invalidated != (if failed { 1 } else { 0 }) { return .Violation }
+    ReplicaScript.set(1, "t")
+    replica_checkout(p)?
+    observe(p.stats().in_use == 0 && p.stats().idle == 1 && p.stats().misses == (if failed { 2 } else { 1 }), failed)
+}
+
+priv fn replica_recheck(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error, sql.Error } {
+    let mode = if i < 16 { 0u64 } else if i < 34 { 1u64 } else { 2u64 }
+    let primary = i % 2 == 1
+    let changes = ["healthy", "role", "denied", "shutdown", "timeout", "profile", "stale", "recovered", "tls"]
+    let change = changes[if mode == 0 { i / 2 } else { (i / 2 - 8) % 9 }]
+    replica_mode(mode)
+    let p = replica_fixture(primary, 2)?.pool(1)?
+    defer p.close()
+    let first = if primary { 0u64 } else { 1u64 }
+    let node = if change == "recovered" { 1 - first } else { first }
+    let other = 1 - node
+    let role = if primary { "f" } else { "t" }
+    let auth = ["", "C", "S"]
+    let probe = "${auth[mode]}R$node"
+    let expected = if change == "recovered" { "D$first" } else { "" }
+    expected.push("D$node$probe")
+    if change == "recovered" { ReplicaScript.set(first, "down") }
+    ReplicaScript.set(node, if change == "stale" { "stale-$role" } else { role })
+    replica_checkout(p)?
+    if p.stats().idle != 1 || ReplicaScript.trace() != expected { return .Violation }
+    ReplicaScript.set(other, role)
+    ReplicaScript.set(node, match change {
+        "role" => if primary { "t" } else { "f" },
+        "denied" | "shutdown" | "timeout" | "tls" => change,
+        _ => role,
+    })
+    if change == "profile" { replica_mode((mode + 1) % 3) }
+    let denied = try { replica_checkout(p)?; false } catch { pg.Error.Config(_) => true, _ => ? }
+    match change {
+        "role" | "shutdown" | "timeout" => expected.push("${probe}D$other${auth[mode]}R$other"),
+        "profile" => (),
+        "stale" => expected.push("D$node$probe"),
+        "tls" => expected.push(auth[mode]),
+        _ => expected.push(probe),
+    }
+    let rejected = change == "denied" || change == "profile" || change == "tls"
+    observe(denied == rejected && ReplicaScript.trace() == expected && p.stats().in_use == 0
+        && p.stats().hits == (if change == "profile" { 0 } else { 1 }), change != "healthy" && change != "recovered")
+}
+
+priv fn replica_expiry_check(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error, sql.Error } {
+    let p = replica_fixture(false, 2)?.pool(1)?
+    defer p.close()
+    let lease = p.acquire()?
+    let ages = [29_999_999_999u64, 30_000_000_000, 30_000_000_001]
+    let expired = i % 3 != 0
+    if i < 3 { std.sim.ClockCtrl.advance(ages[i]) }
+    lease.release()
+    if p.stats().idle != (if expired && i < 3 { 0 } else { 1 }) { return .Violation }
+    if i >= 3 { std.sim.ClockCtrl.advance(ages[i - 3]) }
+    replica_checkout(p)?
+    let stats = p.stats()
+    let trace = if expired { "D1R1D1R1" } else { "D1R1R1" }
+    observe(stats.evicted_lifetime == (if expired { 1 } else { 0 }) && stats.idle == 1 && stats.in_use == 0
+        && ReplicaScript.trace() == trace && std.sim.NetCtrl.open_socket_count() == 2, expired)
+}
+
+priv fn replica_return_check(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error, sql.Error } {
+    let p = replica_fixture(false, 2)?.pool(1)?
+    defer p.close()
+    let lease = p.acquire()?
+    let replies = ["ok", "active", "failed", "lost"]
+    let ok = replica_application(mut lease.conn, 1, replies[i % 4])
+    if i >= 4 { lease.discard() } else { lease.release() }
+    let stats = p.stats()
+    let keep = i == 0
+    if !ok || stats.in_use != 0 || stats.idle != (if keep { 1 } else { 0 }) ||
+        stats.invalidated != (if keep { 0 } else { 1 }) || std.sim.NetCtrl.open_socket_count() != (if keep { 2 } else { 0 }) {
+        return .Violation
+    }
+    ReplicaScript.set(1, "t")
+    replica_checkout(p)?
+    observe(ReplicaScript.trace() == (if keep { "D1R1Q1R1" } else { "D1R1Q1D1R1" }), !keep)
+}
+
+priv fn replica_shutdown_check(i: u64) -> Observation needs { ReplicaLab } fails { pg.Error } {
+    let p = replica_fixture(false, 2)?.pool(1)?
+    let lease = p.acquire() ?? { p.close(); return .Violation }
+    if i == 0 {
+        lease.release()
+        p.close()
+    } else {
+        p.close()
+        let ok = replica_application(mut lease.conn, 1, "ok")
+        if i == 1 { lease.release() } else { lease.discard() }
+        if !ok || ReplicaScript.trace() != "D1R1Q1" { return .Violation }
+    }
+    observe(std.sim.NetCtrl.open_socket_count() == 0, i != 0)
+}
+
+priv fn replicas_options(i: u64) -> Observation { replicas_sim(.Options, i) }
+priv fn replicas_capacity(i: u64) -> Observation { replicas_sim(.Capacity, i) }
+priv fn replicas_reservation(i: u64) -> Observation { replicas_sim(.Reservation, i) }
+priv fn replicas_recheck(i: u64) -> Observation { replicas_sim(.Recheck, i) }
+priv fn replicas_expiry(i: u64) -> Observation { replicas_sim(.Expiry, i) }
+priv fn replicas_return(i: u64) -> Observation { replicas_sim(.Return, i) }
+priv fn replicas_shutdown(i: u64) -> Observation { replicas_sim(.Shutdown, i) }
+
+test "proof replicas-pool-options" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("replicas-pool-options", 6, replicas_options)
+        assert_inputs("replicas-capacity", 5, replicas_capacity)
+        assert_inputs("replicas-reservation", 8, replicas_reservation)
+        assert_inputs("replicas-recheck", 52, replicas_recheck)
+        assert_inputs("replicas-expiry", 6, replicas_expiry)
+        assert_inputs("replicas-return", 8, replicas_return)
+        assert_inputs("replicas-shutdown", 3, replicas_shutdown)
+    }
+}

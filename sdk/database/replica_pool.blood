@@ -1,0 +1,91 @@
+namespace senketsu
+
+pub linear struct ReplicaPool {
+    priv reader: ReplicaReader,
+    priv inner: Shared<Mutex<pool.Pool<ReplicaSession>>>,
+}
+
+pub linear struct ReplicaLease {
+    pub conn: pg.Conn,
+    priv index: u64,
+    priv ticket: pool.LeaseTicket,
+    priv inner: Shared<Mutex<pool.Pool<ReplicaSession>>>,
+}
+
+pub fn ReplicaReader.pool(move reader: ReplicaReader, max_size: u64) -> ReplicaPool fails { pg.Error } {
+    let slots = pool.Pool.new<ReplicaSession>(pool.Config { max_size, max_lifetime_ns: 30_000_000_000 })
+        ?? fail pg.Error.Config("Invalid PostgreSQL replica pool size")
+    if !reader.external {
+        for i in 0..reader.endpoints.len() {
+            reader.endpoints[i].config.options = "-c statement_timeout=15000 -c lock_timeout=5000"
+        }
+    }
+    ReplicaPool { reader: move reader, inner: Shared.new_mutex(move slots) }
+}
+
+pub fn ReplicaPool.stats(p: ReplicaPool) -> pool.Stats {
+    p.inner.with_mutex() { mut slots => slots.stats() }
+}
+
+priv fn close_replica(move session: ReplicaSession) needs { std.sys.Net, std.sys.Poll } {
+    let ReplicaSession { conn, .. } = move session
+    conn.close()
+}
+
+pub fn ReplicaPool.acquire(p: ReplicaPool) -> ReplicaLease
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { pg.Error, sql.Error } {
+    check_replica_profile(p.reader)?
+    let now = std.sys.Clock.now()
+    let (outcome, retired) = p.inner.with_mutex() { mut slots =>
+        (try slots.acquire(now), slots.drain_retired())
+    }
+    for session in move retired { close_replica(move session) }
+    let (idle, ticket) = match move outcome {
+        .Err(.Full) => fail sql.Error.Busy,
+        .Err(_) => fail sql.Error.Connection,
+        .Ok(.Reused { value, ticket }) => (Option<ReplicaSession>.Some(move value), move ticket),
+        .Ok(.Create { ticket }) => (Option<ReplicaSession>.None, move ticket),
+    }
+    let session = select_replica(p.reader, move idle) catch { e => {
+        p.inner.with_mutex() { mut slots => slots.discard(move ticket) }
+        fail e
+    } }
+    let ReplicaSession { conn, index } = move session
+    ReplicaLease { conn: move conn, index, ticket: move ticket, inner: p.inner.share() }
+}
+
+priv fn release_replica_pool(move inner: Shared<Mutex<pool.Pool<ReplicaSession>>>) needs { std.sys.Net, std.sys.Poll } {
+    Shared.release_mutex_with(move inner) { move slots =>
+        let idle = slots.into_idle()
+        for session in move idle { close_replica(move session) }
+    }
+}
+
+priv fn ReplicaLease.finish(move lease: ReplicaLease, reuse: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ReplicaLease { conn, index, ticket, inner } = move lease
+    let healthy = reuse && !conn.is_closed() && conn.tx_status() == .Idle
+    let now = std.sys.Clock.now()
+    let session = ReplicaSession { conn: move conn, index }
+    let dropped: Option<ReplicaSession> = inner.with_mutex() { mut slots =>
+        slots.release_if_healthy(move ticket, move session, healthy, now)
+    }
+    match move dropped {
+        .Some(stale) => close_replica(move stale),
+        .None => (),
+    }
+    release_replica_pool(move inner)
+}
+
+pub fn ReplicaLease.release(move lease: ReplicaLease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    lease.finish(true)
+}
+
+pub fn ReplicaLease.discard(move lease: ReplicaLease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    lease.finish(false)
+}
+
+pub fn ReplicaPool.close(move p: ReplicaPool) needs { std.sys.Net, std.sys.Poll } {
+    let ReplicaPool { inner, .. } = move p
+    release_replica_pool(move inner)
+}

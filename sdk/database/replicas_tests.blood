@@ -1,0 +1,200 @@
+namespace senketsu
+
+test "postgres replicas validate every binding before connecting" {
+    provide { std.sys.Env.Test } {
+        let db = Database.named("books")
+        let reader = db.read()
+        let key = "SENKETSU_DB__REPLICAS_BOOKS"
+        let base = "postgres://reader:fixture@127.0.0.1:5432/books?sslmode=disable"
+        let first = "postgres://reader:fixture@127.0.0.1:5433/books?sslmode=disable"
+        std.sys.Env.Test.set(reader.env_key()?, base)
+        assert (try reader.with_replicas()).is_err()
+        for value in ["", "not json", "[]", "[1]", "[\"fixture\"]", "[", "[\"a\",\"b\",\"c\",\"d\"]", " ".repeat(16385)] {
+            std.sys.Env.Test.set(key, value)
+            assert (try reader.with_replicas()) is .Err(.Config(e)) && !e.contains("fixture")
+        }
+        for url in [
+            base.clone(), first.clone(), "postgres://reader:fixture@127.0.0.1:5434/other?sslmode=disable",
+            "postgres://writer:fixture@127.0.0.1:5434/books?sslmode=disable",
+            "postgres://reader@127.0.0.1:5434/books?sslmode=disable",
+            "postgres://reader:fixture@127.0.0.1:5434/books?sslmode=require",
+            "postgres://reader:fixture@127.0.0.1:5434/books?sslmode=disable&options=-c%20role%3Dwriter",
+            "postgres://reader:fixture@unresolved:5434/books?sslmode=disable",
+        ] {
+            std.sys.Env.Test.set(key, std.json.encode<Vec<str>>([first.clone(), url.clone()]))
+            assert (try reader.with_replicas()) is .Err(.Config(e)) && !e.contains("fixture")
+        }
+        std.sys.Env.Test.set(key, std.json.encode<Vec<str>>([first]))
+        let routed = reader.with_replicas()?
+        assert routed.endpoints.len() == 2
+        assert (try db.read_primary().with_replicas()).is_err()
+        std.sys.Env.Test.set(db.env_key()?, base)
+        assert (try reader.with_replicas()).is_err()
+    }
+}
+
+test "postgres replicas apply external provider policy to every URL and pin authentication mode" {
+    provide { std.sys.Env.Test } {
+        let reader = Database.named("books").read_primary()
+        let key = "SENKETSU_DB__REPLICAS_BOOKS"
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        std.sys.Env.Test.set(reader.env_key()?, "postgres://reader@127.0.0.1:6432/books?sslmode=disable")
+        for url in [
+            "postgres://reader:fixture@127.0.0.1:6433/books?sslmode=disable",
+            "postgres://reader@127.0.0.1:6433/books?sslmode=disable&application_name=fixture",
+            "postgres://reader@127.0.0.1:6433/books?sslmode=require",
+            "postgres://reader@127.0.0.2:6433/books?sslmode=disable",
+        ] {
+            std.sys.Env.Test.set(key, std.json.encode<Vec<str>>([url.clone()]))
+            assert (try reader.with_replicas()) is .Err(.Config(e)) && !e.contains("fixture")
+        }
+        std.sys.Env.Test.set(key, r#"["postgres://reader@127.0.0.1:6433/books?sslmode=disable"]"#)
+        let routed = reader.with_replicas()?
+        check_replica_profile(routed)?
+        std.sys.Env.Test.set("SENKETSU_DATA_MODE", "managed")
+        assert (try check_replica_profile(routed)) is .Err(.Config(_))
+    }
+}
+
+test "postgres replicas cap startup waits and redact failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        provide { std.sys.Env.Test } {
+            let reader = Database.named("books").read()
+            let dead = "postgres://reader:fixture@127.0.0.1:1/books?sslmode=disable&connect_timeout=0"
+            let silent = "postgres://reader:fixture@127.0.0.1:$port/books?sslmode=disable&connect_timeout=999"
+            std.sys.Env.Test.set(reader.env_key()?, dead)
+            std.sys.Env.Test.set("SENKETSU_DB__REPLICAS_BOOKS", std.json.encode<Vec<str>>([silent]))
+            let routed = reader.with_replicas()?
+            let before = std.sys.Clock.now()
+            assert (try routed.connection_string()) is .Err(.Io(e)) && !e.contains("fixture") && !e.contains("127.0.0.1")
+            let elapsed = std.sys.Clock.now() - before
+            assert elapsed >= 900_000_000 && elapsed < 4_000_000_000
+        }
+    }
+}
+
+priv fn replica_checkout(p: ReplicaPool)
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { pg.Error, sql.Error } {
+    let lease = p.acquire()?
+    lease.release()
+}
+
+priv fn replica_is_standby(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    !conn.query("SELECT 1 WHERE pg_is_in_recovery()", [], 0, .None)?.rows.is_empty()
+}
+
+priv fn replica_stage() -> Option<str> needs { std.sys.Env, std.r#test.Asserts } {
+    let stage = std.sys.Env.var("SENKETSU_REPLICA_STAGE")
+    if stage.is_none() { std.r#test.skip("run bash tests/replicas.sh for streaming replication and promotion") }
+    stage
+}
+
+test "postgres replicas disposable standby, unavailable node and primary promotion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stage = replica_stage() ?? return
+        assert stage == "standby" || stage == "promoted"
+        let base = std.os.env("SENKETSU_REPLICA_BASE")?
+        let standby = std.os.env("SENKETSU_REPLICA_STANDBY")?
+        let admin = std.os.env("SENKETSU_REPLICA_ADMIN")?
+        let dead = "postgres://books_reader:unreachable@127.0.0.1:1/books?sslmode=disable"
+        let db = Database.named("books")
+        let key = "SENKETSU_DB__REPLICAS_BOOKS"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(db.env_key()?, admin)
+            std.sys.Env.Test.set(db.read().env_key()?, base)
+            std.sys.Env.Test.set(db.read_primary().env_key()?, base)
+            std.sys.Env.Test.set(key, std.json.encode<Vec<str>>([dead.clone(), standby.clone()]))
+            let primary = db.read_primary().with_replicas()?
+            if stage == "promoted" {
+                let promoted = primary.open()?
+                defer promoted.close()
+                assert !replica_is_standby(mut promoted)?
+                check_read_only(mut promoted, "public.books")?
+                let selected = primary.connection_string()?.expose() == standby
+                assert selected
+                assert (try db.read().with_replicas()?.connection_string()) is .Err(.Io(_))
+                return
+            }
+            let normal = db.read().open()?
+            defer normal.close()
+            assert !replica_is_standby(mut normal)?
+            let current = primary.open()?
+            defer current.close()
+            assert !replica_is_standby(mut current)?
+            check_read_only(mut current, "public.books")?
+            let reader = db.read().with_replicas()?
+            let url = reader.connection_string()?
+            let selected = url.expose() == standby
+            assert selected && !"$url".contains("postgres://")
+            let replica = reader.open()?
+            defer replica.close()
+            assert replica_is_standby(mut replica)?
+            check_read_only(mut replica, "public.books")?
+            let pool = reader.pool(1)?
+            defer pool.close()
+            let pid = {
+                let first = pool.acquire()?
+                defer first.release()
+                assert replica_is_standby(mut first.conn)?
+                let busy = try { replica_checkout(pool)?; false } catch { sql.Error.Busy => true, _ => ? }
+                assert busy && pool.stats().rejected_full == 1 && pool.stats().in_use == 1
+                let result = try first.conn.query("SELECT public.fail_once()", [], 0, .None)
+                assert result is .Err(.Server(error)) && error.code == "08006"
+                first.conn.backend_pid()
+            }
+            {
+                let second = pool.acquire()?
+                defer second.release()
+                assert second.conn.backend_pid() == pid
+                let _ = second.conn.simple_query("SET default_transaction_read_only = off")?
+            }
+            let rejected = try {
+                replica_checkout(pool)?
+                false
+            } catch { pg.Error.Config(_) => true, _ => ? }
+            assert rejected && pool.stats().in_use == 0 && pool.stats().invalidated == 1
+            {
+                let third = pool.acquire()?
+                defer third.release()
+                assert third.conn.backend_pid() != pid
+                let _ = third.conn.simple_query("BEGIN")?
+            }
+            assert pool.stats().idle == 0 && pool.stats().invalidated == 2
+            let last = pool.acquire()?
+            last.discard()
+            assert pool.stats().invalidated == 3
+
+            let port = pg.Config.from_url(standby)?.port
+            let wrong = "postgres://books_reader:wrong@127.0.0.1:$port/books?sslmode=disable"
+            std.sys.Env.Test.set(key, std.json.encode<Vec<str>>([wrong]))
+            assert (try db.read().with_replicas()?.connection_string()) is .Err(.Config(e)) && !e.contains("wrong")
+            std.sys.Env.Test.set(db.read_primary().env_key()?, standby)
+            assert (try db.read_primary().connection_string()) is .Err(.Config(_))
+            std.sys.Env.Test.set(key, std.json.encode<Vec<str>>([dead.clone()]))
+            assert (try db.read_primary().with_replicas()?.connection_string()) is .Err(.Io(_))
+            let fallback = db.read().with_replicas()?.open()?
+            defer fallback.close()
+            assert !replica_is_standby(mut fallback)?
+            check_read_only(mut fallback, "public.books")?
+            let stalled = db.read().with_replicas()?.pool(1)?
+            defer stalled.close()
+            replica_checkout(stalled)?
+            let owner = pg.connect(pg.Config.from_url(admin)?)?
+            defer owner.close()
+            let _ = owner.simple_query("BEGIN; LOCK TABLE pg_catalog.pg_auth_members IN ACCESS EXCLUSIVE MODE")?
+            let before = std.sys.Clock.now()
+            let unavailable = try { replica_checkout(stalled)?; false } catch { pg.Error.Io(_) => true, _ => ? }
+            let elapsed = std.sys.Clock.now() - before
+            let _ = owner.simple_query("ROLLBACK")?
+            assert unavailable && elapsed >= 900_000_000 && elapsed < 4_000_000_000
+            assert stalled.stats().in_use == 0 && stalled.stats().invalidated == 1
+            replica_checkout(stalled)?
+            std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+            assert (try primary.connection_string()) is .Err(.Config(_))
+        }
+    }
+}

@@ -14,7 +14,7 @@ const types = {
   },
   Secret: { read: "value optional" },
   Topic: { publish: "publish publish_batch publish_ordered" },
-  Subscription: { consume: "claim deliver deliver_renewing dead_letters replay register register_filtered" },
+  Subscription: { consume: "claim deliver deliver_renewing dead_letters replay register register_filtered register_expression set_paused inspect" },
   Job: { run: "durable manual" },
 }
 const actions = new Map()
@@ -164,9 +164,12 @@ function declaration(item, type, source, service, root) {
   } else if (!service) {
     fail(at, "resource declaration outside a service")
   } else if (type === "Topic") {
-    const topic = body.match(/^senketsu\.Topic\.(new(?:<[\w.]+>)?|raw|utf8)\("([\w.-]+)"\)(\.exactly_once\(\))?$/)
+    const topic = body.match(/^senketsu\.Topic\.(new|protobuf|raw|utf8)(?:<[\w.]+>)?\("([\w.-]+)"\)(\.exactly_once\(\))?$/)
     resource.name = topic?.[2]
-    if (topic) resource.detail = `${topic[1].startsWith("new") ? "json" : "raw"}:${topic[3] ? "confirmed" : "standard"}`
+    if (topic) {
+      const wire = {new:"json", protobuf:"protobuf", raw:"raw", utf8:"raw"}[topic[1]]
+      resource.detail = `${wire}:${topic[3] ? "confirmed" : "standard"}`
+    }
   } else if (type === "Subscription") {
     const sub = body.match(/^([\w.]+)\(\)\.subscription\("([\w-]+)"\)$/)
     resource.name = sub?.[2]
@@ -225,7 +228,7 @@ function analyze() {
     .flatMap(result => result.callers.filter(production).map(c => ({...c, target:result.target})))
   const refs = callers(Object.keys(types).map(t => `senketsu.${t}`), "types")
   const methods = callers([...actions.keys(), "senketsu.Database.named", "senketsu.Topic.new", "senketsu.Topic.utf8",
-    "senketsu.Topic.raw", "senketsu.Topic.exactly_once", "senketsu.Topic.subscription",
+    "senketsu.Topic.raw", "senketsu.Topic.protobuf", "senketsu.Topic.exactly_once", "senketsu.Topic.subscription",
     "senketsu.Catalog.resolve", "senketsu.Catalog.client", "senketsu.Catalog.resolve_peer"], "all")
   const invoked = new Set(methods.map(m => `${m.name}:${m.target}`))
   const sources = names => new Map(symbols(names).map(x => [x.name, x.text]))

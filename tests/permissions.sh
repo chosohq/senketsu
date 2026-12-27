@@ -59,6 +59,42 @@ jq '.worker.bucket.invoices=["put"]' "$grants" >"$work/replace"
 reject gcp "$work/replace"
 jq '.worker.bucket.invoices|=reverse' "$grants" >"$work/reordered"
 preview aws "$work/reordered" | cmp - "$work/iam"
+jq '.api.bucket.invoices=["attrs","get-range","get-version","attrs-version","list-versions"]
+    | .worker.bucket.invoices=["attrs","create-with-attrs","replace-metadata-if-match"]' "$grants" >"$work/objects"
+for target in aws gcp; do
+    reject "$target" "$work/objects"
+    mv "$work/$target" "$work/base"
+    jq -L bin 'include "object-scopes"; reduce (object_scopes|keys[]) as $op (.;
+        .[$op]={invoices:.bucket.invoices})' "$work/base" >"$work/$target"
+    bin/senketsu package plan "$work/catalog" "$layout" development "$target" "$work/$target" | jq -e '
+        (.workloads.api.provider_bindings | has("get-range") and (has("put-if-match")|not)) and
+        (.workloads.worker.provider_bindings | has("put-if-match") and (has("list-versions")|not)) and
+        all(.workloads[].provider_bindings; has("delete-version")|not)
+    ' >/dev/null
+    jq '.worker.bucket.invoices=["replace-metadata-if-match"]' "$work/objects" >"$work/no-read"
+    reject "$target" "$work/no-read"
+    jq '.worker.bucket.invoices=["attrs","delete-version"]' "$work/objects" >"$work/no-delete"
+    reject "$target" "$work/no-delete"
+done
+preview aws "$work/objects" | jq -e '
+    (.roles.api.policy.Statement | map(.Action) | sort) ==
+        ["s3:GetObject","s3:GetObjectVersion","s3:ListBucket","s3:ListBucketVersions","secretsmanager:GetSecretValue"] and
+    any(.roles.api.policy.Statement[]; .Action=="s3:ListBucketVersions" and .Resource=="arn:aws:s3:::shop-receipts") and
+    any(.roles.worker.policy.Statement[]; .Action=="s3:PutObject" and .Condition.Null["s3:if-match"]=="false")
+' >/dev/null
+preview gcp "$work/objects" | jq -e '
+    any(.roles.api.bindings[]; .permissions==["storage.objects.get","storage.objects.list"]) and
+    any(.roles.worker.bindings[]; .permissions==["storage.objects.create","storage.objects.get","storage.objects.update"])
+' >/dev/null
+jq '.worker.bucket.invoices=["attrs","put-if-match"]' "$work/objects" >"$work/conditional"
+reject gcp "$work/conditional"
+preview aws "$work/conditional" | jq -e '
+    any(.roles.worker.policy.Statement[]; .Action=="s3:PutObject" and .Condition.Null["s3:if-match"]=="false")
+' >/dev/null
+mv "$work/aws" "$work/base"
+jq '."attrs".invoices="different"' "$work/base" >"$work/aws"
+reject aws "$work/objects"
+mv "$work/base" "$work/aws"
 jq '.uses|=map(select(.action!="list"))' "$work/catalog" >"$work/restricted"
 mv "$work/restricted" "$work/catalog"
 preview aws "$grants" | jq -e 'all(.roles.api.policy.Statement[]; .Action != "s3:ListBucket")' >/dev/null

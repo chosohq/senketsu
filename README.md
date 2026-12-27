@@ -30,6 +30,7 @@ The CLI reads the compiled application's catalog, brings up the declared databas
 curl -fsS http://127.0.0.1:9400/orders \
   --json '{"shopper":"shp_104","total":49000,"currency":"IDR"}'
 bin/senketsu cron daily-summary
+bin/senketsu pubsub history issue-receipt
 bin/senketsu inspect
 ```
 
@@ -39,6 +40,7 @@ The order ID is in the response. Read `/orders/{id}` twice to see a database loo
 | --- | --- |
 | `/#requests` | Send a request to a public route and follow its trace. |
 | `/#traces` | Inspect parent/child timing, resource names, SQL templates and logs. |
+| `/#pubsub` | Follow deliveries to traces, pause and resume a local subscription, or requeue a dead letter. |
 | `/#databases` | Browse live PostgreSQL rows and structure. `SENKETSU_SQL=1 bin/senketsu run` also enables the query console and inserts. Use only with disposable local data. |
 | `/#catalog` | Filter services, group by domain or folder, and expand the directed architecture map. |
 | `/#buckets`, `/#cron` | Inspect generated receipts or trigger the daily summary manually. |
@@ -72,7 +74,8 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | [OpenAPI](codegen/README.md) · [GraphQL](codegen/graphql/README.md) · [gRPC](sdk/grpc/README.md) | Generate typed Blood clients, including opt-in streaming RPC |
 | [Source discovery](codegen/discovery/README.md) · [MCP](cli/mcp/README.md) | Infer resource permissions from restricted Blood declarations and inspect a running app over stdio |
 | [PostgreSQL](sdk/database/README.md) · [Readers](sdk/database/READERS.md) · [ClickHouse](sdk/clickhouse/README.md) | Pools, migrations, typed cardinality checks, read-only roles and dirty migration recovery |
-| [Messages](sdk/broker/README.md) | Attribute filters, trace propagation, ordered keys, batches, retry and replay |
+| [Messages](sdk/broker/README.md) | JSON, bytes and Protobuf, checked attribute filters, trace propagation, ordered keys, batches, retry and replay |
+| [Local settings](docs/settings.md) | Load app and service defaults plus private secrets with `run --settings ROOT --watch` |
 | [Objects](sdk/storage/README.md) · [Conditions](sdk/storage/CONDITIONS.md) · [Settings](sdk/storage/CONFIG.md) | Streaming writes, ETags, revisions, retention, scoped secrets and validated configuration reloads |
 | [Redis](sdk/jobs/REDIS.md) · [Cron](sdk/jobs/DURABILITY.md) | Key namespaces, optimistic transactions and PostgreSQL-backed missed runs |
 | [Isolated tests](sdk/testing/README.md) · [Service policy](policy/README.md) | Independent fixtures, explicit event delivery, declared permission checks and removal previews |
@@ -115,18 +118,21 @@ bash tests/grpc-streaming.sh
 bash tests/access.sh
 bash tests/images.sh
 bash tests/sessions.sh
+bash tests/settings.sh
+bash tests/settings-watch.sh
 bash tests/namespaces.sh
 bash tests/debug.sh
 bash tests/workloads.sh
 bash tests/peers.sh
 bash tests/clickhouse.sh
+bash tests/replicas.sh
 BLOOD_CPU=generic bin/senketsu build
 docker build -t senketsu-storefront .
 docker run --rm --read-only senketsu-storefront plan
 bash tests/container.sh
 bash tests/deploy.sh
 bin/senketsu provider
-(cd providers/bridge && go mod verify && go vet ./... && go test -race ./...)
+(cd providers/bridge && go mod verify && go vet ./... ./testdata/emulator && go test -race ./... ./testdata/emulator)
 bash tests/multiworker.sh
 bash tests/roles.sh
 bash tests/permissions.sh

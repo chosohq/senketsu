@@ -851,7 +851,8 @@ priv layer EdgeBase: http.App {
     fn handle(mut req: http.Request) -> http.Response { http.Response.ok("app") }
 }
 
-priv layer EdgeInspect: Inspector, CronReplay {
+priv layer EdgeInspect: Inspector, CronReplay, QueueInspector {
+    fn queue(name: str, body: str, control: bool) -> http.Response { http.Response.ok("queue:$name:$control:${body.len()}") }
     fn database(body: str) -> http.Response { http.Response.ok("db:${body.len()}") }
     fn bucket(name: str) -> http.Response { http.Response.ok("bucket:$name") }
     fn trigger(name: str) -> http.Response { http.Response.ok("trigger:$name") }
@@ -893,12 +894,12 @@ priv fn edge_ui_origin(i: u64) -> Observation {
 
 priv fn edge_ui_dispatch(i: u64) -> Observation {
     let paths = ["/", "/main.js", "/dev/catalog", "/dev/traces", "/dev/metrics", "/dev/buckets/b",
-        "/app", "/dev/db", "/dev/cron/daily", "/dev/unknown", "/not-found"]
-    let expected = ["index", "main", "catalog", "[]", "senketsu_", "bucket:b", "app", "db:0", "trigger:daily"]
+        "/app", "/dev/db", "/dev/cron/daily", "/dev/pubsub/issue", "/dev/unknown", "/not-found"]
+    let expected = ["index", "main", "catalog", "[]", "senketsu_", "bucket:b", "app", "db:0", "trigger:daily", "queue:issue:true"]
     let n = i / 2
     let post = i % 2 == 1
     let r = edge_ui(if post { .Post } else { .Get }, paths[n], "X-Senketsu: dashboard")
-    if n >= 9 { return observe(r.status == 404, true) }
+    if n >= 10 { return observe(r.status == 404, true) }
     if post != (n >= 7) { return observe(r.status == 405, true) }
     observe(r.status == 200 && edge_body(r).starts_with(expected[n]), false)
 }
@@ -906,26 +907,55 @@ priv fn edge_ui_dispatch(i: u64) -> Observation {
 priv fn edge_intent(i: u64) -> Observation {
     let headers = ["X-Senketsu: dashboard", "x-sENKetsu: dashboard", "X-Senketsu: Dashboard", "", "X-Other: dashboard"]
     let h = headers[i % 5].clone()
-    if i >= 10 {
+    if i >= 10 && i < 15 {
         if !h.is_empty() { h.push("\r\n") }
         h.push("X-Senketsu-Cron-Execution: abc")
     }
-    let reply = edge_ui(.Post, if i < 5 { "/dev/db" } else { "/dev/cron/a" }, h)
+    let reply = edge_ui(.Post, if i < 5 { "/dev/db" } else if i < 15 { "/dev/cron/a" } else { "/dev/pubsub/a" },
+        h, "", if i >= 20 { "preview.test" } else { "" })
+    if i >= 15 && i % 5 < 2 {
+        return observe(reply.status == 200 && edge_body(reply) == (if i >= 20 { "queue:a:false:0" } else { "queue:a:true:0" }), i >= 20)
+    }
     observe(reply.status == (if i % 5 < 2 { 200 } else { 403 }), i % 5 >= 2)
 }
 
 priv fn edge_no_inspector(i: u64) -> Observation {
-    let ids = [DEV + 4, DEV + 5, DEV + 6, DEV + 6]
+    let ids = [DEV + 4, DEV + 5, DEV + 6, DEV + 6, DEV + 7]
     let h = "X-Senketsu: dashboard\r\n"
-    if i % 4 == 3 { h.push("X-Senketsu-Cron-Execution: abc") }
-    let req = edge_request(if i % 4 == 1 { .Get } else { .Post }, "/a", h) ?? return .Violation
-    req.route_id = ids[i % 4]
-    let reply = if i < 4 {
-        provide { Telemetry.Local, Inspector.None, NoReplay } { dev_reply(req, edge_assets(), "catalog") }
+    if i % 5 == 3 { h.push("X-Senketsu-Cron-Execution: abc") }
+    let req = edge_request(if i % 5 == 1 { .Get } else { .Post }, "/a", h) ?? return .Violation
+    req.route_id = ids[i % 5]
+    let reply = if i < 5 {
+        provide { Telemetry.Local, Inspector.None, NoReplay, NoQueues } { dev_reply(req, edge_assets(), "catalog", true) }
     } else {
-        provide { Telemetry.Local, EdgeInspect } { dev_reply(req, edge_assets(), "catalog") }
+        provide { Telemetry.Local, EdgeInspect } { dev_reply(req, edge_assets(), "catalog", true) }
     }
-    observe(reply.status == (if i < 4 { 404 } else { 200 }), i < 4)
+    observe(reply.status == (if i < 5 { 404 } else { 200 }), i < 5)
+}
+
+priv fn edge_queue_body(i: u64) -> Observation {
+    let n = [1u64, 1023u64, 1024u64, 1025u64][i / 2]
+    let req = edge_request(.Post, "/a", "X-Senketsu: dashboard") ?? return .Violation
+    req.route_id = DEV + 7
+    req.body_span = std.bytes.Span { off: req.rx.len().to_u32(), len: n.to_u32() }
+    req.rx.push_bytes(Vec.filled<u8>(n, if i % 2 == 0 { 65 } else { 255 }))
+    let status: u16 = if i >= 6 { 413 } else if i % 2 == 1 { 400 } else { 200 }
+    provide { Telemetry.Local, EdgeInspect } {
+        let r = dev_reply(req, edge_assets(), "{}", true)
+        observe(r.status == status && (status != 200 || edge_body(r).ends_with(":true:$n")), status != 200)
+    }
+}
+
+priv fn edge_queue_control(i: u64) -> Observation {
+    let host = ["localhost:9400", "127.0.0.1:9400", "preview.test", "foreign.test"][i % 4]
+    let preview = if i / 4 % 2 == 0 { "" } else { "preview.test" }
+    let intent = if i < 8 { "X-Senketsu: dashboard" } else { "" }
+    provide { EdgeBase, EdgeInspect, Telemetry.Local, ReplayDashboard(edge_assets(), "catalog", 9400, preview.clone()) } {
+        let response = http.call(.Post, "/dev/pubsub/jobs", "Host: $host\r\n$intent", "{}")
+        if i < 2 { return observe(response.status == 200 && edge_body(response) == "queue:jobs:true:2", false) }
+        if i >= 4 && i < 7 { return observe(response.status == 200 && edge_body(response) == "queue:jobs:false:2", true) }
+        observe(response.status == 403, true)
+    }
 }
 
 priv fn edge_db_body(i: u64) -> Observation {
@@ -937,7 +967,7 @@ priv fn edge_db_body(i: u64) -> Observation {
     req.rx.push_bytes(Vec.filled<u8>(n, if i % 2 == 0 { 65 } else { 255 }))
     let status: u16 = if i >= 4 { 413 } else if i % 2 == 1 { 400 } else { 200 }
     provide { Telemetry.Local, EdgeInspect } {
-        let r = dev_reply(req, edge_assets(), "{}")
+        let r = dev_reply(req, edge_assets(), "{}", true)
         observe(r.status == status && (status != 200 || edge_body(r) == "db:$n"), status != 200)
     }
 }
@@ -973,10 +1003,12 @@ test "proof ingress-dashboard-host" {
     provide { std.sys.SystemStdio } {
         assert_inputs("ingress-dashboard-host", 24, edge_host)
         assert_inputs("ingress-dashboard-origin", 160, edge_ui_origin)
-        assert_inputs("ingress-dashboard-dispatch", 22, edge_ui_dispatch)
-        assert_inputs("ingress-dashboard-intent", 15, edge_intent)
-        assert_inputs("ingress-inspector-absent", 8, edge_no_inspector)
+        assert_inputs("ingress-dashboard-dispatch", 24, edge_ui_dispatch)
+        assert_inputs("ingress-dashboard-intent", 25, edge_intent)
+        assert_inputs("ingress-inspector-absent", 10, edge_no_inspector)
         assert_inputs("ingress-database-body", 6, edge_db_body)
+        assert_inputs("ingress-queue-body", 8, edge_queue_body)
+        assert_inputs("ingress-queue-control", 16, edge_queue_control)
         assert_inputs("ingress-cron-replay", 14, edge_cron)
         assert_inputs("ingress-dashboard-headers", 10, edge_protection)
     }
@@ -1240,8 +1272,8 @@ priv fn edge_sql(i: u64) -> Observation {
     provide { std.sys.Env.Test } {
         if !value.is_empty() { std.sys.Env.Test.set("SENKETSU_SQL", value) }
         let sql = (std.sys.Env.var("SENKETSU_SQL") ?? "") == "1"
-        provide { EdgeSql(sql), Telemetry.Local, NoReplay } {
-            let r = dev_reply(req, edge_assets(), "")
+        provide { EdgeSql(sql), Telemetry.Local, NoReplay, NoQueues } {
+            let r = dev_reply(req, edge_assets(), "", true)
             let admitted = i % 20 < 5 && (i % 5 < 3 || i < 20)
             if admitted { return observe(edge_body(r) == "accepted:$action", false) }
             observe(r.status == 403 || r.status == 404, true)

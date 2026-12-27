@@ -1,0 +1,75 @@
+namespace senketsu
+
+test "queue inspection fences new claims, keeps live leases and records only structural history" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            broker_inspection_schema(mut db)?
+            let topic = Topic.new<str>("purchases")
+            let sub = topic.subscription("invoices")
+            sub.register(mut db)?
+            let id = topic.publish_ordered(mut db, "private-body", "private-key")?
+            let .Some(first) = sub.claim(mut db)? else { fail pg.Error.Config("no claim") }
+            sub.set_paused(mut peer, true)?
+            let next = topic.publish(mut peer, "private-message")?
+            assert sub.claim(mut db)?.is_none()
+            let q = queue_snapshot(sub, mut db, .{ action: "queue" }, true)?
+            assert q.paused && q.active == 1 && q.waiting == 1 && q.failed == 0
+            assert q.entries[0].id == "$id" && q.entries[1].id == "$next"
+            assert first.ack(mut db)?
+            broker_inspection_schema(mut peer)?
+            sub.register(mut peer)?
+            assert sub.claim(mut peer)?.is_none()
+            assert sub.inspect(mut db, r#"{"action":"resume"}"#, false).status == 403
+            assert sub.inspect(mut db, r#"{"action":"release","id":"0"}"#, true).status == 400
+            assert sub.inspect(mut db, r#"{"action":"queue","limit":201}"#, true).status == 400
+            assert sub.inspect(mut db, r#"{"action":"queue","sql":true}"#, true).status == 400
+            let history = queue_snapshot(sub, mut db, .{ action: "show", id: "$id" }, false)?
+            assert history.entries.len() == 3 && !history.can_control
+            assert history.entries[0].state == "acknowledged" && history.entries[1].state == "claimed"
+            assert history.entries[2].state == "published"
+            assert !std.json.encode(history).contains("private-") && !std.json.encode(q).contains("private-")
+            sub.set_paused(mut db, false)?
+            let .Some(second) = sub.claim(mut peer)? else { fail pg.Error.Config("missing queued event") }
+            assert second.id == next && second.data == "private-message"
+        }?
+    }
+}
+
+test "queue inspection releases only dead letters and preserves transaction boundaries" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            broker_inspection_schema(mut db)?
+            let topic = Topic.raw("files")
+            let sub = topic.subscription("archive")
+            sub.policy.max_attempts = 1
+            sub.register(mut db)?
+            let id = topic.publish(mut db, [0, 255, 1])?
+            let .Some(delivery) = sub.claim(mut db)? else { fail pg.Error.Config("missing delivery") }
+            assert delivery.retry(mut db, "private-reason")?
+            let failed = queue_snapshot(sub, mut db, .{ action: "failed" }, true)?
+            assert failed.failed == 1 && failed.entries[0].bytes == 3
+            assert queue_snapshot(sub, mut db, .{ action: "queue" }, true)?.entries.is_empty()
+            let body = std.json.encode(QueueRequest { action: "release", id: "$id" })
+            assert sub.inspect(mut db, body, false).status == 403
+            let _ = db.simple_query("BEGIN")?
+            assert sub.inspect(mut db, body, true).status == 200
+            let _ = db.simple_query("ROLLBACK")?
+            assert queue_snapshot(sub, mut peer, .{ action: "failed" }, true)?.failed == 1
+            assert sub.inspect(mut peer, body, true).status == 200
+            assert sub.inspect(mut db, body, true).status == 409
+            let history = queue_snapshot(sub, mut db, .{ action: "history" }, true)?
+            assert history.entries[0].state == "released" && history.entries[1].state == "failed"
+            assert !std.json.encode(history).contains("private-reason")
+            let .Some(replayed) = sub.claim(mut db)? else { fail pg.Error.Config("missing replay") }
+            assert replayed.id == id && replayed.attempt == 1 && replayed.ack(mut db)?
+            let _ = db.simple_query(r"
+                INSERT INTO senketsu_deliveries(topic,subscription,message_id,position,ordering_key,payload)
+                SELECT 'files','archive',1000+n,1000+n,'','null'::json FROM generate_series(1,1001) AS n")?
+            let count = db.query("SELECT count(*) FROM senketsu_delivery_history", [], 0, .None)?
+            assert broker_column(count.rows[0], 0)? == "1000"
+            let old = queue_snapshot(sub, mut db, .{ action: "show", id: "1001" }, true)?
+            assert old.entries.len() == 1 && old.entries[0].state == "waiting"
+            assert sub.inspect(mut peer, std.json.encode(QueueRequest { action: "show", id: "$id" }), true).status == 404
+        }?
+    }
+}

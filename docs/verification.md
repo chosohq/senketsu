@@ -19,11 +19,15 @@ they do not share a verdict.
 | [Ingress](../sdk/verification/ingress.md) | [Blood](../sdk/verification/ingress_tests.blood) | Routing, browser policy, gateway, private admin authorization and audit, developer plane, lifecycle |
 | [Boundary](../sdk/verification/boundary.md) | [Blood](../sdk/verification/boundary_tests.blood) | Profiles, peers, cloud SDK, bridge and workers |
 | [SQL](../sdk/verification/sql.md) | [Blood](../sdk/verification/sql_tests.blood) | PostgreSQL, reader roles, explorer, ClickHouse, migration and recovery |
+| [Replicas](../sdk/verification/replicas.md) | [Blood](../sdk/verification/replicas_tests.blood) | Read-only routing, recovery state, eligibility, pool lifecycle and no statement replay |
 | [Storage](../sdk/verification/storage.md) | [Blood](../sdk/verification/storage_tests.blood) | Conditional writes, versioned reads, publication, retention and lifecycle |
+| [Provider objects](../sdk/verification/objects.md) | [Blood](../sdk/verification/objects_tests.blood) | Ranges, revisions, metadata, optional action scopes and provider conditions |
 | [Lifecycle](../sdk/verification/lifecycle.md) | [Blood](../sdk/verification/lifecycle_tests.blood) | Local object lifecycle preview, execution, archival and failures |
 | [Settings](../sdk/verification/settings.md) | [Blood](../sdk/verification/settings_tests.blood) | Secret resolution, layers, validation and reload |
+| [Local environment](../sdk/verification/environment.md) | [Blood](../sdk/verification/environment_tests.blood) | Local settings scope, file handling, stdin, secret replacement and watch sessions |
 | [Cache](../sdk/verification/cache.md) | [Blood](../sdk/verification/cache_tests.blood) | Redis protocol and transactions, test fixtures and isolation |
 | [Delivery](../sdk/verification/delivery.md) | [Blood](../sdk/verification/delivery_tests.blood) | Publication, ordering, retry, fencing, acknowledgment, UTC jobs |
+| [Local broker](../sdk/verification/broker.md) | [Blood](../sdk/verification/broker_tests.blood) | Protobuf, attribute expressions, pause, structural journal and release |
 | [Telemetry](../sdk/verification/telemetry.md) | [Blood](../sdk/verification/telemetry_tests.blood) | Context, spans, logs, redaction, metrics, OTLP and dashboard projections |
 | [Tools](../sdk/verification/tools.md) | [Blood](../sdk/verification/tools_tests.blood) | Runner, scaffolding, sessions, namespace forks, inspection, MCP, client and streaming RPC generation |
 | [Workloads](../sdk/verification/workloads.md) | [Blood](../sdk/verification/workloads_tests.blood) | Runtime bindings, isolated API and worker roles, readiness and worker progress |
@@ -60,6 +64,8 @@ Skips of unrelated live tests do not count as proofs or invalidate a proof.
 Run `bun test tests/verification.test.mjs` to check the accounting separately.
 
 ## Maintaining the inventory
+
+Run `bin/senketsu verify` for **every** pull request and put the proved/total count in the description alongside the relevant scenario evidence and model limits. If a PR adds a new inventory area, register the pair in `bin/verify.mjs` and the table above as well. A missing area must not silently shrink the denominator.
 
 When changing a contract, inspect the SDK, its callers, documented behavior,
 and scenario tests. Register each independent guarantee **before** implementing

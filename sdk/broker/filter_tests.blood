@@ -1,0 +1,143 @@
+namespace senketsu
+
+test "broker checks the whole expression and bounds names, strings, predicates and nesting" {
+    for source in [
+        "", " ", "true", "body.kind == 'event'", "attrs.kind", "attrs.kind = 'event'",
+        "attrs.kind == 42", "attrs.a == attrs.b", "attrs.kind != ''", "attrs.kind == 'ab",
+        "attrs.kind in []", "attrs.kind in ['a',]", "attrs.kind in ['a',42]", "attrs.kind in 'a'",
+        "attrs.a.endsWith('v')", "attrs.a.startsWith('')", "has(attrs)", "has(attrs.a) || true",
+        "!attrs.a == 'v'", "!attrs.a != 'v'", "!attrs.a in ['v']", "!'a' in attrs", "!'x' == attrs.a",
+        "has(attrs.a", "has(attrs.a))", "attrs.a == 'v' ||", "has(attrs.a) ignored",
+        "attrs.x-y == 'v'", "attrs['x.y'] == 'v'", "has(attrs.1abc)", "'senketsu-id' in attrs",
+        "'x'inattrs", "attrs['x'] == '\\n'", "attrs.kind == '\0'", "attrs.a == '😎'é", "attrs.é == 'a'",
+        r#"attrs["senketsu-key"] == "event""#, r#"attrs.kind == 'a"b'"#, "attrs.kind == 'a\nb'",
+    ] {
+        assert (try broker_filter(source)) is .Err(.Config(_))
+    }
+    let atom = "has(attrs.x)"
+    for source in ["!(attrs.a == 'v')", "!('a' in attrs)", "!attrs.a.startsWith('x')", "!has(attrs.a)"] {
+        assert (try broker_filter(source)).is_ok()
+    }
+    let depth = std.text.repeat("!", 16)
+    let chain = std.text.repeat("has(attrs.x) || ", 63)
+    let list = std.text.repeat("'a',", 63)
+    let value = std.text.repeat("é", 512)
+    let prefix = std.text.repeat(" ", 4096 - atom.len())
+    for source in ["$depth$atom", "$chain$atom", "attrs.a in [${list}'a']", "attrs.a == '$value'", "$prefix$atom"] {
+        assert (try broker_filter(source)).is_ok()
+    }
+    for source in [
+        "!$depth$atom", "$chain$atom && $atom", "attrs.a in [${list}'a','b']",
+        "attrs.a == '${value}b'", " $prefix$atom",
+    ] {
+        assert (try broker_filter(source)) is .Err(.Config(_))
+    }
+}
+
+test "broker expressions filter protobuf fanout on attributes alone, with missing and empty values distinct" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.protobuf<BrokerProtoRecord>("records")
+            let regional = topic.subscription("regional")
+            let allowed = topic.subscription("allowed")
+            let present = topic.subscription("present")
+            regional.register_expression(mut db,
+                r#"attrs.region in ["eu-west", 'eu-north'] && !attrs.kind.startsWith("test-")"#)?
+            allowed.register_expression(mut db, "attrs.kind != 'draft'")?
+            present.register_expression(mut db, "has(attrs.kind) && 'draft' != attrs.kind")?
+            let record = BrokerProtoRecord { title: "draft" }
+            let meta = MessageContext {}
+            meta.attributes.insert("region", "eu-north")
+            meta.fields.insert("kind", "draft")
+            let id = topic.publish_ordered(mut db, record, "a", meta)?
+            let first = broker_read(regional, mut peer)?
+            let second = broker_read(allowed, mut db)?
+            assert first.id == id && second.id == id && first.raw_data == second.raw_data
+            assert first.ordering_key == "a" && first.meta.fields.get("kind")? == "draft"
+            assert first.ack(mut peer)? && second.ack(mut db)?
+            assert present.claim(mut peer)?.is_none()
+            meta.attributes.insert("kind", "")
+            let empty = topic.publish(mut db, record, meta)?
+            let matched = broker_read(present, mut peer)?
+            assert matched.id == empty && matched.ack(mut peer)?
+            meta.attributes.insert("kind", "test-run")
+            let _ = topic.publish(mut db, record, meta)?
+            let regional_empty = broker_read(regional, mut peer)?
+            assert regional_empty.id == empty && regional_empty.ack(mut peer)?
+            assert regional.claim(mut peer)?.is_none()
+        }?
+    }
+}
+
+test "broker expressions honor precedence and pass literals as data, not operators" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("records")
+            let sub = topic.subscription("route")
+            let grouped = topic.subscription("grouped")
+            sub.register_expression(mut db,
+                r#""é' || $v2" == attrs["x-env"] || 'tag' in attrs && attrs.tag.startsWith('a%_')"#)?
+            grouped.register_expression(mut db,
+                r#"("é' || $v2" == attrs["x-env"] || 'tag' in attrs) && attrs.tag.startsWith('a%_')"#)?
+            let meta = MessageContext {}
+            meta.attributes.insert("x-env", r"é' || $v2")
+            let first = topic.publish(mut db, "unconditional match", meta)?
+            let msg = broker_read(sub, mut peer)?
+            assert msg.id == first && msg.ack(mut peer)?
+            assert grouped.claim(mut peer)?.is_none()
+            meta.attributes.insert("x-env", "other")
+            meta.attributes.insert("tag", "abc")
+            let missed = topic.publish(mut db, "no matches", meta)?
+            assert missed != first && sub.claim(mut peer)?.is_none() && grouped.claim(mut peer)?.is_none()
+            meta.attributes.insert("tag", "a%_b")
+            let both = topic.publish(mut db, "both match", meta)?
+            assert broker_read(sub, mut peer)?.id == both && broker_read(grouped, mut peer)?.id == both
+        }?
+    }
+}
+
+test "broker expression changes are transactional and invalid registration never opens a subscription" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.new<str>("records")
+            let sub = topic.subscription("route")
+            assert (try sub.register_expression(mut db, "attrs.x != 5")) is .Err(.Config(_))
+            assert (try topic.publish(mut peer, "no subscribers")) is .Err(.Config(_))
+            sub.register_expression(mut db, "attrs.x == 'yes'")?
+            let _ = db.simple_query("BEGIN")?
+            sub.register(mut db)?
+            let _ = db.simple_query("ROLLBACK")?
+            assert (try sub.register_expression(mut db, "attrs.x == 'private' ||")) is .Err(.Config(reason))
+                && !reason.contains("private")
+            let _ = topic.publish(mut peer, "ignored")?
+            assert sub.claim(mut peer)?.is_none()
+            let meta = MessageContext {}
+            meta.attributes.insert("x", "yes")
+            let before = topic.publish(mut peer, "before", meta)?
+            let filter: Map<str, str> = Map.new()
+            filter.insert("x", "no")
+            sub.register_filtered(mut db, filter)?
+            let _ = topic.publish(mut peer, "after", meta)?
+            let queued = broker_read(sub, mut peer)?
+            assert queued.id == before && queued.ack(mut peer)? && sub.claim(mut peer)?.is_none()
+            sub.register(mut db)?
+            let all = topic.publish(mut peer, "unfiltered")?
+            assert broker_read(sub, mut db)?.id == all
+        }?
+    }
+}
+
+test "broker rejects unknown stored filter formats without partial fanout" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.raw("records")
+            let sub = topic.subscription("route")
+            let copy = topic.subscription("copy")
+            sub.register_expression(mut db, "has(attrs.x)")?
+            copy.register(mut db)?
+            let _ = db.simple_query(r#"UPDATE senketsu_subscriptions SET filter_by = '["future"]' WHERE name = 'route'"#)?
+            assert (try topic.publish(mut db, [])) is .Err(.Config(_))
+            assert sub.claim(mut peer)?.is_none() && copy.claim(mut peer)?.is_none()
+        }?
+    }
+}

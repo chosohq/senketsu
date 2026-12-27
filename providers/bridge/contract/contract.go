@@ -9,22 +9,27 @@ import (
 )
 
 var (
-	ErrNotFound    = errors.New("not found")
-	ErrExists      = errors.New("already exists")
-	ErrInvalid     = errors.New("invalid request")
-	ErrForbidden   = errors.New("forbidden")
-	ErrUnavailable = errors.New("provider unavailable")
+	ErrNotFound     = errors.New("not found")
+	ErrExists       = errors.New("already exists")
+	ErrPrecondition = errors.New("precondition failed")
+	ErrInvalid      = errors.New("invalid request")
+	ErrForbidden    = errors.New("forbidden")
+	ErrUnavailable  = errors.New("provider unavailable")
 )
 
 type Request struct {
-	Key      string `json:"key"`
-	Data     string `json:"data"`
-	Token    string `json:"token"`
-	Prefix   string `json:"prefix"`
-	Cursor   string `json:"cursor"`
-	Limit    int    `json:"limit"`
-	IfAbsent bool   `json:"if_absent"`
-	TTL      int    `json:"ttl_seconds"`
+	Key      string         `json:"key"`
+	Data     string         `json:"data"`
+	Token    string         `json:"token"`
+	Prefix   string         `json:"prefix"`
+	Cursor   string         `json:"cursor"`
+	Limit    int            `json:"limit"`
+	IfAbsent bool           `json:"if_absent"`
+	TTL      int            `json:"ttl_seconds"`
+	Version  string         `json:"version,omitempty"`
+	IfMatch  string         `json:"if_match,omitempty"`
+	Range    *ByteRange     `json:"range,omitempty"`
+	Headers  *ObjectHeaders `json:"headers,omitempty"`
 }
 
 func (r Request) Lifetime() (time.Duration, error) {
@@ -47,11 +52,14 @@ type Object struct {
 }
 
 type Response struct {
-	Data   string   `json:"data"`
-	ID     string   `json:"id"`
-	Token  string   `json:"token"`
-	Cursor string   `json:"cursor"`
-	Items  []Object `json:"items"`
+	Data    string       `json:"data"`
+	ID      string       `json:"id"`
+	Token   string       `json:"token"`
+	Cursor  string       `json:"cursor"`
+	Items   []Object     `json:"items"`
+	Attrs   *ObjectAttrs `json:"attrs,omitempty"`
+	Written *Revision    `json:"written,omitempty"`
+	History *VersionPage `json:"history,omitempty"`
 }
 
 type Provider interface {

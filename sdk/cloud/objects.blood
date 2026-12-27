@@ -1,0 +1,274 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct CloudHeaders {
+    pub content_type: str = "application/octet-stream",
+    pub cache_control: str = "",
+    pub metadata: Map<str, str> = Map.new(),
+}
+
+@derive(std.Json)
+pub struct CloudRevision {
+    pub revision: str,
+    pub version: str,
+}
+
+@derive(std.Json)
+pub struct CloudObjectAttrs {
+    pub key: str,
+    pub size: u64,
+    pub modified: u64,
+    pub revision: str,
+    pub version: str,
+    pub content_type: str,
+    pub cache_control: str,
+    pub metadata: Map<str, str>,
+}
+
+@derive(std.Json)
+pub struct CloudVersion {
+    pub key: str,
+    pub size: u64,
+    pub version: str,
+    pub delete_marker: bool,
+}
+
+@derive(std.Json)
+pub struct CloudVersionPage {
+    pub items: Vec<CloudVersion>,
+    pub cursor: str,
+}
+
+@derive(Copy, std.Json)
+priv struct CloudByteRange {
+    offset: u64,
+    length: u64,
+    suffix: bool,
+}
+
+priv const CLOUD_MAX_I64: u64 = 9_223_372_036_854_775_807
+
+priv fn cloud_version_valid(version: str) -> bool {
+    if version.is_empty() || version.len() > CLOUD_KEY_LIMIT { return false }
+    for i in 0..version.len() {
+        let c = version.byte(i)
+        if letter(c) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) { continue }
+        if c != 95 && c != 43 && c != 46 && c != 47 && c != 61 && c != 45 { return false }
+    }
+    true
+}
+
+priv fn cloud_revision_valid(revision: str) -> bool {
+    if revision.starts_with("s3:") {
+        return revision.len() <= 131 && cloud_version_valid(revision[3..revision.len()])
+    }
+    if !revision.starts_with("gcs:") || revision.len() > 23 { return false }
+    let value = std.num.parse_u64(revision[4..revision.len()]) ?? return false
+    value > 0 && value <= CLOUD_MAX_I64 && revision == "gcs:$value"
+}
+
+priv fn cloud_revision_pair(revision: str, version: str) -> bool {
+    if !cloud_revision_valid(revision) { return false }
+    if revision.starts_with("gcs:") { return revision == "gcs:$version" }
+    version.is_empty() || cloud_version_valid(version)
+}
+
+priv fn cloud_header_valid(value: str) -> bool {
+    if value.len() > 512 || value.starts_with(" ") || value.ends_with(" ") { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 32 || c > 126 { return false }
+    }
+    true
+}
+
+priv fn cloud_metadata_valid(metadata: Map<str, str>) -> bool {
+    if metadata.len() > 32 { return false }
+    let total: u64 = 0
+    for (key, value) in metadata.entries() {
+        if !valid_name(key, "field") || !cloud_header_valid(value) { return false }
+        total += key.len() + value.len()
+    }
+    total <= 2048
+}
+
+priv fn cloud_attrs(bucket: CloudBucket, key: str, action: str, version: str)
+    -> CloudObjectAttrs needs { http.Client } fails { CloudError } {
+    if !cloud_key_valid(key, false) || (action == "attrs-version" && !cloud_version_valid(version)) {
+        fail .Invalid
+    }
+    let reply = cloud_request("bucket", bucket.name, action, CloudRequest {
+        key: key.clone(), version: version.clone(),
+    }, 32_768)?
+    let .Some(attrs) = move reply.attrs else { fail .BadResponse }
+    if attrs.key != key || attrs.size > CLOUD_MAX_I64 || attrs.modified > CLOUD_MAX_I64 ||
+        (!version.is_empty() && version != attrs.version) || !cloud_revision_pair(attrs.revision, attrs.version) ||
+        !cloud_header_valid(attrs.content_type) || !cloud_header_valid(attrs.cache_control) ||
+        !cloud_metadata_valid(attrs.metadata) {
+        fail .BadResponse
+    }
+    attrs
+}
+
+pub fn CloudBucket.attrs(bucket: CloudBucket, key: str)
+    -> CloudObjectAttrs needs { http.Client } fails { CloudError } {
+    cloud_attrs(bucket, key, "attrs", "")?
+}
+
+pub fn CloudBucket.attrs_version(bucket: CloudBucket, key: str, version: str)
+    -> CloudObjectAttrs needs { http.Client } fails { CloudError } {
+    cloud_attrs(bucket, key, "attrs-version", version)?
+}
+
+pub fn CloudBucket.exists(bucket: CloudBucket, key: str)
+    -> bool needs { http.Client } fails { CloudError } {
+    let _ = bucket.attrs(key) catch {
+        CloudError.NotFound => return false,
+        _ => ?,
+    }
+    true
+}
+
+priv fn cloud_read_selection(bucket: CloudBucket, key: str, action: str, version: str, selection: Option<CloudByteRange>)
+    -> Vec<u8> needs { http.Client } fails { CloudError } {
+    if !cloud_key_valid(key, false) || (action == "get-version" && !cloud_version_valid(version)) {
+        fail .Invalid
+    }
+    let limit = if selection is .Some(part) {
+        if part.length == 0 || part.length > CLOUD_OBJECT_LIMIT || part.offset > CLOUD_MAX_I64 - part.length {
+            fail .Invalid
+        }
+        part.length
+    } else { CLOUD_OBJECT_LIMIT }
+    let response = cloud_request("bucket", bucket.name, action, CloudRequest {
+        key: key.clone(), version: version.clone(), range: selection,
+    }, std.enc.base64_encoded_len(limit, .Standard))?
+    let bytes = cloud_decode(response.data, limit)?
+    if selection.is_some() && bytes.is_empty() { fail .BadResponse }
+    bytes
+}
+
+pub fn CloudBucket.get_range(bucket: CloudBucket, key: str, offset: u64, length: u64)
+    -> Vec<u8> needs { http.Client } fails { CloudError } {
+    cloud_read_selection(bucket, key, "get-range", "", .Some(.{ offset, length, suffix: false }))?
+}
+
+pub fn CloudBucket.get_suffix(bucket: CloudBucket, key: str, length: u64)
+    -> Vec<u8> needs { http.Client } fails { CloudError } {
+    cloud_read_selection(bucket, key, "get-range", "", .Some(.{ offset: 0, length, suffix: true }))?
+}
+
+pub fn CloudBucket.get_version(bucket: CloudBucket, key: str, version: str)
+    -> Vec<u8> needs { http.Client } fails { CloudError } {
+    cloud_read_selection(bucket, key, "get-version", version, .None)?
+}
+
+pub fn CloudBucket.get_version_range(bucket: CloudBucket, key: str, version: str, offset: u64, length: u64)
+    -> Vec<u8> needs { http.Client } fails { CloudError } {
+    cloud_read_selection(bucket, key, "get-version", version, .Some(.{ offset, length, suffix: false }))?
+}
+
+pub fn CloudBucket.get_version_suffix(bucket: CloudBucket, key: str, version: str, length: u64)
+    -> Vec<u8> needs { http.Client } fails { CloudError } {
+    cloud_read_selection(bucket, key, "get-version", version, .Some(.{ offset: 0, length, suffix: true }))?
+}
+
+pub fn CloudBucket.list_versions(bucket: CloudBucket, prefix: str = "", cursor: str = "", limit: u64 = 100)
+    -> CloudVersionPage needs { http.Client } fails { CloudError } {
+    if limit == 0 || limit > 1000 || !cloud_key_valid(prefix, true) || cursor.len() > CLOUD_OPAQUE_LIMIT {
+        fail .Invalid
+    }
+    let max_payload = limit * (7 * CLOUD_KEY_LIMIT + 128) + 6 * CLOUD_OPAQUE_LIMIT
+    let response = cloud_request("bucket", bucket.name, "list-versions", CloudRequest {
+        prefix: prefix.clone(), cursor: cursor.clone(), limit: .Some(limit),
+    }, max_payload)?
+    let .Some(page) = move response.history else { fail .BadResponse }
+    if page.items.len() > limit || page.cursor.len() > CLOUD_OPAQUE_LIMIT ||
+        (!cursor.is_empty() && page.cursor == cursor) { fail .BadResponse }
+    for item in page.items {
+        if !cloud_key_valid(item.key, false) || !item.key.starts_with(prefix) || !cloud_version_valid(item.version) ||
+            item.size > CLOUD_MAX_I64 || (item.delete_marker && item.size != 0) { fail .BadResponse }
+    }
+    page
+}
+
+pub fn CloudBucket.delete_version(bucket: CloudBucket, key: str, version: str)
+    needs { http.Client } fails { CloudError } {
+    if !cloud_key_valid(key, false) || !cloud_version_valid(version) { fail .Invalid }
+    let _ = cloud_request("bucket", bucket.name, "delete-version", CloudRequest {
+        key: key.clone(), version: version.clone(),
+    })?
+}
+
+pub fn CloudBucket.delete_if_match(bucket: CloudBucket, key: str, revision: str)
+    needs { http.Client } fails { CloudError } {
+    if !cloud_key_valid(key, false) || !cloud_revision_valid(revision) { fail .Invalid }
+    let _ = cloud_request("bucket", bucket.name, "delete-if-match", CloudRequest {
+        key: key.clone(), if_match: revision.clone(),
+    })?
+}
+
+priv fn cloud_write(bucket: CloudBucket, action: str, request: CloudRequest)
+    -> CloudRevision needs { http.Client } fails { CloudError } {
+    let response = cloud_request("bucket", bucket.name, action, request, 2048)?
+    let .Some(written) = move response.written else { fail .BadResponse }
+    if !cloud_revision_pair(written.revision, written.version) ||
+        (action == "replace-metadata-if-match" && request.if_match != written.revision) {
+        fail .BadResponse
+    }
+    written
+}
+
+priv fn cloud_put(bucket: CloudBucket, key: str, data: [u8], headers: CloudHeaders, if_absent: bool, revision: str)
+    -> CloudRevision needs { http.Client } fails { CloudError } {
+    if !cloud_key_valid(key, false) || headers.content_type.is_empty() ||
+        !cloud_header_valid(headers.content_type) || !cloud_header_valid(headers.cache_control) ||
+        !cloud_metadata_valid(headers.metadata) { fail .Invalid }
+    if data.len() > CLOUD_OBJECT_LIMIT { fail .TooLarge }
+    let action = if !revision.is_empty() { "put-if-match" }
+        else if if_absent { "create-with-attrs" } else { "put-with-attrs" }
+    cloud_write(bucket, action, CloudRequest {
+        key: key.clone(), data: .Some(std.enc.base64_str(data, .Standard)), if_absent: .Some(if_absent),
+        if_match: revision.clone(), headers: .Some(headers.clone()),
+    })?
+}
+
+pub fn CloudBucket.put_with_attrs(bucket: CloudBucket, key: str, data: [u8], headers: CloudHeaders, if_absent: bool = false)
+    -> CloudRevision needs { http.Client } fails { CloudError } {
+    cloud_put(bucket, key, data, headers, if_absent, "")?
+}
+
+pub fn CloudBucket.put_stream(bucket: CloudBucket, key: str, size: u64, if_absent: bool,
+    next: () -> Option<Vec<u8>> from { next } fails E)
+    needs { http.Client } fails { CloudError, E } {
+    if !valid_name(bucket.name, "bucket") { fail .InvalidName }
+    if !cloud_key_valid(key, false) { fail .Invalid }
+    if size > CLOUD_OBJECT_LIMIT { fail .TooLarge }
+    let data = std.bytes.Bytes.with_capacity(size)
+    defer data.zeroize()
+    loop {
+        let .Some(chunk) = next()? else { break }
+        if chunk.is_empty() || chunk.len() > size - data.len() { fail .Invalid }
+        data.push_bytes(chunk)
+    }
+    if data.len() != size { fail .Invalid }
+    bucket.put(key, data, if_absent)?
+}
+
+pub fn CloudBucket.put_if_match(bucket: CloudBucket, key: str, data: [u8], revision: str,
+    headers: CloudHeaders = CloudHeaders {})
+    -> CloudRevision needs { http.Client } fails { CloudError } {
+    if !cloud_revision_valid(revision) { fail .Invalid }
+    cloud_put(bucket, key, data, headers, false, revision)?
+}
+
+pub fn CloudBucket.replace_metadata_if_match(bucket: CloudBucket, key: str, metadata: Map<str, str>, revision: str)
+    -> CloudRevision needs { http.Client } fails { CloudError } {
+    if !cloud_key_valid(key, false) || !cloud_revision_valid(revision) || !cloud_metadata_valid(metadata) {
+        fail .Invalid
+    }
+    cloud_write(bucket, "replace-metadata-if-match", CloudRequest {
+        key: key.clone(), if_match: revision.clone(),
+        headers: .Some(CloudHeaders { content_type: "", metadata: metadata.clone() }),
+    })?
+}

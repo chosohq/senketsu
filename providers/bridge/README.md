@@ -10,6 +10,25 @@ The only listener is `127.0.0.1:9410`. `POST /v1/{kind}/{logical-name}/{action}`
 
 Anyone sharing this namespace can call the bridge. Never expose the port, attach untrusted workloads, log payloads or accept resource names from end users. The bridge does not enforce per-caller IAM within the pod. Credentials are resolved by the provider SDKs, not passed through Blood.
 
+## Optional object operations
+
+The [Blood operations table](../../sdk/cloud/README.md#object-attributes-conditions-and-versions) gives the exact action names for attributes, range reads, history, metadata uploads and conditional mutations. Each requires **its own** group in the bindings document, targeting exactly the same physical bucket as `bucket`, just like `sign-download` and `sign-upload`. For example:
+
+```json
+{
+  "bucket": {"files": "sample-files"},
+  "attrs": {"files": "sample-files"},
+  "get-range": {"files": "sample-files"},
+  "put-if-match": {"files": "sample-files"}
+}
+```
+
+In restricted mode, each operation also needs a grant, for example `{"api":{"bucket":{"files":["attrs","get-range","put-if-match"]}}}`. That grants only those three actions, **not** an unconditional put, a full get or historical access. In binding-only mode the old bucket actions remain available as well. A `get-range` caller can reconstruct the current body across multiple requests. Do not give it to a metadata-only role. A `delete-version` caller can erase history. The Terraform and generated grant defaults do not opt in; review provider IAM separately.
+
+New actions use the same loopback envelope. The key, `version`, `if_match`, `range` (`offset`, `length`, `suffix`) and `headers` (`content_type`, `cache_control`, `metadata`) are JSON fields, never paths or raw HTTP headers from callers. See the [contract](contract/objects.go). Successful replies add `attrs`, `written` or `history` as applicable; binary reads still use padded `data`. A failed create precondition remains 409. A stale or absent match is 412. Do not retry an ambiguous write. The fixture is intentionally limited to legacy operations.
+
+## Verification
+
 From the repository root:
 
 ```sh

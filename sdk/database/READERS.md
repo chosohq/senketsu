@@ -1,7 +1,7 @@
 # PostgreSQL readers
 
 `Database.open()` and `Database.pool(n)` still use the writer binding. A reader
-never falls back to a writer or to another reader. Configure each handle you use:
+never falls back to a writer. By default it uses only its own URL:
 
 | `Database { name: "books" }` | URL variable | Target |
 | --- | --- | --- |
@@ -11,8 +11,8 @@ never falls back to a writer or to another reader. Configure each handle you use
 
 The double underscore reserves the reader namespace. `reader.env_key()?` gives
 the key. A read-only process needs no writer binding. If both are present, use
-different logins and the same physical database name. Supply your own endpoints;
-the SDK does not create replicas, choose a host or handle failover.
+different logins and the same physical database name. Supply your own endpoints.
+To opt in to ordered failover, use [replica routing](#replica-routing).
 
 ## Server setup
 
@@ -101,3 +101,71 @@ with an uncommitted transaction abandons it. Returning a non-idle lease closes
 the connection instead of reusing it. `bin/senketsu test` checks these contracts
 against disposable PostgreSQL 17, including an unprivileged login, a fresh
 connection using the exported URL and a write retry after disabling the default.
+
+## Replica routing
+
+`with_replicas()` reads the handle's binding above plus
+`SENKETSU_DB__REPLICAS_BOOKS`, a JSON array of **one to three** additional
+reader URLs (16 KiB total). The variable alone changes nothing. For example,
+with three separate loopback providers using session pooling:
+
+```sh
+export SENKETSU_DB__READ_BOOKS='postgres://books_reader@127.0.0.1:6432/books?sslmode=disable'
+export SENKETSU_DB__PRIMARY_BOOKS="$SENKETSU_DB__READ_BOOKS"
+export SENKETSU_DB__REPLICAS_BOOKS='["postgres://books_reader@127.0.0.1:6433/books?sslmode=disable","postgres://books_reader@127.0.0.1:6434/books?sslmode=disable"]'
+```
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks } {
+    let db = senketsu.Database.named("books")
+    let readers = db.read().with_replicas()?.pool(8)?
+    defer readers.close()
+    let lease = readers.acquire()?
+    defer lease.release()
+    let book = senketsu.query_opt<Book>(mut lease.conn,
+        r"SELECT id, title, note FROM public.books WHERE id = $1",
+        [pg.Param.text("7")])?
+}
+```
+
+- `read().with_replicas()?` tries the list in order, requiring a server in
+  recovery for each list entry. If none qualifies it tries `__READ` under its
+  ordinary primary-or-replica contract. Reads can lag writes.
+- `read_primary().with_replicas()?` tries `__PRIMARY` first, then the list in
+  order. Every connection must be **out** of recovery. A promoted standby
+  can qualify; a standby still replaying WAL cannot.
+- `.open()?` pins a dedicated connection. `.connection_string()?` returns a
+  redacted copy of the selected URL after a probe, not a routed driver.
+  An external driver must set its own deadlines and verify its own session.
+- `.pool(n)?` consumes the route and creates one lazy pool capped at `n` across
+  all nodes. A full pool fails immediately with `sql.Error.Busy`. The pool
+  rechecks a warm connection first and replaces expired sessions on checkout
+  after 30 seconds. `lease.release()` returns only idle sessions;
+  `lease.discard()` closes a session after changes such as `LISTEN`.
+
+The SDK validates the entire list before dialing. Each URL carries its own
+credentials; the SDK never copies a password to another endpoint. Use distinct
+host/port pairs, the same reader login, physical database, password presence and
+`sslmode` as the handle, and no startup `options`. Use IPv4 literals to avoid
+unbounded DNS resolution. Set `sslmode=require` or, on `127.0.0.1` only,
+`sslmode=disable`. The external profile still requires passwordless loopback
+providers and verifies the upstream TLS authentication mode. Construct a new
+route after changing configuration or rotating credentials. Security profile
+or authentication mode changes invalidate the existing route.
+
+An acquisition makes at most one connection attempt per configured endpoint.
+Each has a one-second driver startup budget (overrides `connect_timeout`) and
+a separate one-second cooperative deadline for the provider, reader and
+recovery checks. Scheduling and cancellation can add latency. Unavailable
+connections, shutdown, connection exhaustion, probe timeouts and the wrong
+recovery state can advance to the next endpoint. Authentication, TLS,
+identity and grant failures stop the acquisition. These errors omit URLs and
+server diagnostics. **No application SQL is retried.** A query or transaction
+failure after checkout stays with its caller.
+
+Operators must provision replication and trusted endpoints, monitor lag,
+fence the old primary and promote or reconfigure nodes. A database name, login
+and recovery check cannot prove cluster lineage or detect split brain. This is
+not discovery, load balancing, automatic promotion or a cloud failover service.
+`bash tests/replicas.sh` runs the database tests with disposable PostgreSQL 17
+containers, a streaming standby, a connection outage and manual promotion.

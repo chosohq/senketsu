@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -21,55 +20,166 @@ import (
 )
 
 func (p *provider) bucket(ctx context.Context, name, action string, req contract.Request) (contract.Response, error) {
+	if !req.ValidObjectOptions(action) {
+		return contract.Response{}, contract.ErrInvalid
+	}
 	if action == "list" {
 		return p.list(ctx, name, req)
 	}
-	if req.Key == "" || len(req.Key) > 1024 || req.Key == "." || req.Key == ".." || strings.ContainsAny(req.Key, "\r\n") {
+	if action == "list-versions" {
+		return p.listVersions(ctx, name, req)
+	}
+	if !contract.ValidKey(req.Key, false) {
 		return contract.Response{}, contract.ErrInvalid
+	}
+	var generation, match int64
+	if req.Version != "" {
+		n, ok := contract.Generation(req.Version)
+		if !ok {
+			return contract.Response{}, contract.ErrInvalid
+		}
+		generation = n
+	}
+	if req.IfMatch != "" {
+		n, ok := contract.Generation(strings.TrimPrefix(req.IfMatch, "gcs:"))
+		if !ok {
+			return contract.Response{}, contract.ErrInvalid
+		}
+		match = n
 	}
 	switch action {
 	case "sign-download", "sign-upload":
 		return p.signedURL(ctx, name, action, req)
-	case "get":
-		res, err := p.objects.Get(name, req.Key).Context(ctx).Download()
+	case "attrs", "attrs-version", "replace-metadata-if-match":
+		return p.attributes(ctx, name, req, generation, match)
+	case "get", "get-range", "get-version":
+		call := p.objects.Get(name, req.Key).Context(ctx)
+		if generation != 0 {
+			call.Generation(generation)
+		}
+		if req.Range != nil {
+			call.Header().Set("Range", req.Range.Header())
+		}
+		res, err := call.Download()
 		if err != nil {
 			return contract.Response{}, cloudError(err)
 		}
 		defer res.Body.Close()
-		if res.ContentLength > maxObject {
-			return contract.Response{}, contract.ErrInvalid
-		}
-		data, err := io.ReadAll(res.Body)
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			return contract.Response{}, contract.ErrInvalid
-		}
-		if err != nil || res.StatusCode != http.StatusOK {
+		if generation != 0 && res.Header.Get("X-Goog-Generation") != req.Version {
 			return contract.Response{}, contract.ErrUnavailable
 		}
-		return contract.Response{Data: base64.StdEncoding.EncodeToString(data)}, nil
-	case "put":
+		return contract.ReadObject(res.Body, res.StatusCode, res.ContentLength, res.Header.Get("Content-Range"), req.Range)
+	case "put", "create-with-attrs", "put-with-attrs", "put-if-match":
 		data, ok := decode(req.Data, maxObject)
 		if !ok {
 			return contract.Response{}, contract.ErrInvalid
 		}
-		call := p.objects.Insert(name, &storage.Object{Name: req.Key}).
-			Media(bytes.NewReader(data), googleapi.ContentType("application/octet-stream"), googleapi.ChunkSize(0))
+		obj := &storage.Object{Name: req.Key}
+		contentType := "application/octet-stream"
+		if h := req.Headers; h != nil {
+			contentType = h.ContentType
+			obj.ContentType, obj.CacheControl, obj.Metadata = contentType, h.CacheControl, h.Metadata
+		}
+		call := p.objects.Insert(name, obj).
+			Media(bytes.NewReader(data), googleapi.ContentType(contentType), googleapi.ChunkSize(0))
 		if req.IfAbsent {
 			call.IfGenerationMatch(0)
+		} else if match != 0 {
+			call.IfGenerationMatch(match)
 		}
-		_, err := call.Fields("name").Context(ctx).Do()
-		var apiErr *googleapi.Error
-		if req.IfAbsent && errors.As(err, &apiErr) && apiErr.Code == http.StatusPreconditionFailed {
-			return contract.Response{}, contract.ErrExists
+		out, err := call.Fields("name", "generation").Context(ctx).Do()
+		if err != nil || action == "put" {
+			return contract.Response{}, objectError(err, match != 0, req.IfAbsent)
 		}
-		return contract.Response{}, cloudError(err)
-	case "delete":
-		err := p.objects.Delete(name, req.Key).Context(ctx).Do()
-		return contract.Response{}, cloudError(err)
+		return written(out, req.Key)
+	case "delete", "delete-version", "delete-if-match":
+		call := p.objects.Delete(name, req.Key)
+		if generation != 0 {
+			call.Generation(generation)
+		}
+		if match != 0 {
+			call.IfGenerationMatch(match)
+		}
+		return contract.Response{}, objectError(call.Context(ctx).Do(), match != 0, false)
 	default:
 		return contract.Response{}, contract.ErrInvalid
 	}
+}
+
+func objectError(err error, conditional, create bool) error {
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) {
+		if conditional && (apiErr.Code == http.StatusPreconditionFailed || apiErr.Code == http.StatusNotFound) {
+			return contract.ErrPrecondition
+		}
+		if create && apiErr.Code == http.StatusPreconditionFailed {
+			return contract.ErrExists
+		}
+	}
+	return cloudError(err)
+}
+
+func written(obj *storage.Object, key string) (contract.Response, error) {
+	if obj == nil || obj.Generation <= 0 || obj.Name != key {
+		return contract.Response{}, contract.ErrUnavailable
+	}
+	version := strconv.FormatInt(obj.Generation, 10)
+	return contract.Response{Written: &contract.Revision{Version: version, Revision: "gcs:" + version}}, nil
+}
+
+func (p *provider) attributes(ctx context.Context, name string, req contract.Request, generation, match int64) (contract.Response, error) {
+	call := p.objects.Get(name, req.Key).Fields("name", "generation", "metageneration", "size", "updated", "contentType", "cacheControl", "metadata")
+	if generation != 0 {
+		call.Generation(generation)
+	}
+	if match != 0 {
+		call.IfGenerationMatch(match)
+	}
+	obj, err := call.Context(ctx).Do()
+	if err != nil {
+		return contract.Response{}, objectError(err, match != 0, false)
+	}
+	rev, err := written(obj, req.Key)
+	if err != nil || (generation != 0 && obj.Generation != generation) || obj.Size > math.MaxInt64 {
+		return contract.Response{}, contract.ErrUnavailable
+	}
+	h := contract.ObjectHeaders{ContentType: obj.ContentType, CacheControl: obj.CacheControl, Metadata: obj.Metadata}
+	if h.Metadata == nil {
+		h.Metadata = map[string]string{}
+	}
+	if !h.Valid() {
+		return contract.Response{}, contract.ErrUnavailable
+	}
+	if match == 0 {
+		updated, err := time.Parse(time.RFC3339Nano, obj.Updated)
+		if err != nil || updated.Unix() < 0 {
+			return contract.Response{}, contract.ErrUnavailable
+		}
+		return contract.Response{Attrs: &contract.ObjectAttrs{
+			Key: req.Key, Size: int64(obj.Size), Modified: updated.Unix(), Revision: *rev.Written, ObjectHeaders: h,
+		}}, nil
+	}
+	if obj.Generation != match {
+		return contract.Response{}, contract.ErrPrecondition
+	}
+	if obj.Metageneration <= 0 {
+		return contract.Response{}, contract.ErrUnavailable
+	}
+	patch := &storage.Object{Metadata: req.Headers.Metadata, ForceSendFields: []string{"Metadata"}}
+	for key := range obj.Metadata {
+		if _, keep := patch.Metadata[key]; !keep {
+			patch.NullFields = append(patch.NullFields, "Metadata."+key)
+		}
+	}
+	out, err := p.objects.Patch(name, req.Key, patch).IfGenerationMatch(match).IfMetagenerationMatch(obj.Metageneration).
+		Fields("name", "generation").Context(ctx).Do()
+	if err != nil {
+		return contract.Response{}, objectError(err, true, false)
+	}
+	if out == nil || out.Generation != match {
+		return contract.Response{}, contract.ErrUnavailable
+	}
+	return written(out, req.Key)
 }
 
 func (p *provider) signedURL(ctx context.Context, name, action string, req contract.Request) (contract.Response, error) {
@@ -134,10 +244,34 @@ func (p *provider) list(ctx context.Context, name string, req contract.Request) 
 	}
 	items := make([]contract.Object, 0, len(page.Items))
 	for _, obj := range page.Items {
-		if obj == nil || obj.Name == "" || len(obj.Name) > 1024 || obj.Size > math.MaxInt64 {
+		if obj == nil || !contract.ValidKey(obj.Name, false) || !strings.HasPrefix(obj.Name, req.Prefix) || obj.Size > math.MaxInt64 {
 			return contract.Response{}, contract.ErrUnavailable
 		}
 		items = append(items, contract.Object{Key: obj.Name, Size: int64(obj.Size)})
 	}
 	return contract.Response{Items: items, Cursor: page.NextPageToken}, nil
+}
+
+func (p *provider) listVersions(ctx context.Context, name string, req contract.Request) (contract.Response, error) {
+	call := p.objects.List(name).Versions(true).Prefix(req.Prefix).MaxResults(int64(req.Limit))
+	if req.Cursor != "" {
+		call.PageToken(req.Cursor)
+	}
+	page, err := call.Fields("items(name,size,generation)", "nextPageToken").Context(ctx).Do()
+	if err != nil {
+		return contract.Response{}, cloudError(err)
+	}
+	if page == nil || len(page.Items) > req.Limit || len(page.NextPageToken) > maxToken ||
+		(req.Cursor != "" && req.Cursor == page.NextPageToken) {
+		return contract.Response{}, contract.ErrUnavailable
+	}
+	history := &contract.VersionPage{Items: make([]contract.Version, 0, len(page.Items)), Cursor: page.NextPageToken}
+	for _, obj := range page.Items {
+		if obj == nil || !contract.ValidKey(obj.Name, false) || !strings.HasPrefix(obj.Name, req.Prefix) ||
+			obj.Size > math.MaxInt64 || obj.Generation <= 0 {
+			return contract.Response{}, contract.ErrUnavailable
+		}
+		history.Items = append(history.Items, contract.Version{Key: obj.Name, Size: int64(obj.Size), Version: strconv.FormatInt(obj.Generation, 10)})
+	}
+	return contract.Response{History: history}, nil
 }

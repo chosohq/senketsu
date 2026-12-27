@@ -131,7 +131,7 @@ func serviceError(err error) error {
 	var api smithy.APIError
 	if errors.As(err, &api) {
 		switch api.ErrorCode() {
-		case "NoSuchKey", "NoSuchBucket", "NotFound", "ResourceNotFoundException",
+		case "NoSuchKey", "NoSuchBucket", "NoSuchVersion", "NotFound", "ResourceNotFoundException",
 			"QueueDoesNotExist", "AWS.SimpleQueueService.NonExistentQueue":
 			return contract.ErrNotFound
 		case "PreconditionFailed":
@@ -139,7 +139,7 @@ func serviceError(err error) error {
 		case "AccessDenied", "AccessDeniedException", "AuthorizationError", "InvalidAccessKeyId",
 			"InvalidSecurity", "KMSAccessDenied", "KMSAccessDeniedException", "KmsAccessDenied":
 			return contract.ErrForbidden
-		case "InvalidArgument", "InvalidRequest", "InvalidParameter", "InvalidParameterValue",
+		case "InvalidRange", "InvalidArgument", "InvalidRequest", "InvalidParameter", "InvalidParameterValue",
 			"InvalidParameterException", "ReceiptHandleIsInvalid", "MessageNotInflight":
 			return contract.ErrInvalid
 		}
@@ -153,6 +153,8 @@ func serviceError(err error) error {
 			return contract.ErrNotFound
 		case http.StatusPreconditionFailed:
 			return contract.ErrExists
+		case http.StatusRequestedRangeNotSatisfiable:
+			return contract.ErrInvalid
 		}
 	}
 	return contract.ErrUnavailable

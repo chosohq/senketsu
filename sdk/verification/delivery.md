@@ -1,6 +1,6 @@
 # Delivery: assumptions and limits
 
-The scope is the local PostgreSQL broker and UTC jobs in docs/release.md:12–13.
+The scope is the local PostgreSQL broker and UTC jobs in docs/release.md:14–15. The registration race starts with two equivalent bindings or a conflicting pair. The three wire formats and two acknowledgement modes give six possible binding classes. See [broker.md](broker.md) for Protobuf, expression filters, the development journal and pause behavior.
 Assume a trusted, consistent database and search path, READ COMMITTED, distinct
 sequence values even after rollback, and a database clock that does not go
 backwards. Workers normally use autocommit; an explicit transaction can hold a
@@ -39,34 +39,34 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | Rule | Source | Safety contract |
 | --- | --- | --- |
 | delivery-broker-schema | sdk/broker/schema.blood:5 | Serialized, repeated broker setup preserves existing registrations, queued deliveries, sequence progress and confirmations. |
-| delivery-broker-identity | sdk/broker/schema.blood:31 | Each delivery belongs to a registered topic and subscription and is unique there by message ID. |
+| delivery-broker-identity | sdk/broker/schema.blood:32 | Each delivery belongs to a registered topic and subscription and is unique there by message ID. |
 | delivery-legacy-upgrade | sdk/broker/README.md:19 | Legacy topics default to JSON and ordinary acknowledgements, retaining queued bytes without retroactive expiry or a fabricated policy. |
 | delivery-binding-names | sdk/broker/README.md:17 | Broker names use 1–63 lowercase ASCII letters, digits or hyphens, starting with a letter and ending alphanumeric, with internal periods allowed only in topics. |
 | delivery-policy-defaults | sdk/broker/topic.blood:11 | A new subscription defaults to 100 attempts, 30-second leases, 10-second to 10-minute backoff and seven days of retention. |
 | delivery-policy-bounds | sdk/broker/topic.blood:28 | Reject attempts outside 1–100, leases outside 1–86400000 ms, retention outside 1–2678400000 ms and backoff outside 0 ≤ base ≤ cap ≤ 86400000 ms. |
-| delivery-register-isolation | sdk/broker/topic.blood:61 | Registration requires READ COMMITTED and serializes competing definitions for one topic until transaction end. |
-| delivery-register-compatibility | sdk/broker/topic.blood:68 | Registrations on a topic cannot mix JSON and raw or change its confirmed acknowledgement mode. |
-| delivery-register-update | sdk/broker/topic.blood:71 | Re-registering a name replaces its policy and filter without duplicating the subscription or rewriting queued rows, and plain registration clears the filter. |
-| delivery-confirmed-binding | sdk/broker/encoding.blood:52 | Opting into confirmations changes only the returned binding's mode, preserved along with its wire codec by subscription construction. |
+| delivery-register-isolation | sdk/broker/topic.blood:72 | Registration requires READ COMMITTED and serializes competing definitions for one topic until transaction end. |
+| delivery-register-compatibility | sdk/broker/topic.blood:81 | Registrations on a topic cannot mix JSON, raw and Protobuf or change its confirmed acknowledgement mode. |
+| delivery-register-update | sdk/broker/topic.blood:84 | Re-registering a name replaces its policy and filter without duplicating the subscription or rewriting queued rows, and plain registration clears the filter. |
+| delivery-confirmed-binding | sdk/broker/encoding.blood:80 | Opting into confirmations changes only the returned binding's mode, preserved along with its wire codec by subscription construction. |
 | delivery-json-wire | sdk/broker/encoding.blood:13 | JSON publishes require one valid encoded value and preserve those bytes alongside the decoded value. |
-| delivery-raw-wire | sdk/broker/README.md:29 | Raw and text share the exact unquoted bytes, including empty and binary payloads, but only valid UTF-8 decodes as text. |
-| delivery-payload-limit | sdk/broker/README.md:58 | Each publication rejects encoded payloads over 8 MiB regardless of codec. |
-| delivery-ordering-key | sdk/broker/topic.blood:88 | Explicit keys must be 1–512 bytes without NUL, while an omitted key means unordered delivery. |
+| delivery-raw-wire | sdk/broker/README.md:30 | Raw and text share the exact unquoted bytes, including empty and binary payloads, but only valid UTF-8 decodes as text. |
+| delivery-payload-limit | sdk/broker/README.md:94 | Each publication rejects encoded payloads over 8 MiB regardless of codec. |
+| delivery-ordering-key | sdk/broker/topic.blood:102 | Explicit keys must be 1–512 bytes without NUL, while an omitted key means unordered delivery. |
 | delivery-context-export | sdk/broker/context.blood:11 | Message creation copies the current trace parent and only explicitly pubsub-enabled fields, not private fields or implicit attributes. |
 | delivery-context-import | sdk/fields.blood:71 | Only a named, opted-in field with a valid typed value may update the receiving context; absent fields leave it unchanged. |
 | delivery-trace-parent | sdk/broker/context.blood:28 | A message trace parent must be empty or a parseable 55-byte W3C parent. |
 | delivery-map-entries | sdk/broker/context.blood:18 | Filters, fields and attributes reject invalid or reserved senketsu- names and values containing NUL or exceeding 1024 bytes. |
 | delivery-map-budgets | sdk/broker/context.blood:15 | Each metadata or filter map independently admits at most 64 entries and 8192 aggregate value bytes. |
-| delivery-publish-binding | sdk/broker/topic.blood:148 | A publish requires a registered subscriber and fails without enqueueing if any subscription lacks policy or disagrees on wire or acknowledgement mode. |
-| delivery-publish-transaction | sdk/broker/README.md:33 | A publication and application write in one transaction become visible together on commit and neither survives rollback. |
+| delivery-publish-binding | sdk/broker/topic.blood:171 | A publish requires a registered subscriber and fails without enqueueing if any subscription lacks policy or disagrees on wire or acknowledgement mode. |
+| delivery-publish-transaction | sdk/broker/README.md:53 | A publication and application write in one transaction become visible together on commit and neither survives rollback. |
 | delivery-publish-independence | sdk/broker/ack_tests.blood:127 | A separate failed publish cannot undo an already committed application write. |
-| delivery-publish-id | sdk/broker/README.md:102 | Independent successful publishes receive distinct IDs even for identical confirmed events, without waiting for handler success. |
-| delivery-filter | sdk/broker/README.md:46 | A subscription matches exactly when every filter entry is present and equal in attributes; zero matches still yields an ID on a registered topic. |
+| delivery-publish-id | sdk/broker/README.md:138 | Independent successful publishes receive distinct IDs even for identical confirmed events, without waiting for handler success. |
+| delivery-filter | sdk/broker/README.md:66 | For map filters a subscription matches exactly when every filter entry is present and equal in attributes; zero matches still yields an ID on a registered topic. |
 | delivery-fanout | sdk/broker/README.md:17 | Each matching subscription at publication gets one independent delivery with the same ID, key, bytes, context and publication time, never retroactively. |
-| delivery-publisher-order | sdk/broker/README.md:42 | Publishers for the same topic and nonempty key serialize until commit or rollback without requiring another key to wait. |
-| delivery-batch-preflight | sdk/broker/topic.blood:107 | Before any enqueue, reject a batch over 1000 items or 32 MiB encoded, or with any invalid key, metadata or payload. |
-| delivery-batch-results | sdk/broker/README.md:60 | Batch results correspond one-to-one in input order, including empty input, and autocommit preserves earlier successes on later errors. |
-| delivery-batch-skip | sdk/broker/topic.blood:124 | After an ordered failure skip only subsequent entries of that key with a configuration error; other keys and unordered items remain eligible. |
+| delivery-publisher-order | sdk/broker/README.md:62 | Publishers for the same topic and nonempty key serialize until commit or rollback without requiring another key to wait. |
+| delivery-batch-preflight | sdk/broker/topic.blood:121 | Before any enqueue, reject a batch over 1000 items or 32 MiB encoded, or with any invalid key, metadata or payload. |
+| delivery-batch-results | sdk/broker/README.md:96 | Batch results correspond one-to-one in input order, including empty input, and autocommit preserves earlier successes on later errors. |
+| delivery-batch-skip | sdk/broker/topic.blood:138 | After an ordered failure skip only subsequent entries of that key with a configuration error; other keys and unordered items remain eligible. |
 | delivery-claim-binding | sdk/broker/delivery.blood:31 | A missing or mismatched registration, policy, wire or acknowledgement mode fails claim without consuming an attempt or cleaning rows. |
 | delivery-claim-selection | sdk/broker/delivery.blood:48 | A claim takes at most one ready, nonexpired, nonterminal, unlocked candidate in availability then position order. |
 | delivery-consumer-order | sdk/broker/delivery.blood:50 | A pending earlier position blocks its own subscription and nonempty key through locks, backoff and live leases, not other keys or unordered messages. |
@@ -74,17 +74,17 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | delivery-message-envelope | sdk/broker/delivery.blood:119 | A claimed delivery exposes the stored ID, bytes, decoded value, publication milliseconds, attempt, key and metadata, with empty context for legacy nulls. |
 | delivery-context-rejection | sdk/broker/delivery.blood:98 | Malformed or invalid stored context causes a codec failure and a retry with invalid-context rather than invoking a handler. |
 | delivery-codec-rejection | sdk/broker/delivery.blood:109 | Inconsistent wire columns or invalid typed payloads retry as invalid-payload only on the affected subscription and never reach its handler. |
-| delivery-retention-start | sdk/broker/topic.blood:154 | Each new delivery expires relative to publication using the receiving subscription's retention policy. |
+| delivery-retention-start | sdk/broker/topic.blood:178 | Each new delivery expires relative to publication using the receiving subscription's retention policy. |
 | delivery-retention-cleanup | sdk/broker/delivery.blood:35 | Claim cleanup removes at most 64 expired unlocked waiting rows in expiry order, never live leases or dead letters. |
 | delivery-backoff | sdk/broker/delivery.blood:64 | Retry delay doubles from the configured base per attempt up to the cap and starts at lease expiry on abandonment or release on explicit retry. |
 | delivery-retry-fence | sdk/broker/delivery.blood:209 | Only a current live matching receipt can release its lease for retry, invalidating the token immediately. |
 | delivery-retry-reason | sdk/broker/delivery.blood:207 | Retry stores a subscription-name-shaped reason or substitutes handler-error instead of retaining arbitrary error text. |
 | delivery-attempt-limit | sdk/broker/delivery.blood:72 | The final attempt is live until resolved or expired, with failure or expiry making a dead letter rather than another claim and unblocking the key. |
 | delivery-extend-fence | sdk/broker/delivery.blood:151 | Extension succeeds only on the matching unlocked live token when the deadline can advance. |
-| delivery-extend-budget | sdk/broker/README.md:86 | Renewal uses the database clock, cannot pass the later of one hour from claim or the original deadline, and preserves retry delay and final-attempt expiry. |
+| delivery-extend-budget | sdk/broker/README.md:122 | Renewal uses the database clock, cannot pass the later of one hour from claim or the original deadline, and preserves retry delay and final-attempt expiry. |
 | delivery-ack-fence | sdk/broker/delivery.blood:193 | Ordinary acknowledgement removes only the matching live delivery once, rejecting expired, replaced, rolled-back and resolved tokens. |
 | delivery-confirmation-atomicity | sdk/broker/delivery.blood:172 | A confirmed acknowledgement deletes the live delivery and stores its token without body or context atomically, undoing both on failure or rollback. |
-| delivery-confirmation-retry | sdk/broker/README.md:104 | After a lost acknowledgement response only the accepted token for that topic, subscription and message confirms again within 24 hours. |
+| delivery-confirmation-retry | sdk/broker/README.md:140 | After a lost acknowledgement response only the accepted token for that topic, subscription and message confirms again within 24 hours. |
 | delivery-confirmation-cleanup | sdk/broker/delivery.blood:178 | Confirmed acknowledgement prunes at most 64 expired unlocked receipts, oldest expiry first. |
 | delivery-handler-result | sdk/broker/delivery.blood:228 | A delivery call handles at most one claim, returning Idle without work and Acked or Stale according to the fenced acknowledgement after success. |
 | delivery-handler-failure | sdk/broker/delivery.blood:230 | A failing handler attempts a handler-error retry instead of acknowledgement and propagates its original error even if retry fails. |

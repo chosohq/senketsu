@@ -19,4 +19,10 @@ Use the `bindings` output from [`deploy/gcp`](../../../deploy/gcp/outputs.tf), n
 - Acknowledge with the **current delivery’s token**, not the message ID. Retry sets the ack deadline to zero; redelivery timing and dead lettering are controlled by Pub/Sub. There is no lease extension or exactly-once processing. Handle duplicates and finish before the subscription’s ack deadline.
 - Secret reads access `versions/latest` (up to 64 KiB). Provision an enabled version separately; Terraform only creates the container. The adapter does not cache values or fall back to older versions.
 
-Run `go test ./gcpprovider` from `providers/bridge`. The tests exercise the Google clients against in-memory HTTP stubs, not deployed resources, IAM grants or live ADC token exchange.
+## Object conditions
+
+The [optional object operations](../README.md#optional-object-operations) use `Objects.Get` without media for attributes. Media reads request stored bytes, verify generation for historical access and require a consistent 206 and `Content-Range` for byte selections. A history page uses `versions=true`; historical reads and permanent deletes use a specific `generation`. To preserve older contents on overwrite, configure Object Versioning separately. This is not a soft-delete recovery API.
+
+The content revision is the generation, **not** the metadata ETag. Live replacement and deletion send `ifGenerationMatch`; create-only still sends zero. Replacing metadata needs `storage.objects.get` and `storage.objects.update` and uses a metadata GET followed by PATCH, explicitly removing omitted keys. Both calls check the live generation and the patch also checks the observed metageneration. A competing edit can therefore fail the patch with a precondition error instead of producing a mixed map. A completed metadata-only edit does not invalidate a content condition.
+
+Run `go test -race ./gcpprovider` from `providers/bridge`. The tests exercise the Google clients against in-memory HTTP stubs, not deployed resources, IAM grants or live ADC token exchange.

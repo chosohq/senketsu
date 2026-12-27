@@ -1,0 +1,177 @@
+namespace senketsu
+
+pub fn broker_inspection_schema(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Env } fails { pg.Error } {
+    if external_security() { fail .Config("Broker inspection requires local development") }
+    let _ = db.simple_query(r"
+        SELECT pg_advisory_xact_lock(1838572808, 3);
+        CREATE TABLE IF NOT EXISTS senketsu_delivery_history (
+            event_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            topic text NOT NULL,
+            subscription text NOT NULL,
+            message_id bigint NOT NULL,
+            state text NOT NULL,
+            attempt integer NOT NULL,
+            recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            bytes integer NOT NULL,
+            trace_id text NOT NULL
+        );
+        CREATE OR REPLACE FUNCTION senketsu_record_delivery() RETURNS trigger
+        LANGUAGE plpgsql SET search_path FROM CURRENT AS $record$
+        DECLARE
+            item senketsu_deliveries%ROWTYPE;
+            event text;
+            serial bigint;
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                item := OLD;
+                event := CASE WHEN OLD.lease_token IS NOT NULL AND OLD.lease_until > statement_timestamp()
+                              THEN 'acknowledged' ELSE 'expired' END;
+            ELSE
+                item := NEW;
+                IF TG_OP = 'INSERT' THEN event := 'published';
+                ELSIF NEW.attempt = 0 AND OLD.attempt > 0 THEN event := 'released';
+                ELSIF NEW.attempt > OLD.attempt THEN event := 'claimed';
+                ELSIF NEW.lease_token IS NULL AND NEW.dead_at IS NOT NULL THEN event := 'failed';
+                ELSIF NEW.lease_token IS NULL AND OLD.lease_token IS NOT NULL THEN event := 'retried';
+                ELSE RETURN NULL;
+                END IF;
+            END IF;
+            INSERT INTO senketsu_delivery_history(topic,subscription,message_id,state,attempt,bytes,trace_id)
+            VALUES (item.topic,item.subscription,item.message_id,event,item.attempt,
+                    coalesce(octet_length(item.raw_payload),octet_length(item.payload::text)),
+                    coalesce(substring(item.context->>'traceparent' FROM '^00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$'),''))
+            RETURNING event_id INTO serial;
+            DELETE FROM senketsu_delivery_history WHERE event_id IN (
+                SELECT event_id FROM senketsu_delivery_history WHERE event_id <= serial - 1000
+                FOR UPDATE SKIP LOCKED
+            );
+            RETURN NULL;
+        END;
+        $record$;
+        DROP TRIGGER IF EXISTS senketsu_record_delivery ON senketsu_deliveries;
+        CREATE TRIGGER senketsu_record_delivery
+          AFTER INSERT OR UPDATE OF attempt,lease_token,dead_at OR DELETE ON senketsu_deliveries
+          FOR EACH ROW EXECUTE FUNCTION senketsu_record_delivery();
+    ")?
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct QueueRequest {
+    pub action: str,
+    pub id: str = "",
+    pub limit: u64 = 50,
+}
+
+@derive(std.Json)
+pub struct QueueEntry {
+    pub id: str,
+    pub state: str,
+    pub attempt: u64,
+    pub at_ms: i64,
+    pub bytes: u64,
+    pub trace_id: str,
+}
+
+@derive(std.Json)
+pub struct QueueSnapshot {
+    pub topic: str,
+    pub subscription: str,
+    pub paused: bool,
+    pub can_control: bool,
+    pub waiting: u64,
+    pub active: u64,
+    pub failed: u64,
+    pub entries: Vec<QueueEntry>,
+}
+
+pub fn Subscription.set_paused<T>(sub: Subscription<T>, mut db: pg.Conn, paused: bool)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    broker_validate(sub)?
+    let changed = db.exec(r"
+        UPDATE senketsu_subscriptions SET paused=$3::boolean
+        WHERE topic=$1 AND name=$2 AND wire=$4 AND confirmed=$5::boolean AND policy=$6::jsonb",
+        [pg.Param.text(sub.topic.name), pg.Param.text(sub.name), pg.Param.text("$paused"),
+         pg.Param.text(sub.topic.wire), pg.Param.text("${sub.topic.confirmed}"), pg.Param.text(std.json.encode(sub.policy))],
+        0, .None)?
+    if changed != 1 { fail .Config("Missing or incompatible subscription") }
+}
+
+priv fn queue_snapshot<T>(sub: Subscription<T>, mut db: pg.Conn, req: QueueRequest, control: bool)
+    -> QueueSnapshot needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let result = db.query(r"
+        WITH live AS NOT MATERIALIZED (
+            SELECT message_id, attempt, published_at, position, dead_at, raw_payload, payload, context,
+                CASE WHEN dead_at <= statement_timestamp() THEN 'failed'
+                     WHEN lease_until > statement_timestamp() THEN 'active'
+                     WHEN expires_at <= statement_timestamp() THEN 'expired'
+                     WHEN available_at > statement_timestamp() THEN 'delayed'
+                     ELSE 'waiting' END AS state
+            FROM senketsu_deliveries WHERE topic=$1 AND subscription=$2
+        ), counts AS (
+            SELECT count(*) FILTER (WHERE state IN ('waiting','delayed')) AS waiting,
+                count(*) FILTER (WHERE state='active') AS active,
+                count(*) FILTER (WHERE state='failed') AS failed FROM live
+        ), selected AS MATERIALIZED (
+            SELECT *, row_number() OVER (ORDER BY CASE WHEN $3 = 'failed' THEN dead_at END DESC, position) AS ordinal
+            FROM live WHERE
+                ($3 = 'show' AND message_id = $4::bigint)
+                OR ($3 = 'failed' AND state = 'failed')
+                OR ($3 NOT IN ('history','show','failed') AND state NOT IN ('failed','expired'))
+            ORDER BY CASE WHEN $3 = 'failed' THEN dead_at END DESC, position
+            LIMIT $5
+        ), events AS (
+            SELECT message_id, state, attempt, recorded_at AS at_time, bytes, trace_id, -event_id AS rank
+              FROM senketsu_delivery_history WHERE topic=$1 AND subscription=$2 AND $3 IN ('history','show')
+                AND ($4::bigint=0 OR message_id=$4::bigint)
+            UNION ALL
+            SELECT message_id, state, attempt,
+                CASE WHEN $3 = 'show' THEN statement_timestamp() ELSE published_at END,
+                coalesce(octet_length(raw_payload),octet_length(payload::text)),
+                coalesce(substring(context->>'traceparent' FROM '^00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$'),''),
+                CASE WHEN $3 = 'show' THEN NULL ELSE ordinal END
+              FROM selected
+        ), page AS (
+            SELECT message_id::text AS id, state, attempt, (extract(epoch FROM at_time)*1000)::bigint AS at_ms, bytes, trace_id
+            FROM events ORDER BY rank NULLS FIRST LIMIT $5
+        )
+        SELECT json_build_object('topic',s.topic,'subscription',s.name,'paused',s.paused,'can_control',$6::boolean,
+            'waiting',counts.waiting,'active',counts.active,'failed',counts.failed,
+            'entries',coalesce((SELECT json_agg(page) FROM page),'[]'))::text
+        FROM senketsu_subscriptions s CROSS JOIN counts WHERE s.topic=$1 AND s.name=$2",
+        [pg.Param.text(sub.topic.name), pg.Param.text(sub.name), pg.Param.text(req.action),
+         pg.Param.text(if req.action == "show" { req.id.clone() } else { "0" }),
+         pg.Param.text("${req.limit}"), pg.Param.text("$control")], 0, .None)?
+    if result.rows.len() != 1 { fail .Config("Unknown subscription") }
+    std.json.decode<QueueSnapshot>(broker_column(result.rows[0], 0)?) ?? fail pg.Error.Codec("Invalid queue snapshot")
+}
+
+pub fn Subscription.inspect<T>(sub: Subscription<T>, mut db: pg.Conn, body: str, control: bool)
+    -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Env } {
+    if external_security() { return http.Response.status_json(404) }
+    let req = std.json.decode<QueueRequest>(body) ?? return http.Response.status_json(400)
+    if req.limit == 0 || req.limit > 200 { return http.Response.status_json(400) }
+    let id = if req.action == "release" || req.action == "show" {
+        let value = std.num.parse_i64(req.id) ?? return http.Response.status_json(400)
+        if value <= 0 || "$value" != req.id { return http.Response.status_json(400) }
+        value
+    } else {
+        if !req.id.is_empty() { return http.Response.status_json(400) }
+        0
+    }
+    match req.action {
+        "queue" | "history" | "failed" | "show" => ()
+        "pause" | "resume" => {
+            if !control { return http.Response.status_json(403) }
+            sub.set_paused(mut db, req.action == "pause") ?? return http.Response.status_json(503)
+        }
+        "release" => {
+            if !control { return http.Response.status_json(403) }
+            if !(sub.replay(mut db, id) ?? return http.Response.status_json(503)) { return http.Response.status_json(409) }
+        }
+        _ => return http.Response.status_json(400)
+    }
+    let snapshot = queue_snapshot(sub, mut db, req, control) ?? return http.Response.status_json(503)
+    if req.action == "show" && snapshot.entries.is_empty() { return http.Response.status_json(404) }
+    http.Response.json(200, snapshot)
+}

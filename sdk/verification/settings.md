@@ -6,13 +6,13 @@ or how a caller handles an explicitly exposed secret.
 
 | Rule | Source | Contract |
 | --- | --- | --- |
-| settings-secret-name | sdk/storage/settings.blood:36 | Invalid service and secret identifiers cannot select environment entries. |
-| settings-secret-scope | sdk/storage/settings.blood:45 | Private, shared and global keys remain distinct; lookups never fall back across scopes. |
-| settings-secret-required | sdk/storage/settings.blood:70 | Missing required secrets fail except in explicitly local or test mode. |
-| settings-secret-optional | sdk/storage/settings.blood:66 | Optional lookups distinguish unset from empty and reread current values. |
-| settings-secret-encoding | sdk/storage/settings.blood:58 | Invalid encoding is not treated as absence or an empty secret. |
-| settings-secret-redaction | sdk/storage/settings.blood:63 | Interpolated secret values never expose their contents. |
-| settings-file | sdk/storage/settings.blood:98 | Required typed files must read, decode and pass validation; invalid snapshots are not returned. |
+| settings-secret-name | sdk/storage/settings.blood:43 | Invalid service and secret identifiers cannot select environment entries. |
+| settings-secret-scope | sdk/storage/settings.blood:52 | Private, shared and global keys remain distinct; lookups never fall back across scopes. |
+| settings-secret-required | sdk/storage/settings.blood:85 | Missing required secrets fail except in explicitly local or test mode. |
+| settings-secret-optional | sdk/storage/settings.blood:70 | Optional lookups distinguish unset from empty and reread current values. |
+| settings-secret-encoding | sdk/storage/settings.blood:62 | Invalid encoding is not treated as absence or an empty secret. |
+| settings-secret-redaction | sdk/storage/settings.blood:67 | Interpolated secret values never expose their contents. |
+| settings-file | sdk/storage/settings.blood:113 | Required typed files must read, decode and pass validation; invalid snapshots are not returned. |
 | settings-layer-path | sdk/storage/config.blood:25 | Layer names and environment selection cannot escape their configured directory. |
 | settings-overrides | sdk/storage/config.blood:32 | User overrides are local only; deployed overrides are refused in local and test modes. |
 | settings-precedence | sdk/storage/config.blood:42 | Base, kind, named environment and allowed override apply in order; only missing optional files are skipped. |

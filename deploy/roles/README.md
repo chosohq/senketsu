@@ -30,11 +30,14 @@ Each entry is `role → kind → logical name → array of actions`. Only `api` 
 | Kind | Supported grants |
 | --- | --- |
 | `bucket` | `get`, `create`, `put`, `list`, `delete`, `sign-download`, `sign-upload` |
+| `bucket` (additional opt-in) | `attrs`, `attrs-version`, `get-range`, `get-version`, `list-versions`, `delete-version`, `create-with-attrs`, `put-with-attrs`, `put-if-match`, `delete-if-match`, `replace-metadata-if-match` |
 | `secret` | `get` |
 | `topic` | `publish` |
 | `subscription` | `pull`, `ack`, `retry` |
 
 `create` authorizes the existing `put` endpoint **only** with `if_absent: true`. `put` also authorizes replacement; do not combine it with `create` for the same name. Signing still requires a matching [signing binding](../../sdk/cloud/README.md#signed-links). Editing the map changes the role's access; neither a binding nor a role name alone grants an operation in scoped mode. A denied operation returns HTTP 403 without calling the provider.
+
+For [additional object operations](../../providers/bridge/README.md#optional-object-operations), put the same physical identifier under `bucket` and under each selected action in the bindings file. For example, `{"bucket":{"files":"shop-files"},"get-range":{"files":"shop-files"}}` permits a matching role to request `get-range`. Packaging retains only actions matching the workload's declared resource uses. This is not a substitute for scoped mode: a binding-only bridge admits every enabled operation for that bucket.
 
 ## Preview provider permissions
 
@@ -51,6 +54,8 @@ Use `gcp` instead of `aws` with the matching provider identifiers. Each role mus
 
 - AWS previews are commercial-partition identity policy statements. `create` requires an [If-None-Match condition](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html). The SDK sends `*`. `s3:ListBucket` is included for a reader **only when the catalog explicitly grants list**, so a missing object can produce [404 rather than 403](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html). This is a provider permission, not a bridge list operation. Keep the role's other policies equally narrow.
 - GCP previews list exact permissions by resource for custom role review. A replacing `put` requires both [create and delete](https://cloud.google.com/storage/docs/access-control/iam-permissions). Subscriber pull, ack and retry share the same provider permission, even though they are separate bridge grants.
+
+AWS conditional operations and GCS metadata replacement require a live read grant (`get`, `attrs` or `get-range`). A replacing GCS upload, including `put-if-match`, requires `delete` or `delete-if-match`. The AWS preview separates archived versions from live objects and checks for the conditional header on conditional actions. The generated policy is the **union** of requested operations: an unconditional write also granted on that bucket still permits replacement. Object metadata, byte ranges and version operations can share provider permissions that are broader than the bridge grant. Review both layers.
 
 These previews do not simulate effective access. They exclude KMS key policies, trust relationships, service agents, organization rules, ACLs, SQL and Redis users. Never attach policies automatically or share one identity across the two workloads.
 

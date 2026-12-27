@@ -55,8 +55,8 @@ data; use a new path instead.
   foreign servers. This is not a general cluster backup: roles, ownership,
   grants, replication publications and subscriptions aren't transferred.
   The target gets a fresh local PostgreSQL password.
-- The SDK's `senketsu_deliveries` (also the storefront outbox), confirmed
-  acknowledgments, subscription registrations, `senketsu_outbox` and durable
+- The SDK's `senketsu_deliveries` (also the storefront outbox), delivery history,
+  confirmed acknowledgments, registrations and pause flags, `senketsu_outbox` and durable
   cron records start empty. The app registers its subscriptions and schedules
   on startup. Pending retries and dead letters stay in the source.
 - Each Redis 7 cache gets its own checked append-only files, including

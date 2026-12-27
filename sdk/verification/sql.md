@@ -14,16 +14,16 @@ State machines use one pool slot and two borrowers, one reader reuse, two compet
 | sql-pg-binding | sdk/database/database.blood:26 | Invalid security configuration or a missing or malformed writer URL prevents database use. |
 | sql-pg-provider-url | sdk/database/database.blood:35 | External bindings require the exact passwordless postgres URL with a login, 127.0.0.1, port at least 1024, the named database and only sslmode=disable. |
 | sql-pg-provider-session | sdk/database/database.blood:54 | External dedicated and reader sessions require exactly one matching TLS backend row with a client DN or, in managed mode, the current user's SCRAM identity. |
-| sql-pg-pool-timeouts | sdk/database/README.md:20 | Only local pools without explicit options install statement and lock timeouts of 15 and 5 seconds respectively. |
+| sql-pg-pool-timeouts | sdk/database/README.md:22 | Only local pools without explicit options install statement and lock timeouts of 15 and 5 seconds respectively. |
 | sql-reader-binding | sdk/database/reader.blood:22 | Readers require their own double-underscore READ or PRIMARY binding without startup options and never fall back to another binding. |
 | sql-reader-separation | sdk/database/reader.blood:28 | A configured writer must be valid and use a different login for the same physical database as the reader. |
-| sql-reader-identity | sdk/database/reader.blood:53 | Reader session and effective logins and current database must match the configured identity, and a primary reader must not be in recovery. |
-| sql-reader-mode | sdk/database/reader.blood:56 | Both default and current transactions must be read-only on admission, denying ordinary writes with SQLSTATE 25006. |
-| sql-reader-role | sdk/database/reader.blood:58 | A reader must be login-capable with no elevated role flags, role memberships, database or schema ownership or CREATE rights on either. |
-| sql-reader-grants | sdk/database/reader.blood:65 | Reject ownership and mutating grants on persistent relations and sequences except pg_settings, including MAINTAIN from PostgreSQL 17 and write grants on live columns. |
-| sql-reader-probe | sdk/database/reader.blood:103 | URL export must close the probe and return only a redacted configured URL after successful reader verification. |
-| sql-reader-recheck | sdk/database/reader.blood:129 | Each checkout, including reuse, rejects invalid or changed security profiles and revalidates the session before handoff, discarding a failed lease. |
-| sql-pool-capacity | sdk/database/database.blood:64 | A lazy pool requires positive capacity and cannot lease the same connection twice or exceed the configured live connection limit. |
+| sql-reader-identity | sdk/database/reader.blood:60 | Reader session and effective logins and current database must match the configured identity, and a primary reader must not be in recovery. |
+| sql-reader-mode | sdk/database/reader.blood:62 | Both default and current transactions must be read-only on admission, denying ordinary writes with SQLSTATE 25006. |
+| sql-reader-role | sdk/database/reader.blood:64 | A reader must be login-capable with no elevated role flags, role memberships, database or schema ownership or CREATE rights on either. |
+| sql-reader-grants | sdk/database/reader.blood:71 | Reject ownership and mutating grants on persistent relations and sequences except pg_settings, including MAINTAIN from PostgreSQL 17 and write grants on live columns. |
+| sql-reader-probe | sdk/database/reader.blood:112 | URL export must close the probe and return only a redacted configured URL after successful reader verification. |
+| sql-reader-recheck | sdk/database/reader.blood:138 | Each checkout, including reuse, rejects invalid or changed security profiles and revalidates the session before handoff, discarding a failed lease. |
+| sql-pool-capacity | sdk/database/database.blood:68 | A lazy pool requires positive capacity and cannot lease the same connection twice or exceed the configured live connection limit. |
 | sql-pool-return | sdk/database/READERS.md:99 | Returning a lease restores capacity but only healthy idle sessions may be reused, never discarded, closed, failed or transaction-active sessions. |
 | sql-transaction-atomicity | sdk/database/reader_tests.blood:185 | Transaction changes become visible together only on commit, not after body failure, rollback or abandonment before commit. |
 | sql-transaction-uncertainty | docs/blood.md:24 | A lost commit acknowledgment cannot justify automatically replaying the write or assuming it rolled back. |

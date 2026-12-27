@@ -29,6 +29,10 @@ builds and tests run with `--frozen`.
 
 ## Local development
 
+`bin/senketsu run --settings examples/storefront --watch` opts into [layered app and service variables and local secrets](../docs/settings.md). A valid file change restarts the app, not the databases. The same flag works before `--detach`.
+
+Use `bin/senketsu secret list --settings examples/storefront --missing` to find unconfigured names. `bin/senketsu secret set reports.ReportsKey --settings examples/storefront` reads from a pipe or file and updates the private, Git-ignored `secrets.user.toml`. It does not contact a cloud service.
+
 `bin/senketsu discover ROOT --locations` prints a [static infrastructure catalog](../codegen/discovery/README.md) for a package with service roots. Use `SENKETSU_SOURCES=ROOT` to cross-check a compiled plan. The ordinary explicit-catalog workflow does not require a manifest.
 
 `bin/senketsu run --redact` removes application text from local spans and paths before storage. Use it before `--watch` or `--detach`. Run `bin/senketsu mcp` in another process to connect a [read-only stdio client](../cli/mcp/README.md) to the same loopback `PORT`.
@@ -96,6 +100,8 @@ An explicit execution ID sends an empty POST and `X-Senketsu-Cron-Execution` (1â
 `bin/senketsu namespace fork SOURCE_CHECKOUT` [copies stopped development data](../docs/namespaces.md) into a fresh matching checkout without transferring queue or acknowledgement state. `namespace smoke /orders` checks the checkout's own app and data on a temporary loopback port.
 
 Use [local inspection](../docs/inspect.md) to query the running process: `trace list`, `trace get ID`, `metrics list`, `postgres tables orders` and `bucket list invoices`. When using a detached session, set `PORT` to the value in its status.
+
+`bin/senketsu pubsub history issue-receipt` shows delivery transitions. Use `queue` or `failed` in place of `history` for outstanding work or dead letters. [Pause, resume and release](../docs/inspect.md#pubsub) change local broker state; they are unavailable with a preview host.
 
 Run `bin/senketsu policy check policy/storefront.json` to check [declared permissions](../policy/README.md). This is an offline review step, not an authorization grant. [OpenAPI generation](../codegen/README.md) writes typed Blood clients to stdout, separately for gateway and internal routes. [GraphQL generation](../codegen/graphql/README.md) validates a schema and named operations, then writes a typed Blood client to a separate source file.
 

@@ -6,6 +6,8 @@ def text: type == "string";
 def response:
   if utf8bytelength > $max_bytes + 3 then fail("dashboard response exceeds 4 MiB")
   elif endswith("000") then fail("cannot read the local dashboard; check bin/senketsu run and PORT")
+  elif $command == "pubsub" and endswith("409") then fail("only dead letters can be released")
+  elif $command == "pubsub" and endswith("403") then fail("queue control requires an unproxied local development app")
   elif endswith("200") | not then fail("local dashboard request failed; check PORT and the resource name")
   elif test("\\x00") then invalid
   else .[:-3] end;
@@ -77,12 +79,24 @@ def bucket:
        | map({key, size, content_type, etag, revision})
   end;
 
+def pubsub:
+  if .subscription == $name and (.topic | test("\\A[a-z][a-z0-9.-]{0,62}\\z"))
+    and all(.paused,.can_control; type=="boolean") and all(.waiting,.active,.failed; number)
+    and (.entries | type=="array" and length <= $limit and all(.[];
+      (.id | test("\\A[1-9][0-9]{0,18}\\z")) and (.trace_id | test("\\A([0-9a-f]{32})?\\z"))
+      and (.state | IN("waiting","active","delayed","expired","failed","published","claimed","acknowledged","released","retried"))
+      and all(.attempt,.at_ms,.bytes; number)))
+  then {topic, subscription, paused, can_control, waiting, active, failed,
+        entries:[.entries[] | {id,state,attempt,at_ms,bytes,trace_id}]}
+  else invalid end;
+
 try (
   response
   | if $command == "metrics" then metrics
   else fromjson | if $command == "trace" then traces
                   elif $command == "postgres" then postgres
                   elif $command == "bucket" then bucket
+                  elif $command == "pubsub" then pubsub
                   else invalid end
   end
 ) catch invalid
