@@ -1,0 +1,50 @@
+namespace senketsu
+
+pub linear struct BrokerHeartbeat {
+    priv db: std.sync.Mutex<pg.Conn>,
+}
+
+pub fn BrokerHeartbeat.new(move db: pg.Conn) -> BrokerHeartbeat {
+    BrokerHeartbeat { db: std.sync.Mutex.new(move db) }
+}
+
+pub fn BrokerHeartbeat.close(move heartbeat: BrokerHeartbeat) needs { std.sys.Net, std.sys.Poll } {
+    let BrokerHeartbeat { db } = move heartbeat
+    pg.Conn.close(std.sync.Mutex.into_inner(move db))
+}
+
+priv fn broker_keep_alive(worker: std.sync.Mutex<pg.Conn>, receipt: BrokerReceipt, done: std.sync.Latch)
+    needs { std.sys.Net, std.sys.Poll } {
+    if receipt.lease_ms >= 3_600_000 { return }
+    let interval = std.time.millis(std.num.max(receipt.lease_ms / 3, 1))
+    while !done.wait_timeout(interval) {
+        let renewed = worker.with { mut conn => broker_extend(mut conn, receipt) ?? false }
+        if !renewed { return }
+    }
+}
+
+pub fn Subscription.deliver_renewing<T>(
+    sub: Subscription<T>, mut db: pg.Conn, heartbeat: BrokerHeartbeat,
+    handle: (mut pg.Conn, Delivery<T>) -> Result<(), pg.Error> from { handle }
+) -> DeliveryStatus needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { pg.Error } {
+    let ready = heartbeat.db.with { mut conn => !conn.is_closed() && conn.tx_status() == .Idle }
+    if !ready || db.is_closed() || db.tx_status() != .Idle {
+        fail .Config("automatic renewal requires two open autocommit connections")
+    }
+    let .Some(msg) = sub.claim(mut db)? else { return .Idle }
+    let done = std.sync.Latch.new(1)
+    let receipt = msg.receipt.clone()
+    let worker: view std.sync.Mutex<pg.Conn> = heartbeat.db
+    let result = scope {
+        let task = fork { broker_keep_alive(worker, receipt, done) }
+        let handled = handle(mut db, msg)
+        done.count_down()
+        task.join_ok()
+        handled
+    }
+    if result is .Err(e) {
+        let _ = msg.retry(mut db, "handler-error") ?? false
+        fail e
+    }
+    if msg.ack(mut db)? { .Acked } else { .Stale }
+}

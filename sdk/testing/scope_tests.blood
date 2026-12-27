@@ -1,0 +1,140 @@
+namespace senketsu
+
+priv fn test_services_available() -> bool needs { std.sys.Env, std.r#test.Asserts } {
+    if std.sys.Env.var("SENKETSU_DB_SDK_TEST").is_some() && std.sys.Env.var("SENKETSU_CACHE_TEST_REDIS").is_some() {
+        return true
+    }
+    std.r#test.skip("run bin/senketsu test for disposable PostgreSQL and Redis")
+    false
+}
+
+test "test scope refuses missing, remote, or non-fixture bindings before connecting" {
+    provide { std.sys.Env.Test } {
+        assert (try test_settings()) is .Err(.UnsafeFixture)
+        let password = "1".repeat(48)
+        std.sys.Env.Test.set("SENKETSU_CACHE_TEST_REDIS", "redis://127.0.0.1:54321/0")
+        let db = "SENKETSU_DB_SDK_TEST"
+        for target in ["example.test:54321/_sdk_test", "127.0.0.1:54321/orders", "127.0.0.1:54321/_sdk_test?options=x"] {
+            std.sys.Env.Test.set(db, "postgres://postgres:$password@$target?sslmode=disable")
+            assert (try test_settings()) is .Err(.UnsafeFixture)
+        }
+        std.sys.Env.Test.set(db, "postgres://postgres:$password@127.0.0.1:54321/_sdk_test?sslmode=disable")
+        let _ = test_settings()?
+        std.sys.Env.Test.set("SENKETSU_CACHE_TEST_REDIS", "redis://example.test:54321/0")
+        assert (try test_settings()) is .Err(.UnsafeFixture)
+    }
+}
+
+priv fn load_cart(data: TestData)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, CacheError, BucketError } {
+    let db = data.open()?
+    defer db.close()
+    let _ = db.simple_query("CREATE TABLE cart (item text); INSERT INTO cart VALUES ('seed')")?
+    let cache = data.cache(Cache { name: "cart" })?
+    defer cache.close()
+    cache.set("item", "seed", 0)?
+    provide { std.sys.Env.Fixed(data.environment()) } {
+        let _ = (Bucket { name: "cart" }).upload("item", b"seed")?
+    }
+}
+
+test "test scope closes a migrated fixture and blocks reloading or using failed setup" {
+    provide { std.sys.Host } {
+        if !test_services_available() { return }
+        let migrations = std.r#test.TempDir.with_prefix("test-migrations")?
+        defer migrations.close_quiet()
+        std.sys.write_text(migrations.join("1_base.up.sql")?, "CREATE TABLE base (id int)")?
+        let shop = Database { name: "shop", migrations: migrations.path() }
+        let owner = TestScope.create(shop)?
+        defer owner.close()?
+        owner.load(load_cart)?
+        let data = owner.data()?
+        assert (try owner.load { _ => () }) is .Err(.LateFixture)
+        let db = data.open()?
+        defer db.close()
+        let rows = db.query("SELECT current_database(), item FROM cart", [], 0, .None)?
+        assert rows.rows.len() == 1
+        assert broker_column(rows.rows[0], 0)? == data.id()
+        assert broker_column(rows.rows[0], 1)? == "seed"
+        let cache = data.cache(Cache { name: "cart" })?
+        defer cache.close()
+        assert cache.get("item")? == .Some("seed")
+        assert cache.incr("count", 1)? == 1
+        assert cache.del("count")?
+        provide { std.sys.Env.Fixed(data.environment()) } {
+            let direct = shop.open()?
+            defer direct.close()
+            let _ = direct.simple_query("SELECT * FROM base")?
+            assert std.sys.Env.var("SENKETSU_DB_SDK_TEST").is_none()
+            assert (Bucket { name: "cart" }).download("item")? == std.bytes.of_str("seed")
+        }
+        let broken = TestScope.create(Database { name: "shop" })?
+        defer broken.close()?
+        let failed = try broken.load { _ => fail TestError.WrongScope }
+        assert failed.is_err()
+        assert (try broken.data()) is .Err(.FailedFixture)
+    }
+}
+
+priv fn parallel_cart(data: TestData, value: str, both_written: std.sync.Latch) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, CacheError, BucketError } {
+    let db = data.open()?
+    defer db.close()
+    let cache = data.cache(Cache { name: "cart" })?
+    defer cache.close()
+    let bucket = Bucket { name: "cart" }
+    provide { std.sys.Env.Fixed(data.environment()) } {
+        if cache.get("item")? != .Some("seed") || bucket.download("item")? != std.bytes.of_str("seed") { return false }
+        if db.exec("UPDATE cart SET item = $1 WHERE item = 'seed'", [pg.Param.text(value)], 0, .None)? != 1 { return false }
+        let _ = bucket.upload("item", std.bytes.of_str(value))?
+        cache.set("item", value, 0)?
+        both_written.count_down()
+        if !both_written.wait_timeout(std.time.millis(5000)) { return false }
+        let result = db.query("SELECT item FROM cart", [], 0, .None)?
+        result.rows.len() == 1 && broker_column(result.rows[0], 0)? == value
+            && bucket.download("item")? == std.bytes.of_str(value)
+            && cache.get("item")? == .Some(value.clone())
+    }
+}
+
+test "parallel fixtures retain independent rows, Redis values and bucket objects under identical names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !test_services_available() { return }
+        let first = TestScope.create(Database { name: "shop" })?
+        defer first.close()?
+        first.load(load_cart)?
+        let a = first.data()?
+        let (second_id, root) = {
+            let second = TestScope.create(Database { name: "shop" })?
+            defer second.close()?
+            second.load(load_cart)?
+            let b = second.data()?
+            assert a.id() != b.id()
+            let both_written = std.sync.Latch.new(2)
+            let both_ok = scope {
+                let other = fork { parallel_cart(b, "second", both_written) ?? false }
+                let first_ok = parallel_cart(a, "first", both_written) ?? false
+                let second_ok = std.tasks.Task.join_ok(move other)
+                first_ok && second_ok
+            }
+            assert both_ok
+            (b.id(), b.environment().get("SENKETSU_STORAGE") ?? "")
+        }
+        assert !root.is_empty() && !std.sys.Fs.exists(root)?
+        let db = a.open()?
+        defer db.close()
+        let removed = db.query("SELECT 1 FROM pg_database WHERE datname = $1", [pg.Param.text(second_id)], 0, .None)?
+        assert removed.rows.is_empty()
+        let cache = a.cache(Cache { name: "cart" })?
+        defer cache.close()
+        assert cache.get("item")? == .Some("first")
+        let raw = (Cache { name: "test-redis" }).connect()?
+        defer raw.close()
+        assert raw.get("$second_id:cart:item")?.is_none()
+        provide { std.sys.Env.Fixed(a.environment()) } {
+            assert (Bucket { name: "cart" }).download("item")? == std.bytes.of_str("first")
+        }
+    }
+}

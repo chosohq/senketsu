@@ -1,0 +1,369 @@
+namespace senketsu
+
+test "Redis typed: conditional SET, atomic increments, retrieval and expiry" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        assert !conn.exists(key)? && conn.pttl(key)? == -2
+        assert conn.expire_time(key)? == -2 && conn.key_type(key)? == "none"
+        assert !conn.pexpire(key, 10000)? && !conn.persist(key)?
+        assert !conn.set_options(key, "2", .Milliseconds(60000), .Present)?
+        assert conn.set_options(key, "2", .Milliseconds(60000), .Missing)?
+        assert !conn.set_options(key, "12", .Persist, .Missing)?
+        assert conn.decr(key, 3)? == -1
+        assert conn.incr_float(key, 0.75)? == -0.25
+        let ttl = conn.pttl(key)?
+        assert ttl > 0 && ttl <= 60000
+        assert conn.set_options(key, "4", .Keep, .Present)?
+        assert conn.pttl(key)? > 0 && conn.pttl(key)? <= ttl
+        assert conn.get_ex(key, .Persist)? == .Some("4") && conn.pttl(key)? == -1
+        assert (try conn.get_ex(key, .Seconds(0))) is .Err(.InvalidCommand)
+        assert (try conn.set_options(key, "0", .Milliseconds(0))) is .Err(.InvalidCommand)
+        assert conn.get_ex(key, .Seconds(30))? == .Some("4") && conn.ttl(key)? > 0
+        assert conn.persist(key)? && conn.expire_time(key)? == -1
+        assert conn.get_ex(key, .Milliseconds(30000))? == .Some("4")
+        let deadline = conn.expire_time(key)? + 60
+        assert conn.expire_at(key, deadline)? && conn.expire_time(key)? == deadline
+        assert conn.pexpire(key, 0)? && !conn.exists(key)?
+        assert conn.get_ex(key, .Milliseconds(60))?.is_none()
+        assert conn.set_options(key, "9223372036854775807", .Seconds(60))?
+        assert (try conn.incr(key, 1)) is .Err(.Server)
+        assert conn.get_del(key)? == .Some("9223372036854775807")
+        assert conn.get_del(key)?.is_none()
+    }
+}
+
+test "Redis typed: multi-key conditions, byte ranges, renames and delete counts" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let second = "$key:b"
+        let third = "$key:c"
+        assert (try conn.mset([])) is .Err(.InvalidCommand)
+        assert (try conn.mget([])) is .Err(.InvalidCommand)
+        assert conn.mset_nx([(key.clone(), ""), (second.clone(), "✓")])?
+        assert !conn.mset_nx([(key.clone(), "changed"), (third.clone(), "created")])?
+        assert conn.mget([third.clone(), key.clone(), second.clone(), key.clone()])? == [.None, .Some(""), .Some("✓"), .Some("")]
+        assert conn.strlen(second)? == 3
+        assert conn.getrange(second, 0, 0)? == [226]
+        assert conn.append(second, "abc")? == 6
+        assert conn.setrange(second, 4, "!")? == 6
+        assert conn.get(second)? == .Some("✓a!c")
+        assert !conn.rename_nx(key, second)?
+        assert conn.rename_nx(second, third)?
+        assert conn.touch([key.clone(), second.clone(), third.clone()])? == 2
+        conn.rename(third, key)?
+        assert conn.get(key)? == .Some("✓a!c")
+        assert conn.copy_key(key, second)? && !conn.copy_key(key, second)?
+        assert conn.get(second)? == .Some("✓a!c")
+        conn.mset([(second.clone(), "2"), (third.clone(), "3")])?
+        assert conn.unlink([second.clone(), third.clone()])? == 2
+        assert conn.del_many([key.clone(), second.clone()])? == 1
+    }
+}
+
+test "Redis typed: hashes distinguish missing fields, replacements and numeric failures" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        assert conn.hgetall(key)?.is_empty() && conn.hrandfield(key)?.is_none()
+        assert conn.hget(key, "a")?.is_none() && !conn.hexists(key, "a")?
+        assert conn.hset(key, "a", "1")? == 1 && conn.hset(key, "a", "2")? == 0
+        assert conn.hset_multiple(key, [("a", "-2"), ("b", "")])? == 1
+        assert conn.hlen(key)? == 2 && conn.hexists(key, "b")?
+        assert conn.hincr(key, "a", 5)? == 3
+        assert conn.hincr_float(key, "a", -3.5)? == -0.5
+        assert conn.hmget(key, ["a", "z", "b", "a"])? == [.Some("-0.5"), .None, .Some(""), .Some("-0.5")]
+        assert !conn.hset_nx(key, "b", "replacement")?
+        assert conn.hset_nx(key, "new", "not a number")?
+        assert (try conn.hincr(key, "new", 2)) is .Err(.Server)
+        assert conn.hkeys(key)?.contains("b") && conn.hvals(key)?.contains("not a number")
+        assert conn.hdel(key, ["new", "b", "missing"])? == 2
+        assert conn.hgetall(key)? == [("a", "-0.5")] && conn.hrandfield(key)? == .Some("a")
+        assert (try conn.hmget(key, [])) is .Err(.InvalidCommand)
+        assert (try conn.hset_multiple(key, [])) is .Err(.InvalidCommand)
+        assert (try conn.lpush(key, ["item"])) is .Err(.WrongType)
+        assert conn.hdel(key, ["a"])? == 1 && !conn.exists(key)?
+    }
+}
+
+test "Redis typed: list order, inclusive indices, pivot misses, counted pops and atomic moves" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let dest = "$key:dest"
+        assert conn.lpush_exists(key, ["a"])? == 0 && conn.rpush_exists(key, ["a"])? == 0
+        assert conn.lpop(key)?.is_none() && conn.rpop_count(key, 3)?.is_empty()
+        assert (try conn.rpush(key, [])) is .Err(.InvalidCommand)
+        assert (try conn.lpop_count(key, 0)) is .Err(.InvalidCommand)
+        assert conn.lpush(key, ["b", "a"])? == 2
+        assert conn.rpush(key, ["c", "d"])? == 4
+        assert conn.lrange(key, 0, -1)? == ["a", "b", "c", "d"]
+        assert conn.lindex(key, -1)? == .Some("d") && conn.lindex(key, 4)?.is_none()
+        assert conn.lpos(key, "c")? == .Some(2) && conn.lpos(key, "x")?.is_none()
+        assert conn.linsert_before(key, "missing", "x")? == -1
+        assert conn.linsert_before(key, "b", "x")? == 5 && conn.linsert_after(key, "b", "x")? == 6
+        assert conn.lrem(key, -1, "x")? == 1
+        conn.lset(key, 1, "B")?
+        conn.ltrim(key, 1, -1)?
+        assert conn.llen(key)? == 4
+        assert conn.lmove(key, dest, .Right, .Left)? == .Some("d")
+        assert conn.lmove(key, dest, .Left, .Right)? == .Some("B")
+        assert conn.lpop_count(key, 5)? == ["b", "c"]
+        assert conn.lmove(key, dest, .Left, .Right)?.is_none()
+        assert conn.rpop_count(dest, 2)? == ["B", "d"]
+        assert conn.rpop(dest)?.is_none() && !conn.exists(key)?
+    }
+}
+
+test "Redis typed: set membership, algebra, duplicate handling, moves and stores" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let other = "$key:other"
+        let dest = "$key:dest"
+        assert conn.sadd(key, ["a", "b", "a"])? == 2
+        assert conn.sadd(other, ["b", "c"])? == 2
+        assert conn.smismember(key, ["a", "c", "b", "c"])? == [true, false, true, false]
+        assert conn.scard(key)? == 2 && conn.sismember(key, "b")?
+        let keys = [key.clone(), other.clone()]
+        assert conn.sdiff(keys)? == ["a"] && conn.sinter(keys)? == ["b"]
+        assert conn.sunion(keys)?.len() == 3
+        assert conn.sunionstore(dest, keys)? == 3
+        assert conn.sinterstore(dest, keys)? == 1 && conn.smembers(dest)? == ["b"]
+        assert conn.sdiffstore(dest, keys)? == 1 && conn.srandmember(dest)? == .Some("a")
+        assert conn.srandmember_multiple(dest, -2)? == ["a", "a"]
+        assert !conn.smove(key, other, "missing")? && conn.smove(key, other, "a")?
+        assert conn.spop(key)? == .Some("b") && conn.spop(key)?.is_none()
+        assert conn.srem(other, ["b", "missing", "a"])? == 2 && conn.smembers(other)? == ["c"]
+        assert (try conn.sunionstore(dest, [])) is .Err(.InvalidCommand)
+        assert (try conn.sadd(key, [])) is .Err(.InvalidCommand)
+        assert conn.del_many([other.clone(), dest.clone()])? == 2
+    }
+}
+
+test "Redis typed: scores, ties, rank order, counted pops and stores" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let other = "$key:other"
+        let dest = "$key:dest"
+        assert conn.zrank(key, "a")?.is_none() && conn.zscore(key, "a")?.is_none()
+        assert conn.zadd(key, "a", 1.25)? == 1 && conn.zadd(key, "a", 2.5)? == 0
+        assert conn.zadd_multiple(key, [(2.5, "c"), (2.5, "b"), (-1.0, "d")])? == 3
+        assert conn.zcard(key)? == 4 && conn.zcount(key, 2.5, 2.5)? == 3
+        assert conn.zincr(key, "a", -2.25)? == 0.25 && conn.zscore(key, "a")? == .Some(0.25)
+        assert conn.zrange(key, 0, -1)? == ["d", "a", "b", "c"] && conn.zrevrange(key, 0, 1)? == ["c", "b"]
+        assert conn.zrank(key, "b")? == .Some(2) && conn.zrevrank(key, "b")? == .Some(1)
+        assert conn.zrangebyscore(key, -1.0, 0.25)? == ["d", "a"]
+        let first = redis.ScoredMember { member: "d", score: -1.0 }
+        let second = redis.ScoredMember { member: "a", score: 0.25 }
+        assert conn.zrange_withscores(key, 0, 1)? == [first.clone(), second.clone()]
+        assert conn.zrevrange_withscores(key, -2, -1)? == [second.clone(), first.clone()]
+        assert conn.zrangebyscore_withscores(key, -1.0, 0.25)? == [first.clone(), second.clone()]
+        assert conn.zadd_multiple(other, [(0.75, "a"), (3.0, "zz")])? == 2
+        let keys = [key.clone(), other.clone()]
+        assert conn.zunionstore(dest, keys)? == 5 && conn.zscore(dest, "a")? == .Some(1.0)
+        assert conn.zinterstore(dest, keys)? == 1 && conn.zrandmember(dest)? == .Some("a")
+        assert conn.zpopmin(key, 2)? == [first.clone(), second.clone()]
+        assert conn.zpopmax(key, 1)? == [redis.ScoredMember { member: "c", score: 2.5 }]
+        assert conn.zrem(key, ["b", "missing"])? == 1 && conn.zpopmin(key, 2)?.is_empty()
+        assert conn.zremrangebyrank(other, -1, -1)? == 1 && conn.zrembyscore(other, 0.5, 1.5)? == 1
+        assert (try conn.zadd_multiple(dest, [])) is .Err(.InvalidCommand)
+        assert (try conn.zunionstore(dest, [])) is .Err(.InvalidCommand)
+        let invalid = std.f64.from_bits(0x7ff8_0000_0000_0000)
+        assert (try conn.zadd_multiple(dest, [(1.0, "x"), (invalid, "nan")])) is .Err(.InvalidCommand)
+        assert conn.zcard(dest)? == 1 && conn.del(dest)?
+    }
+}
+
+test "Redis typed: WATCH reads fresh collections and queues writes once" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let peer = cache.connect()?
+        defer peer.close()
+        let list = "$key:list"
+        let group = "$key:group"
+        let rank = "$key:rank"
+        let keys = [key.clone(), list.clone(), group.clone(), rank.clone()]
+        let attempts: u64 = 0
+        let previous = conn.watch(keys) { mut read, mut tx =>
+            attempts += 1
+            let n = read.hget(key, "value")?
+            assert read.hgetall(key)?.is_empty() == n.is_none()
+            assert read.mget([list.clone()])? == [.None]
+            assert read.pttl(key)? == (if attempts == 1 { -2 } else { -1 })
+            assert read.exists(key)? == n.is_some()
+            assert read.lrange(list, 0, -1)?.is_empty()
+            assert read.smembers(group)?.is_empty()
+            assert read.zrange_withscores(rank, 0, -1)?.is_empty()
+            if attempts == 1 { let _ = peer.hset(key, "value", "9")? }
+            if read.llen(list)? == 0 && !read.sismember(group, "a")? && read.zscore(rank, "a")?.is_none() {
+                tx.hset(key, "label", "updated")
+                tx.hincr(key, "value", -2)
+                tx.pexpire(key, 60000)
+                tx.rpush(list, ["b", "c"])?
+                tx.lpush(list, ["a"])?
+                tx.sadd(group, ["a", "b"])?
+                tx.srem(group, ["b"])?
+                tx.zadd(rank, "a", 2.5)?
+                tx.persist(rank)
+            }
+            n
+        }?
+        assert attempts == 2 && previous == .Some("9")
+        assert peer.hget(key, "value")? == .Some("7") && peer.pttl(key)? > 0
+        assert peer.lrange(list, 0, -1)? == ["a", "b", "c"] && peer.smembers(group)? == ["a"]
+        assert peer.zscore(rank, "a")? == .Some(2.5)
+        let rejected = try conn.watch(keys) { _, mut tx =>
+            tx.hincr(key, "value", 1)
+            tx.sadd(group, [])?
+        }
+        assert rejected is .Err(.InvalidCommand)
+        assert peer.hget(key, "value")? == .Some("7") && peer.del_many(keys)? == 4
+    }
+}
+
+test "Redis typed: bit offsets, byte ranges, set operations and HyperLogLog unions" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let other = "$key:other"
+        let dest = "$key:dest"
+        let keys = [key.clone(), other.clone()]
+        assert !conn.getbit(key, 0)? && !conn.setbit(key, 0, true)?
+        assert !conn.setbit(key, 9, true)? && conn.setbit(key, 9, true)?
+        assert conn.bitcount(key)? == 2 && conn.bitcount_range(key, -1, -1)? == 1
+        assert conn.bitpos(key, true)? == 0 && conn.bitpos(key, false)? == 1
+        assert !conn.setbit(other, 0, true)? && !conn.setbit(other, 3, true)?
+        assert conn.bit_and(dest, keys)? == 2 && conn.bitcount(dest)? == 1
+        assert conn.bit_or(dest, keys)? == 2 && conn.bitcount(dest)? == 3
+        assert conn.bit_xor(dest, keys)? == 2 && conn.bitcount(dest)? == 2
+        assert conn.bit_not(dest, other)? == 1 && conn.bitcount(dest)? == 6
+        assert conn.del_many([key.clone(), other.clone(), dest.clone()])? == 3
+        assert conn.pfadd(key, ["a", "b"])? && !conn.pfadd(key, ["b"])?
+        assert conn.pfadd(other, ["b", "c"])? && conn.pfcount(keys)? == 3
+        conn.pfmerge(dest, keys)?
+        assert conn.pfcount([dest.clone()])? == 3
+        assert (try conn.pfmerge(dest, [])) is .Err(.InvalidCommand)
+        assert conn.del_many([key.clone(), other.clone(), dest.clone()])? == 3
+    }
+}
+
+test "Redis typed: GEO coordinates, misses, units and bounded nearest results" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        assert conn.geo_add(key, 13.361389, 38.115556, "Palermo")? == 1
+        assert conn.geo_add(key, 15.087269, 37.502669, "Catania")? == 1
+        let names = ["Palermo", "absent"]
+        let positions = conn.geo_pos(key, names)?
+        let .Some((longitude, latitude)) = positions[0] else { fail CacheError.WrongType }
+        assert longitude > 13.36 && longitude < 13.37 && latitude > 38.11 && latitude < 38.12
+        assert positions[1].is_none()
+        let hashes = conn.geo_hash(key, names)?
+        assert hashes[0].is_some() && hashes[1].is_none()
+        let distance = conn.geo_dist(key, "Palermo", "Catania", .Kilometers)? ?? 0.0
+        assert distance > 166.0 && distance < 167.0
+        assert conn.geo_dist(key, "Palermo", "absent", .Meters)?.is_none()
+        assert conn.geo_radius(key, 13.36, 38.11, 200.0, .Kilometers, 1)? == ["Palermo"]
+        assert conn.geo_radius_by_member(key, "Palermo", 110.0, .Miles, 2)? == ["Palermo", "Catania"]
+        assert (try conn.geo_radius_by_member(key, "Palermo", -1.0, .Feet, 2)) is .Err(.InvalidCommand)
+        assert conn.del(key)?
+    }
+}
+
+test "Redis typed: stream fields retain order, duplicates, ranges and exact trimming" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        assert conn.xrange(key, "-", "+")?.is_empty()
+        assert (try conn.xadd(key, "*", [])) is .Err(.InvalidCommand)
+        let fields: Vec<(str, str)> = [("type", "ordered"), ("x", "a"), ("x", "b")]
+        assert conn.xadd(key, "1-0", fields)? == "1-0"
+        assert conn.xadd(key, "2-0", [("x", "")])? == "2-0"
+        let entries = conn.xrange(key, "-", "+", .Some(1))?
+        assert entries == [CacheStreamEntry { id: "1-0", fields }]
+        let id = conn.xadd(key, "*", [("type", "newest")], .Some(2))?
+        assert conn.xlen(key)? == 2
+        let recent = conn.xrevrange(key, "+", "-")?
+        assert recent.len() == 2 && recent[0].id == id && recent[1].id == "2-0"
+        assert conn.xtrim(key, 1)? == 1 && conn.xdel(key, [id.clone()])? == 1
+        assert conn.xlen(key)? == 0 && conn.del(key)?
+    }
+}
+
+test "Redis typed: no physical key escapes between direct and pooled namespaces" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let other = Cache { name: "test-redis-peer" }
+        let clients = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(other.env_key(), url)
+            other.pool(1)?
+        }
+        defer clients.close()
+        let peer = clients.acquire()?
+        defer peer.release()
+        let conn = cache.connect()?
+        defer conn.close()
+        let dest = "${cache_prefix(other)}$key"
+        let source = "$key:Привет\r\n*1\r\n+PING"
+        peer.conn.set(key, "untouched", 300)?
+        conn.set(source, "value", 60)?
+        assert conn.copy_key(source, dest)? && conn.get(dest)? == .Some("value")
+        assert conn.del_many([source.clone(), dest.clone()])? == 2
+        assert (try conn.command(["COPY", source.clone(), dest.clone(), "DB", "1"])) is .Err(.InvalidCommand)
+        assert conn.hset(dest, source, dest)? == 1 && conn.hget(dest, source)? == .Some(dest.clone())
+        assert conn.del(dest)?
+        assert conn.lpush(source, [dest.clone()])? == 1
+        assert conn.lmove(source, dest, .Left, .Right)? == .Some(dest.clone())
+        assert conn.lpop(dest)? == .Some(dest.clone()) && peer.conn.llen(source)? == 0
+        assert conn.sadd(source, [dest.clone()])? == 1 && conn.smove(source, dest, dest)?
+        assert conn.sinterstore(source, [dest.clone()])? == 1 && conn.smembers(source)? == [dest.clone()]
+        assert conn.del_many([source.clone(), dest.clone()])? == 2
+        assert conn.zadd(source, dest, 3.25)? == 1 && conn.zunionstore(dest, [source.clone()])? == 1
+        assert conn.zscore(dest, dest)? == .Some(3.25) && peer.conn.zscore(source, dest)?.is_none()
+        assert conn.del_many([source.clone(), dest.clone()])? == 2
+        assert !conn.setbit(source, 2, true)? && conn.bit_or(dest, [source.clone()])? == 1
+        assert conn.getbit(dest, 2)? && !peer.conn.getbit(source, 2)?
+        assert conn.del_many([source.clone(), dest.clone()])? == 2
+        assert conn.pfadd(source, [dest.clone()])?
+        conn.pfmerge(dest, [source.clone()])?
+        assert conn.pfcount([dest.clone()])? == 1 && peer.conn.pfcount([source.clone()])? == 0
+        assert conn.del_many([source.clone(), dest.clone()])? == 2
+        assert conn.xadd(dest, "1-0", [(source.clone(), dest.clone())])? == "1-0"
+        assert conn.del(dest)? && conn.geo_add(dest, 0.0, 0.0, source)? == 1
+        assert conn.expire(dest, 0)? && !conn.exists(dest)?
+        assert peer.conn.get_del(key)? == .Some("untouched")
+    }
+}
+
+test "cache key layouts reject optional destinations, blocking modes and malformed key counts" {
+    assert cache_command("db:", ["BITOP", "OR", "a", "b", "c"])? == ["BITOP", "OR", "db:a", "db:b", "db:c"]
+    assert cache_command("db:", ["zinterstore", "a", "2", "b", "c"])? == ["zinterstore", "db:a", "2", "db:b", "db:c"]
+    assert cache_command("db:", ["XADD", "a", "*", "b", "c"])? == ["XADD", "db:a", "*", "b", "c"]
+    let rejected: Vec<Vec<str>> = [
+        ["ZINTERSTORE", "x", "0", "y"], ["ZUNIONSTORE", "x", "1", "y", "z"],
+        ["ZUNIONSTORE", "x", "2", "y"], ["ZUNIONSTORE", "x", "-1", "y"],
+        ["BITOP", "OR", "x"], ["GEOSEARCHSTORE", "x", "y"], ["GEORADIUS", "x", "STORE", "y"],
+        ["GEORADIUSBYMEMBER", "x", "STOREDIST", "y"], ["XREAD", "BLOCK", "1", "STREAMS", "x", "0"],
+    ]
+    for args in rejected {
+        assert (try cache_command("db:", args)) is .Err(.InvalidCommand)
+    }
+    assert (try cache_scores(.Array([.Int(1)]))) is .Err(.WrongType)
+    assert (try cache_scores(.Array([.Array([])]))) is .Err(.WrongType)
+    assert (try cache_stream_entries(.Array([.Array([.SimpleString("1-0"), .Null])]))) is .Err(.WrongType)
+}

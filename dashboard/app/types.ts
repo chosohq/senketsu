@@ -53,6 +53,8 @@ export interface Trace {
   duration_us: number
   status: number
   spans: Span[]
+  request_us?: number
+  downstream_errors?: number
 }
 
 export type GroupBy = 'domain' | 'folder' | 'none'

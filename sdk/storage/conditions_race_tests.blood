@@ -1,0 +1,71 @@
+namespace senketsu
+
+priv shareable service BucketRace {
+    fn arrive() -> bool
+    fn both_waited() -> bool
+}
+
+priv layer BucketWriters: BucketRace {
+    let writers: std.sync.Latch = std.sync.Latch.new(2)
+
+    fn arrive() -> bool {
+        writers.count_down()
+        writers.wait_timeout(std.time.seconds(5))
+    }
+
+    fn both_waited() -> bool { writers.try_wait() }
+}
+
+priv layer BucketRaceFs: std.sys.Fs needs { std.sys.Fs, BucketRace } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .Exclusive && !BucketRace.arrive() { fail std.sys.io(.Invalid, "writer barrier") }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+priv fn bucket_winner(left: Result<ObjectAttrs, BucketError>, right: Result<ObjectAttrs, BucketError>)
+    -> (str, str) needs { BucketRace } fails { BucketError } {
+    assert BucketRace.both_waited()
+    if left is .Ok(saved) {
+        assert right is .Err(.PreconditionFailed)
+        return ("left", saved.revision.clone())
+    }
+    assert left is .Err(.PreconditionFailed)
+    let .Ok(saved) = right else { fail .Corrupt }
+    ("right", saved.revision.clone())
+}
+
+test "bucket racing create-only and content-conditional writers publish exactly one winner each" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-race")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "media", versioned: true }
+        for i in 0..8 {
+            let key = "item-$i"
+            let (first, revision) = provide { BucketWriters, BucketRaceFs } {
+                scope {
+                    let left = fork { try bucket.upload_if_absent(key, b"left") }
+                    let right = fork { try bucket.upload_if_absent(key, b"right") }
+                    bucket_winner(left.join_ok(), right.join_ok())?
+                }
+            }
+            let current = bucket.attrs(key)?
+            assert current.revision == revision && current.etag == bucket_digest(first)
+            assert bucket.download(key)? == std.bytes.of_str(first)
+            let (second, changed) = provide { BucketWriters, BucketRaceFs } {
+                scope {
+                    let left = fork { try bucket.upload_if_etag(key, b"left-next", current.etag) }
+                    let right = fork { try bucket.upload_if_etag(key, b"right-next", current.etag) }
+                    bucket_winner(left.join_ok(), right.join_ok())?
+                }
+            }
+            assert bucket.attrs(key)?.revision == changed
+            assert bucket.download(key)? == std.bytes.of_str("$second-next")
+            assert bucket.download_version(key, revision)? == std.bytes.of_str(first)
+        }
+        assert bucket.list("")?.len() == 8
+        assert std.sys.Fs.list(temp.path())?.len() == 17
+    }
+}

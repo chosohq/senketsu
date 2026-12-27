@@ -1,0 +1,179 @@
+namespace senketsu
+
+test "broker exactly once confirms a retried ack, not independent publishes or rolled back acks" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.new<str>("orders").exactly_once()
+            let sub = topic.subscription("audit")
+            sub.policy.retry_ms = 0
+            sub.register(mut db)?
+            let first = topic.publish_ordered(mut db, "paid", "order")?
+            let second = topic.publish_ordered(mut db, "paid", "order")?
+            assert first != second
+            let original = broker_read(sub, mut db)?
+            assert original.id == first && original.attempt == 1
+            let _ = db.simple_query("BEGIN")?
+            assert original.ack(mut db)?
+            assert sub.claim(mut peer)?.is_none()
+            let _ = db.simple_query("ROLLBACK")?
+            let _ = db.simple_query(r"
+                UPDATE senketsu_deliveries SET lease_until = now(), available_at = now()
+                WHERE lease_token IS NOT NULL")?
+            assert !original.ack(mut db)?
+            let redelivery = broker_read(sub, mut peer)?
+            assert redelivery.id == first && redelivery.attempt == 2
+            assert redelivery.ack(mut peer)?
+            assert redelivery.ack(mut db)?
+            assert !original.ack(mut db)? && !redelivery.retry(mut db, "late")?
+            let duplicate = broker_read(sub, mut peer)?
+            assert duplicate.id == second && duplicate.attempt == 1 && duplicate.data == redelivery.data
+            assert duplicate.ack(mut peer)? && duplicate.ack(mut db)?
+            assert sub.claim(mut peer)?.is_none()
+            let _ = db.simple_query("UPDATE senketsu_confirmed_acks SET expires_at = now()")?
+            assert !duplicate.ack(mut peer)?
+            assert db.query("SELECT message_id FROM senketsu_confirmed_acks", [], 0, .None)?.rows.is_empty()
+        }?
+    }
+}
+
+test "broker rolls back a failed ack confirmation and retains the current lease" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.raw("documents").exactly_once()
+            let sub = topic.subscription("index")
+            sub.register(mut db)?
+            let id = topic.publish(mut db, [255])?
+            let current = broker_read(sub, mut db)?
+            let _ = db.simple_query("ALTER TABLE senketsu_confirmed_acks ADD CONSTRAINT unavailable CHECK (false)")?
+            assert (try current.ack(mut db)) is .Err(.Server(err)) && err.code == "23514"
+            assert sub.claim(mut peer)?.is_none()
+            let _ = peer.simple_query("ALTER TABLE senketsu_confirmed_acks DROP CONSTRAINT unavailable")?
+            assert current.id == id && current.ack(mut peer)?
+            assert current.ack(mut db)?
+            assert sub.claim(mut db)?.is_none()
+        }?
+    }
+}
+
+test "broker extends only the current live lease and preserves backoff and final deadline" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.new<str>("files")
+            let sub = topic.subscription("process")
+            sub.policy = .{ max_attempts: 2, retry_ms: 1234 }
+            sub.register(mut db)?
+            let id = topic.publish(mut db, "work")?
+            let first = broker_read(sub, mut db)?
+            assert first.id == id && first.extend(mut peer)?
+            let data = db.query(r"
+                SELECT 1 FROM senketsu_deliveries
+                WHERE available_at - lease_until = interval '1234 milliseconds'
+                  AND dead_at IS NULL AND lease_until < renew_until", [], 0, .None)?
+            assert data.rows.len() == 1
+            assert first.retry(mut db, "busy")?
+            assert !first.extend(mut peer)? && sub.claim(mut db)?.is_none()
+            let _ = db.simple_query("UPDATE senketsu_deliveries SET available_at = now()")?
+            let last = broker_read(sub, mut peer)?
+            assert last.attempt == 2 && last.extend(mut db)?
+            assert !first.extend(mut db)?
+            let final = db.query(r"
+                SELECT 1 FROM senketsu_deliveries
+                WHERE available_at - lease_until = interval '2468 milliseconds'
+                  AND dead_at = lease_until", [], 0, .None)?
+            assert final.rows.len() == 1
+            let _ = db.simple_query("UPDATE senketsu_deliveries SET renew_until = lease_until")?
+            assert !last.extend(mut peer)?
+            let _ = db.simple_query("UPDATE senketsu_deliveries SET lease_until = now(), dead_at = now()")?
+            assert !last.extend(mut db)? && !last.ack(mut db)?
+            let letters = sub.dead_letters(mut peer, 1)?
+            assert letters.len() == 1 && letters[0].id == id && letters[0].reason == "lease-expired"
+        }?
+    }
+}
+
+test "broker expires waiting events without overtaking a live claim or deleting a dead letter" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("records")
+            let sub = topic.subscription("archive")
+            sub.policy = .{ retention_ms: 60_000, max_attempts: 2, retry_ms: 0 }
+            sub.register(mut db)?
+            let first = topic.publish_ordered(mut db, "first", "A")?
+            let _ = topic.publish_ordered(mut db, "expired", "A")?
+            let live = broker_read(sub, mut db)?
+            let rows = peer.query(r"
+                SELECT 1 FROM senketsu_deliveries
+                WHERE expires_at - published_at = interval '1 minute'", [], 0, .None)?
+            assert rows.rows.len() == 2
+            let _ = db.simple_query("UPDATE senketsu_deliveries SET expires_at = now()")?
+            let tail = topic.publish_ordered(mut db, "last", "A")?
+            assert live.id == first && sub.claim(mut peer)?.is_none()
+            assert live.retry(mut db, "expired")?
+            let next = broker_read(sub, mut peer)?
+            assert next.id == tail && next.attempt == 1 && next.retry(mut peer, "busy")?
+            let last = broker_read(sub, mut peer)?
+            assert last.id == tail && last.retry(mut peer, "busy")?
+            let _ = db.simple_query("UPDATE senketsu_deliveries SET expires_at = now()")?
+            assert sub.claim(mut db)?.is_none()
+            let remaining = db.query("SELECT message_id FROM senketsu_deliveries", [], 0, .None)?
+            assert remaining.rows.len() == 1 && broker_column(remaining.rows[0], 0)? == "$tail"
+            assert sub.replay(mut db, tail)?
+            let replayed = broker_read(sub, mut peer)?
+            assert replayed.id == tail && replayed.attempt == 1 && replayed.ack(mut peer)?
+        }?
+    }
+}
+
+test "broker does not roll back a previously committed write when publishing fails" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let _ = db.simple_query("CREATE TABLE purchases(id bigint PRIMARY KEY); INSERT INTO purchases VALUES (1)")?
+            let topic = Topic.new<i64>("purchases").exactly_once()
+            assert (try topic.publish(mut db, 1)) is .Err(.Config(_))
+            assert peer.query("SELECT 1 FROM purchases WHERE id = 1", [], 0, .None)?.rows.len() == 1
+        }?
+    }
+}
+
+priv fn broker_slow_handler(sub: Subscription<str>, mut db: pg.Conn, msg: Delivery<str>, id: i64)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if msg.id != id { fail .Config("unexpected id") }
+    let _ = db.simple_query("SELECT pg_sleep(0.5)")?
+    if sub.claim(mut db)?.is_some() { fail .Config("overlapping delivery") }
+    if !sub.dead_letters(mut db, 1)?.is_empty() { fail .Config("premature dead letter") }
+    if msg.attempt == 1 { fail .Config("handler failed") }
+    if msg.attempt != 2 { fail .Config("unexpected attempt") }
+}
+
+test "broker renews a pull handler past the first deadline and stops on failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        broker_fixture { mut db, mut peer =>
+            let url = std.sys.Env.var("SENKETSU_TEST_DATABASE_URL") ?? fail pg.Error.Config("missing test database")
+            let conn = pg.connect(pg.Config.from_url(url)?)?
+            let _ = conn.simple_query("SET search_path = broker_test_${db.backend_pid()}") catch {
+                e => { conn.close(); fail e }
+            }
+            let heartbeat = BrokerHeartbeat.new(move conn)
+            defer heartbeat.close()
+            let topic = Topic.new<str>("work")
+            let sub = topic.subscription("process")
+            sub.policy = .{ lease_ms: 300, max_attempts: 2, retry_ms: 0 }
+            sub.register(mut db)?
+            let id = topic.publish(mut db, "slow")?
+            let _ = db.simple_query("BEGIN")?
+            let invalid = try sub.deliver_renewing(mut db, heartbeat) { mut tx, msg =>
+                try broker_slow_handler(sub, mut tx, msg, id)
+            }
+            assert invalid is .Err(.Config(reason)) && reason.contains("autocommit")
+            let _ = db.simple_query("ROLLBACK")?
+            let failed = try sub.deliver_renewing(mut db, heartbeat) { mut tx, msg =>
+                try broker_slow_handler(sub, mut tx, msg, id)
+            }
+            assert failed is .Err(.Config(reason)) && reason == "handler failed"
+            let result = sub.deliver_renewing(mut db, heartbeat) { mut tx, msg =>
+                try broker_slow_handler(sub, mut tx, msg, id)
+            }?
+            assert result == .Acked && sub.claim(mut peer)?.is_none()
+        }?
+    }
+}

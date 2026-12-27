@@ -1,0 +1,150 @@
+namespace senketsu
+
+test "clickhouse splits complete statements, not quoted or commented semicolons" {
+    let sql = """
+        -- don't split;
+        CREATE TABLE `a;b` ("x;y" String) ENGINE = Memory;
+        INSERT INTO `a;b` VALUES ('a;猫', 'a'';b', 'a\\';b') /* ; */;
+        ; # no more;
+    """
+    let statements = clickhouse_statements(sql)?
+    assert statements.len() == 2
+    assert statements[0].ends_with("ENGINE = Memory")
+    assert statements[1] == "INSERT INTO `a;b` VALUES ('a;猫', 'a'';b', 'a\\';b') /* ; */"
+    assert clickhouse_statements("one; two")? == ["one", "two"]
+    for bad in ["", "-- empty;", "/*a", "SELECT 'x", "SELECT `x", "/* /* */", r"SELECT $q$x;y$q$"] {
+        assert (try clickhouse_statements(bad)) is .Err(.InvalidMigration)
+    }
+    assert (try clickhouse_statements("a;".repeat(257))) is .Err(.TooLarge)
+}
+
+test "clickhouse migrations require unique numeric versions and unchanged files" {
+    provide { std.sys.MemFs, OpenSsl, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/db")?
+        assert ClickHouse { name: "example" }.migrate()? == 0
+        let db = ClickHouse { name: "example", migrations: "/db" }
+        for name in ["2.up.sql", "3_.up.sql", "not_migration.up.sql", "1_first.down.sql", "20_bad.sql"] {
+            std.sys.write_text("/db/$name", "bad")?
+        }
+        assert clickhouse_migrations("/db")?.is_empty()
+        std.sys.write_text("/db/10_second.up.sql", "two; three")?
+        std.sys.write_text("/db/002_first.up.sql", "one")?
+        let files = clickhouse_migrations("/db")?
+        assert files.len() == 2 && files[0].version == 2 && files[1].version == 10
+        assert files[0].checksum == secure_digest("one")?
+        let row = ClickHouseEntry {
+            seq: 1, version: 2, dirty: 1, filename: "002_first.up.sql", checksum: secure_digest("one")?,
+        }
+        clickhouse_check_history(files, [row.clone()])?
+        assert (try clickhouse_check_history(files, [row.clone(), row.clone()])) is .Err(.InvalidHistory)
+        row.dirty = 0
+        assert (try clickhouse_check_history(files, [row.clone()])) is .Err(.InvalidHistory)
+        row.dirty = 1
+        row.filename = "2_first.up.sql"
+        assert (try clickhouse_check_history(files, [row.clone()])) is .Err(.Drift(2))
+        std.sys.write_text("/db/2_duplicate.up.sql", "duplicate")?
+        assert (try db.migrate()) is .Err(.Duplicate(2))
+        std.sys.Fs.remove("/db/2_duplicate.up.sql")?
+        std.sys.write_text("/db/18446744073709551616_overflow.up.sql", "overflow")?
+        assert (try db.migrate()) is .Err(.InvalidMigration)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "clickhouse never interprets an empty HTTP success as empty migration history" {
+    provide { std.sys.MemFs, OpenSsl, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.write_text("/db/1_init.up.sql", "CREATE TABLE example (id UInt8) ENGINE = Memory")?
+        let db = ClickHouse { name: "example", migrations: "/db" }
+        clickhouse_reply("")?
+        assert (try db.migrate()) is .Err(.InvalidResponse)
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3
+        let .Text { data } = requests[2].body else { assert false; return }
+        assert data.ends_with("FROM schema_migrations ORDER BY seq")
+    }
+}
+
+test "clickhouse disposable database persists partial DDL and blocks until operator confirmation" {
+    provide { std.sys.Host, OpenSsl, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
+        if target.is_empty() {
+            std.r#test.skip("run bash tests/clickhouse.sh with local Docker")
+            return
+        }
+        let parts = target.split(":")
+        assert parts.len() == 3 && parts[1].len() == 12 && std.enc.is_lower_hex(parts[1])
+        assert parts[2] == "install" || parts[2] == "recover"
+        let port = std.num.parse_u64(parts[0])?
+        assert port > 0 && port <= 65535
+        let dir = std.r#test.TempDir.with_prefix("senketsu-clickhouse")?
+        defer dir.close_quiet()
+        let db = ClickHouse { name: "ch_test_${parts[1]}", port: port.to_u16(), migrations: dir.path() }
+        let server = db.query<ClickHouseTestRow>("SELECT 1 AS id, hostName() AS label")?
+        assert server.len() == 1 && server[0].label == parts[1]
+
+        let first = dir.join("002_create.up.sql")?
+        let second = dir.join("10_insert.up.sql")?
+        let insert = "INSERT INTO events VALUES (10, 'second')"
+        std.sys.write_text(second, insert)?
+        std.sys.write_text(first, """
+            CREATE TABLE events (id UInt64, label String) ENGINE = MergeTree ORDER BY id;
+            INSERT INTO events VALUES (2, 'first; value'); -- trailing ;
+        """)?
+        std.sys.write_text(dir.join("3_down.down.sql")?, "INVALID")?
+        std.sys.write_text(dir.join("skip_me.up.sql")?, "INVALID")?
+        if parts[2] == "install" {
+            db.exec("CREATE TABLE senketsu_migration_lock (id UInt8) ENGINE = Memory")?
+            assert (try db.migrate()) is .Err(.Rejected(_))
+            db.exec("DROP TABLE senketsu_migration_lock SYNC")?
+            assert db.migrate()? == 2
+            assert db.migrate()? == 0
+            let rows = db.query<ClickHouseTestRow>("SELECT id, label FROM events ORDER BY id")?
+            assert rows.len() == 2 && rows[0].id == 2 && rows[0].label == "first; value" && rows[1].id == 10
+            assert (try db.query<ClickHouseTestRow>(insert)) is .Err(.Rejected(_))
+            let label = "O'Reilly\\n\t猫+&?#%\r\n"
+            db.exec("INSERT INTO events SELECT 20, {label:String}", [("label", label.clone())])?
+            let bound = db.query<ClickHouseTestRow>("SELECT id, label FROM events WHERE label = {label:String}",
+                [("label", label.clone())])?
+            assert bound.len() == 1 && bound[0].id == 20 && bound[0].label == label
+            assert (try db.query<ClickHouseTestRow>("SELECT number AS id, '' AS label FROM numbers(4097)")) is .Err(.Rejected(_))
+
+            std.sys.write_text(second, "$insert\n")?
+            assert (try db.migrate()) is .Err(.Drift(10))
+            std.sys.Fs.remove(second)?
+            assert (try db.migrate()) is .Err(.Drift(10))
+            std.sys.write_text(second, insert)?
+        }
+        let bad = dir.join("11_partial.up.sql")?
+        let partial = """
+            CREATE TABLE extra (id UInt64) ENGINE = MergeTree ORDER BY id;
+            INSERT INTO extra SELECT id FROM missing_table;
+        """
+        std.sys.write_text(bad, partial)?
+        std.sys.write_text(dir.join("12_pending.up.sql")?, "INSERT INTO extra VALUES (12)")?
+        let extra = "SELECT id, '' AS label FROM extra ORDER BY id"
+        if parts[2] == "install" {
+            db.exec("ALTER TABLE schema_migrations ADD CONSTRAINT reject_marker CHECK dirty = 0")?
+            assert (try db.migrate()) is .Err(.Rejected(_))
+            assert (try db.query<ClickHouseTestRow>(extra)) is .Err(.Rejected(_))
+            db.exec("ALTER TABLE schema_migrations DROP CONSTRAINT reject_marker")?
+            assert (try db.migrate()) is .Err(.Statement { version: 11, statement: 2 })
+            return
+        }
+        assert (try db.migrate()) is .Err(.Dirty(11))
+        assert db.query<ClickHouseTestRow>(extra)?.is_empty()
+        assert (try db.confirm_migration(12)) is .Err(.RecoveryMismatch)
+        std.sys.write_text(bad, "INSERT INTO extra VALUES (11)")?
+        assert (try db.confirm_migration(11)) is .Err(.Drift(11))
+        std.sys.write_text(bad, partial)?
+        db.exec("INSERT INTO extra VALUES (11)")?
+        db.confirm_migration(11)?
+        assert (try db.confirm_migration(11)) is .Err(.RecoveryMismatch)
+        assert db.query<ClickHouseTestRow>(extra)?.len() == 1
+        assert db.migrate()? == 1
+        assert db.migrate()? == 0
+        let repaired = db.query<ClickHouseTestRow>(extra)?
+        assert repaired.len() == 2 && repaired[0].id == 11 && repaired[1].id == 12
+    }
+}

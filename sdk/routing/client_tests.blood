@@ -1,0 +1,79 @@
+namespace senketsu
+
+priv layer InternalCatalog(move next: Client): http.App needs { std.sys.Clock, std.sys.Random, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/catalog/items", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let ctx = Context.start(RequestInfo {
+            method: "GET", service: "catalog", pattern: req.pattern.clone(), parent: req.header("traceparent") ?? "",
+        }) ?? return http.Response.status(503)
+        let field: RequestField<str> = RequestField { name: "tenant" }
+        field.from_peer(mut ctx, req) ?? return http.Response.status(400)
+        let result = next.call<str, u64>(mut ctx, "GET", "/nested", "") ?? return http.Response.status(503)
+        http.Response.ok("$result")
+    }
+}
+
+test "prefixed discovery joins both relative forms and forwards context through a trusted nested call" {
+    let plan = books_catalog()
+    plan.services[0].calls.push("covers")
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_CATALOG", "http://internal:8000/catalog")
+        std.sys.Env.Test.set("SENKETSU_SERVICE_COVERS", "http://internal:8001/v1/covers")
+        let catalog = plan.resolve("reports", "catalog")?
+        let covers = plan.resolve("catalog", "covers")?
+        let ctx = Context.start(RequestInfo { method: "GET", service: "reports", pattern: "/books" })?
+        let tenant: RequestField<str> = RequestField { name: "tenant" }
+        tenant.set(mut ctx, "north")?
+        http.ClientStubCtrl.on(.Get, .Url { url: "http://internal:8000/catalog/items?a=%2F" }, 200, "7")
+        http.ClientStubCtrl.on(.Get, .Url { url: "http://internal:8001/v1/covers/nested" }, 200, "8")
+        for path in ["items?a=%2F", "/items?a=%2F"] {
+            assert catalog.call<str, u64>(mut ctx, "GET", path, "")? == 7
+        }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        let field = requests[0].headers.get("x-senketsu-meta-ctx-tenant") ?? ""
+        let trace = requests[0].headers.get("traceparent") ?? ""
+        provide { InternalCatalog(move covers) } {
+            let reply = http.call(.Get, "/catalog/items", "traceparent: $trace\r\nx-senketsu-meta-ctx-tenant: $field")
+            assert content(reply) == "8"
+        }
+        let nested = http.ClientStubCtrl.requests()
+        assert nested.len() == 3
+        assert tenant.decode(nested[2].headers.get("x-senketsu-meta-ctx-tenant") ?? "")? == "north"
+        let parent = nested[2].headers.get("traceparent") ?? ""
+        assert parent.starts_with("00-${ctx.id()}-") && parent != trace
+    }
+}
+
+test "a redirect is a terminal status and relative calls cannot change authority or escape a prefix" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Location", "https://outside.example/receive")?
+    let config = http.ClientStubConfig.empty().with_route(http.StubRoute.ok(
+        .Get, .Url { url: "http://internal:8000/catalog/redirect" }, 302, move headers, [],
+    ))
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(move config) } {
+        let plan = books_catalog()
+        std.sys.Env.Test.set("SENKETSU_SERVICE_CATALOG", "http://internal:8000/catalog")
+        let peer = plan.resolve("reports", "catalog")?
+        let ctx = Context.start(RequestInfo { method: "GET", service: "reports", pattern: "/books" })?
+        let tenant: RequestField<str> = RequestField { name: "tenant" }
+        tenant.set(mut ctx, "north")?
+        assert (try peer.call<str, u64>(mut ctx, "GET", "/redirect", "")) is .Err(.Status(302))
+        for path in ["", "https://other.example", "file:relative", "//other.example", "\\host", "/../escape", "one/./two",
+            "/%2e%2e/escape", "/a%2fb", "/a%5Cb", "/broken%xx", "/a#b", "/unsafe\r\nname: value", "q?key=\r\nx"] {
+            assert (try peer.call<str, u64>(mut ctx, "GET", path, "")) is .Err(.Configuration)
+        }
+        for base in ["http://internal/", "http://internal/path/", "http://internal//items", "http://internal/a/../b",
+            "http://internal/a?b", "http://internal/a#b", "http://user@internal/path", "http://internal:0/prefix",
+            "http://internal:invalid/prefix", "http://internal/v%2f1", "ftp://internal/peer"] {
+            assert (try plan.client("reports", "catalog", base)) is .Err(.Configuration)
+        }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].url == "http://internal:8000/catalog/redirect"
+    }
+}

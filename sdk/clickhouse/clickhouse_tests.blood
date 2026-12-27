@@ -1,0 +1,80 @@
+namespace senketsu
+
+@derive(std.Json)
+priv struct ClickHouseTestRow {
+    id: u64,
+    label: str,
+}
+
+priv fn clickhouse_reply(body: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("X-ClickHouse-Query-Id", "local-test")?
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 200, move headers, std.bytes.of_str(body)))
+}
+
+test "clickhouse uses bounded loopback requests and server-bound parameters" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = ClickHouse { name: "test-db", port: 19000 }
+        let sql = "SELECT {id:UInt64} AS id, {label:String} AS label"
+        clickhouse_reply(r#"{"data":[{"id":42,"label":"abc"}],"rows":1}"#)?
+        let rows = db.query<ClickHouseTestRow>(sql, [("id", "42"), ("label", "a+b&readonly=0#%")])?
+        assert rows.len() == 1 && rows[0].id == 42 && rows[0].label == "abc"
+        clickhouse_reply("")?
+        db.exec("ALTER TABLE t ADD COLUMN str String")?
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        let read = requests[0]
+        assert read.url.starts_with("http://127.0.0.1:19000/?database=test-db&wait_end_of_query=1&")
+        assert read.url.ends_with("&readonly=2&param_id=42&param_label=a%2Bb%26readonly%3D0%23%25")
+        assert read.timeout.total_ms == 15000 && read.max_response_bytes == 1048576
+        let .Text { data } = read.body else { assert false; return }
+        assert data == sql
+        assert requests[1].url.ends_with("&async_insert=0&mutations_sync=1&alter_sync=1")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "clickhouse rejects bad configuration and oversized inputs before transport" {
+    provide { http.Client.Stub(.empty()) } {
+        for name in ["", "-foo", "_db", "bad?x", "a&b", "x#y", "a%20b", "é", "a".repeat(64), "encore-test"] {
+            let invalid = ClickHouse { name: name.clone() }
+            assert (try invalid.exec("test")) is .Err(.Configuration)
+        }
+        let invalid = ClickHouse { name: "example", port: 0 }
+        assert (try invalid.exec("test")) is .Err(.Configuration)
+        let db = ClickHouse { name: "example" }
+        assert (try db.exec("  ")) is .Err(.InvalidQuery)
+        assert (try db.exec("a".repeat(262145))) is .Err(.TooLarge)
+        assert (try db.exec("test", [("x", "a"), ("x", "b")])) is .Err(.InvalidParameter)
+        assert (try db.exec("test", [("x&user", "abc")])) is .Err(.InvalidParameter)
+        assert (try db.exec("test", [("x", "a".repeat(8192))])) is .Err(.TooLarge)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "clickhouse fails closed on bad bodies, redirects and ambiguous writes" {
+    provide { http.Client.Stub(.empty()) } {
+        let db = ClickHouse { name: "example" }
+        for body in ["", "{}", r#"{"data":[],"rows":1}"#, r#"{"data":[],"rows":0,"exception":"late"}"#] {
+            clickhouse_reply(body)?
+            assert (try db.query<ClickHouseTestRow>("SELECT 1")) is .Err(.InvalidResponse)
+        }
+        clickhouse_reply("unexpected error details")?
+        assert (try db.exec("write")) is .Err(.InvalidResponse)
+        clickhouse_reply("x".repeat(1048577))?
+        assert (try db.query<ClickHouseTestRow>("SELECT 1")) is .Err(.TooLarge)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/", 200, "")
+        assert (try db.exec("write")) is .Err(.InvalidResponse)
+        http.ClientStubCtrl.clear_routes()
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "http://example.org")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 307, move headers, []))
+        assert (try db.exec("write")) is .Err(.Rejected(307))
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header })
+        assert (try db.exec("write")) is .Err(.Unavailable)
+        assert http.ClientStubCtrl.request_count() == 9
+    }
+}

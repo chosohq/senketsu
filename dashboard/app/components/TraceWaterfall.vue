@@ -66,7 +66,7 @@ function step(direction: number) {
             <span>{{ duration(span.duration_us) }}</span>
             <span class="muted">{{ span.start_us ? '+' : '' }}{{ duration(span.start_us) }}</span>
             <div class="timeline" aria-hidden="true">
-              <span :style="{ left: `${100 * span.start_us / clock}%`, width: `${Math.max(.8, 100 * span.duration_us / clock)}%` }" />
+              <span :style="{ left: `min(calc(100% - 3px), ${100 * span.start_us / clock}%)`, width: `${100 * span.duration_us / clock}%` }" />
             </div>
           </div>
         </div>
@@ -105,7 +105,7 @@ function step(direction: number) {
 .branch { width: 22px; height: 26px; flex-shrink: 0; position: relative; z-index: 1; }
 .inspect::after { position: absolute; content: ''; inset: 0; }
 .timeline { height: 100%; position: relative; background: repeating-linear-gradient(90deg, var(--line) 0 1px, transparent 1px 25%); }
-.timeline span { position: absolute; top: 42%; height: 7px; background: var(--accent); border-radius: 4px; }
+.timeline span { position: absolute; top: 42%; min-width: 3px; height: 7px; background: var(--accent); border-radius: 4px; }
 .failed .timeline span { background: var(--red); }
 @media (max-width: 1140px) {
   .split { grid-template-columns: minmax(0, 1fr); }

@@ -1,91 +1,165 @@
 namespace senketsu
 
-pub struct Topic<T: std.Json> {
-    pub name: str
-}
-
-pub struct Subscription<T: std.Json> {
+pub struct Subscription<T> {
     pub topic: Topic<T>,
     pub name: str,
     pub policy: DeliveryPolicy = DeliveryPolicy {}
 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct DeliveryPolicy {
     pub lease_ms: i64 = 30_000,
     pub max_attempts: i64 = 100,
     pub retry_ms: i64 = 10_000,
-    pub max_retry_ms: i64 = 600_000
+    pub max_retry_ms: i64 = 600_000,
+    pub retention_ms: i64 = 604_800_000,
 }
 
-pub fn Topic.new<T: std.Json>(name: str) -> Topic<T> {
-    Topic { name: name.clone() }
-}
-
-pub fn Topic.subscription<T: std.Json>(topic: Topic<T>, name: str) -> Subscription<T> {
-    Subscription { topic: Topic.new(topic.name), name: name.clone() }
+pub fn Topic.subscription<T>(topic: Topic<T>, name: str) -> Subscription<T> {
+    Subscription { topic: broker_binding(topic, topic.confirmed), name: name.clone() }
 }
 
 priv fn broker_check_name(name: str, periods: bool) fails { pg.Error } {
-    if name.is_empty() || name.len() > 63 { fail .Config("invalid broker name length") }
-    for i in 0..name.len() {
-        let b = name.byte(i)
-        if b >= 'a' && b <= 'z' { continue }
-        if i > 0 && ((b >= '0' && b <= '9') || b == '-' || (periods && b == '.')) { continue }
-        fail .Config("invalid broker name")
-    }
+    let kind = if periods { "topic" } else { "subscription" }
+    if !valid_name(name, kind) { fail .Config("invalid broker name") }
 }
 
 priv fn broker_check_policy(p: DeliveryPolicy) fails { pg.Error } {
-    if p.max_attempts < 1 || p.max_attempts > 1_000 ||
+    if p.max_attempts < 1 || p.max_attempts > 100 ||
         p.lease_ms < 1 || p.lease_ms > 86_400_000 ||
+        p.retention_ms < 1 || p.retention_ms > 2_678_400_000 ||
         p.retry_ms < 0 || p.max_retry_ms < p.retry_ms || p.max_retry_ms > 86_400_000 {
         fail .Config("invalid delivery policy")
     }
 }
 
-pub fn Subscription.register<T: std.Json>(sub: Subscription<T>, mut db: pg.Conn)
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn broker_validate<T>(sub: Subscription<T>) fails { pg.Error } {
     broker_check_name(sub.topic.name, true)?
     broker_check_name(sub.name, false)?
     broker_check_policy(sub.policy)?
-    let _ = db.exec(
-        r"INSERT INTO senketsu_subscriptions(topic, name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        [pg.Param.text(sub.topic.name), pg.Param.text(sub.name)], 0, .None
-    )?
 }
 
-pub fn Topic.publish<T: std.Json>(topic: Topic<T>, mut db: pg.Conn, data: T) -> i64
+pub fn Subscription.register<T>(sub: Subscription<T>, mut db: pg.Conn)
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    broker_enqueue(mut db, topic.name, data, "")?
+    sub.register_filtered(mut db, Map.new())?
 }
 
-pub fn Topic.publish_ordered<T: std.Json>(topic: Topic<T>, mut db: pg.Conn, data: T, key: str) -> i64
+pub fn Subscription.register_filtered<T>(sub: Subscription<T>, mut db: pg.Conn, filter: Map<str, str>)
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    if key.is_empty() || key.len() > 512 || key.contains("\0") {
-        fail .Config("invalid ordering key")
+    broker_validate(sub)?
+    if !message_map_valid(filter) { fail .Config("invalid subscription filter") }
+    if db.tx_status() == .Idle {
+        db.tx { mut tx => sub.install(mut tx, filter)? }?
+    } else {
+        sub.install(mut db, filter)?
     }
-    broker_enqueue(mut db, topic.name, data, key)?
 }
 
-priv fn broker_enqueue<T: std.Json>(mut db: pg.Conn, topic: str, data: T, key: str) -> i64
+priv fn Subscription.install<T>(sub: Subscription<T>, mut db: pg.Conn, filter: Map<str, str>)
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    broker_check_name(topic, true)?
+    let lock = db.query(r"
+        SELECT pg_advisory_xact_lock(1838572809, hashtext($1))
+        WHERE current_setting('transaction_isolation') = 'read committed'",
+        [pg.Param.text(sub.topic.name)], 0, .None)?
+    if lock.rows.is_empty() { fail .Config("subscription registration requires read committed isolation") }
+    let count = db.exec(r"
+        INSERT INTO senketsu_subscriptions(topic, name, filter_by, wire, confirmed, policy)
+        SELECT $1, $2, $3::jsonb, $4, $5::boolean, $6::jsonb
+        WHERE NOT EXISTS (
+            SELECT FROM senketsu_subscriptions WHERE topic = $1 AND (wire <> $4 OR confirmed <> $5)
+        )
+        ON CONFLICT (topic, name) DO UPDATE SET filter_by = excluded.filter_by, policy = excluded.policy
+        WHERE senketsu_subscriptions.wire = excluded.wire AND senketsu_subscriptions.confirmed = excluded.confirmed",
+        [
+            pg.Param.text(sub.topic.name), pg.Param.text(sub.name), pg.Param.text(std.json.encode(filter)),
+            pg.Param.text(sub.topic.wire), pg.Param.text("${sub.topic.confirmed}"), pg.Param.text(std.json.encode(sub.policy))
+        ], 0, .None)?
+    if count != 1 { fail .Config("incompatible topic encoding or delivery guarantee") }
+}
+
+pub fn Topic.publish<T>(topic: Topic<T>, mut db: pg.Conn, data: T, meta: MessageContext = MessageContext {}) -> i64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    broker_check_name(topic.name, true)?
+    if !meta.valid() { fail .Config("invalid message context") }
+    topic.enqueue(mut db, broker_payload(topic, data)?, "", meta)?
+}
+
+priv fn broker_check_key(key: str) fails { pg.Error } {
+    if key.is_empty() || key.len() > 512 || key.contains("\0") { fail .Config("invalid ordering key") }
+}
+
+pub fn Topic.publish_ordered<T>(topic: Topic<T>, mut db: pg.Conn, data: T, key: str, meta: MessageContext = MessageContext {}) -> i64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    broker_check_name(topic.name, true)?
+    broker_check_key(key)?
+    if !meta.valid() { fail .Config("invalid message context") }
+    topic.enqueue(mut db, broker_payload(topic, data)?, key, meta)?
+}
+
+pub struct Publication<T> {
+    pub data: T,
+    pub ordering_key: Option<str> = .None,
+    pub meta: MessageContext = MessageContext {},
+}
+
+pub fn Topic.publish_batch<T>(topic: Topic<T>, mut db: pg.Conn, items: [Publication<T>])
+    -> Vec<Result<i64, pg.Error>> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if items.len() > 1000 { fail .Config("too many messages in batch") }
+    broker_check_name(topic.name, true)?
+    let payloads: Vec<Vec<u8>> = Vec.with_capacity(items.len())
+    let size: u64 = 0
+    for item in items {
+        if item.ordering_key is .Some(key) { broker_check_key(key)? }
+        if !item.meta.valid() { fail .Config("invalid message context") }
+        let payload = broker_payload(topic, item.data)?
+        size += payload.len()
+        if size > 33_554_432 { fail .Config("batch payloads exceed 32 MiB") }
+        payloads.push(move payload)
+    }
+    let results: Vec<Result<i64, pg.Error>> = Vec.with_capacity(items.len())
+    let failed = Set.new<str>()
+    for i in 0..items.len() {
+        let item = items[i]
+        let key = item.ordering_key ?? ""
+        if failed.contains(key) {
+            results.push(.Err(.Config("skipped after ordered publish failure")))
+            continue
+        }
+        let payload = payloads.take(i) ?? fail pg.Error.Codec("missing batch payload")
+        let result = try topic.enqueue(mut db, move payload, key, item.meta)
+        if !key.is_empty() && result.is_err() { let _ = failed.insert(key.clone()) }
+        results.push(move result)
+    }
+    results
+}
+
+priv fn Topic.enqueue<T>(topic: Topic<T>, mut db: pg.Conn, move payload: Vec<u8>, key: str, meta: MessageContext) -> i64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let result = db.query(r"
         WITH gate AS MATERIALIZED (
             SELECT CASE WHEN $2::text <> '' THEN
                 pg_advisory_xact_lock(hashtextextended($1, hashtextextended($2, 0))) END
+        ), subscribers AS MATERIALIZED (
+            SELECT name, filter_by, policy, wire, confirmed FROM senketsu_subscriptions WHERE topic = $1
         ), message AS MATERIALIZED (
-            SELECT nextval('senketsu_broker_seq') AS id FROM gate
+            SELECT nextval('senketsu_broker_seq') AS id,
+                   CASE WHEN $5 = 'json' THEN convert_from($3::bytea, 'UTF8')::json ELSE 'null'::json END AS payload,
+                   CASE WHEN $5 <> 'json' THEN $3::bytea END AS raw_payload
+            FROM gate WHERE EXISTS (SELECT FROM subscribers)
+              AND NOT EXISTS (SELECT FROM subscribers WHERE wire <> $5 OR confirmed <> $6::boolean OR policy IS NULL)
         ), queued AS (
-            INSERT INTO senketsu_deliveries(topic, subscription, message_id, position, ordering_key, payload)
-            SELECT s.topic, s.name, m.id, m.id, $2, $3::json
-            FROM message m CROSS JOIN senketsu_subscriptions s WHERE s.topic = $1
-            RETURNING message_id
+            INSERT INTO senketsu_deliveries(topic, subscription, message_id, position, ordering_key,
+                                             payload, raw_payload, context, expires_at)
+            SELECT $1, s.name, m.id, m.id, $2, m.payload, m.raw_payload, $4::json,
+                   statement_timestamp() + (s.policy ->> 'retention_ms')::bigint * interval '1 millisecond'
+            FROM message m CROSS JOIN subscribers s WHERE ($4::jsonb -> 'attributes') @> s.filter_by
         )
-        SELECT message_id FROM queued LIMIT 1",
-        [pg.Param.text(topic), pg.Param.text(key), pg.Param.text(std.json.encode(data))], 0, .None
+        SELECT id FROM message",
+        [
+            pg.Param.text(topic.name), pg.Param.text(key), pg.Param.ext(pg.BYTEA, true, .Some(move payload)),
+            pg.Param.text(std.json.encode(meta)), pg.Param.text(topic.wire), pg.Param.text("${topic.confirmed}")
+        ], 0, .None
     )?
-    if result.rows.is_empty() { fail .Config("no registered subscriptions for topic") }
+    if result.rows.is_empty() { fail .Config("missing or incompatible topic registration") }
     pg.decode_i64(broker_column(result.rows[0], 0)?)?
 }

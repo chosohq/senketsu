@@ -6,7 +6,7 @@ export function useLiveTraces() {
   const paused = ref(false)
   const now = ref(Date.now())
   const { data, pending, error, run, cancel } = useTask(signal => dev<Trace[]>('traces', signal))
-  const traces = computed(() => data.value ?? [])
+  const traces = computed(() => stitchTraces(data.value ?? []))
 
   async function refresh() {
     if (pending.value || visibility.value !== 'visible') return

@@ -23,7 +23,7 @@ var (
 	resource = regexp.MustCompile(`^[a-z]([a-z0-9.-]{0,61}[a-z0-9])?$`)
 	secret   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
 	actions  = map[string]map[string]bool{
-		"bucket":       {"get": true, "put": true, "delete": true, "list": true},
+		"bucket":       {"get": true, "put": true, "delete": true, "list": true, "sign-download": true, "sign-upload": true},
 		"topic":        {"publish": true},
 		"subscription": {"pull": true, "ack": true, "retry": true},
 		"secret":       {"get": true},
@@ -55,7 +55,7 @@ func Load(path string) (Bindings, error) {
 			continue
 		}
 		var names map[string]string
-		if actions[kind] == nil || json.Unmarshal(value, &names) != nil || names == nil {
+		if (actions[kind] == nil && kind != "sign-download" && kind != "sign-upload") || json.Unmarshal(value, &names) != nil || names == nil {
 			return nil, errors.New("invalid bindings group")
 		}
 		for name, target := range names {
@@ -66,6 +66,13 @@ func Load(path string) (Bindings, error) {
 			total++
 		}
 		out[kind] = names
+	}
+	for _, scope := range []string{"sign-download", "sign-upload"} {
+		for name, target := range out[scope] {
+			if out["bucket"][name] != target {
+				return nil, errors.New("signed objects require the same bucket binding")
+			}
+		}
 	}
 	if total == 0 {
 		return nil, errors.New("no cloud bindings")
@@ -102,6 +109,13 @@ func validKey(s string, prefix bool) bool {
 }
 
 func validInput(kind, action string, req *contract.Request) bool {
+	if action == "sign-download" || action == "sign-upload" {
+		_, err := req.Lifetime()
+		return err == nil && validKey(req.Key, false) && *req == (contract.Request{Key: req.Key, TTL: req.TTL})
+	}
+	if req.TTL != 0 {
+		return false
+	}
 	if len(req.Token) > 16384 || len(req.Cursor) > 16384 || req.Limit < 0 || req.Limit > 1000 {
 		return false
 	}
@@ -170,7 +184,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	kind, name, action := parts[2], parts[3], parts[4]
 	target := h.bindings[kind][name]
-	if target == "" || !actions[kind][action] {
+	if target == "" || !actions[kind][action] ||
+		((action == "sign-download" || action == "sign-upload") && h.bindings[action][name] != target) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}

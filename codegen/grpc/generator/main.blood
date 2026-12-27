@@ -1,0 +1,114 @@
+namespace rpcgen
+
+@derive(std.Json)
+priv struct Selection {
+    priv roots: Vec<str>
+    priv shared: Vec<str>
+    priv services: Vec<str>
+    priv expose: Vec<str>
+    priv gateway: bool
+}
+
+@derive(std.Json)
+priv struct Method {
+    priv path: str
+    priv input: str
+    priv output: str
+}
+
+priv struct Invalid {
+    priv reason: str
+}
+
+priv fn select_methods(mut schema: proto.gen.Schema, spec: Selection) -> Vec<Method> fails { Invalid } {
+    let selected_services: Vec<str> = []
+    let selected_methods: Vec<str> = []
+    let routes: Vec<Method> = []
+    for file in mut schema.files {
+        let owned = spec.roots.contains(file.path)
+        if !owned && !spec.shared.contains(file.path) {
+            fail Invalid { reason: "import outside the declared roots: ${file.path}" }
+        }
+        let services = std.mem.replace(mut file.services, [])
+        for svc in services {
+            let name = svc.full_name
+            if spec.services.is_empty() {
+                if !owned { continue }
+            } else if !spec.services.contains(name) {
+                continue
+            }
+            if file.package.is_empty() || svc.methods.is_empty() {
+                fail Invalid { reason: "expected a package and at least one RPC for $name" }
+            }
+            selected_services.push(name.clone())
+            let methods: Vec<proto.gen.Method> = []
+            for method in svc.methods {
+                let selector = "$name.${method.name}"
+                if spec.gateway && !spec.expose.contains(name) && !spec.expose.contains(selector) { continue }
+                if method.client_streaming || method.server_streaming {
+                    fail Invalid { reason: "streaming RPC is not supported: $selector" }
+                }
+                if routes.len() >= 256 { fail Invalid { reason: "more than 256 selected RPCs" } }
+                selected_methods.push(move selector)
+                methods.push(method.clone())
+                routes.push(Method {
+                    path: "/$name/${method.name}",
+                    input: method.input.clone(),
+                    output: method.output.clone(),
+                })
+            }
+            if !methods.is_empty() {
+                let selected = svc.clone()
+                selected.methods = move methods
+                file.services.push(move selected)
+            }
+        }
+    }
+    for name in spec.services {
+        if !selected_services.contains(name) { fail Invalid { reason: "unknown service: $name" } }
+    }
+    for name in spec.expose {
+        if !selected_services.contains(name) && !selected_methods.contains(name) {
+            fail Invalid { reason: "unknown service or method: $name" }
+        }
+    }
+    if routes.is_empty() { fail Invalid { reason: "no RPCs selected" } }
+    routes
+}
+
+priv fn generate() needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let json = std.sys.Fs.read_text("selection.json") ?? fail Invalid { reason: "missing selection" }
+    let spec = std.json.decode<Selection>(json) ?? fail Invalid { reason: "invalid selection" }
+    let bytes = std.sys.Fs.read("schema.pb")?
+    let parsed = proto.gen.build_schema_from_descriptor_grpc(bytes)
+    let .Some(schema) = parsed.schema else {
+        fail Invalid { reason: proto.gen.render_diagnostics(parsed.diagnostics) }
+    }
+    let routes = select_methods(mut schema, spec)?
+    let files = proto.gen.generate_all_grpc(schema)
+    for file in files {
+        let path = std.path.join("result", file.output_path)
+        let parent = std.path.parent(path) ?? fail Invalid { reason: "invalid output path" }
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.write_text(path, file.content)?
+    }
+    std.sys.write_text("result/methods.json", std.json.encode_pretty(routes))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            generate()?
+            0
+        } catch {
+            Invalid { reason } => {
+                std.sys.Stdio.eprintln("senketsu grpc: $reason")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("senketsu grpc: cannot read descriptors or write bindings")
+                1
+            }
+        }
+    }
+}

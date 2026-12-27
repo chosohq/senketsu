@@ -1,0 +1,123 @@
+namespace senketsu
+
+pub fn Bucket.public_url(bucket: Bucket, key: str) -> str fails { BucketError } {
+    if !storage_slug(bucket.name) { fail .InvalidName }
+    if !storage_key_valid(key) { fail .InvalidKey }
+    let .Some(base) = bucket.public_base_url else { fail .PrivateBucket }
+    let url = http.parse_url(base) ?? fail .InvalidPublicUrl
+    if !(url.scheme is .Https) || base.contains("?") || base.contains("#") || base.contains("\\") {
+        fail .InvalidPublicUrl
+    }
+    let result = base.clone()
+    if !result.ends_with("/") { result.push("/") }
+    std.enc.push_percent(mut result, key, .Path)
+    result
+}
+
+priv fn bucket_now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn bucket_days(days: u64) -> bool {
+    days >= 1 && days <= 36500
+}
+
+priv fn bucket_valid_deadline(until: i64) -> bool {
+    until > 0 && until <= std.i64.MAX / 1_000_000_000
+}
+
+priv fn bucket_retention(bucket: Bucket, requested: Option<i64>) -> Option<i64> fails { BucketError } {
+    if requested is .Some(until) {
+        if !bucket.object_retention || !bucket_valid_deadline(until) { fail .InvalidRetention }
+    }
+    requested
+}
+
+priv fn bucket_extend_retention(bucket: Bucket, key: str, until: i64)
+    -> ObjectAttrs needs { std.sys.Fs, std.sys.Env, std.sys.Clock, BucketHashes } fails { BucketError } {
+    if !bucket.object_retention { fail .InvalidRetention }
+    bucket_update_attrs(bucket, key, .Any) { mut attrs =>
+        if attrs.retain_until is .Some(previous) {
+            if until < previous { fail BucketError.Retained }
+        }
+        if !bucket_valid_deadline(until) || until <= bucket_now() { fail BucketError.InvalidRetention }
+        attrs.retain_until = .Some(until)
+    }?
+}
+
+pub fn Bucket.extend_retention(bucket: Bucket, key: str, until: i64)
+    -> ObjectAttrs needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { BucketError } {
+    provide { LocalBucketHashes } { bucket_extend_retention(bucket, key, until)? }
+}
+
+priv fn bucket_release_retention(bucket: Bucket, key: str, revision: str)
+    -> ObjectAttrs needs { std.sys.Fs, std.sys.Env, std.sys.Clock, BucketHashes } fails { BucketError } {
+    if !bucket.object_retention { fail .InvalidRetention }
+    bucket_update_attrs(bucket, key, .Match { revision: revision.clone() }) { mut attrs =>
+        let .Some(until) = attrs.retain_until else { fail BucketError.InvalidRetention }
+        if bucket_now() < until { fail BucketError.Retained }
+        attrs.retain_until = .None
+    }?
+}
+
+pub fn Bucket.release_expired_retention(bucket: Bucket, key: str, revision: str)
+    -> ObjectAttrs needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { BucketError } {
+    provide { LocalBucketHashes } { bucket_release_retention(bucket, key, revision)? }
+}
+
+@derive(Copy)
+pub struct LifecycleOptions {
+    pub automatic_tiering: bool = false,
+    pub retention_days: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LifecycleRule {
+    pub prefix: str = "",
+    pub move_to_infrequent_after_days: Option<u64> = .None,
+    pub move_to_cold_after_days: Option<u64> = .None,
+    pub delete_after_days: Option<u64> = .None,
+    pub delete_noncurrent_after_days: Option<u64> = .None,
+    pub keep_noncurrent_versions: Option<u64> = .None,
+}
+
+pub fn Bucket.validate_lifecycle(bucket: Bucket, rules: [LifecycleRule], options: LifecycleOptions = .{})
+    fails { BucketError } {
+    if rules.len() > 100 { fail .InvalidLifecycle }
+    if options.retention_days is .Some(days) {
+        if !bucket_days(days) { fail .InvalidRetention }
+    }
+    let retention = options.retention_days ?? 0
+    for rule in rules {
+        let action = false
+        for field in [rule.move_to_infrequent_after_days, rule.move_to_cold_after_days, rule.delete_after_days,
+            rule.delete_noncurrent_after_days, rule.keep_noncurrent_versions] {
+            if field is .Some(value) {
+                if !bucket_days(value) { fail .InvalidLifecycle }
+                action = true
+            }
+        }
+        if !action { fail .InvalidLifecycle }
+        let infrequent = rule.move_to_infrequent_after_days ?? 0
+        let cold = rule.move_to_cold_after_days ?? 0
+        if options.automatic_tiering && (infrequent > 0 || cold > 0) { fail .InvalidLifecycle }
+        if infrequent > 0 && (infrequent < 30 || (cold > 0 && cold < infrequent + 30)) { fail .InvalidLifecycle }
+        if rule.delete_after_days is .Some(days) {
+            if days <= std.num.max(infrequent, cold) || days < retention { fail .InvalidLifecycle }
+        }
+        if !bucket.versioned && (rule.delete_noncurrent_after_days.is_some() || rule.keep_noncurrent_versions.is_some()) {
+            fail .InvalidLifecycle
+        }
+        if rule.delete_noncurrent_after_days is .Some(days) {
+            if days < retention { fail .InvalidLifecycle }
+        }
+    }
+}
+
+pub fn Bucket.parse_lifecycle(bucket: Bucket, json: str, options: LifecycleOptions = .{})
+    -> Vec<LifecycleRule> fails { BucketError } {
+    let rules = std.json.decode<Vec<LifecycleRule>>(json) ?? fail .InvalidLifecycle
+    bucket.validate_lifecycle(rules, options)?
+    rules
+}

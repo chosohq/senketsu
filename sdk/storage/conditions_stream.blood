@@ -1,0 +1,83 @@
+namespace senketsu
+
+priv layer BucketHeaderRewrite(size: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Fs.size(fd)? != size + bytes.len() { fail std.sys.io(.Invalid, "unexpected staged size") }
+        let _ = std.sys.Fs.write_at(fd, 0, bytes)?
+    }
+    ..
+}
+
+priv fn bucket_rewrite_header(staged: std.sys.AtomicFile, attrs: ObjectAttrs)
+    needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
+    let header = bucket_header(attrs)?
+    provide { BucketHeaderRewrite(attrs.size) } { staged.write_all(header)? }
+}
+
+@inline
+priv fn bucket_chunks(
+    staged: std.sys.AtomicFile,
+    size: u64,
+    next: () -> Option<Vec<u8>> from { next } fails E,
+    update: [u8] -> () from { update } fails E,
+) needs { std.sys.Fs } fails { BucketError, E } {
+    let remaining = size
+    loop {
+        let .Some(chunk) = next()? else { break }
+        if chunk.is_empty() || chunk.len() > remaining { fail .InvalidSize }
+        update(chunk)?
+        staged.write_all(chunk) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+        remaining -= chunk.len()
+    }
+    if remaining != 0 { fail .InvalidSize }
+}
+
+priv fn bucket_upload_stream(
+    bucket: Bucket,
+    key: str,
+    size: u64,
+    options: UploadOptions,
+    write: std.sys.AtomicFile -> str from { write } fails E,
+) -> ObjectAttrs needs { std.sys.Fs, std.sys.Env, BucketHashes } fails { BucketError, E } {
+    if !storage_key_valid(key) { fail .InvalidKey }
+    if !storage_slug(bucket.name) { fail .InvalidName }
+    if size > std.sys.MAX_FILE_LEN - OBJECT_HEADER_LIMIT - 4 { fail .InvalidSize }
+    let placeholder = "0000000000000000000000000000000000000000000000000000000000000000"
+    let attrs = ObjectAttrs {
+        key: key.clone(), size, revision: placeholder.clone(), etag: placeholder,
+        content_type: options.content_type.clone(), metadata: options.metadata.clone(),
+        retain_until: bucket_retention(bucket, options.retain_until)?,
+    }
+    try {
+        let root = bucket_root()?
+        let leaf = bucket_object(bucket, key)?
+        let path = std.path.join(root, leaf)
+        let staged = bucket_stage(path, attrs)?
+        let (lock, previous) = {
+            errdefer std.sys.AtomicFile.abort(move staged)
+            attrs.etag = write(staged)?
+            let lock = bucket_lock(root, bucket, .Exclusive)?
+            errdefer std.sys.Fs.close_quiet(move lock)
+            let previous = bucket_previous(root, bucket, leaf, options.condition)? ?? ""
+            attrs.revision = bucket_revision(leaf, previous, attrs.etag)?
+            bucket_rewrite_header(staged, attrs)?
+            (move lock, previous)
+        }
+        defer std.sys.Fs.close_quiet(move lock)
+        bucket_publish(root, bucket, path, previous, move staged)?
+        attrs
+    } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
+}
+
+pub fn Bucket.upload_stream(
+    bucket: Bucket, key: str, size: u64, options: UploadOptions,
+    next: () -> Option<Vec<u8>> from { next } fails E,
+) -> ObjectAttrs needs { std.sys.Fs, std.sys.Env } fails { BucketError, E } {
+    provide { LocalBucketHashes } {
+        bucket_upload_stream(bucket, key, size, options) { staged =>
+            let hash = std.hash.Blake3.new()
+            bucket_chunks(staged, size, next) { part => hash.update(part) }?
+            std.enc.hex_32(hash.finish())
+        }?
+    }
+}

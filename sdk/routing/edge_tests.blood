@@ -1,0 +1,164 @@
+namespace senketsu
+
+priv fn first_request(service: str, req: http.Request, mut ctx: Context) -> HookAction {
+    if service != "catalog" || req.pattern != "/v2/{id}" { return .Failed }
+    let field: RequestField<str> = RequestField { name: "identity" }
+    field.set(mut ctx, "A") ?? return .Failed
+    .Proceed
+}
+
+priv fn second_request(service: str, req: http.Request, mut ctx: Context) -> HookAction {
+    let field: RequestField<str> = RequestField { name: "identity" }
+    let value = field.get(ctx) ?? return .Failed
+    if (value ?? "") != "A" { return .Failed }
+    if req.header("X-Stop").is_some() { return .Respond(http.Response.text(401, "stopped")) }
+    if req.header("X-Failed").is_some() { return .Failed }
+    if req.header("X-Busy").is_some() { return .Unavailable }
+    field.set(mut ctx, "AB") ?? return .Failed
+    .Proceed
+}
+
+priv fn first_response(service: str, req: http.Request, mut ctx: Context, reply: http.Response) -> Option<HookHeader> {
+    if req.pattern != "/v2/{id}" { return .None }
+    let order = reply.header("X-Hooks") ?? ""
+    .Some(HookHeader { name: "X-Hooks", value: "${order}A" })
+}
+
+priv fn second_response(service: str, req: http.Request, mut ctx: Context, reply: http.Response) -> Option<HookHeader> {
+    let field: RequestField<str> = RequestField { name: "identity" }
+    let value = field.get(ctx) ?? return .None
+    .Some(HookHeader { name: req.header("X-Edit") ?? "X-Hooks", value: "${value ?? ""}B" })
+}
+
+priv fn with_hooks() -> GatewayPlan fails { InvalidPlan } {
+    let plan = books_catalog().gateway([
+        GatewayRule { service: "catalog", path: "/v2/{id}", rewrite: "/books/{id}" },
+    ])?
+    plan.hooks.push(GatewayHook { on_request: first_request, on_response: first_response })
+    plan.hooks.push(GatewayHook { on_request: second_request, on_response: second_response })
+    plan
+}
+
+test "hooks see public patterns and request-local fields before rewrites, and unwind in reverse" {
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(with_hooks()?) } {
+        let result = http.call(.Get, "/v2/7")
+        assert result.status == 200
+        assert content(result) == "catalog GET /books/7"
+        assert (result.header("X-Hooks") ?? "") == "ABBA"
+        assert Telemetry.recent().contains("target invoked")
+    }
+}
+
+test "short circuits and hook failures do not invoke the target" {
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(with_hooks()?) } {
+        let denied = http.call(.Post, "/v2/7", "X-Stop: yes")
+        assert denied.status == 401
+        assert content(denied) == "stopped"
+        assert (denied.header("X-Hooks") ?? "") == "A"
+        assert http.call(.Post, "/v2/7", "X-Busy: yes").status == 503
+        assert http.call(.Post, "/v2/7", "X-Failed: yes").status == 500
+        assert !Telemetry.recent().contains("target invoked")
+    }
+}
+
+test "default five second request hook deadline fails closed at the boundary" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Library, Telemetry.Local, Gateway.Explicit(with_hooks()?) } {
+        std.sys.Clock.Test.set_step(std.time.seconds(5))
+        assert http.call(.Post, "/v2/7").status == 503
+        assert !Telemetry.recent().contains("target invoked")
+        std.sys.Clock.Test.set_step(std.time.millis(4999))
+        assert http.call(.Post, "/v2/7").status == 200
+    }
+}
+
+priv layer SlowReply: Application needs { std.sys.Clock.TestControl } {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        std.sys.Clock.Test.set_step(std.time.seconds(5))
+        http.Response.ok("target response")
+    }
+}
+
+test "response hooks fail closed on deadline or a reserved header edit" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, SlowReply, Telemetry.Local, Gateway.Explicit(with_hooks()?) } {
+        assert http.call(.Get, "/v2/7").status == 503
+    }
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(with_hooks()?) } {
+        for name in ["Access-Control-Allow-Origin", "x-trace-id", "X-SenKetsu-Meta-Ctx-user", "Content-Length"] {
+            assert http.call(.Get, "/v2/7", "X-Edit: $name").status == 500
+        }
+    }
+}
+
+test "raw path validation runs before matching, hooks or service code" {
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(with_hooks()?) } {
+        for path in ["/v2/%", "/v2/%1", "/v2/%zz", "/v2/%00", "/v2/%09", "/v2/%7F", "/v2/%c2%80", "/v2/%FF",
+            "/v2/%C0%AF", "/v2/%E2%9C", "/v2/%2f", "/v2/a%2Fb", "/v2/%5c", "/v2/\\", "/v2/.", "/v2/..",
+            "/other/./path", "/v2//7", "//v2/7", "/v2/%2E%2e", "/v2/%41", "/v2/%7e", "/v2/%30", "/v2/%2d"] {
+            assert http.call(.Post, path).status == 400
+        }
+        assert http.call(.Get, "/not-exposed").status == 404
+        assert Telemetry.recent() == "[]"
+    }
+}
+
+test "untrusted credentialed writes and public context spoofing stop before middleware" {
+    let host = "Host: edge.example\r\n"
+    let cross = "${host}Origin: https://other.example\r\n"
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(with_hooks()?) } {
+        for name in ["Cookie", "aUtHoRiZaTion"] {
+            for method in [http.Method.Post, http.Method.Patch, http.Method.Put, http.Method.Delete] {
+                assert http.call(method, "/v2/1", "$cross$name: test").status == 403
+            }
+        }
+        for headers in ["Sec-Fetch-Site: same-site", "Sec-Fetch-Site: cross-site",
+            "Origin: null\r\nCookie: test", "Origin: https://localhost\r\nOrigin: https://other.example",
+            "Origin: https://localhost.evil.example\r\nCookie: test", "X-SeNKetSu-Meta-Ctx-identity: IkFkbWluIg",
+            "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site"] {
+            assert http.call(.Post, "/v2/1", headers).status == 403
+        }
+        assert Telemetry.recent() == "[]"
+        assert http.call(.Post, "/v2/1", "Cookie: test").status == 200
+        assert http.call(.Post, "/v2/1", "${host}Origin: https://edge.example\r\nCookie: test").status == 200
+        assert http.call(.Get, "/v2/1", "${cross}Cookie: test").status == 200
+    }
+}
+
+test "credentialed CORS reflects only configured origins and disabling CORS keeps CSRF" {
+    let origin = "https://client.example"
+    let headers = "Origin: $origin\r\nSec-Fetch-Site: cross-site\r\nCookie: test"
+    let plan = with_hooks()?
+    plan.policy.credentialed_origins = ["*", origin.clone()]
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(move plan) } {
+        let preflight = http.call(.Options, "/v2/7", "Origin: $origin\r\nAccess-Control-Request-Method: POST")
+        assert preflight.status == 204
+        assert (preflight.header("Access-Control-Allow-Origin") ?? "") == origin
+        assert Telemetry.recent() == "[]"
+        let reply = http.call(.Post, "/v2/7", headers)
+        assert reply.status == 200
+        assert (reply.header("Access-Control-Allow-Credentials") ?? "") == "true"
+        assert http.call(.Post, "/v2/7", "Origin: https://other.example\r\nCookie: test").status == 403
+    }
+    let disabled = with_hooks()?
+    disabled.policy.cors = false
+    disabled.policy.credentialed_origins = [origin.clone()]
+    disabled.policy.trusted_origins = ["https://trusted.example"]
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(move disabled) } {
+        assert http.call(.Post, "/v2/7", headers).status == 403
+        assert http.call(.Post, "/v2/7", "Origin: $origin").status == 403
+        let allowed = http.call(.Post, "/v2/7", "Origin: https://trusted.example\r\nCookie: test")
+        assert allowed.status == 200
+        assert allowed.header("Access-Control-Allow-Origin").is_none()
+    }
+}
+
+test "the default catalog gateway still dispatches by method and applies edge checks" {
+    let plan = books_catalog()
+    plan.services[0].routes.push(Route { method: "POST", path: "/books/{id}", public: true })
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway(move plan) } {
+        assert http.call(.Post, "/books/1", "Origin: https://foreign.example\r\nCookie: test").status == 403
+        assert http.call(.Post, "/books/%FF").status == 400
+        assert http.call(.Get, "/books/1").status == 405
+        assert Telemetry.recent() == "[]"
+        assert http.call(.Post, "/books/1").status == 200
+    }
+}

@@ -30,7 +30,7 @@ run "reserved_prefix" {
 run "normalization_collision" {
   command = plan
   variables {
-    catalog = merge(jsondecode(file("../fixture.json")), { resources = [
+    catalog = merge(jsondecode(file("../fixture.json")), { uses = [], resources = [
       { kind = "topic", name = "new_order", service = "orders", detail = "" },
       { kind = "topic", name = "NEW-ORDER", service = "mail", detail = "" }
     ] })
@@ -41,7 +41,7 @@ run "normalization_collision" {
 run "missing_topic" {
   command = plan
   variables {
-    catalog = merge(jsondecode(file("../fixture.json")), { resources = [
+    catalog = merge(jsondecode(file("../fixture.json")), { uses = [], resources = [
       { kind = "subscription", name = "broken", service = "mail", detail = "unknown" }
     ] })
   }
@@ -51,7 +51,7 @@ run "missing_topic" {
 run "unknown_owner" {
   command = plan
   variables {
-    catalog = merge(jsondecode(file("../fixture.json")), { resources = [
+    catalog = merge(jsondecode(file("../fixture.json")), { uses = [], resources = [
       { kind = "bucket", name = "broken", service = "unknown", detail = "" }
     ] })
   }
@@ -61,7 +61,7 @@ run "unknown_owner" {
 run "name_too_long" {
   command = plan
   variables {
-    catalog = merge(jsondecode(file("../fixture.json")), { resources = [
+    catalog = merge(jsondecode(file("../fixture.json")), { uses = [], resources = [
       { kind = "cache", name = "abcdefghijklmnopqrstuvwxyz0123456789", service = "orders", detail = "" }
     ] })
   }
@@ -71,7 +71,7 @@ run "name_too_long" {
 run "reserved_bucket_suffix" {
   command = plan
   variables {
-    catalog = merge(jsondecode(file("../fixture.json")), { resources = [
+    catalog = merge(jsondecode(file("../fixture.json")), { uses = [], resources = [
       { kind = "bucket", name = "pictures_s3alias", service = "orders", detail = "" }
     ] })
   }
@@ -81,8 +81,41 @@ run "reserved_bucket_suffix" {
 run "bad_cron_field_count" {
   command = plan
   variables {
-    catalog = merge(jsondecode(file("../fixture.json")), { resources = [
+    catalog = merge(jsondecode(file("../fixture.json")), { uses = [], resources = [
       { kind = "cron", name = "cleanup", service = "orders", detail = "@daily" }
+    ] })
+  }
+  expect_failures = [var.catalog]
+}
+
+run "reader_not_owner" {
+  command = plan
+  variables {
+    catalog = merge(jsondecode(file("../fixture.json")), { uses = [
+      { service = "mail", kind = "bucket", name = "order_files", action = "read" }
+    ] })
+  }
+  assert {
+    condition     = length(output.permissions.orders.bucket) == 0 && one(output.permissions.mail.bucket.order_files) == "read"
+    error_message = "Ownership must not imply grants."
+  }
+}
+
+run "unknown_resource_use" {
+  command = plan
+  variables {
+    catalog = merge(jsondecode(file("../fixture.json")), { uses = [
+      { service = "mail", kind = "database", name = "missing", action = "write" }
+    ] })
+  }
+  expect_failures = [var.catalog]
+}
+
+run "deny_foreign_secret" {
+  command = plan
+  variables {
+    catalog = merge(jsondecode(file("../fixture.json")), { uses = [
+      { service = "orders", kind = "secret", name = "MAIL_TOKEN", action = "read" }
     ] })
   }
   expect_failures = [var.catalog]

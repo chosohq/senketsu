@@ -1,10 +1,13 @@
 namespace senketsu
 
-pub struct Delivery<T: std.Json> {
+pub struct Delivery<T> {
     pub id: i64,
     pub data: T,
+    pub raw_data: Vec<u8>,
+    pub published_ms: i64,
     pub attempt: i64,
     pub ordering_key: str,
+    pub meta: MessageContext,
     priv receipt: BrokerReceipt
 }
 
@@ -12,28 +15,46 @@ priv struct BrokerReceipt {
     priv topic: str,
     priv subscription: str,
     priv id: i64,
-    priv token: i64
+    priv token: i64,
+    priv lease_ms: i64,
+    priv confirmed: bool,
 }
 
 @derive(Copy, Eq, Show)
 pub enum DeliveryStatus { Idle, Acked, Stale }
 
-pub fn Subscription.claim<T: std.Json>(sub: Subscription<T>, mut db: pg.Conn) -> Option<Delivery<T>>
+pub fn Subscription.claim<T>(sub: Subscription<T>, mut db: pg.Conn) -> Option<Delivery<T>>
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let p = sub.policy
-    broker_check_policy(p)?
+    broker_validate(sub)?
     let result = db.query(r"
-        WITH candidate AS (
+        WITH binding AS MATERIALIZED (
+            SELECT FROM senketsu_subscriptions WHERE topic = $1 AND name = $2
+                AND wire = $7 AND confirmed = $8::boolean AND policy = $9::jsonb
+        ), expired AS (
+            DELETE FROM senketsu_deliveries WHERE ctid IN (
+                SELECT ctid FROM senketsu_deliveries
+                WHERE topic = $1 AND subscription = $2 AND dead_at IS NULL
+                  AND expires_at <= statement_timestamp()
+                  AND (lease_until IS NULL OR lease_until <= statement_timestamp())
+                  AND EXISTS (SELECT FROM binding)
+                ORDER BY expires_at LIMIT 64 FOR UPDATE SKIP LOCKED
+            )
+        ), candidate AS (
             SELECT d.message_id, d.attempt + 1 AS attempt
             FROM senketsu_deliveries d
             WHERE d.topic = $1 AND d.subscription = $2
+              AND EXISTS (SELECT FROM binding)
               AND d.dead_at IS NULL AND d.available_at <= statement_timestamp()
+              AND (d.expires_at IS NULL OR d.expires_at > statement_timestamp())
               AND (d.ordering_key = '' OR NOT EXISTS (
                   SELECT 1 FROM senketsu_deliveries earlier
                   WHERE earlier.topic = d.topic AND earlier.subscription = d.subscription
                     AND earlier.ordering_key <> '' AND earlier.ordering_key = d.ordering_key
                     AND earlier.position < d.position
                     AND (earlier.dead_at IS NULL OR earlier.dead_at > statement_timestamp())
+                    AND (earlier.expires_at IS NULL OR earlier.expires_at > statement_timestamp()
+                         OR earlier.lease_until > statement_timestamp())
               ))
             ORDER BY d.available_at, d.position
             LIMIT 1 FOR UPDATE OF d SKIP LOCKED
@@ -43,58 +64,140 @@ pub fn Subscription.claim<T: std.Json>(sub: Subscription<T>, mut db: pg.Conn) ->
                 least($5::bigint * (1::bigint << least(attempt - 1, 30)), $6::bigint)
                     * interval '1 millisecond' AS delay
             FROM candidate
+        ), claimed AS (
+            UPDATE senketsu_deliveries d SET
+                attempt = s.attempt, lease_token = nextval('senketsu_broker_seq'),
+                lease_until = s.expires, available_at = s.expires + s.delay,
+                renew_until = greatest(s.expires, s.expires + interval '1 hour' - $3::bigint * interval '1 millisecond'),
+                dead_at = CASE WHEN s.attempt >= $4::integer THEN s.expires END,
+                reason = 'lease-expired'
+            FROM schedule s
+            WHERE d.topic = $1 AND d.subscription = $2 AND d.message_id = s.message_id
+            RETURNING d.message_id, d.lease_token, d.attempt, d.ordering_key, d.payload, d.context,
+                      (extract(epoch FROM d.published_at) * 1000)::bigint, d.raw_payload
         )
-        UPDATE senketsu_deliveries d SET
-            attempt = s.attempt, lease_token = nextval('senketsu_broker_seq'),
-            lease_until = s.expires, available_at = s.expires + s.delay,
-            dead_at = CASE WHEN s.attempt >= $4::integer THEN s.expires END,
-            reason = 'lease-expired'
-        FROM schedule s
-        WHERE d.topic = $1 AND d.subscription = $2 AND d.message_id = s.message_id
-        RETURNING d.message_id, d.lease_token, d.attempt, d.ordering_key, d.payload",
+        SELECT claimed.* FROM binding LEFT JOIN claimed ON true",
         [
             pg.Param.text(sub.topic.name), pg.Param.text(sub.name),
             pg.Param.text("${p.lease_ms}"), pg.Param.text("${p.max_attempts}"),
-            pg.Param.text("${p.retry_ms}"), pg.Param.text("${p.max_retry_ms}")
+            pg.Param.text("${p.retry_ms}"), pg.Param.text("${p.max_retry_ms}"),
+            pg.Param.text(sub.topic.wire), pg.Param.text("${sub.topic.confirmed}"), pg.Param.text(std.json.encode(p))
         ], 0, .None
     )?
-    if result.rows.is_empty() { return .None }
-    let row = result.rows[0]
+    if result.rows.is_empty() { fail .Config("missing or incompatible subscription registration") }
+    let row = std.mem.take(mut result.rows[0])
+    if row[0].is_none() { return .None }
     let receipt = BrokerReceipt {
         topic: sub.topic.name.clone(),
         subscription: sub.name.clone(),
         id: pg.decode_i64(broker_column(row, 0)?)?,
-        token: pg.decode_i64(broker_column(row, 1)?)?
+        token: pg.decode_i64(broker_column(row, 1)?)?,
+        lease_ms: p.lease_ms,
+        confirmed: sub.topic.confirmed,
     }
-    let payload = broker_column(row, 4)?
-    let data = std.json.decode<T>(payload) catch {
-        std.json.Bad { .. } => {
-            let _ = broker_retry(mut db, receipt, "invalid-payload")?
-            fail .Codec("delivery does not match topic type")
+    let meta = if row[5].is_some() {
+        let parsed = std.json.decode<MessageContext>(broker_column(row, 5)?) ?? {
+            let _ = broker_retry(mut db, receipt, "invalid-context")?
+            fail .Codec("invalid message context")
         }
+        if !parsed.valid() {
+            let _ = broker_retry(mut db, receipt, "invalid-context")?
+            fail .Codec("invalid message context")
+        }
+        move parsed
+    } else { MessageContext {} }
+    let payload = broker_wire_data(mut row, sub.topic.wire) ?? {
+        let _ = broker_retry(mut db, receipt, "invalid-payload")?
+        fail .Codec("invalid delivery encoding")
+    }
+    let decode = sub.topic.decode
+    let (decoded, raw_data) = decode(move payload)
+    let .Some(data) = decoded else {
+        let _ = broker_retry(mut db, receipt, "invalid-payload")?
+        fail .Codec("delivery does not match topic type")
     }
     .Some(Delivery {
         id: receipt.id,
         data,
+        raw_data,
+        published_ms: pg.decode_i64(broker_column(row, 6)?)?,
         attempt: pg.decode_i64(broker_column(row, 2)?)?,
         ordering_key: broker_column(row, 3)?,
+        meta,
         receipt
     })
 }
 
-pub fn Delivery.ack<T: std.Json>(msg: Delivery<T>, mut db: pg.Conn) -> bool
+priv fn broker_wire_data(mut row: Vec<Option<Vec<u8>>>, wire: str) -> Vec<u8> fails { pg.Error } {
+    if wire == "json" {
+        if row[7].is_some() { fail .Codec("unexpected raw payload") }
+        let .Some(bytes) = std.mem.take(mut row[4]) else { fail .Codec("missing JSON payload") }
+        return bytes
+    }
+    pg.decode_bytea_text(broker_column(row, 7)?)?
+}
+
+pub fn Delivery.extend<T>(msg: Delivery<T>, mut db: pg.Conn) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    broker_extend(mut db, msg.receipt)?
+}
+
+priv fn broker_extend(mut db: pg.Conn, r: BrokerReceipt) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    db.exec(r"
+        WITH deadline AS MATERIALIZED (
+            SELECT least(renew_until, clock_timestamp() + $5::bigint * interval '1 millisecond') AS until_at
+            FROM senketsu_deliveries
+            WHERE topic = $1 AND subscription = $2 AND message_id = $3 AND lease_token = $4
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE senketsu_deliveries SET
+            available_at = until_at + (available_at - lease_until),
+            lease_until = until_at, dead_at = CASE WHEN dead_at IS NOT NULL THEN until_at END
+        FROM deadline
+        WHERE topic = $1 AND subscription = $2 AND message_id = $3 AND lease_token = $4
+          AND lease_until > clock_timestamp() AND until_at > lease_until",
+        [
+            pg.Param.text(r.topic), pg.Param.text(r.subscription), pg.Param.text("${r.id}"),
+            pg.Param.text("${r.token}"), pg.Param.text("${r.lease_ms}")
+        ], 0, .None)? == 1
+}
+
+pub fn Delivery.ack<T>(msg: Delivery<T>, mut db: pg.Conn) -> bool
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let r = msg.receipt
+    let params = [pg.Param.text(r.topic), pg.Param.text(r.subscription), pg.Param.text("${r.id}"), pg.Param.text("${r.token}")]
+    if r.confirmed {
+        let count = db.exec(r"
+            WITH removed AS (
+                DELETE FROM senketsu_deliveries
+                WHERE topic = $1 AND subscription = $2 AND message_id = $3
+                  AND lease_token = $4 AND lease_until > clock_timestamp()
+                RETURNING topic, subscription, message_id, lease_token
+            ), pruned AS (
+                DELETE FROM senketsu_confirmed_acks WHERE ctid IN (
+                    SELECT ctid FROM senketsu_confirmed_acks WHERE expires_at <= statement_timestamp()
+                    ORDER BY expires_at LIMIT 64 FOR UPDATE SKIP LOCKED
+                )
+            )
+            INSERT INTO senketsu_confirmed_acks(topic, subscription, message_id, lease_token)
+            SELECT topic, subscription, message_id, lease_token FROM removed", params, 0, .None)?
+        if count == 1 { return true }
+        let result = db.query(r"
+            SELECT 1 FROM senketsu_confirmed_acks
+            WHERE topic = $1 AND subscription = $2 AND message_id = $3 AND lease_token = $4
+              AND expires_at > statement_timestamp()", params, 0, .None)?
+        return result.rows.len() == 1
+    }
     db.exec(r"
         DELETE FROM senketsu_deliveries
         WHERE topic = $1 AND subscription = $2 AND message_id = $3
           AND lease_token = $4 AND lease_until > clock_timestamp()",
-        [pg.Param.text(r.topic), pg.Param.text(r.subscription), pg.Param.text("${r.id}"), pg.Param.text("${r.token}")],
-        0, .None
+        params, 0, .None
     )? == 1
 }
 
-pub fn Delivery.retry<T: std.Json>(msg: Delivery<T>, mut db: pg.Conn, reason: str) -> bool
+pub fn Delivery.retry<T>(msg: Delivery<T>, mut db: pg.Conn, reason: str) -> bool
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     broker_retry(mut db, msg.receipt, reason)?
 }
@@ -117,7 +220,7 @@ priv fn broker_retry(mut db: pg.Conn, r: BrokerReceipt, reason: str) -> bool
 }
 
 @inline
-pub fn Subscription.deliver<T: std.Json>(
+pub fn Subscription.deliver<T>(
     sub: Subscription<T>,
     mut db: pg.Conn,
     handle: (mut pg.Conn, Delivery<T>) -> () from { handle } fails E

@@ -1,0 +1,152 @@
+namespace senketsu
+
+@inline
+priv fn cron_fixture(run: (mut pg.Conn, mut pg.Conn) -> () from { run } fails E)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Env, std.r#test.Asserts
+    } fails { pg.Error, E } {
+    let .Some(url) = std.sys.Env.var("SENKETSU_TEST_DATABASE_URL") else {
+        std.r#test.skip("set SENKETSU_TEST_DATABASE_URL to a disposable Postgres database")
+        return
+    }
+    let config = pg.Config.from_url(url)?
+    let db = pg.connect(config)?
+    defer db.close()
+    let schema = "cron_test_${db.backend_pid()}"
+    let _ = db.simple_query("CREATE SCHEMA $schema; SET search_path = $schema")?
+    defer { let _ = db.simple_query("ROLLBACK; DROP SCHEMA $schema CASCADE")? }
+    let peer = pg.connect(config)?
+    defer peer.close()
+    let _ = peer.simple_query("SET search_path = $schema; SET lock_timeout = '100ms'")?
+    cron_schema(mut db)?
+    cron_schema(mut peer)?
+    run(mut db, mut peer)?
+}
+
+priv fn cron_job(expr: str) -> DurableJob fails { JobError } {
+    sample_job(expr).durable(false)? ?? fail JobError.InvalidSchedule
+}
+
+priv fn cron_expect(j: DurableJob, mut db: pg.Conn) -> CronLease
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    j.claim(mut db)? ?? fail pg.Error.Codec("expected a scheduled job")
+}
+
+test "durable cron validates disabled schedules and only runs locally on opt-in" {
+    let job = sample_job("45m")
+    assert job.durable(true)?.is_none()
+    assert job.durable(false)?.is_some()
+    assert (try sample_job("7h").durable(true)).is_err()
+    assert (try sample_job("0 0 0 * * *").durable(false)).is_err()
+    job.run_in_local = true
+    assert job.durable(true)?.is_some()
+}
+
+test "durable cron registers on the database UTC grid and drains downtime one occurrence at a time" {
+    provide { std.sys.Host } {
+        cron_fixture { mut db, mut peer =>
+            let job = cron_job("0 0 * * *")?
+            let _ = db.simple_query("BEGIN")?
+            job.register(mut db)?
+            let check = db.query(r"
+                SELECT 1 FROM senketsu_cron WHERE due_ns % 86400000000000 = 0
+                  AND due_ns > extract(epoch FROM transaction_timestamp()) * 1000000000
+                  AND due_ns <= extract(epoch FROM statement_timestamp() + interval '24 hours') * 1000000000",
+                [], 0, .None)?
+            assert check.rows.len() == 1
+            let _ = db.simple_query("UPDATE senketsu_cron SET due_ns = due_ns + 86400000000000; COMMIT")?
+            assert job.claim(mut peer)?.is_none()
+            let _ = db.simple_query("UPDATE senketsu_cron SET due_ns = 0")?
+            let changed = cron_job("1m")?
+            assert (try changed.register(mut peer)).is_err()
+            assert changed.claim(mut peer)?.is_none()
+            let restarted = cron_job("0 0 * * *")?
+            restarted.register(mut peer)?
+            for ns in ["0", "86400000000000", "172800000000000"] {
+                let lease = cron_expect(restarted, mut peer)?
+                assert lease.run.execution_id == "refresh-rates:$ns"
+                assert lease.run.trigger == "scheduled" && lease.run.path == "/internal/rates"
+                assert lease.attempt == 1
+                assert job.claim(mut db)?.is_none()
+                assert lease.finish(mut peer, true)?
+                assert !lease.finish(mut peer, false)?
+            }
+            let cursor = db.query("SELECT due_ns FROM senketsu_cron", [], 0, .None)?
+            assert cursor.rows.len() == 1 && cron_number(cursor.rows[0], 0)? == 259200000000000
+        }?
+    }
+}
+
+test "durable cron skips competing locks and fences rolled back and expired claims" {
+    provide { std.sys.Host } {
+        cron_fixture { mut db, mut peer =>
+            let job = cron_job("45m")?
+            job.register(mut db)?
+            let _ = db.simple_query("UPDATE senketsu_cron SET due_ns = 0")?
+            let _ = db.simple_query("BEGIN")?
+            let rolled_back = cron_expect(job, mut db)?
+            assert job.claim(mut peer)?.is_none()
+            let _ = db.simple_query("ROLLBACK")?
+            let active = cron_expect(job, mut peer)?
+            assert active.run == rolled_back.run && active.attempt == 1
+            assert !rolled_back.finish(mut db, true)?
+            assert !rolled_back.finish(mut db, false)?
+            assert job.claim(mut db)?.is_none()
+            let _ = peer.simple_query("UPDATE senketsu_cron SET available_at = now()")?
+            assert !active.finish(mut peer, true)?
+            let replacement = cron_expect(job, mut db)?
+            assert replacement.run == active.run && replacement.attempt == 2
+            assert !active.finish(mut peer, true)?
+            assert !active.finish(mut peer, false)?
+            assert replacement.finish(mut db, true)?
+            let next = cron_expect(job, mut peer)?
+            assert next.run.execution_id == "refresh-rates:2700000000000"
+            assert next.attempt == 1
+        }?
+    }
+}
+
+test "durable cron retries with backoff and advances after terminal failure or a final crash" {
+    provide { std.sys.Host } {
+        cron_fixture { mut db, mut peer =>
+            let job = cron_job("1m")?
+            job.register(mut db)?
+            let _ = db.simple_query("UPDATE senketsu_cron SET due_ns = 0")?
+            for failed in ["0", "60000000000"] {
+                for attempt in 1..=3 {
+                    let lease = cron_expect(job, mut db)?
+                    assert lease.attempt == attempt.to_i64()
+                    assert lease.run.execution_id == "refresh-rates:$failed"
+                    if attempt < 3 {
+                        let _ = db.simple_query("BEGIN")?
+                        assert lease.finish(mut db, false)?
+                        assert !lease.finish(mut db, true)?
+                        let wait = db.query(r"
+                            SELECT FROM senketsu_cron WHERE lease_token IS NULL
+                              AND available_at BETWEEN transaction_timestamp() + attempt * interval '5 seconds'
+                                                   AND statement_timestamp() + attempt * interval '5 seconds'",
+                            [], 0, .None)?
+                        assert wait.rows.len() == 1
+                        let _ = db.simple_query("COMMIT")?
+                        assert job.claim(mut peer)?.is_none()
+                        let _ = db.simple_query("UPDATE senketsu_cron SET available_at = now()")?
+                    } else if failed != "0" {
+                        let _ = db.simple_query("UPDATE senketsu_cron SET available_at = now()")?
+                        assert job.claim(mut peer)?.is_none()
+                        assert !lease.finish(mut db, true)?
+                    } else {
+                        assert lease.finish(mut db, false)?
+                        assert !lease.finish(mut db, true)?
+                    }
+                }
+            }
+            let result = db.query("SELECT failures, last_failed_ns FROM senketsu_cron", [], 0, .None)?
+            assert cron_number(result.rows[0], 0)? == 2
+            assert cron_number(result.rows[0], 1)? == 60000000000
+            let next = cron_expect(job, mut peer)?
+            assert next.run.execution_id == "refresh-rates:120000000000"
+            assert next.attempt == 1
+        }?
+    }
+}

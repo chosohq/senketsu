@@ -8,10 +8,15 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
+	gcs "cloud.google.com/go/storage"
 	"github.com/chosohq/senketsu/providers/bridge/contract"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/iamcredentials/v1"
 	"google.golang.org/api/storage/v1"
 )
 
@@ -23,6 +28,8 @@ func (p *provider) bucket(ctx context.Context, name, action string, req contract
 		return contract.Response{}, contract.ErrInvalid
 	}
 	switch action {
+	case "sign-download", "sign-upload":
+		return p.signedURL(ctx, name, action, req)
 	case "get":
 		res, err := p.objects.Get(name, req.Key).Context(ctx).Download()
 		if err != nil {
@@ -63,6 +70,48 @@ func (p *provider) bucket(ctx context.Context, name, action string, req contract
 	default:
 		return contract.Response{}, contract.ErrInvalid
 	}
+}
+
+func (p *provider) signedURL(ctx context.Context, name, action string, req contract.Request) (contract.Response, error) {
+	if p.signer == nil {
+		return contract.Response{}, contract.ErrForbidden
+	}
+	ttl, err := req.Lifetime()
+	if err != nil {
+		return contract.Response{}, err
+	}
+	method := http.MethodGet
+	if action == "sign-upload" {
+		method = http.MethodPut
+	}
+	signed, err := gcs.SignedURL(name, req.Key, &gcs.SignedURLOptions{
+		GoogleAccessID: p.signerEmail,
+		Method:         method,
+		Expires:        time.Now().Add(ttl + time.Second/2),
+		Scheme:         gcs.SigningSchemeV4,
+		Hostname:       "storage.googleapis.com",
+		SignBytes: func(payload []byte) ([]byte, error) {
+			res, err := p.signer.SignBlob("projects/-/serviceAccounts/"+p.signerEmail, &iamcredentials.SignBlobRequest{
+				Payload: base64.StdEncoding.EncodeToString(payload),
+			}).Context(ctx).Do()
+			if err != nil {
+				return nil, cloudError(err)
+			}
+			sig, ok := decode(res.SignedBlob, 1024)
+			if !ok || len(sig) == 0 {
+				return nil, contract.ErrUnavailable
+			}
+			return sig, nil
+		},
+	})
+	if err != nil {
+		return contract.Response{}, contract.ErrUnavailable
+	}
+	u, err := url.Parse(signed)
+	if err != nil || u.Query().Get("X-Goog-Expires") != strconv.Itoa(req.TTL) {
+		return contract.Response{}, contract.ErrUnavailable
+	}
+	return contract.SignedURL(signed, "storage.googleapis.com")
 }
 
 func (p *provider) list(ctx context.Context, name string, req contract.Request) (contract.Response, error) {

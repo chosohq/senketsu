@@ -1,0 +1,165 @@
+namespace senketsu
+
+pub struct GatewayPolicy {
+    pub cors: bool = true,
+    pub credentialed_origins: Vec<str> = [],
+    pub trusted_origins: Vec<str> = [],
+}
+
+pub enum HookAction {
+    Proceed,
+    Respond(http.Response),
+    Unavailable,
+    Failed,
+}
+
+pub struct HookHeader {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Copy)
+pub struct GatewayHook {
+    pub on_request: fn(str, http.Request, mut Context) -> HookAction,
+    pub on_response: fn(str, http.Request, mut Context, http.Response) -> Option<HookHeader>,
+    pub timeout_ms: u64 = 5000,
+}
+
+@derive(Copy)
+priv struct Browser {
+    origin: bool = false,
+    site: bool = false,
+    credentials: bool = false,
+}
+
+priv fn browser_headers(req: http.Request) -> Option<Browser> {
+    let state = Browser {}
+    let raw = req.rx.view_of()
+    let at = req.head.headers.off.to_u64()
+    let end = at + req.head.headers.len.to_u64()
+    let prefix = "x-senketsu-meta-ctx-"
+    while at < end {
+        let stop = std.bytes.find_byte(raw, at, end, '\r')
+        let colon = std.bytes.find_byte(raw, at, stop, ':')
+        if colon - at >= prefix.len() && std.bytes.eq_ignore_ascii_case(raw, at, at + prefix.len(), prefix) {
+            return .None
+        }
+        if std.bytes.eq_ignore_ascii_case(raw, at, colon, "origin") {
+            if state.origin { return .None }
+            state.origin = true
+        } else if std.bytes.eq_ignore_ascii_case(raw, at, colon, "sec-fetch-site") {
+            if state.site { return .None }
+            state.site = true
+        } else if std.bytes.eq_ignore_ascii_case(raw, at, colon, "cookie")
+            || std.bytes.eq_ignore_ascii_case(raw, at, colon, "authorization") {
+            state.credentials = true
+        }
+        at = stop + 2
+    }
+    .Some(state)
+}
+
+priv fn valid_origin(origin: str) -> bool {
+    let start: u64 = if origin.starts_with("https://") { 8 } else if origin.starts_with("http://") { 7 } else {
+        return false
+    }
+    if origin[start..].contains("/") || origin.contains("?") || origin.contains("#") || origin.contains("*") {
+        return false
+    }
+    (try http.parse_url(origin)).is_ok()
+}
+
+priv fn allow_request(req: http.Request, policy: GatewayPolicy, state: Browser, origin: str) -> bool {
+    if req.method() == .Get || req.method() == .Head || req.method() == .Options { return true }
+    if state.site {
+        let site = req.header("Sec-Fetch-Site") ?? return false
+        if site == "same-origin" || site == "none" { return true }
+        if site != "same-site" && site != "cross-site" { return false }
+    } else {
+        if !state.origin { return true }
+        let host = req.header("Host") ?? return false
+        if origin == "http://$host" || origin == "https://$host" { return true }
+    }
+    state.origin && (policy.trusted_origins.contains(origin)
+        || (policy.cors && (!state.credentials || policy.credentialed_origins.contains(origin))))
+}
+
+priv fn hook_expired(start: u64, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    now < start || (now - start) / 1_000_000 >= timeout_ms
+}
+
+priv fn allowed_annotation(header: HookHeader) -> bool {
+    let name = std.text.ascii_lower_str(header.name)
+    name.starts_with("x-") && !name.starts_with("x-trace-") && !name.starts_with("x-senketsu-")
+        && !name.starts_with("x-encore-") && http.is_valid_header(header.name, header.value)
+}
+
+priv fn run_hooks(service: str, mut req: http.Request, mut ctx: Context, destination: Rewrite, hooks: Vec<GatewayHook>)
+    -> http.Response needs { Application, std.sys.Clock } {
+    if hooks.is_empty() { return forward_gateway(service, mut req, mut ctx, destination) }
+    let accepted: u64 = 0
+    let response = http.Response.status(500)
+    while accepted < hooks.len() {
+        let hook = hooks[accepted]
+        if hook.timeout_ms == 0 { return http.Response.status(503) }
+        let run = hook.on_request
+        let start = std.sys.Clock.now()
+        let action = run(service, req, mut ctx)
+        if hook_expired(start, hook.timeout_ms) { return http.Response.status(503) }
+        match action {
+            .Proceed => accepted += 1
+            .Respond(reply) => {
+                response = reply.clone()
+                break
+            }
+            .Unavailable => return http.Response.status(503)
+            .Failed => return http.Response.status(500)
+        }
+    }
+    if accepted == hooks.len() { response = forward_gateway(service, mut req, mut ctx, destination) }
+    while accepted > 0 {
+        accepted -= 1
+        let hook = hooks[accepted]
+        let run = hook.on_response
+        let start = std.sys.Clock.now()
+        let edit = run(service, req, mut ctx, response)
+        if hook_expired(start, hook.timeout_ms) { return http.Response.status(503) }
+        if edit is .Some(header) {
+            if !allowed_annotation(header) { return http.Response.status(500) }
+            let change = header.clone()
+            let prior = std.mem.replace(mut response, http.Response.status(500))
+            response = prior.with_header(change.name, change.value)
+        }
+    }
+    response
+}
+
+priv fn gateway_call(service: str, mut req: http.Request, destination: Rewrite, policy: GatewayPolicy, hooks: Vec<GatewayHook>)
+    -> http.Response needs { Application, Telemetry, std.sys.Clock, std.sys.Random } {
+    let .Some(state) = browser_headers(req) else { return http.Response.text(403, "permission_denied") }
+    let origin = if state.origin { req.header("Origin") ?? "" } else { "" }
+    if (state.origin && !valid_origin(origin)) || !allow_request(req, policy, state, origin) {
+        return http.Response.text(403, "permission_denied")
+    }
+    let cors = policy.cors && state.origin
+    let config = http.CorsConfig { allow_headers: "Content-Type, Authorization" }
+    if cors {
+        if policy.credentialed_origins.contains(origin) {
+            config.allow_origins.push(origin.clone())
+            config.allow_credentials = true
+        } else if !state.credentials {
+            config.allow_origins.push("*")
+        }
+        if req.cors_preflight(config) is .Some(reply) { return reply }
+    }
+    let ctx = Context.start(RequestInfo {
+        service: service.clone(), method: http.method_name(req.method()), pattern: req.pattern.clone(),
+    }) ?? return http.Response.status(503)
+    let id = ctx.id()
+    let response = run_hooks(service, mut req, mut ctx, destination, hooks)
+    let answer = response.with_header("X-Trace-Id", id)
+    if cors { req.apply_cors(mut answer, config) }
+    Telemetry.record(ctx.finish(answer.status))
+    answer
+}

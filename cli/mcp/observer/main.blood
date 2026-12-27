@@ -1,0 +1,174 @@
+namespace observer
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ById { id: str }
+
+@derive(std.Json)
+struct Route {
+    method: str,
+    path: str,
+    public: bool = false,
+}
+
+@derive(std.Json)
+struct Service {
+    name: str,
+    calls: Vec<str> = [],
+    routes: Vec<Route> = [],
+}
+
+@derive(std.Json)
+struct Model {
+    app: str,
+    services: Vec<Service>,
+}
+
+@derive(std.Json)
+struct Summary {
+    id: str,
+    service: str,
+    method: str,
+    status: u16,
+    duration_us: u64,
+}
+
+@derive(std.Json)
+struct Link {
+    id: str,
+    parent: str,
+    kind: str,
+    start_us: u64,
+    duration_us: u64,
+    ok: bool,
+}
+
+@derive(std.Json)
+struct Segment {
+    id: str,
+    service: str,
+    method: str,
+    status: u16,
+    started_ms: i64,
+    duration_us: u64,
+    spans: Vec<Link>,
+}
+
+fn tool(name: str, description: str, schema: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#)
+    -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(schema)?).with_annotations(mcp.Tool.Annotations {
+        read_only_hint: .Some(true), destructive_hint: .Some(false), open_world_hint: .Some(false),
+    })
+}
+
+fn tools() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(tools: [
+        tool("service_catalog", "List local services, declared calls and routes.")?,
+        tool("metrics_list", "Read the local runtime counters.")?,
+        tool("trace_list", "List the 20 most recent completed segments, newest first.")?,
+        tool("trace_get", "Read structural links for a retained trace. All payloads are withheld.",
+            r#"{"type":"object","properties":{"id":{"type":"string","pattern":"^[a-f0-9]{32}$"}},"required":["id"],"additionalProperties":false}"#)?,
+    ])?
+}
+
+fn trace_id(id: str) -> bool {
+    if id.len() != 32 || id == "00000000000000000000000000000000" { return false }
+    for b in id.chars() {
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+fn read(call: mcp.Tool.Call, port: u16) -> Option<str> needs { http.Client } {
+    let id = if call.name == "trace_get" {
+        let query = call.decode<ById>() ?? return .None
+        if !trace_id(query.id) { return .None }
+        query.id
+    } else {
+        if call.arguments_raw != "{}" { return .None }
+        ""
+    }
+    let page = match call.name {
+        "service_catalog" => "catalog",
+        "metrics_list" => "metrics",
+        "trace_get" | "trace_list" => "traces",
+        _ => return .None,
+    }
+    let request = http.ClientRequest.new(.Get, "http://127.0.0.1:$port/dev/$page")
+        .with_timeout(http.ClientTimeout { total_ms: 3000 })
+        .with_max_response_bytes(4194304)
+    let response = http.Client.execute(request) ?? return .None
+    if response.status != 200 { return .None }
+    if page == "catalog" {
+        let model = response.json<Model>() ?? return .None
+        return .Some(std.json.encode(model))
+    }
+    if page == "metrics" {
+        let text = response.text() ?? return .None
+        let counters: Map<str, u64> = Map.new()
+        for line in text.split("\n") {
+            let fields = line.split(" ")
+            if fields.len() != 2 { continue }
+            match fields[0] {
+                "senketsu_requests_total" | "senketsu_errors_total" | "senketsu_request_duration_microseconds_sum" | "senketsu_trace_bytes" => {
+                    counters.insert(fields[0].clone(), std.num.parse_u64(fields[1]) ?? return .None)
+                }
+                _ => ()
+            }
+        }
+        if counters.len() == 0 { return .None }
+        return .Some(std.json.encode(counters))
+    }
+    if id.is_empty() {
+        let traces = response.json<Vec<Summary>>() ?? return .None
+        let summaries: Vec<Summary> = []
+        for trace in traces {
+            if summaries.len() == 20 { break }
+            summaries.push(Summary { id: trace.id.clone(), service: trace.service.clone(), method: trace.method.clone(),
+                status: trace.status, duration_us: trace.duration_us })
+        }
+        return .Some(std.json.encode(summaries))
+    }
+    let traces = response.json<Vec<Segment>>() ?? return .None
+    let reply = std.text.with_capacity(1024)
+    reply.push("[")
+    for trace in traces {
+        if trace.id != id { continue }
+        if reply.len() != 1 { reply.push(",") }
+        reply.push(std.json.encode(trace))
+    }
+    if reply.len() == 1 { return .None }
+    reply.push("]")
+    .Some(move reply)
+}
+
+fn serve(port: u16) -> u8 needs { std.sys.Stdio, http.Client } {
+    try {
+        let config = mcp.Session.Config.new("senketsu", "0.1.0")
+        config.max_message_bytes = 65536
+        let session = mcp.Session.new(move config, tools()?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            if move event is .CallTool(call) {
+                let result = match read(call, port) {
+                    .Some(data) if data.len() <= 524288 => mcp.Tool.Result.text(move data),
+                    _ => mcp.Tool.Result.error("Invalid arguments or local data unavailable."),
+                }
+                let _ = session.reply_tool(call.id, move result)
+            }
+        }
+        0
+    } catch {
+        mcp.Error { .. } => 1
+        mcp.stdio.Error { .. } => 1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "9400") ?? return 1
+        if port < 1024 || port > 65535 { return 1 }
+        serve(port.to_u16())
+    }
+}

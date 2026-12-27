@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+die() { printf 'senketsu: %s\n' "$*" >&2; exit 1; }
+usage() {
+    cat <<'EOF'
+Usage: bin/senketsu <command> (JSON, local development only)
+  trace list [--service NAME] [--status CODE] [--limit N]
+  trace get TRACE_ID
+  metrics list
+  metrics get NAME
+  postgres tables DATABASE
+  postgres schema DATABASE TABLE
+  postgres rows DATABASE TABLE [--limit N] [--offset N]
+  postgres query DATABASE 'SELECT ...' [--limit N] [--offset N]
+  bucket list BUCKET [--prefix TEXT] [--limit N] [--offset N]
+Use - instead of a query to read SQL from stdin. Start the app with
+SENKETSU_SQL=1 for query. Limit: 1..200 (default 50); offset: 0..1000000.
+EOF
+}
+invalid() { usage >&2; exit 2; }
+
+if [[ $# == 2 && ( $2 == --help || $2 == -h ) ]]; then usage; exit; fi
+(( $# >= 2 )) || invalid
+command=$1 action=$2
+shift 2
+PORT=${PORT-9400}
+[[ ${SENKETSU_SECURITY_PROFILE-local} == local && ${SENKETSU_TARGET-self-hosted} == self-hosted && ${SENKETSU_DATA_MODE-mtls} == mtls &&
+   ${SENKETSU_BIND_ALL-0} == 0 && ${SENKETSU_DEV-1} == 1 ]] || die 'inspection requires a loopback development app with the local profile'
+[[ $PORT =~ ^[1-9][0-9]{0,4}$ && $PORT -le 65535 ]] || die 'PORT must be 1..65535'
+
+slug='^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
+name='' table='' sql=''
+case "$command:$action" in
+    trace:list) path=traces ;;
+    trace:get)
+        [[ $# == 1 && $1 =~ ^[a-fA-F0-9]{32}$ && $1 != 00000000000000000000000000000000 ]] || die 'expected a nonzero 32-digit hexadecimal trace ID'
+        path=traces name=${1,,}
+        shift ;;
+    metrics:list) path=metrics ;;
+    metrics:get)
+        [[ $# == 1 && $1 =~ ^[A-Za-z_:][A-Za-z0-9_:]{0,254}$ ]] || die 'expected a metric name'
+        path=metrics name=$1
+        shift ;;
+    postgres:tables|postgres:schema|postgres:rows|postgres:query)
+        [[ $# -gt 0 && $1 =~ ^[a-z]([a-z0-9_]{0,61}[a-z0-9])?$ && $1 != senketsu_* ]] || die 'expected a database name'
+        path=db name=$1
+        shift
+        case $action in
+            schema|rows)
+                [[ $# -gt 0 && $1 =~ ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$ ]] || die 'expected a public table name'
+                table=$1
+                shift
+                if [[ $action == schema ]]; then action=structure; fi ;;
+            query)
+                (( $# > 0 )) || invalid
+                sql=$1
+                shift ;;
+        esac ;;
+    bucket:list)
+        [[ $# -gt 0 && $1 =~ $slug ]] || die 'expected a bucket name'
+        path=buckets/$1
+        shift ;;
+    *) invalid ;;
+esac
+
+limit='' offset='' service='' status='' prefix=''
+while (( $# )); do
+    (( $# >= 2 )) || invalid
+    case "$command:$action:$1" in
+        trace:list:--limit|postgres:rows:--limit|postgres:query:--limit|bucket:list:--limit)
+            [[ -z $limit && $2 =~ ^[1-9][0-9]{0,2}$ && $2 -le 200 ]] || invalid
+            limit=$2 ;;
+        postgres:rows:--offset|postgres:query:--offset|bucket:list:--offset)
+            [[ -z $offset && $2 =~ ^(0|[1-9][0-9]{0,6})$ && $2 -le 1000000 ]] || invalid
+            offset=$2 ;;
+        trace:list:--service)
+            [[ -z $service && $2 =~ $slug && $2 != *--* ]] || invalid
+            service=$2 ;;
+        trace:list:--status)
+            [[ -z $status && $2 =~ ^[1-5][0-9]{2}$ ]] || invalid
+            status=$2 ;;
+        bucket:list:--prefix)
+            [[ -z $prefix && -n $2 && ${#2} -le 1024 && $2 != *[[:cntrl:]]* ]] || invalid
+            prefix=$2 ;;
+        *) invalid ;;
+    esac
+    shift 2
+done
+limit=${limit:-50} offset=${offset:-0}
+
+input() {
+    if [[ $sql == - ]]; then head -c 8193; else printf '%s' "$sql"; fi
+}
+body='' args=()
+if [[ $command == postgres ]]; then
+    body=$(input | jq -Rsec --arg action "$action" --arg database "$name" --arg table "$table" \
+        --argjson limit "$limit" --argjson offset "$offset" '
+        select($action != "query" or (utf8bytelength <= 8192 and
+            test("\\A\\s*SELECT\\s+[^;]+;?\\s*\\z"; "i") and (test("--|/\\*|\\x00") | not)))
+        | {$action, $database, $table, sql: ., $limit, $offset, columns: [], values: []}
+    ') || die 'expected one SELECT without comments, up to 8192 bytes'
+    args=(-H 'Content-Type: application/json' --data-binary @-)
+fi
+
+max_bytes=4194304
+json=$(printf '%s' "$body" | curl -q --noproxy '*' --silent --globoff --proto '=http' \
+    --connect-timeout 2 --max-time 15 --max-filesize "$max_bytes" --write-out '%{http_code}' \
+    -H 'X-Senketsu: dashboard' "${args[@]}" "http://127.0.0.1:$PORT/dev/$path" |
+    head -c "$((max_bytes + 4))" |
+    jq -Rsec --arg command "$command" --arg action "$action" --argjson max_bytes "$max_bytes" \
+        --arg name "$name" --arg service "$service" --arg prefix "$prefix" --argjson status "${status:-null}" \
+        --argjson limit "$limit" --argjson offset "$offset" -f bin/debug.jq)
+printf '%s\n' "$json"

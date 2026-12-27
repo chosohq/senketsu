@@ -1,0 +1,97 @@
+namespace senketsu
+
+@derive(std.Json)
+priv struct ClickHouseEntry {
+    seq: u64,
+    version: u64,
+    dirty: u8,
+    filename: str,
+    checksum: str,
+}
+
+@derive(std.Json)
+priv struct ClickHouseSummary {
+    written_rows: str,
+}
+
+priv fn ClickHouse.record(db: ClickHouse, file: ClickHouseMigration, seq: u64, dirty: u8)
+    needs { http.Client } fails { ClickHouseError } {
+    let entry = ClickHouseEntry {
+        seq, version: file.version, dirty, filename: file.filename.clone(), checksum: file.checksum.clone(),
+    }
+    let sql = "INSERT INTO schema_migrations FORMAT JSONEachRow\n${std.json.encode(entry)}"
+    let response = clickhouse_request(db, sql, [], false)?
+    let header = response.header("x-clickhouse-summary") ?? fail .InvalidResponse
+    let summary = std.json.decode<ClickHouseSummary>(header) ?? fail .InvalidResponse
+    if !response.body.is_empty() || summary.written_rows != "1" { fail .InvalidResponse }
+}
+
+priv fn clickhouse_check_history(files: Vec<ClickHouseMigration>, history: Vec<ClickHouseEntry>)
+    fails { ClickHouseError } {
+    for i in 0..history.len() {
+        let row = history[i]
+        if row.seq != i + 1 || row.dirty.to_u64() != 1 - i % 2 { fail .InvalidHistory }
+        let .Some(file) = files.get_view(i / 2) else { fail .Drift(row.version) }
+        if row.version != file.version || row.filename != file.filename || row.checksum != file.checksum {
+            fail .Drift(row.version)
+        }
+    }
+}
+
+priv fn ClickHouse.apply_migrations(db: ClickHouse, files: Vec<ClickHouseMigration>, confirm: Option<u64>)
+    -> u64 needs { http.Client } fails { ClickHouseError } {
+    if confirm.is_none() {
+        db.exec("""
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                seq UInt64, version UInt64, dirty UInt8, filename String, checksum FixedString(64)
+            ) ENGINE = MergeTree ORDER BY seq
+        """)?
+    }
+    let history = db.query<ClickHouseEntry>(
+        "SELECT seq, version, dirty, filename, checksum FROM schema_migrations ORDER BY seq")?
+    clickhouse_check_history(files, history)?
+    let applied = history.len() / 2
+    if history.len() % 2 == 1 {
+        let pending = files[applied]
+        if confirm.is_none() { fail .Dirty(pending.version) }
+        if confirm != .Some(pending.version) { fail .RecoveryMismatch }
+        db.record(pending, history.len() + 1, 0)?
+        return 0
+    }
+    if confirm.is_some() { fail .RecoveryMismatch }
+    for i in applied..files.len() {
+        let file = files[i]
+        db.record(file, i * 2 + 1, 1)?
+        for j in 0..file.statements.len() {
+            db.exec(file.statements[j]) catch {
+                ClickHouseError.Rejected(_) => fail .Statement { version: file.version, statement: j + 1 },
+                e => fail e,
+            }
+        }
+        db.record(file, i * 2 + 2, 0)?
+    }
+    files.len() - applied
+}
+
+priv fn ClickHouse.run_migrations(db: ClickHouse, confirm: Option<u64>)
+    -> u64 needs { std.sys.Fs, OpenSsl, http.Client } fails { ClickHouseError } {
+    let files = clickhouse_migrations(db.migrations)?
+    db.exec("CREATE TABLE senketsu_migration_lock (id UInt8) ENGINE = Memory")?
+    let result = try db.apply_migrations(files, confirm)
+    if !(result is .Err(.Unavailable) || result is .Err(.InvalidResponse) || result is .Err(.TooLarge)) {
+        db.exec("DROP TABLE senketsu_migration_lock SYNC")?
+    }
+    result?
+}
+
+pub fn ClickHouse.migrate(db: ClickHouse) -> u64
+    needs { std.sys.Fs, OpenSsl, http.Client } fails { ClickHouseError } {
+    if db.migrations.is_empty() { return 0 }
+    db.run_migrations(.None)?
+}
+
+pub fn ClickHouse.confirm_migration(db: ClickHouse, version: u64)
+    needs { std.sys.Fs, OpenSsl, http.Client } fails { ClickHouseError } {
+    if db.migrations.is_empty() { fail .RecoveryMismatch }
+    let _ = db.run_migrations(.Some(version))?
+}

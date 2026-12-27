@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+root=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
+cd "$root"
+home=${XDG_DATA_HOME:-"$HOME/.local/share"}/senketsu
+entry=${SENKETSU_ENTRY:-storefront.main}
+die() { printf 'senketsu namespace: %s\n' "$1" >&2; exit 1; }
+usage() { die 'usage: namespace fork SOURCE_CHECKOUT | smoke [/path]'; }
+hash() { printf '%s\0' "$@" | sha256sum | cut -d' ' -f1; }
+
+[[ $entry =~ ^[a-zA-Z_][a-zA-Z_0-9]*(\.[a-zA-Z_][a-zA-Z_0-9]*)+$ ]] || die 'expected a qualified Blood entry'
+[[ ${SENKETSU_SECURITY_PROFILE-local} == local && ${SENKETSU_TARGET-self-hosted} == self-hosted &&
+   ${SENKETSU_DATA_MODE-mtls} == mtls && ${SENKETSU_BIND_ALL-0} == 0 && ! -v SENKETSU_PREVIEW_HOST &&
+   ! -v SENKETSU_STORAGE && -z ${!SENKETSU_DB_@} && -z ${!SENKETSU_CACHE_@} && -z ${!SENKETSU_SERVICE_@} ]] ||
+    die 'requires local loopback development with checkout-managed resources'
+[[ ${DOCKER_CONTEXT-default} == default && ${DOCKER_HOST-unix:///var/run/docker.sock} == unix:///* ]] ||
+    die 'requires a local Docker socket'
+unset DOCKER_CONTEXT SENKETSU_SQL SENKETSU_TEST_DATABASE_URL "${!SENKETSU_SECRET_@}"
+export DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}
+[[ -S ${DOCKER_HOST#unix://} ]] || die 'local Docker socket unavailable'
+[[ $home == /* && $(realpath -m -- "$home") == "$home" ]] || die 'expected a canonical absolute data directory'
+
+smoke() {
+    local path=${1-/readyz} port deadline socket children
+    [[ $# -le 1 && $path =~ ^/[a-zA-Z0-9_./-]*$ && $path != //* && $path != *..* ]] || usage
+    port=$((20000 + RANDOM % 30000))
+    deadline=$((SECONDS + 180))
+    trap 'trap "" INT TERM HUP; kill -TERM "$runner" 2>/dev/null || true; wait "$runner" || true' EXIT
+    PORT=$port setpriv --pdeathsig TERM bash bin/senketsu run >/dev/null &
+    runner=$!
+    while kill -0 "$runner" 2>/dev/null; do
+        socket=$(ss -Hnltp "src 127.0.0.1 and sport = :$port")
+        if [[ $socket != *$'\n'* && $socket =~ ,pid=([1-9][0-9]*), ]]; then
+            children=$(<"/proc/$runner/task/$runner/children")
+            [[ " $children " == *" ${BASH_REMATCH[1]} "* ]] || die 'port in use by another process'
+            if [[ $(curl -q --noproxy '*' -fs --max-time 1 "http://127.0.0.1:$port/readyz") == ready ]]; then
+                curl -q --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$port$path"
+                return
+            fi
+        fi
+        (( SECONDS < deadline )) || die 'smoke startup timeout'
+        sleep .2
+    done
+    die 'checkout app exited before readiness'
+}
+
+private_dir() {
+    [[ -d $1 && ! -L $1 && -O $1 && $(stat -c %a "$1") == 700 ]] || die 'expected an existing private data directory (0700)'
+}
+
+private_file() {
+    [[ -f $1 && ! -L $1 && -O $1 && $(stat -c '%a:%h' "$1") == 600:1 ]] || die 'expected a private regular file (0600)'
+}
+
+lock() {
+    local fd
+    if [[ -e $1 || -L $1 ]]; then private_file "$1"; fi
+    exec {fd}>>"$1"
+    flock -n "$fd" || die 'checkout is busy; stop both apps and sessions before forking'
+}
+
+lock_checkout() {
+    local fd key
+    [[ -O $1 && -f $1/workspace.blood && -f $1/package.lock ]] || die 'expected a local Blood checkout'
+    exec {fd}<"$1"
+    flock -n "$fd" || die 'checkout is busy'
+    key=$(hash "$1" "$entry")
+    mkdir -p -- "$1/.senketsu"
+    [[ ! -L $1/.senketsu && -O $1/.senketsu && -z $(find "$1/.senketsu" -maxdepth 0 -perm /022 -printf x) ]] ||
+        die 'unsafe checkout state'
+    lock "$1/.senketsu/session-$key.lock"
+}
+
+inputs() (
+    cd "$1"
+    find . \( -name .git -o -name .senketsu -o -name node_modules -o -name .terraform \) -prune -o \
+        -type f \( -name '*.blood' -o -name package.lock -o -name '*.up.sql' \) -exec sha256sum {} + | LC_ALL=C sort
+)
+
+copy_objects() {
+    local buckets invalid
+    buckets=$(jq -er '[.resources[] | select(.kind=="bucket").name] |
+        if all(.[]; test("\\A[a-z][a-z0-9_-]{0,62}\\z")) then join("|") else error("invalid bucket") end' <<<"$plan")
+    private_dir "$src/storage"
+    invalid=$(cd "$src/storage" && find . -regextype posix-extended -mindepth 1 -maxdepth 1 \
+        ! \( -type f -links 1 -uid "$UID" ! -perm /077 \
+            -regex "./(${buckets:-!})[.](lock|[0-9a-f]{64}[.]obj([.][0-9a-f]{64})?)" \
+            \( -name '*.lock' -empty -o -size +4c \) \) -printf x -quit)
+    [[ -z $invalid ]] || die 'unexpected or unsafe object storage'
+    mkdir "$pending/storage"
+    find "$src/storage" -type f ! -name '*.lock' -exec cp -P --reflink=auto -t "$pending/storage" -- {} +
+}
+
+check_volumes() {
+    local actual expected busy volume
+    busy=$(docker ps -aq --filter "name=^/($from|$to)-")
+    [[ -z $busy ]] || die 'a managed container still exists'
+    actual=$(docker volume ls -q --filter "name=^($from|$to)-" | LC_ALL=C sort)
+    expected=$(printf '%s\n' "${volumes[@]}" | LC_ALL=C sort)
+    [[ $actual == "$expected" ]] || die 'missing or incompatible source volumes, or target volumes already exist'
+    (( ${#volumes[@]} )) || return 0
+    docker volume inspect "${volumes[@]}" |
+        jq -e 'all(.[]; .Scope=="local" and .Driver=="local" and (.Options | length)==0)' >/dev/null ||
+        die 'expected plain local Docker volumes'
+    for volume in "${volumes[@]}"; do
+        busy=$(docker ps -aq --filter "volume=$volume")
+        [[ -z $busy ]] || die 'source volume still attached to a container'
+    done
+}
+
+reserve_volume() {
+    local name=$to-$1
+    docker volume create --label "$label" "$name" >/dev/null
+    docker volume inspect "$name" | jq -e --arg id "$id" '.[0].Labels["senketsu.fork"]==$id' >/dev/null ||
+        die 'target volume already exists'
+}
+
+cleanup() {
+    trap '' INT TERM HUP
+    local file
+    [[ -d $pending ]] || return 0
+    printf 'senketsu namespace: rolling back incomplete fork\n' >&2
+    docker ps -aq --no-trunc --filter "label=$label" | xargs -r docker rm -fv >/dev/null
+    docker volume ls -q --filter "label=$label" | xargs -r docker volume rm >/dev/null
+    for file in "${publishing[@]}"; do
+        if [[ ! -e $file ]]; then rm -rf -- "${dst:?}/${file##*/}"; fi
+    done
+    rm -rf -- "$pending"
+}
+
+start() {
+    container=$(docker run --pull never -d --network none --label "$label" "$@")
+}
+
+ready() {
+    local deadline=$((SECONDS + 45))
+    until docker exec "$@" >/dev/null 2>&1; do
+        [[ $(docker inspect -f '{{.State.Running}}' "$1") == true && $SECONDS -lt $deadline ]] ||
+            die "invalid data or service startup failed ($2)"
+        sleep .2
+    done
+}
+
+stop() {
+    docker stop -t 30 "$1" >/dev/null
+    [[ $(docker wait "$1") == 0 ]] || die 'unclean service shutdown'
+    docker rm -v "$1" >/dev/null
+}
+
+readonly_source="invalid=\$(find /source ! -type d ! \( -type f -links 1 \) -print -quit)
+    test -z \"\$invalid\""
+
+copy_pg() {
+    local origin target name existing expected history migration
+    private_file "$src/postgres-password"
+    [[ $(<"$src/postgres-password") =~ ^[0-9a-f]{48}$ ]] || die 'missing generated source password'
+    start --user postgres --mount "type=volume,src=$from-pg,dst=/source,readonly,volume-nocopy" \
+        --entrypoint sh postgres:17-alpine -ec "$readonly_source"'
+        grep -qx 17 /source/PG_VERSION
+        test ! -e /source/postmaster.pid
+        LC_ALL=C pg_controldata /source | grep -Eq "^Database cluster state:[[:space:]]+shut down$"
+        cp -a /source/. /var/lib/postgresql/data/
+        printf "local all all peer\nhost all all 127.0.0.1/32 scram-sha-256\n" >/tmp/pg_hba.conf
+        exec docker-entrypoint.sh postgres -c hba_file=/tmp/pg_hba.conf'
+    origin=$container
+    ready "$origin" pg_isready -qh 127.0.0.1 -U postgres
+    existing=$(PGPASSWORD=$(<"$src/postgres-password") docker exec -e PGPASSWORD "$origin" \
+        psql -XwAtqh 127.0.0.1 -U postgres -c "SELECT datname FROM pg_database WHERE NOT datistemplate" | LC_ALL=C sort)
+    expected=$(printf '%s\n' postgres "${databases[@]}" | LC_ALL=C sort -u)
+    [[ $existing == "$expected" ]] || die 'incompatible databases'
+    reserve_volume pg
+    od -An -N24 -tx1 /dev/urandom | tr -d ' \n' >"$pending/postgres-password"
+    POSTGRES_PASSWORD=$(<"$pending/postgres-password") start -e POSTGRES_PASSWORD \
+        -v "$to-pg:/var/lib/postgresql/data" postgres:17-alpine
+    target=$container
+    ready "$target" pg_isready -qh 127.0.0.1 -U postgres
+    for name in "${databases[@]}"; do
+        history=$(docker exec "$origin" psql -XAtq -U postgres -d "$name" -c "
+            SELECT checksum || '  ./' || filename FROM senketsu_internal.migrations
+            WHERE resource=current_database() AND NOT EXISTS (SELECT FROM pg_catalog.pg_foreign_server)")
+        while IFS= read -r migration; do
+            if [[ -z $migration ]] || ! grep -Fqx -- "$migration" <<<"$migrations"; then
+                die 'requires matching applied migrations and no foreign servers'
+            fi
+        done <<<"$history"
+        if [[ $name != postgres ]]; then docker exec "$target" createdb -U postgres "$name"; fi
+        docker exec "$origin" pg_dump -Fc -U postgres --no-publications --no-subscriptions \
+            --exclude-table-data-and-children='*.senketsu_deliveries' --exclude-table-data-and-children='*.senketsu_outbox' \
+            --exclude-table-data-and-children='*.senketsu_confirmed_acks' \
+            --exclude-table-data-and-children='*.senketsu_subscriptions' --exclude-table-data-and-children='*.senketsu_cron' "$name" |
+            docker exec -i "$target" pg_restore -U postgres -d "$name" --single-transaction --no-owner --no-privileges
+    done
+    stop "$target"
+    stop "$origin"
+}
+
+copy_redis() {
+    reserve_volume "redis-$1"
+    start --user redis --mount "type=volume,src=$from-redis-$1,dst=/source,readonly,volume-nocopy" \
+        -v "$to-redis-$1:/data" --entrypoint sh redis:7-alpine -ec "$readonly_source"'
+        test -s /source/appendonlydir/appendonly.aof.manifest
+        cp -a /source/appendonlydir /data/
+        redis-check-aof /data/appendonlydir/appendonly.aof.manifest
+        exec redis-server --appendonly yes --aof-load-truncated no'
+    ready "$container" redis-cli -e ping
+    stop "$container"
+}
+
+trap 'exit 1' INT HUP TERM
+case ${1-} in
+    smoke) shift; smoke "$@"; exit ;;
+    fork) [[ $# == 2 && -n $2 ]] || usage ;;
+    *) usage ;;
+esac
+source_root=$(realpath -e -- "$2" 2>/dev/null) || die 'expected a source checkout directory'
+[[ $source_root -ef $2 && ! $source_root -ef $root ]] || die 'source must be a distinct checkout'
+private_dir "$home"
+lock_checkout "$source_root"
+lock_checkout "$root"
+source_hash=$(inputs "$source_root" | sha256sum)
+target_inputs=$(inputs "$root")
+target_hash=$(sha256sum <<<"$target_inputs")
+[[ $source_hash == "$target_hash" ]] || die 'checkout Blood sources, lockfiles or migrations differ'
+migrations=$(sed -nE 's#^([a-f0-9]{64})  .*/([^/]+\.up\.sql)$#\1  ./\2#p' <<<"$target_inputs")
+plan=$(bin/senketsu plan)
+manifest=$(jq -ersf bin/resources.jq <<<"$plan")
+mapfile -t rows <<<"$manifest"
+from=$(hash "$source_root" "$entry" "${rows[0]}")
+to=$(hash "$root" "$entry" "${rows[0]}")
+from=senketsu-${from:0:16}
+to=senketsu-${to:0:16}
+src=$home/$from
+dst=$home/$to
+private_dir "$src"
+private_file "$src/run.lock"
+lock "$src/run.lock"
+[[ ! -e $src/fork.pending && ! -L $src/fork.pending ]] || die 'incomplete source namespace'
+mkdir -p -- "$dst"
+private_dir "$dst"
+lock "$dst/run.lock"
+empty=$(find "$dst" -mindepth 1 ! -name run.lock -printf x -quit)
+[[ -z $empty ]] || die 'target namespace is not empty'
+volumes=() databases=() caches=()
+for row in "${rows[@]:1}"; do
+    read -r kind name _ <<<"$row"
+    case $kind in
+        cache) caches+=("$name"); volumes+=("$from-redis-$name") ;;
+        database) databases+=("$name") ;;
+    esac
+done
+if (( ${#databases[@]} )); then volumes+=("$from-pg"); fi
+check_volumes
+id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+label=senketsu.fork=$id
+pending=$dst/fork.pending
+publishing=()
+mkdir "$pending"
+trap cleanup EXIT
+copy_objects
+if (( ${#databases[@]} )); then copy_pg; fi
+for name in "${caches[@]}"; do copy_redis "$name"; done
+publishing=("$pending"/*)
+mv -n -- "${publishing[@]}" "$dst/"
+rmdir "$pending"
+printf 'Forked %s into %s (stopped)\n' "$from" "$to"

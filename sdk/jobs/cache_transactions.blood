@@ -1,0 +1,150 @@
+namespace senketsu
+
+pub linear struct CacheTransaction {
+    priv prefix: str,
+    priv pipe: redis.Pipeline,
+}
+
+pub fn CacheTransaction.set(mut tx: CacheTransaction, key: str, value: str, ttl_seconds: u64) {
+    let scoped = "${tx.prefix}$key"
+    if ttl_seconds == 0 { tx.pipe.set(scoped, value) }
+    else { tx.pipe.set_ex(scoped, value, ttl_seconds) }
+}
+
+pub fn CacheTransaction.set_json<T: std.Json>(mut tx: CacheTransaction, key: str, value: T, ttl_seconds: u64) {
+    tx.set(key, std.json.encode(value), ttl_seconds)
+}
+
+pub fn CacheTransaction.incr(mut tx: CacheTransaction, key: str, delta: i64) {
+    tx.pipe.incr_by("${tx.prefix}$key", delta)
+}
+
+pub fn CacheTransaction.expire(mut tx: CacheTransaction, key: str, seconds: i64) {
+    tx.pipe.expire("${tx.prefix}$key", seconds)
+}
+
+pub fn CacheTransaction.pexpire(mut tx: CacheTransaction, key: str, milliseconds: i64) {
+    tx.pipe.cmd_strs(["PEXPIRE", "${tx.prefix}$key", "$milliseconds"])
+}
+
+pub fn CacheTransaction.persist(mut tx: CacheTransaction, key: str) {
+    tx.pipe.cmd_strs(["PERSIST", "${tx.prefix}$key"])
+}
+
+pub fn CacheTransaction.hset(mut tx: CacheTransaction, key: str, field: str, value: str) {
+    tx.pipe.hset("${tx.prefix}$key", field, value)
+}
+
+pub fn CacheTransaction.hincr(mut tx: CacheTransaction, key: str, field: str, delta: i64) {
+    tx.pipe.cmd_strs(["HINCRBY", "${tx.prefix}$key", field.clone(), "$delta"])
+}
+
+pub fn CacheTransaction.lpush(mut tx: CacheTransaction, key: str, values: [str]) fails { CacheError } {
+    tx.command(cache_args(["LPUSH", key.clone()], values)?)?
+}
+
+pub fn CacheTransaction.rpush(mut tx: CacheTransaction, key: str, values: [str]) fails { CacheError } {
+    tx.command(cache_args(["RPUSH", key.clone()], values)?)?
+}
+
+pub fn CacheTransaction.sadd(mut tx: CacheTransaction, key: str, members: [str]) fails { CacheError } {
+    tx.command(cache_args(["SADD", key.clone()], members)?)?
+}
+
+pub fn CacheTransaction.srem(mut tx: CacheTransaction, key: str, members: [str]) fails { CacheError } {
+    tx.command(cache_args(["SREM", key.clone()], members)?)?
+}
+
+pub fn CacheTransaction.zadd(mut tx: CacheTransaction, key: str, member: str, score: f64) fails { CacheError } {
+    if !score.is_finite() { fail .InvalidCommand }
+    tx.pipe.zadd("${tx.prefix}$key", score, member)
+}
+
+pub fn CacheTransaction.del(mut tx: CacheTransaction, key: str) {
+    tx.pipe.del("${tx.prefix}$key")
+}
+
+pub fn CacheTransaction.command(mut tx: CacheTransaction, args: [str]) fails { CacheError } {
+    tx.pipe.cmd_strs(cache_command(tx.prefix, args)?)
+}
+
+priv fn CacheTransaction.discard(move tx: CacheTransaction) {
+    let CacheTransaction { pipe, .. } = move tx
+    pipe.discard()
+}
+
+priv fn CacheConnection.abort(mut conn: CacheConnection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try conn.reader.client.discard_tx()).is_err() { conn.poisoned = true }
+}
+
+priv fn CacheConnection.unwatch(mut conn: CacheConnection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try conn.reader.client.unwatch()).is_err() { conn.poisoned = true }
+}
+
+priv fn CacheConnection.exec(mut conn: CacheConnection, move tx: CacheTransaction) -> Option<Vec<redis.Value>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
+{
+    conn.reader.client.multi() catch { e => {
+        tx.discard()
+        fail cache_error(e)
+    } }
+    errdefer conn.abort()
+    let CacheTransaction { pipe, .. } = move tx
+    let queued = conn.reader.client.exec_pipeline(move pipe) catch { e => fail cache_error(e) }
+    for reply in queued {
+        if reply is .Err(e) { fail cache_server_error(e) }
+        if !(reply is .Ok(.SimpleString("QUEUED"))) { fail .TransactionAborted }
+    }
+    conn.reader.client.exec() catch { e => fail cache_error(e) }
+}
+
+pub fn CacheConnection.transaction(mut conn: CacheConnection, commands: Vec<Vec<str>>) -> Vec<Result<redis.Value, CacheError>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
+{
+    if conn.is_closed() { fail .Closed }
+    let tx = CacheTransaction { prefix: conn.reader.prefix.clone(), pipe: redis.Pipeline.new() }
+    {
+        errdefer tx.discard()
+        for args in commands { tx.command(args)? }
+    }
+    let .Some(replies) = conn.exec(move tx)? else { fail .TransactionAborted }
+    let results: Vec<Result<redis.Value, CacheError>> = Vec.with_capacity(replies.len())
+    for reply in move replies {
+        match move reply {
+            .SimpleError(e) | .BulkError(e) => results.push(.Err(cache_server_error(e))),
+            value => results.push(.Ok(move value)),
+        }
+    }
+    results
+}
+
+@inline
+pub fn CacheConnection.watch<T>(
+    mut conn: CacheConnection,
+    keys: [str],
+    update: (mut CacheRead, mut CacheTransaction) -> T from { update } fails E
+) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError, E } {
+    if conn.is_closed() { fail CacheError.Closed }
+    if keys.len() == 0 { fail CacheError.InvalidCommand }
+    let scoped: Vec<str> = Vec.with_capacity(keys.len())
+    for key in keys { scoped.push("${conn.reader.prefix}$key") }
+    for _ in 0..64 {
+        conn.reader.client.watch(scoped) catch { e => fail cache_error(e) }
+        let tx = CacheTransaction { prefix: conn.reader.prefix.clone(), pipe: redis.Pipeline.new() }
+        let out: T = {
+            errdefer conn.unwatch()
+            errdefer tx.discard()
+            update(mut conn.reader, mut tx)?
+        }
+        let response = {
+            errdefer conn.unwatch()
+            conn.exec(move tx)?
+        }
+        let .Some(replies) = response else { continue }
+        for reply in replies {
+            if reply is .SimpleError(e) | .BulkError(e) { fail cache_server_error(e) }
+        }
+        return out
+    }
+    fail CacheError.Aborted
+}

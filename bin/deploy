@@ -8,18 +8,35 @@ action=$2
 project=${SENKETSU_PROJECT:-senketsu-$SENKETSU_TARGET}
 compose=(docker compose --project-name "$project" -f deploy/secure/compose.yaml)
 services=(storefront)
+workers=${SENKETSU_WORKERS-1}
+[[ $workers =~ ^[1-4]$ ]] || die 'SENKETSU_WORKERS must be 1..4'
+scale=()
 case $SENKETSU_TARGET in
     aws|gcp)
         if [[ $action != migrate ]]; then compose+=(-f deploy/secure/cloud.yaml); fi
         services+=(worker)
+        scale=(--scale "worker=$workers")
         if [[ $action == up ]]; then
             [[ ${SENKETSU_BINDINGS:-} == /* && -f $SENKETSU_BINDINGS && -r $SENKETSU_BINDINGS ]] || die 'set SENKETSU_BINDINGS to an absolute JSON file'
             jq -e '[.bucket.invoices, .topic["order-placed"], .subscription["issue-receipt"], .secret.ReportsKey] |
                 all(type=="string" and length>0)' "$SENKETSU_BINDINGS" >/dev/null || die 'missing storefront cloud bindings'
             if [[ $SENKETSU_TARGET == aws && -z ${AWS_REGION:-} ]]; then die 'AWS_REGION is required'; fi
         fi ;;
-    self-hosted) ;;
+    self-hosted) [[ $workers == 1 ]] || die 'self-hosted receipts use the local consumer' ;;
     *) die 'invalid target' ;;
+esac
+case ${SENKETSU_DATA_MODE-mtls} in
+    mtls) ;;
+    managed)
+        compose+=(-f deploy/managed/compose.yaml)
+        if [[ $SENKETSU_TARGET != self-hosted && $action != migrate ]]; then
+            compose+=(-f deploy/managed/worker.yaml)
+        fi
+        if [[ $action == plan ]]; then
+            export SENKETSU_PG_HOST=${SENKETSU_PG_HOST:-postgres.internal}
+            export SENKETSU_REDIS_HOST=${SENKETSU_REDIS_HOST:-redis.internal}
+        fi ;;
+    *) die 'SENKETSU_DATA_MODE must be mtls or managed' ;;
 esac
 case ${SENKETSU_ACME_MODE:-off} in
     off) ;;
@@ -34,7 +51,8 @@ case $action in
         export SENKETSU_PKI=${SENKETSU_PKI:-/preview/pki}
         export SENKETSU_BINDINGS=${SENKETSU_BINDINGS:-/preview/bindings.json}
         "${compose[@]}" --profile migrate config --format json |
-            jq '{project:.name,services:(.services|map_values({image,ports,network_mode,command} | with_entries(select(.value!=null))))}' ;;
+            jq --argjson workers "$workers" '{project:.name,workers:(if .services.worker then $workers else 0 end),
+                services:(.services|map_values({image,ports,network_mode,command} | with_entries(select(.value!=null))))}' ;;
     migrate)
         migrate=("${compose[@]}" --profile migrate)
         trap '"${migrate[@]}" rm -sf migration-provider >/dev/null' EXIT
@@ -45,7 +63,7 @@ case $action in
             active=$(docker ps -aq --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=acme)
             [[ -z $active ]] || die 'stop the existing public deployment before switching ACME off'
         fi
-        "${compose[@]}" up -d --wait --wait-timeout 120 "${services[@]}" ;;
+        "${compose[@]}" up -d --wait --wait-timeout 120 "${scale[@]}" "${services[@]}" ;;
     status) "${compose[@]}" ps ;;
     stop) "${compose[@]}" --profile migrate down --remove-orphans ;;
     *) die 'invalid deployment action' ;;

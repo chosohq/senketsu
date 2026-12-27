@@ -1,0 +1,130 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct TestEnvelope {
+    pub test_id: str,
+    pub payload: str,
+}
+
+pub fn TestData.envelope<T: std.Json>(data: TestData, value: T) -> TestEnvelope {
+    TestEnvelope { test_id: data.id(), payload: std.json.encode(value) }
+}
+
+pub fn TestEnvelope.decode<T: std.Json>(msg: TestEnvelope, data: TestData) -> T
+    fails { TestError, std.json.Bad } {
+    if msg.test_id != data.id { fail .WrongScope }
+    std.json.decode<T>(msg.payload)?
+}
+
+@derive(Copy)
+priv enum TestHandler { Retry }
+
+@inline
+pub fn TestData.worker<T: std.Json>(
+    data: TestData, sub: Subscription<TestEnvelope>, stop: std.sync.Atomic<bool>,
+    handle: (mut pg.Conn, move T, i64) -> bool from { handle }
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, TestError, std.json.Bad } {
+    let db = data.open()?
+    defer db.close()
+    while !stop.load(.Acquire) {
+        let status = sub.deliver(mut db) { mut tx, msg =>
+            let value = msg.data.decode<T>(data)?
+            if !handle(mut tx, move value, msg.attempt) { fail TestHandler.Retry }
+        } catch {
+            TestHandler.Retry => .Idle,
+            _ => ?,
+        }
+        if status == .Idle { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+}
+
+pub fn Catalog.system_peer(plan: Catalog, caller: str, target: str, port: u16) -> Client fails { CallError } {
+    if port < 1024 { fail .Configuration }
+    let name = std.text.ascii_upper_str(target).replace("-", "_")
+    let env = std.sys.EnvMap.from([("SENKETSU_SERVICE_$name", "http://127.0.0.1:$port")]) ?? fail .Configuration
+    provide { std.sys.Env.Fixed(move env) } { plan.resolve(caller, target)? }
+}
+
+pub layer SystemTestPeer(move plan: Catalog, active: Vec<TestData>): http.App
+    needs { Application, Telemetry, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        plan.mount(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        let _ = TestData.from_peer(active, req) ?? return http.Response.status(403)
+        let .Some(owner) = plan.services.get_view(req.route_id.to_u64() / 65536) else {
+            return http.Response.status(404)
+        }
+        let ctx = Context.start(RequestInfo {
+            service: owner.name.clone(), method: http.method_name(req.method()), pattern: req.pattern.clone(),
+            parent: req.header("traceparent") ?? "",
+        }) ?? return http.Response.status(503)
+        let response = Application.handle(owner.name, req, mut ctx)
+        let answer = response.with_header("X-Trace-Id", ctx.id())
+        Telemetry.record(ctx.finish(answer.status))
+        answer
+    }
+}
+
+priv fn scope_field() -> RequestField<str> {
+    RequestField { name: "test-id", pubsub: true }
+}
+
+pub fn TestData.attach(data: TestData, mut ctx: Context) fails { FieldError } {
+    scope_field().set(mut ctx, data.id)?
+}
+
+pub fn TestData.from_peer(active: [TestData], req: http.Request) -> TestData fails { TestError } {
+    let field = scope_field()
+    let raw = req.header("x-senketsu-meta-ctx-${field.name}") ?? fail .WrongScope
+    let id = field.decode(raw) ?? fail .WrongScope
+    for data in active {
+        if id == data.id { return data.clone() }
+    }
+    fail .WrongScope
+}
+
+@inline
+pub fn TestData.track<R>(data: TestData, request: () -> R from { request } fails E) -> R
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, E } {
+    let db = data.open()?
+    defer db.close()
+    let row = db.query("INSERT INTO senketsu_test_requests DEFAULT VALUES RETURNING id", [], 0, .None)?
+    if row.rows.len() != 1 { fail pg.Error.Codec("missing test request id") }
+    let id = broker_column(row.rows[0], 0)?
+    defer {
+        let _ = db.exec("DELETE FROM senketsu_test_requests WHERE id = $1", [pg.Param.text(id)], 0, .None)?
+    }
+    request()?
+}
+
+pub fn TestData.settled(data: TestData)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, TestError } {
+    data.settled_with(30_000)?
+}
+
+pub fn TestData.settled_with(data: TestData, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, TestError } {
+    let start = std.sys.Clock.now()
+    let db = data.open()?
+    defer db.close()
+    loop {
+        let counts = db.query(r"
+            SELECT (SELECT count(*) FROM senketsu_test_requests),
+                   (SELECT count(*) FROM senketsu_deliveries
+                    WHERE dead_at IS NULL OR dead_at > statement_timestamp())", [], 0, .None)?
+        if counts.rows.len() != 1 { fail pg.Error.Codec("missing test work counts") }
+        let requests = pg.decode_i64(broker_column(counts.rows[0], 0)?)?
+        let deliveries = pg.decode_i64(broker_column(counts.rows[0], 1)?)?
+        if requests == 0 && deliveries == 0 { return }
+        let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+        if elapsed >= timeout_ms { fail .Timeout { requests, deliveries } }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(timeout_ms - elapsed, 10).to_i64()))
+    }
+}

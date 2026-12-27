@@ -8,9 +8,9 @@ const status = ref('All statuses')
 const services = ['All services', ...catalog.services.map(item => item.name)]
 const statuses = ['All statuses', 'Successful', 'Errors']
 const filtered = computed(() => traces.value.filter(trace =>
-  (service.value === 'All services' || service.value === trace.service)
-  && (status.value === 'All statuses' || (status.value === 'Errors') === (trace.status >= 400))
-  && matches(query.value, trace.method, trace.path, trace.id, trace.service, trace.status)))
+  (service.value === 'All services' || service.value === trace.service || trace.spans.some(span => span.service === service.value))
+  && (status.value === 'All statuses' || (status.value === 'Errors') === (trace.status >= 400 || !!trace.downstream_errors))
+  && (!query.value || matches(query.value, trace.method, trace.path, trace.id, trace.service, trace.status, ...trace.spans.map(span => span.name)))))
 </script>
 
 <template>

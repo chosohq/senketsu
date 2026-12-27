@@ -24,7 +24,11 @@ const longest = computed(() => Math.max(1, ...traces.map(t => t.duration_us)))
             </a>
           </td>
           <td><span class="inline-row"><ServiceIcon :name="trace.service" :catalog />{{ trace.service }}</span></td>
-          <td><span class="badge dot" :class="{ failed: trace.status >= 400 }">{{ trace.status }}</span></td>
+          <td>
+            <span class="badge dot" :class="{ failed: trace.status >= 400 }">{{ trace.status }}</span>
+            <UIcon v-if="trace.downstream_errors" name="i-lucide-triangle-alert" class="text-error"
+              :aria-label="count(trace.downstream_errors, 'downstream error')" />
+          </td>
           <td>
             <div class="row">
               <span aria-hidden="true" class="meter"><span :style="{ width: `${trace.duration_us / longest * 100}%` }" /></span>

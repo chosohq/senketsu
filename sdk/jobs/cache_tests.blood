@@ -23,11 +23,29 @@ test "cache resolves only its named URL and does not include values in errors" {
 }
 
 test "cache rejects session-changing commands before batching" {
-    for name in ["", "EXEC", "multi", "Discard", "AUTH", "select", "SUBSCRIBE", "client"] {
+    for name in [
+        "", "EXEC", "multi", "Discard", "AUTH", "select", "SUBSCRIBE", "client", "watch", "UNWATCH",
+        "fLusHaLL", "FLUSHDB", "swapdb", "shutdown", "config", "keys", "randomkey", "scan", "EVAL",
+        "EVALSHA", "FCALL", "SCRIPT", "MIGRATE", "COPY", "SORT", "BLPOP", "MONITOR", "SET\r\nFLUSHALL"
+    ] {
         assert (try check_cache_command([name.clone()])).is_err()
+        assert (try check_cache_command([name.clone(), "x", "y"])).is_err()
     }
     assert (try check_cache_command([])).is_err()
-    check_cache_command(["HGET", "profile", "name"])?
+    assert (try check_cache_command(["CLIENT", "REPLY", "OFF"])).is_err()
+    assert (try check_cache_command(["CLIENT", "KILL"])).is_err()
+    assert check_cache_command(["HGET", "profile", "name"])? is .First
+}
+
+test "cache command prefixes only keys, including all sources and destinations" {
+    assert cache_command("db:", ["client", "ID"])? == ["client", "ID"]
+    assert cache_command("db:", ["GET", "db:x"])? == ["GET", "db:db:x"]
+    assert cache_command("db:", ["HSET", "x", "y", "v"])? == ["HSET", "db:x", "y", "v"]
+    assert cache_command("db:", ["sMove", "a", "b", "c"])? == ["sMove", "db:a", "db:b", "c"]
+    assert cache_command("db:", ["MSET", "a", "b", "c", "d"])? == ["MSET", "db:a", "b", "db:c", "d"]
+    assert cache_command("db:", ["DEL", "a", "b", "c"])? == ["DEL", "db:a", "db:b", "db:c"]
+    assert (try cache_command("db:", ["RENAME", "x"])) is .Err(.InvalidCommand)
+    assert (try cache_command("db:", ["MSET", "x", "y", "z"])) is .Err(.InvalidCommand)
 }
 
 test "cache pool starts empty and rejects zero capacity before dialing Redis" {
@@ -119,5 +137,206 @@ test "Redis integration: one connection, JSON, atomic TTL writes, pipeline and t
         } else {
             assert (try cache_config(cache)).err() == .Some(.MissingConfig)
         }
+    }
+}
+
+priv fn test_cache() -> (Cache, str) needs { std.sys.Env, std.sys.Clock, std.r#test.Asserts } {
+    let cache = Cache { name: "test-redis" }
+    if std.sys.Env.var(cache.env_key()).is_none() {
+        std.r#test.skip("set SENKETSU_CACHE_TEST_REDIS to a disposable Redis database")
+    }
+    (cache, "counter:${std.sys.Clock.wall().ns}")
+}
+
+test "Redis integration: WATCH rereads after a competing write and commits once" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let clients = cache.pool(1)?
+        defer clients.close()
+        let lease = clients.acquire()?
+        defer lease.release()
+        let peer = cache.connect()?
+        defer peer.close()
+        let commits = "$key:commits"
+        let attempts: u64 = 0
+        let next = lease.conn.watch([key.clone()]) { mut read, mut tx =>
+            attempts += 1
+            let value = read.get_json<u64>(key)? ?? 0
+            if attempts == 1 { peer.set_json<u64>(key, 41, 60)? }
+            tx.set_json(key, value + 1, 60)
+            tx.incr(commits, 1)
+            value + 1
+        }?
+        assert attempts == 2 && next == 42
+        assert peer.get_json<u64>(key)? == .Some(42)
+        assert peer.get(commits)? == .Some("1")
+        assert peer.del(commits)? && peer.del(key)?
+    }
+}
+
+test "Redis integration: WATCH aborts after exactly 64 conflicts and leaves the lease clean" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let clients = cache.pool(1)?
+        defer clients.close()
+        let peer = cache.connect()?
+        defer peer.close()
+        let guard = "$key:guard"
+        let id = {
+            let lease = clients.acquire()?
+            defer lease.release()
+            let attempts: u64 = 0
+            let result = try lease.conn.watch([key.clone(), guard.clone()]) { mut read, mut tx =>
+                attempts += 1
+                let value = read.get(guard)?
+                let _ = peer.incr(guard, 1)?
+                tx.set(key, "uncommitted", 60)
+                value
+            }
+            assert result is .Err(.Aborted)
+            assert attempts == 64
+            assert peer.get(guard)? == .Some("64") && peer.get(key)?.is_none()
+            lease.conn.command(["CLIENT", "ID"])?
+        }
+        assert peer.del(guard)?
+        let next = clients.acquire()?
+        defer next.release()
+        assert next.conn.command(["CLIENT", "ID"])? == id
+        assert next.conn.transaction([["INCR", key.clone()]])? == [.Ok(.Int(1))]
+        assert peer.del(key)?
+    }
+}
+
+test "Redis integration: WATCH callback and queue failures discard changes without leaking state" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let clients = cache.pool(1)?
+        defer clients.close()
+        let peer = cache.connect()?
+        defer peer.close()
+        peer.set(key, "not-json", 60)?
+        let id = {
+            let lease = clients.acquire()?
+            defer lease.release()
+            let rejected = try lease.conn.watch([key.clone()]) { mut read, mut tx =>
+                tx.set(key, "uncommitted", 60)
+                read.get_json<u64>(key)?
+            }
+            assert rejected is .Err(.InvalidJson)
+            assert peer.get(key)? == .Some("not-json")
+            lease.conn.command(["CLIENT", "ID"])?
+        }
+        peer.set(key, "0", 60)?
+        let next = clients.acquire()?
+        defer next.release()
+        assert next.conn.command(["CLIENT", "ID"])? == id
+        assert next.conn.transaction([["INCR", key.clone()]])? == [.Ok(.Int(1))]
+        let attempts: u64 = 0
+        let invalid = try next.conn.watch([key.clone()]) { _, mut tx =>
+            attempts += 1
+            tx.incr(key, 100)
+            tx.command(["SET", key.clone()])?
+        }
+        assert invalid is .Err(.Server)
+        assert attempts == 1 && peer.get(key)? == .Some("1")
+        let wrong_type = try next.conn.watch([key.clone()]) { _, mut tx =>
+            attempts += 1
+            tx.command(["HGET", key.clone(), "field"])?
+            tx.incr(key, 1)
+        }
+        assert wrong_type is .Err(.WrongType)
+        assert attempts == 2 && peer.get(key)? == .Some("2")
+        assert next.conn.command(["CLIENT", "ID"])? == id
+        assert next.conn.del(key)?
+    }
+}
+
+test "Redis integration: a disconnected WATCH is not replayed or returned to the pool" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let clients = cache.pool(1)?
+        defer clients.close()
+        let id = {
+            let lease = clients.acquire()?
+            defer lease.release()
+            let previous = lease.conn.command(["CLIENT", "ID"])?
+            let calls: u64 = 0
+            let disconnected = try lease.conn.watch([key.clone()]) { mut read, mut tx =>
+                calls += 1
+                tx.incr(key, 1)
+                let _ = read.client.cmd_strs(["QUIT"]) catch { e => fail cache_error(e) }
+            }
+            assert disconnected.is_err() && calls == 1
+            assert lease.conn.is_closed()
+            previous
+        }
+        assert clients.stats().idle == 0
+        let next = clients.acquire()?
+        defer next.release()
+        assert next.conn.command(["CLIENT", "ID"])? != id
+        assert next.conn.get(key)?.is_none()
+    }
+}
+
+test "Redis integration: namespaces isolate direct and pooled reads, batches and watched keys" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let other = Cache { name: "test-redis-other" }
+        let clients = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(other.env_key(), url)
+            other.pool(1)?
+        }
+        defer clients.close()
+        let lease = clients.acquire()?
+        defer lease.release()
+        let conn = cache.connect()?
+        defer conn.close()
+        let second = "$key:second"
+        conn.set(key, "a", 60)?
+        conn.set(second, "b", 60)?
+        assert lease.conn.get(key)?.is_none() && lease.conn.ttl(key)? == -2
+        assert lease.conn.command(["GET", key.clone()])? == .Null
+        let values = lease.conn.pipeline([
+            ["mget", key.clone(), second.clone()], ["MSET", key.clone(), "c", second.clone(), "d"]
+        ])?
+        assert values == [.Ok(.Array([.Null, .Null])), .Ok(.SimpleString("OK"))]
+        assert lease.conn.get(key)? == .Some("c") && lease.conn.get(second)? == .Some("d")
+        assert conn.get(key)? == .Some("a") && conn.get(second)? == .Some("b")
+        let attempts: u64 = 0
+        let seen = lease.conn.watch([key.clone()]) { mut read, mut tx =>
+            attempts += 1
+            let previous = read.get(key)?
+            conn.set(key, "changed", 60)?
+            tx.del(key)
+            tx.expire(second, 60)
+            previous
+        }?
+        assert attempts == 1 && seen == .Some("c")
+        assert lease.conn.get(key)?.is_none() && lease.conn.ttl(second)? > 0
+        assert lease.conn.transaction([["DEL", key.clone(), second.clone()]])? == [.Ok(.Int(1))]
+        assert conn.get(key)? == .Some("changed") && conn.get(second)? == .Some("b")
+        assert conn.del(key)? && conn.del(second)?
+    }
+}
+
+test "Redis integration: pipeline retains successful slots around local and server errors" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let replies = conn.pipeline([
+            [], ["SELECT", "1"], ["INCR", key.clone()], ["HGET", key.clone(), "field"],
+            ["MSET", key.clone()], ["SET", key.clone()], ["INCR", key.clone()], ["MULTI"],
+        ])?
+        assert replies == [
+            .Err(.InvalidCommand), .Err(.InvalidCommand), .Ok(.Int(1)), .Err(.WrongType),
+            .Err(.InvalidCommand), .Err(.Server), .Ok(.Int(2)), .Err(.InvalidCommand),
+        ]
+        assert conn.pipeline([[], ["WATCH", key.clone()]])? == [.Err(.InvalidCommand), .Err(.InvalidCommand)]
+        let rejected = try conn.transaction([["INCR", key.clone()], ["SELECT", "1"]])
+        assert rejected is .Err(.InvalidCommand)
+        assert conn.get(key)? == .Some("2")
+        assert conn.del(key)?
     }
 }

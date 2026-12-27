@@ -21,10 +21,20 @@ Usage: bin/senketsu <command>
   provider         Build the cloud identity bridge and its container
   deploy TARGET ACTION   Compose: self-hosted, aws or gcp; plan, migrate, up, status or stop
   plan             Print the app's JSON plan without starting services
-  run [--watch]    Build the dashboard and start local services and the app (default port: 9400)
+  discover ROOT [--locations]   Infer resources and permissions from a Blood package
+  package ACTION   Plan workload bindings or build the local library example
+  policy check POLICY   Check declared service permissions and proposed changes
+  generate MODE PLAN SERVICE SPEC NAMESPACE   Generate a Blood client from OpenAPI
+  generate graphql SCHEMA OPERATIONS NAMESPACE OUTPUT [PATH]   Generate a GraphQL service client
+  generate grpc --protos DIR --out DIR   Generate unary gRPC bindings (run generate grpc setup first)
+  run [--redact] [--watch]    Build the dashboard and start local services and the app (default port: 9400)
+  session ACTION   Start, list, attach, log or stop checkout-local watch sessions
+  namespace fork SOURCE_CHECKOUT | smoke [/path]   Copy stopped local data or check this checkout
   test             Check the dashboard, lint and run Blood and E2E tests with disposable services
   inspect          Print the running app's catalog
-  cron NAME        Trigger a job in the running app
+  mcp              Start a read-only stdio MCP server for the local app
+  trace | metrics | postgres | bucket   Inspect local traces, measurements, tables and objects
+  cron NAME [--execution-id ID]   Trigger or replay a local job
 EOF
 }
 
@@ -33,20 +43,39 @@ die() { printf 'senketsu: %s\n' "$*" >&2; exit 1; }
 case $command in
     help|-h|--help) usage; exit ;;
     deploy) exec bash bin/deploy "$@" ;;
+    package) exec bash bin/package "$@" ;;
+    session) exec bash bin/session "$@" ;;
+    namespace) exec bash bin/namespace "$@" ;;
+    trace|metrics|postgres|bucket) exec bash bin/debug "$command" "$@" ;;
+    status) exec bash bin/session status "$@" ;;
+    policy) exec bash bin/policy "$@" ;;
+    generate)
+        case ${1-} in
+            graphql) shift; exec bash bin/graphql "$@" ;;
+            grpc) shift; exec bash bin/grpc "$@" ;;
+            *) exec bash bin/generate "$@" ;;
+        esac ;;
     provider)
         [[ $# == 0 ]] || die 'provider takes no arguments'
         mkdir -p .senketsu
         (cd providers/bridge && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags='-s -w' -o ../../.senketsu/provider ./cmd/bridge)
         docker build -t "${SENKETSU_PROVIDER_IMAGE:-senketsu-provider}" -f providers/bridge/Dockerfile .
         exit ;;
-    check|setup|plan|inspect|test) [[ $# == 0 ]] || die "$command takes no arguments" ;;
+    check|setup|plan|inspect|test|mcp) [[ $# == 0 ]] || die "$command takes no arguments" ;;
+    discover) [[ $# == 1 || ( $# == 2 && $2 == --locations ) ]] || die 'usage: discover ROOT [--locations]' ;;
     build) [[ $# == 0 || ( $# == 2 && $1 == -o && -n $2 ) ]] || die 'usage: build [-o FILE]' ;;
-    run) [[ $# == 0 || ( $# == 1 && $1 == --watch ) ]] || die 'usage: run [--watch]' ;;
-    cron) [[ $# == 1 && $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die 'usage: cron NAME' ;;
+    run)
+        if [[ ${1-} == --redact ]]; then export SENKETSU_REDACT=1; shift; fi
+        if [[ ${1-} == --detach ]]; then shift; exec bash bin/session start "$@"; fi
+        [[ $# == 0 || ( $# == 1 && $1 == --watch ) ]] || die 'usage: run [--redact] [--watch | --detach [--port N]]' ;;
+    cron)
+        if [[ ${1-} == trigger && $# -ge 2 ]]; then shift; fi
+        [[ ( $# == 1 || ( $# == 3 && $2 == --execution-id && $3 =~ ^[[:graph:]]{1,128}$ ) ) &&
+            $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die 'usage: cron NAME [--execution-id ID]' ;;
     *) usage >&2; exit 2 ;;
 esac
 
-if [[ $command == run || $command == inspect || $command == cron ]]; then
+if [[ $command == run || $command == inspect || $command == cron || $command == mcp ]]; then
     [[ ${SENKETSU_SECURITY_PROFILE-local} == local ]] || die 'dev commands require the local profile'
     [[ ${SENKETSU_TARGET-self-hosted} == self-hosted ]] || die 'use deploy for cloud targets'
     [[ $PORT =~ ^[1-9][0-9]{0,4}$ && $PORT -le 65535 ]] || die 'PORT must be 1..65535'
@@ -59,7 +88,11 @@ dashboard() {
 
 case $command in
     inspect) dashboard catalog; printf '\n'; exit ;;
-    cron) dashboard "cron/$1" --data ''; printf '\n'; exit ;;
+    cron)
+        options=()
+        if [[ $# == 3 ]]; then options=(-H "X-Senketsu-Cron-Execution: $3"); fi
+        dashboard "cron/$1" --data '' "${options[@]}"
+        printf '\n'; exit ;;
 esac
 
 scratch='' app_pid='' postgres=''
@@ -123,8 +156,26 @@ fi
 
 build() { "$blood" --frozen build "$entry" -o "$1"; }
 
+discover() (
+    unset "${!SENKETSU_DB_@}" "${!SENKETSU_CACHE_@}" "${!SENKETSU_SECRET_@}"
+    command -v bun >/dev/null || die 'install Bun 1.5.0 to analyze sources'
+    bun --no-env-file --no-install bin/discover.mjs "$blood" "$@"
+)
+
 case $command in
-    setup) "$blood" pkg fetch; exit ;;
+    setup)
+        "$blood" pkg fetch
+        if [[ -f cli/mcp/package.lock ]]; then (cd cli/mcp && "$blood" pkg fetch); fi
+        exit ;;
+    discover) discover "$@"; exit ;;
+    mcp)
+        [[ ${SENKETSU_BIND_ALL-0} == 0 && ${SENKETSU_DEV-1} == 1 && ${SENKETSU_DATA_MODE-mtls} == mtls &&
+            ! -v SENKETSU_PREVIEW_HOST && $PORT -ge 1024 ]] || die 'mcp requires local loopback development'
+        unset "${!SENKETSU_DB_@}" "${!SENKETSU_CACHE_@}" "${!SENKETSU_SECRET_@}"
+        scratch=$(mktemp -d)
+        (cd cli/mcp && "$blood" --frozen build --dev observer.main -o "$scratch/observer") >&2
+        "$scratch/observer"
+        exit ;;
     check) "$blood" --frozen check; exit ;;
     build)
         output=${2:-.senketsu/app}
@@ -184,7 +235,14 @@ cache() {
     export "$key=redis://$address/0"
 }
 
-resources() { "$1" plan | jq -ersf bin/resources.jq; }
+plan() {
+    if [[ -z ${SENKETSU_SOURCES:-} ]]; then "$1" plan; return; fi
+    "$1" plan >"$scratch/catalog.json" || return 1
+    discover "$SENKETSU_SOURCES" --check "$scratch/catalog.json" >&2 || return 1
+    cat "$scratch/catalog.json"
+}
+
+resources() { plan "$1" | jq -ersf bin/resources.jq; }
 
 dashboard_inputs() {
     find dashboard \( -name node_modules -o -name .nuxt -o -name .output -o -name dist -o -name .cache \) \
@@ -243,7 +301,7 @@ sources() {
 scratch=$(mktemp -d)
 if [[ $command == plan ]]; then
     build "$scratch/app" >&2
-    "$scratch/app" plan
+    plan "$scratch/app"
     exit
 fi
 
@@ -251,7 +309,7 @@ command -v jq >/dev/null || die 'jq is required to read the app plan'
 if [[ $command == test ]]; then
     unset "${!SENKETSU_DB_@}" "${!SENKETSU_CACHE_@}" "${!SENKETSU_SECRET_@}" \
         SENKETSU_TEST_DATABASE_URL SENKETSU_BIND_ALL SENKETSU_PREVIEW_HOST SENKETSU_SECURITY_PROFILE SENKETSU_TARGET \
-        SENKETSU_DASHBOARD
+        SENKETSU_DASHBOARD SENKETSU_DATA_MODE SENKETSU_REDACT
     "$blood" --frozen check
     "$blood" --frozen lint
     state=$scratch
@@ -268,12 +326,15 @@ build "$scratch/app"
 manifest=$(resources "$scratch/app")
 mapfile -t rows <<< "$manifest"
 if [[ $command == run ]]; then
+    exec 4<"$root"
+    flock -sn 4 || die 'namespace fork in progress'
     key=$(printf '%s\0' "$root" "$entry" "${rows[0]}" | sha256sum)
     project=senketsu-${key:0:16}
     state=$home/$project
     mkdir -p "$state"
     exec 9>"$state/run.lock"
     flock -n 9 || die 'this app is already running in this worktree'
+    [[ ! -e $state/fork.pending && ! -L $state/fork.pending ]] || die 'incomplete namespace fork'
     SENKETSU_STORAGE=${SENKETSU_STORAGE:-$state/storage}
 fi
 export SENKETSU_STORAGE SENKETSU_DEV=1 SENKETSU_SQL=${SENKETSU_SQL:-0}

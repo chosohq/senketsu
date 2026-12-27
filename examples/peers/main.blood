@@ -1,0 +1,72 @@
+namespace peers
+
+fn plan() -> senketsu.Catalog {
+    senketsu.Catalog { app: "library", services: [
+        senketsu.Service { name: "reports", calls: ["catalog"], routes: [
+            senketsu.Route { method: "GET", path: "/reports/{id}", public: true },
+        ] },
+        senketsu.Service { name: "catalog", routes: [
+            senketsu.Route { method: "GET", path: "/internal/books/{id}" },
+        ] },
+        senketsu.Service { name: "indexer", calls: ["reports"] },
+    ] }
+}
+
+@derive(std.Json)
+struct Book {
+    id: u64,
+    caller: str,
+    tenant: str,
+    trace: str,
+}
+
+fn tenant() -> senketsu.RequestField<str> { senketsu.RequestField { name: "tenant" } }
+
+layer Reports(move catalog: senketsu.PeerClient): senketsu.Application needs { http.Client, std.sys.Clock } {
+    fn handle(service: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {
+        let key = req.param(0) ?? ""
+        let path = if key == "latest" { "/books/latest" } else {
+            let id = std.num.parse_u64(key) ?? return http.Response.status(400)
+            "books/$id"
+        }
+        tenant().set(mut ctx, "north") ?? return http.Response.status(500)
+        let book = catalog.call<str, Book>(mut ctx, "GET", path, "") ?? return http.Response.status(502)
+        http.Response.json(200, book)
+    }
+}
+
+layer Books: senketsu.PeerApplication {
+    fn handle(caller: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {
+        tenant().from_peer(mut ctx, req) ?? return http.Response.status(400)
+        let field = tenant().get(ctx) ?? return http.Response.status(400)
+        let .Some(name) = field else { return http.Response.status(400) }
+        let key = req.param(0) ?? ""
+        if key == "latest" {
+            return http.Response.status(307).with_header("Location", "http://127.0.0.1:9610/books/7")
+        }
+        let id = std.num.parse_u64(key) ?? return http.Response.status(400)
+        http.Response.json(200, Book { id, caller: caller.clone(), tenant: name, trace: ctx.id() })
+    }
+}
+
+pub fn main() fails { senketsu.InvalidPlan, senketsu.ConfigError, senketsu.CallError,
+    std.sys.IoError, std.Malformed, http.RouteConflict } {
+    provide { std.sys.Host, senketsu.Telemetry.Local } {
+        let catalog = plan()
+        if (std.sys.Env.arg(0) ?? "") == "catalog" {
+            let socket = std.sys.Env.var("SENKETSU_PEER_SOCKET") ?? ""
+            let pins: senketsu.Config<Vec<senketsu.PeerIdentity>> = senketsu.Config { path: "peers.json" }
+            provide { Books } { catalog.serve_peer("catalog", pins.get()?, socket)? }
+        } else {
+            let .Some(runtime) = senketsu.configure(catalog.clone())? else { return }
+            let peer = catalog.resolve_peer("reports", "catalog", "/internal")?
+            let config = http.ClientReactorConfig {
+                allow_http: true, allow_private_ips: true, max_conns_per_host: 32, idle_pool_timeout_ms: 5000,
+            }
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, http.Client.Reactor(config),
+                Reports(move peer), senketsu.Lifecycle.Idle, senketsu.Inspector.None } {
+                runtime.run()?
+            }
+        }
+    }
+}

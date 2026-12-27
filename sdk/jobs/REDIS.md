@@ -1,0 +1,66 @@
+# Redis namespaces, typed commands and optimistic writes
+
+`Cache { name: "sessions" }` reads `SENKETSU_CACHE_SESSIONS`. Both `connect()` and `pool(size)` prefix every logical key with `senketsu:sessions:`. Two named caches can share one Redis URL. A raw Redis client must use the physical key, e.g. `senketsu:sessions:orders:1`. Old unprefixed entries are neither read nor deleted; let the cache warm again or migrate explicitly. Prefixes prevent accidental collisions, not unauthorized access. Use Redis ACLs and isolate untrusted workloads.
+
+Inside `provide { std.sys.Host }`, create the pool once and borrow a lease per unit of work:
+
+```blood
+let cache = senketsu.Cache { name: "sessions" }
+let clients = cache.pool(4)?
+defer clients.close()
+let lease = clients.acquire()?
+defer lease.release()
+let added = lease.conn.hset("user:ada", "name", "Ada")?
+let views = lease.conn.hincr("user:ada", "views", 1)?
+let length = lease.conn.rpush("recent", ["user:ada", "user:grace"])?
+let newest = lease.conn.lindex("recent", -1)?
+let joined = lease.conn.sadd("active", ["ada", "grace"])?
+let score = lease.conn.zincr("leaders", "ada", 1.5)?
+let top = lease.conn.zrevrange_withscores("leaders", 0, 9)?
+```
+
+## Typed commands
+
+Call the same methods on a direct `CacheConnection` or `lease.conn`. These are Blood methods, not wrappers around a Rust runtime. They follow [Encore 2.0.6's Redis groups](https://github.com/encoredev/encore/blob/v2.0.6/sdk/rs/encore/src/storage/redis/commands.rs) without requiring a separate group object. Use Redis 7 for the commands below, including `EXPIRETIME`. The managed storefront's GET/SET-only ACL and proxy are **not** a general Redis endpoint.
+
+| Group | Methods and behavior |
+| --- | --- |
+| [Keys and strings](cache_keys.blood) | `exists`, `key_type`, `touch`, `rename`, `rename_nx`, `copy_key` (same DB, no overwrite), `del_many`, `unlink`. `mget` returns one optional value per key in input order; `mset` and `mset_nx` take `(key, value)` pairs. `get_del` and `get_ex` read and delete or change expiry in one command. `append`, `strlen`, `getrange` and `setrange` use **bytes**; `getrange` returns `Vec<u8>`. |
+| [Expiry and conditions](cache.blood) | `set_options(key, value, expiry, condition)` returns whether Redis wrote the key. Expiry is `.Persist`, `.Keep`, `.Seconds(n)` or `.Milliseconds(n)`; explicit durations must be positive. Condition is `.Always` (default), `.Missing` or `.Present`. `get_ex` takes the same expiry choices. `ttl` and `pttl` return seconds and milliseconds; `expire_time` returns Unix seconds. All three return `-1` for persistent and `-2` for absent keys. `expire`, `pexpire`, `expire_at` (Unix seconds) and `persist` change expiry. A nonpositive relative expiry deletes the key, unlike `set(key, value, 0)` which stores persistently. |
+| [Hashes](cache_hashes.blood) | `hset`, `hset_multiple`, `hset_nx`, `hincr`, `hincr_float`, `hdel`, `hget`, `hmget`, `hgetall`, `hexists`, `hlen`, `hkeys`, `hvals`, `hrandfield`. `hset` counts **new** fields; `hmget` preserves missing fields and duplicates. `hgetall` returns field/value pairs. |
+| [Lists](cache_lists.blood) | `lpush`/`rpush` and `_exists` variants take slices. `lpop`/`rpop` return optional strings; `_count` variants require a positive count and return lists. `lmove(source, destination, .Right, .Left)` moves an item atomically. Also `llen`, `lindex`, `lpos`, `lrange`, `lset`, `ltrim`, `lrem`, `linsert_before` and `linsert_after`. Ranges are inclusive; negative indices count from the tail. |
+| [Sets](cache_sets.blood) | `sadd`, `srem`, `smove`, `scard`, `smembers`, `sismember`, `smismember`, `spop`, `srandmember`, `srandmember_multiple`, `sdiff`, `sinter`, `sunion` and their `store` variants. Do not rely on set order. |
+| [Sorted sets](cache_sorted_sets.blood) | `zadd(key, member, score)`; `zadd_multiple` takes `(score, member)` pairs. `zincr`, `zscore`, `zrank`, `zrevrank`, `zcard`, `zcount`, `zrandmember`, `zrange`, `zrevrange`, `zrangebyscore` (inclusive numeric bounds), `zrem`, `zrembyscore`, `zremrangebyrank`, `zinterstore`, `zunionstore`. Range `_withscores` variants, `zpopmin` and `zpopmax` return `redis.ScoredMember` values with `member` and `score`. |
+| [Bitmaps and HyperLogLog](cache_bits.blood) | `getbit`, `setbit` (returns previous bit), `bitpos`, `bitcount`, `bitcount_range` (byte indices), `bit_and`, `bit_or`, `bit_xor`, `bit_not`. `pfadd`, `pfcount` and `pfmerge` use Redis's **approximate** cardinality estimator. |
+| [GEO](cache_geo.blood) | `geo_add`, `geo_pos` (longitude, latitude), `geo_hash`, `geo_dist`, `geo_radius`, `geo_radius_by_member`. Radius queries use read-only `GEOSEARCH`, nearest first, with an explicit positive result count. Units: `.Meters`, `.Kilometers`, `.Miles`, `.Feet`. |
+| [Streams](cache_streams.blood) | `xadd(key, "*", [("field", "value")])` returns the generated ID; pass an explicit stream ID instead of `"*"` or a fourth argument `.Some(maxlen)` for exact trimming. `xrange` and `xrevrange` take Redis ID bounds and an optional `.Some(count)`. Replies preserve field order and duplicate field names. Also `xlen`, `xdel` and `xtrim`. |
+
+Keys, fields, members and values use UTF-8 strings unless noted. A missing single value is `.None`, not `""`. Do not read arbitrary bitmap data or byte edits as UTF-8. Empty key/value slices for variadic commands fail with `InvalidCommand`; stored values of the wrong Redis type normally fail with `WrongType` (`MGET` returns `.None` for non-string keys per Redis). Invalid numeric contents and integer overflow fail with `Server`. Use bounded ranges and trusted sizes for offsets, result counts and writes; the SDK does not paginate whole-collection reads.
+
+`incr` and `decr` use signed `i64`; `incr_float` uses `f64`. Each counter operation is one atomic Redis command, preserves an existing TTL and does **not** create one. Two successive method calls are not a transaction. To combine an increment and expiry without interleaving, use `transaction` or queue both inside `watch`.
+
+## Optimistic writes
+
+```blood
+let visits = lease.conn.watch(["visits:ada"]) { mut read, mut tx =>
+    let previous = read.get_json<u64>("visits:ada")? ?? 0
+    let next = previous + 1
+    tx.set_json("visits:ada", next, 300)
+    next
+}?
+```
+
+`watch` pins one connection. List **all** keys the decision depends on. The `CacheRead` argument reads immediately: `get`, `get_json<T>`, `mget`, `exists`, `ttl`, `pttl`, `hget`, `hgetall`, `llen`, `lrange`, `sismember`, `smembers`, `zscore`, `zrange_withscores`. The `CacheTransaction` argument queues `set`, `set_json`, `incr`, `expire`, `pexpire`, `persist`, `del`, `hset` and `hincr` locally. `lpush`, `rpush`, `sadd`, `srem`, `zadd` and `command` also queue locally and require `?` for validation errors.
+
+The callback's typed result is returned only after successful `EXEC`. A watched-key conflict reruns the callback with a fresh queue; **64 conflicting attempts** fail with `CacheError.Aborted`. Keep irreversible side effects outside the callback. Callback failures discard the queue and clear the watch. Server and transport failures are not retried; an interrupted `EXEC` may already have committed. Failed cleanup retires the connection.
+
+`command`, `pipeline`, `transaction` and `tx.command` accept separate arguments for [allowlisted commands](cache_commands.blood) with known key positions. Scripts, global key discovery, administration, blocking operations and session changes are refused. A pipeline returns an ordered `Result` per slot, including `InvalidCommand` for local refusals, and still sends valid neighbors. A transaction rejects an invalid batch before execution. Redis does **not** roll back other commands for an execution-time error: `transaction` exposes each result; `watch` reports the first such error without replaying.
+
+Typed operations prefix **every** source and destination, including logical keys already resembling physical keys. `copy_key` does not accept Redis `DB` options; raw `COPY` remains disabled. The sorted-set stores accept only the exact source count, without trailing options. This is not full Encore parity: no typed blocking commands, Redis Pub/Sub, stream consumers, scripts, cluster routing, replica selection or automatic call-site permission tracking.
+
+Run `bin/senketsu test` for disposable Redis and PostgreSQL integration tests. To run only the cache tests after `bin/senketsu setup`, use Blood 0.0.25 and point `SENKETSU_CACHE_TEST_REDIS` at a disposable Redis 7 URL (`redis://127.0.0.1:PORT/0`, optionally `?protocol=2` for RESP2):
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native \
+  sdk/jobs/cache_tests.blood sdk/jobs/cache_typed_tests.blood
+```

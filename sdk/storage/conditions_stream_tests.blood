@@ -1,0 +1,165 @@
+namespace senketsu
+
+@derive(Copy)
+priv struct BucketInputInterrupted {}
+
+priv layer BucketPartialWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() == 65536 {
+            std.sys.Fs.write_all(fd, bytes[0..4096])?
+            fail std.sys.io(.Other { code: std.os.EIO }, "interrupted staging write")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let _ = std.sys.Fs.write_at(fd, at, bytes[0..4])?
+        fail std.sys.io(.Other { code: std.os.EIO }, "interrupted header rewrite")
+    }
+    ..
+}
+
+priv layer BucketRenameInterrupted: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.EIO }, "interrupted publication")
+    }
+    ..
+}
+
+test "bucket interrupted publication leaves a complete revision, and retry reuses the archive" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-publication")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "media", versioned: true }
+        let saved = bucket.upload("file", b"previous")?
+        let options = UploadOptions { condition: .Match { revision: saved.revision.clone() } }
+        provide { BucketRenameInterrupted } {
+            assert (try bucket.upload_stream("file", 0, options) { .None }) is .Err(.Io { .. })
+        }
+        assert bucket.attrs("file")?.revision == saved.revision
+        assert bucket.download("file")? == std.bytes.of_str("previous")
+        assert std.sys.Fs.list(temp.path())?.len() == 3
+        let result = bucket.upload_if_match("file", b"next", saved.revision)?
+        assert result.revision != saved.revision
+        assert bucket.download("file")? == std.bytes.of_str("next")
+        assert bucket.download_version("file", saved.revision)? == std.bytes.of_str("previous")
+        assert std.sys.Fs.list(temp.path())?.len() == 3
+    }
+}
+
+test "bucket failed stream and partial disk writes never publish a body or archive" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-interrupted")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        std.sys.Env.Test.set("SENKETSU_STORAGE", root)
+        let bucket = Bucket { name: "media", versioned: true }
+        let first = bucket.upload("existing", b"original")?
+        let original = std.sys.Fs.read(temp.join(bucket_leaf(bucket, "existing"))?)?
+        for key in ["missing", "existing"] {
+            let calls: u64 = 0
+            let interrupted = try {
+                let _ = bucket.upload_stream(key, 131072, .{}) {
+                    calls += 1
+                    if calls == 1 { .Some(Vec.filled<u8>(65536, 255)) } else {
+                        assert bucket.list("")?.len() == 1
+                        assert bucket.attrs("existing")?.revision == first.revision
+                        assert bucket.download("existing")? == std.bytes.of_str("original")
+                        assert !bucket.exists("missing")?
+                        let found = false
+                        for entry in std.sys.Fs.list(root)? {
+                            if entry.name.contains(".blood-tmp-") {
+                                assert std.sys.Fs.stat("$root/${entry.name}")?.len > 65536
+                                found = true
+                            }
+                        }
+                        assert found
+                        fail BucketInputInterrupted {}
+                    }
+                }?
+                false
+            } catch {
+                BucketInputInterrupted {} => true,
+                _ => ?
+            }
+            assert interrupted
+            assert calls == 2
+            assert std.sys.Fs.list(root)?.len() == 2
+            provide { BucketPartialWrite } {
+                let bytes = Vec.filled<u8>(65536, 13)
+                assert (try bucket.upload(key, bytes)) is .Err(.Io { .. })
+                assert (try bucket.upload_stream(key, 65536, .{}) { .Some(bytes.clone()) }) is .Err(.Io { .. })
+                assert (try bucket.upload_stream(key, 0, .{}) { .None }) is .Err(.Io { .. })
+            }
+            assert std.sys.Fs.list(root)?.len() == 2
+            assert std.sys.Fs.read(temp.join(bucket_leaf(bucket, "existing"))?)? == original
+            assert !bucket.exists("missing")?
+        }
+    }
+}
+
+test "bucket stream validates length and checks conditions at publication" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-stream")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "media", versioned: true }
+        let key = "clip"
+        assert (try bucket.upload_stream(key, 1, .{}) { .None }) is .Err(.InvalidSize)
+        assert (try bucket.upload_stream(key, 1, .{}) { .Some([0, 1]) }) is .Err(.InvalidSize)
+        assert (try bucket.upload_stream(key, 1, .{}) { .Some([]) }) is .Err(.InvalidSize)
+        assert (try bucket.upload_stream(key, std.u64.MAX, .{}) { .None }) is .Err(.InvalidSize)
+        assert !bucket.exists(key)?
+        let options = UploadOptions { condition: .Absent, content_type: "video/example" }
+        let remaining: u64 = 3
+        let saved = bucket.upload_stream(key, 196608, options) {
+            if remaining == 0 { .None } else {
+                remaining -= 1
+                .Some(Vec.filled<u8>(65536, 255))
+            }
+        }?
+        assert remaining == 0
+        assert saved.size == 196608 && saved.content_type == "video/example"
+        let bytes = Vec.filled<u8>(196608, 255)
+        assert saved.etag == bucket_digest(bytes)
+        assert bucket.download(key)? == bytes
+        let condition = UploadOptions { condition: .MatchEtag { etag: saved.etag.clone() } }
+        let done = false
+        let result = try bucket.upload_stream(key, 3, condition) {
+            if done {
+                let _ = bucket.upload_if_etag(key, b"winner", saved.etag)?
+                .None
+            } else {
+                done = true
+                .Some(std.bytes.of_str("new"))
+            }
+        }
+        assert result is .Err(.PreconditionFailed)
+        assert bucket.download(key)? == std.bytes.of_str("winner")
+        assert bucket.download_version(key, saved.revision)? == bytes
+        assert std.sys.Fs.list(temp.path())?.len() == 3
+    }
+}
+
+test "profiled bucket streams to the selected security namespace" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-sha-stream")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = (Bucket { name: "media" }).profiled()
+        let local = bucket.upload_stream("key", 0, .{}) { .None }?
+        assert local.etag == bucket_digest(b"")
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        let n: u64 = 0
+        let saved = bucket.upload_stream("key", 6, .{}) {
+            n += 1
+            if n == 1 { .Some(std.bytes.of_str("ab")) }
+            else if n == 2 { .Some(std.bytes.of_str("cdef")) }
+            else { .None }
+        }?
+        assert saved.etag == secure_digest(b"abcdef")?
+        assert bucket.download("key")? == std.bytes.of_str("abcdef")
+        assert (try bucket.upload_stream("key", 5, .{}) { .None }) is .Err(.InvalidSize)
+        assert bucket.attrs("key")?.revision == saved.revision
+    }
+}

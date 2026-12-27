@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"log/slog"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 	"cloud.google.com/go/auth/httptransport"
 	"github.com/chosohq/senketsu/providers/bridge/contract"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/iamcredentials/v1"
 	"google.golang.org/api/option"
 	"google.golang.org/api/pubsub/v1"
 	"google.golang.org/api/secretmanager/v1"
@@ -35,9 +37,11 @@ var (
 )
 
 type provider struct {
-	objects *storage.ObjectsService
-	broker  *pubsub.ProjectsService
-	secrets *secretmanager.ProjectsSecretsVersionsService
+	objects     *storage.ObjectsService
+	broker      *pubsub.ProjectsService
+	secrets     *secretmanager.ProjectsSecretsVersionsService
+	signer      *iamcredentials.ProjectsServiceAccountsService
+	signerEmail string
 }
 
 func New(ctx context.Context) (contract.Provider, error) {
@@ -95,7 +99,18 @@ func newProvider(ctx context.Context, transport http.RoundTripper) (contract.Pro
 	if err != nil {
 		return nil, contract.ErrUnavailable
 	}
-	return &provider{gcs.Objects, ps.Projects, sm.Projects.Secrets.Versions}, nil
+	p := &provider{objects: gcs.Objects, broker: ps.Projects, secrets: sm.Projects.Secrets.Versions}
+	if email := os.Getenv("SENKETSU_GCS_SIGNER"); email != "" {
+		if !regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$`).MatchString(email) {
+			return nil, contract.ErrInvalid
+		}
+		iam, err := iamcredentials.NewService(ctx, opts...)
+		if err != nil {
+			return nil, contract.ErrUnavailable
+		}
+		p.signer, p.signerEmail = iam.Projects.ServiceAccounts, email
+	}
+	return p, nil
 }
 
 func (p *provider) Do(ctx context.Context, kind, name, action string, req contract.Request) (contract.Response, error) {

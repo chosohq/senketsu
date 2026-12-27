@@ -1,17 +1,25 @@
+locals {
+  object_permissions = {
+    read = "storage.objects.get", write = "storage.objects.create", delete = "storage.objects.delete", list = "storage.objects.list"
+  }
+}
+
 output "service_bindings" {
-  value = { for service in module.catalog.services : service => concat(
-    [for name, bucket in google_storage_bucket.bucket :
-      { resource = "//storage.googleapis.com/projects/_/buckets/${bucket.name}", role = "roles/storage.objectUser" }
-    if local.resources.bucket[name].service == service],
-    [for name, topic in google_pubsub_topic.topic :
-      { resource = "//pubsub.googleapis.com/${topic.id}", role = "roles/pubsub.publisher" }
-    if local.resources.topic[name].service == service],
-    [for name, sub in google_pubsub_subscription.subscription :
-      { resource = "//pubsub.googleapis.com/${sub.id}", role = "roles/pubsub.subscriber" }
-    if local.resources.subscription[name].service == service],
-    [for name, secret in google_secret_manager_secret.secret :
-      { resource = "//secretmanager.googleapis.com/${secret.id}", role = "roles/secretmanager.secretAccessor" }
-    if local.resources.secret[name].service == service]
+  value = { for service, grants in module.catalog.permissions : service => concat(
+    [for name, actions in grants.bucket : {
+      resource    = "//storage.googleapis.com/projects/_/buckets/${google_storage_bucket.bucket[name].name}"
+      role        = null
+      permissions = sort([for action in actions : local.object_permissions[action]])
+    }],
+    [for name in keys(grants.topic) :
+      { resource = "//pubsub.googleapis.com/${google_pubsub_topic.topic[name].id}", role = "roles/pubsub.publisher" }
+    ],
+    [for name in keys(grants.subscription) :
+      { resource = "//pubsub.googleapis.com/${google_pubsub_subscription.subscription[name].id}", role = "roles/pubsub.subscriber" }
+    ],
+    [for name in keys(grants.secret) :
+      { resource = "//secretmanager.googleapis.com/${google_secret_manager_secret.secret[name].id}", role = "roles/secretmanager.secretAccessor" }
+    ]
   ) }
 }
 

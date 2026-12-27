@@ -1,0 +1,107 @@
+namespace senketsu
+
+@derive(Copy, Show)
+pub enum TestError {
+    UnsafeFixture,
+    LateFixture,
+    FailedFixture,
+    WrongScope,
+    WrongTopic,
+    AlreadyDelivering,
+    DeliveryLimit,
+    Timeout { requests: i64, deliveries: i64 },
+}
+
+pub struct TestData {
+    priv id: str,
+    priv database: Database,
+    priv env: std.sys.EnvMap,
+    priv redis_config: redis.Config,
+}
+
+pub linear struct TestScope {
+    priv admin: pg.Conn,
+    priv files: std.r#test.TempDir,
+    priv data: TestData,
+    priv used: bool = false,
+    priv failed: bool = false,
+}
+
+priv fn test_settings() -> (pg.Config, redis.Config) needs { std.sys.Env } fails { TestError } {
+    if external_security() { fail .UnsafeFixture }
+    let db = database_config(Database { name: "sdk_test" }) ?? fail .UnsafeFixture
+    let cache = cache_config(Cache { name: "test-redis" }) ?? fail .UnsafeFixture
+    if db.host != "127.0.0.1" || db.port < 1024 || db.database != "_sdk_test" || db.user != "postgres"
+        || db.password.len() != 48 || !std.enc.is_lower_hex(db.password) || !(db.sslmode is .Disable)
+        || !db.options.is_empty() || cache.host != "127.0.0.1" || cache.port < 1024 || cache.db != 0
+        || !cache.username.is_empty() || !cache.password.is_empty() || !(cache.tls is .Disable) {
+        fail .UnsafeFixture
+    }
+    (db, cache)
+}
+
+pub fn TestScope.create(database: Database) -> TestScope
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { TestError, pg.Error, std.sys.IoError, std.os.Errno } {
+    let (config, redis_config) = test_settings()?
+    let seed = std.sys.Random.bytes(16)?
+    if seed.len() != 16 { fail .UnsafeFixture }
+    let id = "skt_${std.enc.hex_str(seed)}"
+    let files = std.r#test.TempDir.with_prefix("senketsu-test")?
+    errdefer files.close_quiet()
+    let url = "postgres://postgres:${config.password}@127.0.0.1:${config.port}/$id?sslmode=disable"
+    let env = std.sys.EnvMap.from([
+        (database.env_key()?, url), ("SENKETSU_STORAGE", files.path()),
+    ]) ?? fail .UnsafeFixture
+    let admin = pg.connect(config)?
+    errdefer admin.close()
+    let _ = admin.simple_query("CREATE DATABASE $id TEMPLATE template0")?
+    errdefer { let _ = admin.simple_query("DROP DATABASE $id") ?? [] }
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        let _ = database.migrate()?
+        let db = database.open()?
+        defer db.close()
+        broker_schema(mut db)?
+        let _ = db.simple_query("CREATE TABLE senketsu_test_requests (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY)")?
+    }
+    TestScope {
+        admin: move admin, files: move files,
+        data: TestData { id, database: database.clone(), env, redis_config },
+    }
+}
+
+@inline
+pub fn TestScope.load(mut owner: TestScope, setup: TestData -> () from { setup } fails E)
+    fails { TestError, E } {
+    if owner.used { fail .LateFixture }
+    owner.used = true
+    owner.failed = true
+    setup(owner.data)?
+    owner.failed = false
+}
+
+pub fn TestScope.data(mut owner: TestScope) -> TestData fails { TestError } {
+    if owner.failed { fail .FailedFixture }
+    owner.used = true
+    owner.data.clone()
+}
+
+pub fn TestData.id(data: TestData) -> str { data.id.clone() }
+
+pub fn TestData.environment(data: TestData) -> std.sys.EnvMap { data.env.clone() }
+
+pub fn TestData.open(data: TestData) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    provide { std.sys.Env.Fixed(data.environment()) } { data.database.open()? }
+}
+
+pub fn TestScope.close(move owner: TestScope)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error, std.sys.IoError, CacheError } {
+    let TestScope { admin, files, data, .. } = move owner
+    defer admin.close()
+    defer files.close()?
+    defer { let _ = admin.simple_query("DROP DATABASE ${data.id}")? }
+    clear_test_cache(data)?
+}

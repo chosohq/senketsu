@@ -1,0 +1,74 @@
+namespace senketsu
+
+priv fn test_shop_plan() -> Catalog {
+    Catalog { app: "shop", services: [
+        Service { name: "frontend", calls: ["orders"] },
+        Service { name: "orders", routes: [Route { method: "POST", path: "/cart", public: true }] },
+    ] }
+}
+
+test "service test peers enforce the graph and return 501 for the requested peer and path" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let plan = test_shop_plan()
+        plan.validate()?
+        assert (try plan.test_peer("orders", "frontend", "/cart")) is .Err(.Forbidden)
+        let peer = plan.test_peer("frontend", "orders", "/cart")?
+        let ctx = Context.start(RequestInfo { method: "POST", service: "frontend", pattern: "/cart" })?
+        assert (try peer.call<str, str>(mut ctx, "POST", "/cart", "")) is .Err(.Status(501))
+        let reply = http.Client.execute(http.ClientRequest.new(.Post, "http://orders.invalid/cart"))?
+        assert reply.status == 501
+        assert std.text.from_utf8(reply.body)?.contains("orders /cart")
+    }
+}
+
+test "service events retry the failing item only, independently of policy and other subscriptions" {
+    let topic = Topic.new<str>("cart.changed")
+    let payment = topic.subscription("payment")
+    payment.policy = .{ max_attempts: 1, retry_ms: 600_000 }
+    let stock = topic.subscription("stock")
+    let journal = TestTopic.record(topic)
+    assert journal.publish("first") == 1
+    let fields: Map<str, str> = Map.new()
+    fields.insert("customer", "42")
+    assert journal.publish_with("second", move fields) == 2
+    assert journal.published()[0].attempt == 0
+    let failed = try journal.deliver(payment) { mut _, move msg =>
+        assert msg.attempt == 1
+        if msg.id == 2 { fail TestError.WrongScope }
+    }
+    assert failed is .Err(.WrongScope)
+    assert journal.deliver(stock, { mut _, move msg =>
+        assert msg.attempt == 1
+        assert msg.id <= 2
+    })? == 2
+    assert journal.deliver(payment, { mut queue, move msg =>
+        if msg.id == 2 {
+            assert msg.attempt == 2
+            assert msg.data == "second"
+            assert msg.fields.lookup("customer") == .Some("42")
+            assert queue.publish("third") == 3
+        } else {
+            assert msg.id == 3 && msg.data == "third" && msg.attempt == 1
+        }
+    })? == 2
+    assert journal.deliver(payment, { mut _, move _ => assert false })? == 0
+    assert journal.deliver(stock, { mut _, move msg => assert msg.id == 3 && msg.attempt == 1 })? == 1
+    assert journal.published().len() == 3
+    assert journal.published()[1].data == "second"
+    assert journal.published()[1].attempt == 0
+    let other = Topic.new<str>("other").subscription("stock")
+    assert (try journal.deliver(other, { mut _, move _ => () })) is .Err(.WrongTopic)
+}
+
+test "service event delivery bounds recursive publication without losing the next item" {
+    let topic = Topic.new<u64>("loop")
+    let queue = TestTopic.record(topic)
+    let sub = topic.subscription("head")
+    let _ = queue.publish(1)
+    let overflow = try queue.deliver(sub) { mut out, move msg =>
+        let _ = out.publish(msg.id + 1)
+    }
+    assert overflow is .Err(.DeliveryLimit)
+    assert queue.published().len() == 10_001
+    assert queue.deliver(sub, { mut _, move msg => assert msg.id == 10_001 && msg.attempt == 1 })? == 1
+}

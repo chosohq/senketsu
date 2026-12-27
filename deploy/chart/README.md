@@ -13,7 +13,9 @@ helm template shop "$chart" -f "$chart/values-$target.yaml" --kube-version 1.33.
 bash tests/chart.sh
 ```
 
-The test needs Linux amd64, Bash, curl, tar, sha256sum, jq, OpenSSL 3 and Docker. It downloads checksum-pinned Helm, yq and kubeconform, uses revision-pinned Kubernetes and cert-manager schemas, checks nine renders and both issuer examples, and runs the rendered HAProxy command locally with disposable certificates. It simulates kubelet restarting the edge after rotation. It does **not** contact a cluster, ACME, DNS providers or cloud APIs, or test controller behavior.
+The test needs Linux amd64, Bash, curl, tar, sha256sum, jq, OpenSSL 3 and Docker. It downloads checksum-pinned Helm, yq and kubeconform, uses revision-pinned Kubernetes and cert-manager schemas, checks eleven renders and both issuer examples, and runs the rendered HAProxy command locally with disposable certificates. It simulates kubelet restarting the edge after rotation. It does **not** contact a cluster, ACME, DNS providers or cloud APIs, or test controller behavior.
+
+With Helm 4.3.0, yq 4.55.1, jq and kubeconform 0.8.0 on `PATH`, run `bash tests/autoscale.sh` for the scaling matrix. It renders installs and upgrades, checks rejected values, compares the scaled and fixed workloads (including mTLS, identity and NetworkPolicy), and validates the manifests against the same pinned Kubernetes 1.33 schemas. It does not exercise a metrics server, scaling decisions, evictions or live rollouts.
 
 ## Target prerequisites
 
@@ -35,7 +37,8 @@ Put environment-specific overrides in a separate file, e.g. `site.yaml` outside 
 
 - `postgres.host` and `redis.host` must resolve in the pod and match the respective server certificate SANs. Set `postgres.cidr` and `redis.cidr` to narrow, reachable external IPv4 ranges. The policy permits TCP 5432 and 6379 respectively and cluster DNS; set `dnsCIDR` for a node-local or custom DNS resolver. Verify CNI behavior after NAT. Cloud runtimes additionally allow outbound HTTPS and, on GKE, metadata. Limit HTTPS to the required provider endpoints using a separate egress firewall. NetworkPolicies are additive.
 - Follow the [secure profile](../secure/README.md) for a clean PostgreSQL `orders` database (`hostssl cert`, role = client CN), and a dedicated TLS-only, client-certificate-required Redis with restricted ACLs. PgBouncer verifies the PostgreSQL server name and chain; HAProxy verifies the Redis name and chain and sends SNI. These are **not** drop-in RDS, Cloud SQL, ElastiCache or Memorystore authentication adapters.
-- **Self-hosted only:** `receipts.claimName` must reference a dedicated private PVC writable by UID/GID 65532. Prefer encrypted `ReadWriteOncePod` storage with backups. Only the storefront mounts `/data`. The claim is not deleted by Helm. Cloud targets use the bound bucket, without a PVC. All targets have one replica and `Recreate` updates; this is not HA.
+- **Self-hosted only:** `receipts.claimName` must reference a dedicated private PVC writable by UID/GID 65532. Prefer encrypted `ReadWriteOncePod` storage with backups. Only the storefront mounts `/data`. The claim is not deleted by Helm. This mode requires one replica and `Recreate` updates.
+- **Cloud only:** use fixed `replicas` (1–16, default 1) or [CPU autoscaling](#cloud-autoscaling). Each pod runs an API, scheduler and worker against shared infrastructure. Run migrations first and ensure overlapping versions use compatible payloads, grants and schedules.
 - Pre-create distinct namespace Secrets from a trusted PKI via a secret manager. Use separate trust domains for callers, PostgreSQL and Redis clients. Keep all CA signing keys elsewhere.
 
 | Value | Required PEM keys | Mounted by |
@@ -44,6 +47,21 @@ Put environment-specific overrides in a separate file, e.g. `site.yaml` outside 
 | `postgres.ownerSecret` | `ca.crt`, `client.crt` (CN `senketsu_owner`), `client.key` | Migration PgBouncer only |
 | `tls.edgeSecret` | `callers.crt`, `redis-ca.crt`, `cache.pem` (Redis client chain and key); also `ingress.pem` (server chain and key) in offline mode | HAProxy |
 | `tls.secretName` | `tls.crt`, `tls.key` managed by cert-manager in public mode only | HAProxy |
+
+## Cloud autoscaling
+
+Scaling is **off by default**. For an AWS or GCP runtime with the Kubernetes resource metrics API (`metrics.k8s.io`, e.g. Metrics Server), preview the opt-in settings:
+
+```sh
+helm template shop deploy/chart -f deploy/chart/values-aws.yaml --kube-version 1.33.0 \
+  --set autoscaling.enabled=true,autoscaling.minReplicas=2,autoscaling.maxReplicas=8
+```
+
+Leave `replicas` at 1. The chart rejects a conflicting fixed count, self-hosted scaling and scaling the migration Job. It omits `Deployment.spec.replicas` so subsequent Helm upgrades do not reset the HPA's desired count. The `autoscaling/v2` HPA targets the **whole pod**, not the worker independently. Choose integers `2 ≤ minReplicas ≤ maxReplicas ≤ 16`. On installation or when switching from fixed counts, the Deployment may temporarily run at one replica until the controller reconciles. Plan that transition and check HPA conditions and ready replicas before admitting traffic or draining nodes.
+
+`autoscaling.targetCPUUtilizationPercentage` (1–100, default 70) targets average pod CPU utilization relative to requests, not a CPU limit or queue depth. Set `autoscaling.cpuRequestMillicores` per container (1–8000 each). The [example requests](values.yaml) total 600m across `storefront`, `worker` and the three native sidecars. Tune them against measured load. Check that every running container reports CPU and has a request, and alert on missing metrics and queue lag: a blocked worker may use little CPU.
+
+Cloud rolling updates allow one surge pod and zero planned unavailable replicas, with five seconds of readiness before counting a replacement as available. Fixed counts above one and autoscaled deployments use a soft spread across nodes and a `policy/v1` disruption budget allowing one unavailable pod for voluntary evictions. The budget does **not** constrain HPA scale-down, updates or node failure. The HPA stabilizes scale-down recommendations for five minutes and limits normal scale-in to one pod per minute. Budget node capacity and database connections for the maximum, surge and draining pods. These controls do not guarantee availability.
 
 ## TLS and renewal
 
@@ -62,8 +80,8 @@ Review rendered manifests first. In a maintenance window, bootstrap a **new** da
 
 ```sh
 values=(-f "$chart/values-$target.yaml" -f /secure/site.yaml)
-helm install shop-migrate "$chart" -n shop "${values[@]}" --set migration.enabled=true --wait --wait-for-jobs
+helm install shop-migrate "$chart" -n shop "${values[@]}" --set migration.enabled=true,autoscaling.enabled=false --wait --wait-for-jobs
 helm uninstall shop-migrate -n shop
 ```
 
-The Job has a separate pod, unannotated ServiceAccount and owner-only PgBouncer; its native sidecar stops when `migrate` exits. Inspect and remove a failed Job before retrying. As the database owner, apply [grants.sql](../secure/grants.sql) in `orders` after migrations. Then run `helm upgrade --install shop "$chart" -n shop "${values[@]}" --wait`. Verify `/readyz` via HTTPS using the correct server trust and a valid caller certificate, and verify that anonymous calls fail. Back up the database and receipts together. Do not run overlapping migrations or runtime replicas.
+The Job has a separate pod, unannotated ServiceAccount and owner-only PgBouncer; its native sidecar stops when `migrate` exits. Inspect and remove a failed Job before retrying. As the database owner, apply [grants.sql](../secure/grants.sql) in `orders` after migrations. Then run `helm upgrade --install shop "$chart" -n shop "${values[@]}" --wait`. Verify `/readyz` via HTTPS using the correct server trust and a valid caller certificate, and verify that anonymous calls fail. Back up the database and receipts together. Do not run overlapping migrations.

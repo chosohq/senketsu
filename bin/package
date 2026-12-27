@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+
+usage() {
+    printf '%s\n' \
+        'Usage: bin/senketsu package plan CATALOG TOPOLOGY development|preview [aws|gcp BINDINGS]' \
+        '       bin/senketsu package build CATALOG TOPOLOGY development|preview OUTPUT' \
+        'Build runs locally for the two-service library example only. See deploy/workloads/README.md.'
+}
+die() { printf 'senketsu package: %s\n' "$*" >&2; exit 1; }
+
+target=self-hosted
+case ${1:-help} in
+    help|-h|--help) usage; exit ;;
+    plan)
+        if (( $# == 6 )); then
+            [[ $5 == aws || $5 == gcp ]] || die 'expected aws or gcp with a bindings file'
+            target=$5
+        elif (( $# != 4 )); then usage >&2; exit 2; fi ;;
+    build) if (( $# != 5 )); then usage >&2; exit 2; fi ;;
+    *) usage >&2; exit 2 ;;
+esac
+[[ $4 == development || $4 == preview ]] || die 'environment must be development or preview'
+
+example=deploy/workloads
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+manifest() {
+    local dest=$scratch/$2.json
+    head -c 1048577 -- "$1" > "$dest"
+    (( $(wc -c < "$dest") <= 1048576 )) || die "$2 exceeds 1 MiB"
+    jq -ne --stream '
+        reduce inputs as $e ({};
+          ($e[0] | if ($e | length) == 1 then .[:-1] else . end | tojson) as $path
+          | if has($path) then error("duplicate key") else .[$path] = true end)
+        | has("[]")
+    ' "$dest" >/dev/null 2>&1 || die "invalid $2 JSON or duplicate key"
+}
+manifest "$2" catalog
+manifest "$3" topology
+if [[ $target == self-hosted ]]; then : > "$scratch/providers.json"; else manifest "$6" providers; fi
+jq -enS --slurpfile catalog "$scratch/catalog.json" --slurpfile topology "$scratch/topology.json" \
+    --slurpfile providers "$scratch/providers.json" --arg target "$target" --arg environment "$4" \
+    -f bin/package.jq > "$scratch/plan.json"
+if [[ $1 == plan ]]; then cat "$scratch/plan.json"; exit; fi
+
+out=$5
+[[ -n $out && $out != -* && ! -e $out && ! -L $out ]] || die 'use a new output directory'
+jq -e --slurpfile fixture "$example/library.json" --slurpfile input "$scratch/catalog.json" '
+    $fixture == $input and .workers == {"catalog.index": .placement.catalog}
+    and (.gateways | keys) == ["edge"] and .gateways.edge.service == "reader"
+    and (.workloads[.placement.catalog].app_configs.catalog.PageSize | type == "number" and . >= 1 and . <= 100)
+    and (.workloads | keys | all(. != "postgres" and . != "migrate" and . != "schedule" and . != "index"))
+' "$scratch/plan.json" >/dev/null || die 'build requires the library catalog, reader edge and catalog.index worker'
+
+mkdir -p "$scratch/src/examples" "$scratch/src/bin"
+cp workspace.blood package.lock "$scratch/src/"
+cp -R sdk "$scratch/src/"
+cp bin/senketsu "$scratch/src/bin/"
+cp -R "$example/app" "$scratch/src/examples/library"
+(
+    cd "$scratch/src"
+    BLOOD_CPU=generic SENKETSU_ENTRY=library.main bin/senketsu build -o "$scratch/library"
+)
+mkdir -p -- "$(dirname -- "$out")"
+mkdir -- "$out"
+cp "$scratch/plan.json" "$out/"
+cp "$example/init.sql" "$out/"
+chmod 0444 "$out/init.sql"
+tag=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+for group in $(jq -r '.workloads | keys[]' "$scratch/plan.json"); do
+    ctx=$scratch/build-$group
+    mkdir -p "$ctx/migrations"
+    cp "$scratch/library" "$ctx/"
+    cp "$example/library.json" "$ctx/catalog.json"
+    jq -S --arg group "$group" '.workloads[$group]' "$scratch/plan.json" > "$ctx/runtime.json"
+    cp "$ctx/runtime.json" "$out/$group.runtime.json"
+    if jq -e '.hosted_services | index("catalog") != null' "$ctx/runtime.json" >/dev/null; then
+        cp "$example/migrations/"*.up.sql "$ctx/migrations/"
+    fi
+    image="senketsu-library-$group:$tag"
+    docker build --quiet --network=none -f "$example/Dockerfile" -t "$image" "$ctx"
+    printf '%s\n' "$image" >> "$out/images"
+done
+jq -S --arg tag "$tag" -f "$example/compose.jq" "$scratch/plan.json" > "$out/compose.json"
+printf 'Built local library workloads: %s/compose.json\n' "$out"

@@ -1,0 +1,203 @@
+namespace senketsu
+
+@derive(Copy, std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+priv struct TestQuota {
+    max: u64 = 100,
+    burst: u64 = 3,
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+priv struct TestLimits {
+    name: str,
+    quota: TestQuota = TestQuota {},
+    zones: Vec<str> = ["default"],
+    label: Option<str>,
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TestQuotaPatch {
+    max: Option<u64>,
+    burst: Option<u64>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TestLimitsPatch {
+    name: Option<str>,
+    quota: Option<TestQuotaPatch>,
+    zones: Option<Vec<str>>,
+    label: Option<str>,
+}
+
+priv fn invalid_limits_patch(patch: TestLimitsPatch) -> Option<str> {
+    if patch.quota is .Some(quota) && quota.max == .Some(0) { return .Some("quota.max") }
+    .None
+}
+
+priv fn invalid_limits(limits: TestLimits) -> Option<str> {
+    if limits.quota.burst > limits.quota.max { return .Some("quota.burst") }
+    .None
+}
+
+test "local config layers merge objects, replace lists and restore defaults on delete" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/shop")?
+        std.sys.write_text("/shop/limits.config.json",
+            r#"{"name":"base","quota":{"max":80,"burst":12},"zones":["a","b"],"label":"legacy"}"#)?
+        std.sys.write_text("/shop/limits.local.config.json", r#"{"quota":{"max":65},"name":"local"}"#)?
+        std.sys.write_text("/shop/limits.@west.config.json", r#"{"name":"west","zones":["c"]}"#)?
+        let source = ConfigLayers { directory: "/shop", name: "limits", environment: .Local, environment_name: "west" }
+        let live = source.open(invalid_limits_patch, invalid_limits)?
+        let original = live.get()
+        let modified = live.get()
+        modified.zones.push("private")
+        assert live.current().zones == ["c"]
+        assert original.name == "west"
+        assert original.quota == TestQuota { max: 65, burst: 12 }
+        assert original.zones == ["c"]
+        assert original.label == .Some("legacy")
+        std.sys.write_text("/shop/limits.user.config.json",
+            r#"{"name":"user","quota":{"burst":null},"zones":[],"label":null}"#)?
+        assert live.reload()?
+        assert live.current().name == "user"
+        assert live.current().quota == TestQuota { max: 65, burst: 3 }
+        assert live.current().zones.is_empty()
+        assert live.current().label.is_none()
+        std.sys.write_text("/shop/limits.user.config.json",
+            r#"{"label":null, "zones":[], "quota":{"burst":null}, "na\u006de":"user"}"#)?
+        assert !live.reload()?
+        std.sys.write_text("/shop/limits.user.config.json", r#"{"quota":null,"zones":null}"#)?
+        assert live.reload()?
+        assert live.current().quota == TestQuota {}
+        assert live.current().zones == ["default"]
+        assert original.quota.burst == 12
+        assert original.zones == ["c"]
+        std.sys.Fs.remove("/shop/limits.user.config.json")?
+        assert live.reload()?
+        assert live.get() == original
+    }
+}
+
+test "oversized or linked config layers are not treated as missing overrides" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-config-bounds")?
+        defer std.r#test.TempDir.close(move temp)?
+        let base = temp.join("limits.config.json")?
+        let overlay = temp.join("limits.preview.config.json")?
+        std.sys.write_text(base, r#"{"name":"base","quota":{"max":18446744073709551615}}"#)?
+        let source = ConfigLayers { directory: temp.path(), name: "limits", environment: .Preview }
+        let live = source.open(invalid_limits_patch, invalid_limits)?
+        assert live.current().quota.max == std.u64.MAX
+        std.sys.Fs.symlink(base, overlay)?
+        assert (try live.reload()) is .Err(.Read { .. })
+        std.sys.Fs.remove(overlay)?
+        std.sys.Fs.write(overlay, Vec.filled<u8>(CONFIG_LAYER_LIMIT + 1, 32))?
+        assert (try live.reload()) is .Err(.Read { kind: .Invalid, .. })
+        assert live.current().quota.max == std.u64.MAX
+        std.sys.write_text(overlay, r#"{"label":"west"}"#)?
+        assert live.reload()?
+        assert live.current().quota.max == std.u64.MAX
+        assert live.current().label == .Some("west")
+    }
+}
+
+test "typed partial layers and complete config are both validated before startup" {
+    provide { std.sys.MemFs } {
+        let source = ConfigLayers { directory: "/app", name: "limits", environment: .Test }
+        assert (try source.open(invalid_limits_patch, invalid_limits)) is .Err(.Read { .. })
+        std.sys.Fs.make_dir_all("/app")?
+        assert (try source.open(invalid_limits_patch, invalid_limits)) is .Err(.Decode { .. })
+        let base = "/app/limits.config.json"
+        let overlay = "/app/limits.test.config.json"
+        std.sys.write_text(overlay, r#"{"name":"test","quota":{"max":50}}"#)?
+        std.sys.write_text(base, r#"{"quota":{"max":"bad"}}"#)?
+        let .Err(.Decode { path, field, .. }) = try source.open(invalid_limits_patch, invalid_limits)
+            else { assert false; return }
+        assert path == base
+        assert field == .Some("max")
+        std.sys.write_text(base, r#"{"quota":{"max":0}}"#)?
+        let .Err(.Invalid { path: bad_path, field: bad_field }) = try source.open(invalid_limits_patch, invalid_limits)
+            else { assert false; return }
+        assert bad_path == base
+        assert bad_field == "quota.max"
+        std.sys.write_text(base, r#"{"quota":{"burst":55}}"#)?
+        let .Err(.Invalid { path: merged, field: conflict }) = try source.open(invalid_limits_patch, invalid_limits)
+            else { assert false; return }
+        assert merged == "/app/limits.<merged>"
+        assert conflict == "quota.burst"
+        std.sys.write_text(base, r#"{"quota":{"burst":12}}"#)?
+        let live = source.open(invalid_limits_patch, invalid_limits)?
+        assert live.current().name == "test"
+        assert live.current().quota == TestQuota { max: 50, burst: 12 }
+    }
+}
+
+test "failed reloads preserve the last coherent snapshot and recover on the next valid edit" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-config")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("limits.config.json")?
+        let source = ConfigLayers { directory: temp.path(), name: "limits", environment: .Local }
+        std.sys.Fs.write_atomic(path, r#"{"name":"original","quota":{"max":99},"zones":["north","west"]}"#)?
+        let live = source.open(invalid_limits_patch, invalid_limits)?
+        let old = live.get()
+        std.sys.Fs.write_atomic(path, r#"{"name":"second","quota":{"max":6},"zones":["new"]}"#)?
+        assert live.reload()?
+        let good = live.get()
+        assert good.name == "second"
+        assert good.zones == ["new"]
+        assert old.name == "original"
+        assert old.quota.max == 99
+        assert old.zones == ["north", "west"]
+        for invalid in [
+            r#"{"name":"partial""#, r#"{"name":null}"#, r#"{"name":"bad","quota":{"max":1}}"#,
+            r#"{"name":"bad","quota":{"max":0}}"#, r#"{"name":"bad","quota":{"max":-1}}"#,
+            r#"{"name":"bad","zones":[9]}"#, r#"{"name":"bad","unknown":true}"#,
+            r#"{"name":"bad","na\u006de":"duplicate"}"#, r#"{"name":"\udfff"}"#, "null", "[]",
+        ] {
+            std.sys.Fs.write_atomic(path, invalid)?
+            assert (try live.reload()).is_err()
+            assert live.current() == good
+        }
+        std.sys.Fs.write_atomic(path, b"\xff")?
+        assert (try live.reload()) is .Err(.Encoding { .. })
+        assert live.current() == good
+        std.sys.Fs.remove(path)?
+        assert (try live.reload()) is .Err(.Decode { .. })
+        assert live.current() == good
+        std.sys.Fs.write_atomic(path, r#"{"name":"recovered"}"#)?
+        assert live.reload()?
+        assert live.current().name == "recovered"
+        assert live.current().quota == TestQuota {}
+        assert good.quota.max == 6
+    }
+}
+
+test "config ignores user overrides outside local runs and confines the selected environment" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/limits.config.json", r#"{"name":"base"}"#)?
+        std.sys.write_text("/app/limits.user.config.json", "broken developer override")?
+        std.sys.write_text("/app/limits.test.config.json", r#"{"name":"test"}"#)?
+        std.sys.write_text("/app/limits.production.config.json", r#"{"name":"production","zones":["prod"]}"#)?
+        std.sys.write_text("/app/limits.@west.config.json", r#"{"name":"west","label":"named"}"#)?
+        let source = ConfigLayers { directory: "/app", name: "limits", environment: .Test }
+        assert source.open(invalid_limits_patch, invalid_limits)?.current().name == "test"
+        source.deployed_override = .Some(r#"{"name":"deployed"}"#)
+        assert (try source.open(invalid_limits_patch, invalid_limits)) is .Err(.Invalid { .. })
+        source.environment = .Production
+        source.environment_name = "west"
+        let live = source.open(invalid_limits_patch, invalid_limits)?
+        assert live.current().name == "deployed"
+        assert live.current().zones == ["prod"]
+        assert live.current().label == .Some("named")
+        source.environment_name = "../outside"
+        assert (try source.open(invalid_limits_patch, invalid_limits)) is .Err(.Invalid { .. })
+        source.environment_name = ""
+        source.name = "../limits"
+        assert (try source.open(invalid_limits_patch, invalid_limits)) is .Err(.Invalid { .. })
+    }
+}

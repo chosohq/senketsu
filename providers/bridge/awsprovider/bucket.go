@@ -34,6 +34,8 @@ func (p *provider) bucket(ctx context.Context, name, action string, req contract
 		return contract.Response{}, contract.ErrInvalid
 	}
 	switch action {
+	case "sign-download", "sign-upload":
+		return p.signedURL(ctx, name, action, req)
 	case "get":
 		out, err := p.objects.GetObject(ctx, &s3.GetObjectInput{Bucket: &name, Key: &req.Key})
 		if err != nil {
@@ -67,6 +69,34 @@ func (p *provider) bucket(ctx context.Context, name, action string, req contract
 		return contract.Response{}, serviceError(err)
 	}
 	return contract.Response{}, contract.ErrInvalid
+}
+
+func (p *provider) signedURL(ctx context.Context, name, action string, req contract.Request) (contract.Response, error) {
+	ttl, err := req.Lifetime()
+	if err != nil {
+		return contract.Response{}, err
+	}
+	client := s3.NewPresignClient(p.objects, s3.WithPresignExpires(ttl),
+		s3.WithPresignClientFromClientOptions(func(o *s3.Options) {
+			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		}))
+	region := p.objects.Options().Region
+	host := name + ".s3." + region + ".amazonaws.com"
+	if len(region) > 3 && region[:3] == "cn-" {
+		host += ".cn"
+	}
+	if action == "sign-download" {
+		get, err := client.PresignGetObject(ctx, &s3.GetObjectInput{Bucket: &name, Key: &req.Key})
+		if err != nil {
+			return contract.Response{}, contract.ErrUnavailable
+		}
+		return contract.SignedURL(get.URL, host)
+	}
+	put, err := client.PresignPutObject(ctx, &s3.PutObjectInput{Bucket: &name, Key: &req.Key})
+	if err != nil {
+		return contract.Response{}, contract.ErrUnavailable
+	}
+	return contract.SignedURL(put.URL, host)
 }
 
 func (p *provider) list(ctx context.Context, name string, req contract.Request) (contract.Response, error) {

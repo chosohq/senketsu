@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+
+scratch=$(mktemp -d)
+pids=()
+cleanup() {
+    for pid in "${pids[@]}"; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+
+fixtures=codegen/testdata
+plan=$fixtures/plan.json
+spec=$fixtures/books.json
+package=$scratch/examples/hello
+mkdir -p "$package"
+
+generate() { bin/senketsu generate "$@"; }
+reject() {
+    local expected=$1
+    shift
+    if generate "$@" >"$scratch/out" 2>"$scratch/error" || [[ -s $scratch/out ]] ||
+        ! grep -Fq "$expected" "$scratch/error"; then
+        printf 'Expected rejection (%s) for generate %s\n' "$expected" "$*" >&2
+        head "$scratch/error" >&2
+        exit 1
+    fi
+}
+invalid() {
+    jq "$1" "$spec" >"$scratch/bad.json"
+    reject "$2" gateway "$plan" book-store "$scratch/bad.json" hello.books
+}
+
+jq -S '.paths["/shelves/{shelf}/books/{id}"].parameters |= reverse' "$spec" >"$scratch/reordered.json"
+for mode in internal gateway; do
+    name=books
+    if [[ $mode == gateway ]]; then name=public_books; fi
+    file=$package/$name.blood
+    generate "$mode" "$plan" book-store "$spec" "hello.$name" >"$file"
+    diff -u "$fixtures/$mode.golden" "$file"
+    generate "$mode" "$plan" book-store "$spec" "hello.$name" | cmp "$file" -
+    generate "$mode" "$plan" book-store "$scratch/reordered.json" "hello.$name" | cmp "$file" -
+done
+grep -Fq 'pub fn Client.restock(' "$package/books.blood"
+if grep -E 'Inventory|restock|PATCH' "$package/public_books.blood" ||
+    grep -F 'passthrough' "$package"/*.blood; then exit 1; fi
+jq '.paths = {}' "$spec" >"$scratch/empty.json"
+generate internal "$plan" book-store "$scratch/empty.json" hello.empty >"$package/empty.blood"
+[[ $(<"$package/empty.blood") == 'namespace hello.empty' ]]
+jq '.services[2].routes |= map(if .method == "POST" then .method = "PUT"
+    elif .method == "PATCH" then .method = "DELETE" else . end)' "$plan" >"$scratch/other-plan.json"
+jq '.openapi = "3.0.3" | .paths["/books"] |= {put: .post}
+    | .paths["/shelves/{shelf}/books/{id}"] |= {parameters, delete: .patch}
+    | .components.schemas.Inventory.properties.price = {"type":"number","format":"float"}' \
+    "$spec" >"$scratch/other.json"
+generate internal "$scratch/other-plan.json" book-store "$scratch/other.json" hello.other >"$package/other.blood"
+grep -Fq '"PUT", path, body' "$package/other.blood"
+grep -Fq '"DELETE", path, body' "$package/other.blood"
+
+reject 'usage:' unknown "$plan" book-store "$spec" hello.books
+reject 'invalid Blood namespace' internal "$plan" book-store "$spec" ''
+reject 'invalid Blood namespace' internal "$plan" book-store "$spec" 'hello.books$'
+reject 'unknown or duplicate service' gateway "$plan" missing "$spec" hello.books
+jq '.services[2].routes[1].public = "false"' "$plan" >"$scratch/bad-plan.json"
+reject 'invalid catalog route' gateway "$scratch/bad-plan.json" book-store "$spec" hello.books
+jq '.services[2].routes |= . + [.[0]]' "$plan" >"$scratch/bad-plan.json"
+reject 'duplicate catalog route' gateway "$scratch/bad-plan.json" book-store "$spec" hello.books
+jq 'del(.services[2].routes[0])' "$plan" >"$scratch/bad-plan.json"
+reject 'undeclared catalog route' gateway "$scratch/bad-plan.json" book-store "$spec" hello.books
+printf '%s\n' '{"paths":{"/books":{"get":{}}},"paths":{}}' >"$scratch/duplicate.json"
+reject 'duplicate JSON key' gateway "$plan" book-store "$scratch/duplicate.json" hello.books
+invalid '.openapi = "2.0"' 'expected OpenAPI'
+invalid '.servers = [{"url":"https://untrusted.invalid"}]' 'unsupported OpenAPI'
+invalid 'del(.paths[].patch.operationId)' 'operationId'
+invalid '.paths["/books"].post.operationId = "restock"' 'duplicate operationId'
+invalid '.paths["/books"].post.operationId = "name\n"' 'operationId'
+invalid '.paths["/books"].post.operationId = "fn"' 'operationId'
+invalid '.paths["/books"].post.operationId = "resolve"' 'operationId'
+invalid '.paths["/books"].trace = {}' 'unsupported path item'
+invalid '.paths["/partial-{id}"] = {}' 'invalid path'
+invalid '.paths["/foo/../bar"] = {}' 'invalid path'
+invalid '.paths["//untrusted"] = {}' 'invalid path'
+invalid ".paths[\"/bad/\$origin\"] = {}" 'invalid path'
+invalid '.paths["/shelves/{shelf}/books/{id}"].parameters[0].required = false' 'invalid path or query'
+invalid '.paths["/shelves/{shelf}/books/{id}"].parameters[0].name = "key"' 'must match template'
+invalid '.paths["/shelves/{shelf}/books/{id}"].parameters |= . + [.[0]]' 'duplicate parameter'
+invalid '.paths["/shelves/{shelf}/books/{id}"].get.parameters[0].in = "header"' 'invalid path or query'
+invalid '.paths["/shelves/{shelf}/books/{id}"].get.requestBody = {}' 'GET cannot'
+invalid '.paths["/books"].post.requestBody.required = false' 'required JSON request'
+invalid '.paths["/books"].post.responses["204"] = {"description":"empty"}' 'one JSON success'
+ref=".components.schemas.Book.properties.authors.items.\"\$ref\""
+invalid "$ref = \"https://untrusted.invalid/author\"" 'invalid local reference'
+invalid "$ref = \"../author.json\"" 'invalid local reference'
+invalid "$ref = \"#/components/schemas/Missing\"" 'invalid local reference'
+invalid "$ref = \"#/components/schemas/Book\"" 'recursive schema'
+invalid '.components.schemas.Book.properties.authors.items.type = "string"' 'invalid local reference'
+invalid ".components.schemas.Book.properties[\"x\$bad\"] = {\"type\":\"string\"}" 'invalid property name'
+invalid '.components.schemas.Book.required += ["unknown"]' 'invalid required properties'
+invalid '.components.schemas.Book.properties.title.type = "unknown"' 'unsupported scalar'
+
+cp -R sdk workspace.blood package.lock "$plan" "$scratch"
+cp examples/hello/package.blood "$fixtures/main.blood" "$package"
+cd "$scratch"
+export BLOOD_TOOLCHAIN=local SENKETSU_SECURITY_PROFILE=local SENKETSU_TARGET=self-hosted
+blood=${XDG_DATA_HOME:-"$HOME/.local/share"}/senketsu/blood-0.0.25/blood
+if [[ ! -x $blood ]]; then blood=blood; fi
+"$blood" --frozen check examples/hello
+"$blood" --frozen lint examples/hello
+BLOOD_NO_VERDICT_CACHE=1 "$blood" --frozen test examples/hello/main.blood
+"$blood" --frozen build hello.main -o app
+
+for mode in internal gateway; do
+    ./app "$mode" >"$mode.port" &
+    pids+=("$!")
+    deadline=$((SECONDS + 10))
+    until [[ -s $mode.port ]]; do
+        kill -0 "${pids[-1]}"
+        (( SECONDS < deadline )) || exit 1
+        sleep .05
+    done
+    [[ $(<"$mode.port") =~ ^[1-9][0-9]{0,4}$ ]]
+done
+SENKETSU_SERVICE_BOOK_STORE="http://127.0.0.1:$(<internal.port)" \
+    SENKETSU_GATEWAY="http://127.0.0.1:$(<gateway.port)" ./app
+echo 'Generated Blood clients passed validation, snapshots and live loopback calls'

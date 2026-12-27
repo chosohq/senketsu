@@ -16,6 +16,7 @@ variable "catalog" {
     app       = string
     services  = list(object({ name = string }))
     resources = list(object({ kind = string, name = string, service = string, detail = string }))
+    uses      = optional(list(object({ service = string, kind = string, name = string, action = string })), [])
   })
   nullable = false
 
@@ -54,10 +55,26 @@ variable "catalog" {
     condition     = alltrue([for r in var.catalog.resources : length(regexall("\\S+", r.detail)) == 5 if r.kind == "cron"])
     error_message = "A cron detail must be a five-field UTC schedule."
   }
+
+  validation {
+    condition = length(distinct(var.catalog.uses)) == length(var.catalog.uses) && alltrue([
+      for edge in var.catalog.uses : contains(var.catalog.services[*].name, edge.service) &&
+      contains(lookup(local.actions, edge.kind, []), edge.action) &&
+      anytrue([for r in var.catalog.resources :
+        r.kind == edge.kind && r.name == edge.name &&
+        (!contains(["secret", "config"], r.kind) || r.service == edge.service)
+      ])
+    ])
+    error_message = "Declare each use once with a known service, resource and action. Secrets and config require the owner."
+  }
 }
 
 locals {
-  kinds = ["bucket", "topic", "subscription", "secret", "database", "cache", "cron", "config"]
+  actions = {
+    database = ["read", "write"], cache = ["read", "write"], bucket = ["read", "write", "delete", "list"],
+    topic    = ["publish"], subscription = ["consume"], secret = ["read"], config = ["read"], cron = ["run"]
+  }
+  kinds = keys(local.actions)
   slugs = [for r in var.catalog.resources : replace(lower(r.name), "/[._]/", "-")]
   ids   = [for i, r in var.catalog.resources : "${var.prefix}-${r.kind}-${local.slugs[i]}"]
 }
@@ -94,4 +111,12 @@ output "cron_plan" {
 
 output "services" {
   value = toset(var.catalog.services[*].name)
+}
+
+output "permissions" {
+  value = { for service in var.catalog.services[*].name : service => {
+    for kind in local.kinds : kind => {
+      for edge in var.catalog.uses : edge.name => edge.action... if edge.kind == kind && edge.service == service
+    }
+  } }
 }

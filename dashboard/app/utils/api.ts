@@ -6,7 +6,7 @@ export async function dev<T>(path: string, signal: AbortSignal, body?: object): 
     ...(body && {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Senketsu': 'dashboard' },
-      body: JSON.stringify(body),
+      body: path.startsWith('cron/') ? '' : JSON.stringify(body),
     }),
   })
   const text = await response.text()

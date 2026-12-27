@@ -3,19 +3,30 @@ namespace storefront
 fn cloud_invoices() -> senketsu.CloudBucket { senketsu.CloudBucket { name: invoices().name } }
 
 fn forward_order(pool: sql.pg.Pool) -> bool
-    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { senketsu.Telemetry, http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { sql.Error, pg.Error, senketsu.CloudError } {
     let lease = pool.acquire()?
     defer pool.release(move lease)
     let .Some(delivery) = receipts().claim(mut lease.conn)? else { return false }
     let topic: senketsu.CloudTopic<Order> = senketsu.CloudTopic { name: placed().name }
-    let _ = topic.publish(delivery.data) catch {
+    let ctx = senketsu.Context.start(senketsu.RequestInfo {
+        method: "RELAY", service: "orders", pattern: topic.name.clone(), parent: delivery.meta.traceparent.clone(),
+    }) ?? fail senketsu.CloudError.Unavailable
+    let sent = false
+    defer senketsu.Telemetry.record(ctx.finish(if sent { 200 } else { 503 }))
+    ctx.begin(senketsu.Operation { service: "orders", name: "SEND order-placed", kind: "pubsub", resource: topic.name.clone() })
+    let meta = senketsu.MessageContext {
+        traceparent: ctx.traceparent(), fields: delivery.meta.fields.clone(), attributes: delivery.meta.attributes.clone(),
+    }
+    let _ = topic.publish_with_context(delivery.data, meta) catch {
         e => {
             let _ = delivery.retry(mut lease.conn, "publish")?
             fail e
         }
     }
-    delivery.ack(mut lease.conn)?
+    ctx.end(true)
+    sent = delivery.ack(mut lease.conn)?
+    sent
 }
 
 fn store_receipt(order: Order) needs { http.Client } fails { senketsu.CloudError } {
@@ -30,20 +41,28 @@ fn store_receipt(order: Order) needs { http.Client } fails { senketsu.CloudError
     }
 }
 
-fn pull_receipt() -> bool needs { http.Client } fails { senketsu.CloudError } {
+fn pull_receipt() -> bool needs { senketsu.Telemetry, http.Client, std.sys.Clock, std.sys.Random } fails { senketsu.CloudError } {
     let sub: senketsu.CloudSubscription<Order> = senketsu.CloudSubscription { name: receipts().name }
-    let .Some(msg) = sub.pull()? else { return false }
+    let .Some(msg) = sub.pull(true)? else { return false }
+    let ctx = senketsu.Context.start(senketsu.RequestInfo {
+        method: "SUB", service: "receipts", pattern: sub.name.clone(), parent: msg.meta.traceparent.clone(),
+    }) ?? fail senketsu.CloudError.Unavailable
+    let done = false
+    defer senketsu.Telemetry.record(ctx.finish(if done { 200 } else { 503 }))
+    ctx.begin(senketsu.Operation { service: "receipts", name: "PUT receipt", kind: "bucket", resource: invoices().name })
     store_receipt(msg.data) catch {
         e => {
             msg.retry()?
             fail e
         }
     }
+    ctx.end(true)
     msg.ack()?
+    done = true
     true
 }
 
-fn cloud_worker() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns,
+fn cloud_worker() -> u8 needs { senketsu.Telemetry, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns,
     std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, http.Client } {
     let pool = orders_db().pool(2) ?? return problem("Invalid worker database binding")
     defer pool.close()
@@ -62,6 +81,8 @@ fn cloud_worker() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys
             std.sys.Stdio.eprintln("Order forwarding failed; retrying")
             false
         }
+        let before_pull = std.sys.Signals.wait(signals, .Some(0)) ?? return problem("Worker signal failure")
+        if before_pull.is_some() { break }
         let received = pull_receipt() ?? {
             std.sys.Stdio.eprintln("Receipt delivery failed; retrying")
             false

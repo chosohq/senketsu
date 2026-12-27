@@ -10,19 +10,13 @@ pub layer Gateway(move plan: Catalog): http.App needs { Application, Telemetry, 
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        if !valid_gateway_path(req) { return http.Response.text(400, "invalid_argument") }
+        if reserved_path(req.path()) { return http.Response.status(404) }
         if http.unmatched_response(req) is .Some(r) { return r }
         let .Some(owner) = plan.services.get_view(req.route_id.to_u64() / 65536) else {
             return http.Response.status(404)
         }
-        let ctx = Context.start(RequestInfo {
-            service: owner.name.clone(), method: http.method_name(req.method()), pattern: req.pattern.clone(),
-        })
-            ?? return http.Response.status(503)
-        let id = ctx.id()
-        let response = Application.handle(owner.name, req, mut ctx)
-        let answer = response.with_header("X-Trace-Id", id)
-        Telemetry.record(ctx.finish(answer.status))
-        answer
+        gateway_call(owner.name, mut req, Rewrite {}, GatewayPolicy {}, [])
     }
 }
 
@@ -54,15 +48,14 @@ pub fn Catalog.resolve(c: Catalog, caller: str, target: str) -> Client needs { s
 
 pub fn Catalog.client(c: Catalog, caller: str, target: str, origin: str) -> Client fails { CallError } {
     if !c.can_call(caller, target) { fail .Forbidden }
-    let prefix: u64 = if origin.starts_with("http://") { 7 } else if origin.starts_with("https://") { 8 } else {
+    let url = http.parse_url(origin) ?? fail .Configuration
+    if !(origin.starts_with("http://") || origin.starts_with("https://")) || origin.contains("?")
+        || origin.contains("#") || origin.ends_with("/") || !valid_path(url.target) {
         fail .Configuration
     }
-    if origin.len() <= prefix { fail .Configuration }
-    for i in prefix..origin.len() {
-        let ch = origin.byte(i)
-        if !(letter(ch) || (ch >= 48 && ch <= 57) || ch == 45 || ch == 46 || ch == 58) {
-            fail .Configuration
-        }
+    for i in 0..url.host.len() {
+        let ch = url.host.byte(i)
+        if !(letter(ch) || (ch >= 48 && ch <= 57) || ch == 45 || ch == 46) { fail .Configuration }
     }
     Client { target: target.clone(), origin: origin.clone() }
 }
@@ -70,13 +63,22 @@ pub fn Catalog.client(c: Catalog, caller: str, target: str, origin: str) -> Clie
 pub fn Client.call<I: std.Json, O: std.Json>(c: Client, mut ctx: Context, method: str, path: str, input: I) -> O
     needs { http.Client, std.sys.Clock } fails { CallError } {
     let .Some(verb) = routing_method(method) else { fail .Configuration }
-    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") || path.contains("#") {
+    let relative = if path.starts_with("/") { path.clone() } else { "/$path" }
+    let end = relative.find("?") ?? relative.len()
+    if path.is_empty() || path.contains("\\") || path.contains("#") || !valid_path(relative[..end]) {
         fail .Configuration
+    }
+    if !path.starts_with("/") {
+        let first = std.bytes.find_byte(relative, 1, end, '/')
+        if relative[1..first].contains(":") { fail .Configuration }
+    }
+    for i in end..relative.len() {
+        if relative.byte(i) <= 32 || relative.byte(i) >= 127 { fail .Configuration }
     }
     ctx.begin(Operation { service: c.target.clone(), kind: "client", name: "$method ${c.target}", resource: c.target.clone() })
     let success = false
     defer ctx.end(success)
-    let request = http.ClientRequest.new(verb, "${c.origin}$path")
+    let request = http.ClientRequest.new(verb, "${c.origin}$relative")
         .with_timeout(http.ClientTimeout { total_ms: 5000 })
         .with_max_response_bytes(1048576)
         .with_header("traceparent", ctx.traceparent()) ?? fail .Configuration
