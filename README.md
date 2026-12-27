@@ -76,6 +76,7 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | [PostgreSQL](sdk/database/README.md) · [Readers](sdk/database/READERS.md) · [ClickHouse](sdk/clickhouse/README.md) | Pools, migrations, typed cardinality checks, read-only roles and dirty migration recovery |
 | [Messages](sdk/broker/README.md) | JSON, bytes and Protobuf, checked attribute filters, trace propagation, ordered keys, batches, retry and replay |
 | [Local settings](docs/settings.md) | Load app and service defaults plus scoped secrets, check deployment selectors and isolate test overrides |
+| [Typed config](sdk/storage/CONFIG.md) · [CLI](docs/config-cli.md) · [Deployment](docs/config-deploy.md) | Derive schemas from Blood types, validate JSON and TOML, and update service readers without restarting |
 | [Objects](sdk/storage/README.md) · [Conditions](sdk/storage/CONDITIONS.md) · [Settings](sdk/storage/CONFIG.md) | Streaming writes, ETags, revisions, retention, scoped secrets and validated configuration reloads |
 | [Redis](sdk/jobs/REDIS.md) · [Cron](sdk/jobs/DURABILITY.md) | Key namespaces, optimistic transactions and PostgreSQL-backed missed runs |
 | [Isolated tests](sdk/testing/README.md) · [Service policy](policy/README.md) | Independent fixtures, explicit event delivery, declared permission checks and removal previews |
@@ -120,6 +121,8 @@ bash tests/images.sh
 bash tests/sessions.sh
 bash tests/settings.sh
 bash tests/settings-watch.sh
+bun test tests/config-cli.test.mjs tests/config-live.test.mjs
+bash tests/config-deploy.sh
 bash tests/namespaces.sh
 bash tests/debug.sh
 bash tests/workloads.sh

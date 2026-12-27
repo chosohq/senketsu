@@ -85,6 +85,13 @@ test("two services reload typed values in place and keep rejected edits out of l
     replace("sales/limits.user.config.toml", `[billing]\ntoken = "${secret}"\n`)
     await until(() => diagnostics().includes("limits.user.config.toml"))
     expect(await read("sales")).toEqual(first)
+    const refused = Bun.spawn([`/proc/${processId[0]}/exe`], {
+      cwd, stdout:log, stderr:log, timeout:5000,
+      env:{...env, PORT:String(await freePort()), SENKETSU_DEV:"1", SENKETSU_ENV_TYPE:"local",
+        SENKETSU_ENV_NAME:"local", SENKETSU_CONFIG_DIRS:JSON.stringify({"":root, sales:join(root,"sales"), support:join(root,"support")})},
+    })
+    expect(await refused.exited).not.toBe(0)
+    expect(refused.signalCode).toBeNull()
     replace("support/limits.config.json", '{"tickets":21}')
     await until(async () => (await read("support")).tickets === 21)
     expect(await read("sales")).toEqual(first)
@@ -112,6 +119,10 @@ test("two services reload typed values in place and keep rejected edits out of l
     expect(recovered.limit).toBe(88)
     expect(recovered.initial).toBe(80)
     expect(recovered.banner == null).toBe(true)
+    const command = Bun.spawn(["bin/senketsu", "config", "set", "sales.limits", "billing.limit", "91",
+      "--env-type", "local", "--settings", "examples/configured"], {cwd, env, stdout:log, stderr:log, timeout:90000})
+    expect(await command.exited).toBe(0)
+    await until(async () => (await read("sales")).updated === 91)
     expect(identity(child.pid)).toEqual(processId)
     const catalog = await read("dev/catalog")
     expect(JSON.stringify(catalog)).not.toContain(secret)
@@ -124,4 +135,4 @@ test("two services reload typed values in place and keep rejected edits out of l
     closeSync(log)
     rmSync(cwd, {recursive:true, force:true})
   }
-}, 180000)
+}, 260000)
