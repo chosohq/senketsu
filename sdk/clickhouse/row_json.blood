@@ -1,0 +1,126 @@
+namespace senketsu
+
+priv fn ch_json_item(mut p: std.json.Pull, mut remaining: u64, depth: u64)
+    -> ClickHouseValue fails { std.json.Bad, ClickHouseFetchError } {
+    if remaining == 0 || depth > 64 { fail .TooLarge }
+    remaining -= 1
+    match p.peek_kind()? {
+        .Null => { p.read_null()?; .Null },
+        .Bool => .Bool(p.read_bool()?),
+        .Str => .String(std.bytes.of_str(p.read_str()?)),
+        .Number => {
+            let s = std.bytes.to_str(p.read_raw()?) ?? fail .Decode("invalid JSON number")
+            let unsigned: Option<u64> = try std.num.parse_u64(s)
+            if unsigned is .Some(n) { return .UInt(n) }
+            let signed: Option<i64> = try std.num.parse_i64(s)
+            if signed is .Some(n) { return .Int(n) }
+            .Decimal(s)
+        },
+        .Array => {
+            p.enter_array()?
+            let items: Vec<ClickHouseValue> = []
+            loop {
+                if p.next_elem_kind()? is .None { break }
+                items.push(ch_json_item(mut p, mut remaining, depth + 1)?)
+            }
+            .Array(items)
+        },
+        .Object => {
+            p.enter_object()?
+            let entries: Vec<(ClickHouseValue, ClickHouseValue)> = []
+            loop {
+                let .Some(raw) = p.next_field_key()? else { break }
+                let key = std.bytes.of_str(std.json.key_str(raw)?)
+                entries.push((.String(key), ch_json_item(mut p, mut remaining, depth + 1)?))
+            }
+            .Map(entries)
+        },
+    }
+}
+
+priv fn ch_read_json(text: str) -> ClickHouseValue fails { ClickHouseFetchError } {
+    let p = std.json.Pull.new(text)
+    let remaining: u64 = 65536
+    let value = ch_json_item(mut p, mut remaining, 0) catch {
+        std.json.Bad { .. } => fail .Decode("invalid JSON column"),
+        _ => ?,
+    }
+    if !p.at_end() { fail .Decode("trailing data in JSON column") }
+    value
+}
+
+priv fn ch_dynamic(value: ClickHouseValue, depth: u64) -> std.json.Value fails { ClickHouseFetchError } {
+    if depth > 64 { fail .TooLarge }
+    match value {
+        .Null => .Null,
+        .Bool(b) => .Bool { value: b },
+        .Int(_) | .UInt(_) | .Int128(_) | .UInt128(_) => .Number { value: std.json.Number { text: ch_text(value)? } },
+        .Time(seconds) => .Number { value: std.json.Number { text: "$seconds" } },
+        .Float32(_) | .Float64(_) | .Time64 { .. } => {
+            let n = ch_float(value)?
+            if !n.is_finite() { return .Null }
+            .Number { value: std.json.Number { text: std.json.encode(n) } }
+        },
+        .Json(text) => std.json.decode<std.json.Value>(text) ?? fail .Decode("invalid JSON column"),
+        .Array(xs) | .Tuple(xs) => {
+            let items = std.buf.new<std.json.Value>()
+            for x in xs { items.push(ch_dynamic(x, depth + 1)?) }
+            .List { items }
+        },
+        .Map(entries) => {
+            let obj = std.json.object()
+            for entry in entries {
+                obj.keys.push(ch_text(entry.0)?)
+                obj.values.push(ch_dynamic(entry.1, depth + 1)?)
+            }
+            obj.finish()
+        },
+        _ => .Str { value: ch_text(value)? },
+    }
+}
+
+impl ClickHouseDecode for std.json.Value {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        match source {
+            .Row(row) => {
+                ch_check_shape(row)?
+                let obj = std.json.object()
+                for i in 0..row.len() {
+                    obj.keys.push(row.columns[i].name.clone())
+                    obj.values.push(ch_dynamic(row.values[i], 0)?)
+                }
+                obj.finish()
+            },
+            .Value(v) => ch_dynamic(v, 0)?,
+            .Missing => fail .Decode("missing value"),
+        }
+    }
+
+    fn decode_clickhouse_json(text: str) -> Self fails { ClickHouseFetchError } {
+        std.json.decode<Self>(text) ?? fail .Decode("invalid JSON column")
+    }
+}
+
+impl ClickHouseDecode for std.json.Number {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        let text = ch_text(ch_scalar(source)?)?
+        std.json.decode<Self>(text) ?? fail .Decode("expected an exact decimal number")
+    }
+}
+
+@derive(Copy)
+pub struct ClickHouseJson<T: std.Json> {
+    pub value: T,
+}
+
+impl<T: std.Json> ClickHouseDecode for ClickHouseJson<T> {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        let v: std.json.Value = ClickHouseDecode.decode_clickhouse(source)?
+        ClickHouseDecode.decode_clickhouse_json(std.json.encode(v))?
+    }
+
+    fn decode_clickhouse_json(text: str) -> Self fails { ClickHouseFetchError } {
+        let value = std.json.decode<T>(text) ?? fail .Decode("incompatible JSON target")
+        ClickHouseJson { value }
+    }
+}

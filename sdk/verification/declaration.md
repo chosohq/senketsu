@@ -78,34 +78,34 @@ DELETE, HEAD and OPTIONS.
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| declaration-app-name | sdk/catalog.blood:109 | The application name must be an ordinary label. |
-| declaration-service-count | sdk/catalog.blood:109 | A catalog must contain 1–65535 services. |
-| declaration-service-name | sdk/catalog.blood:115 | Service names must be components. |
-| declaration-service-identity | sdk/catalog.blood:115 | No two services may have the same name, even in different domains or folders. |
-| declaration-route-capacity | sdk/catalog.blood:118 | A service may declare at most 65536 routes, preserving distinct packed route IDs. |
-| declaration-route-form | sdk/catalog.blood:121 | A declared route needs a supported HTTP method and an absolute path with no query, fragment, space or doubled slash. |
-| declaration-route-identity | sdk/catalog.blood:126 | The same service cannot repeat a method and path even at different visibility levels. |
-| declaration-public-identity | sdk/catalog.blood:130 | Public method and path pairs must be unique across services. |
-| declaration-public-reservations | sdk/catalog.blood:129 | Public declarations may not claim /healthz, /readyz, /dev or its descendants. |
-| declaration-public-patterns | sdk/catalog.blood:196 | Public routes must compile together without malformed patterns or ambiguous captures. |
-| declaration-call-target | sdk/catalog.blood:138 | A service may call only a different declared service. |
-| declaration-call-identity | sdk/catalog.blood:138 | Each caller may declare a target at most once. |
-| declaration-call-direction | sdk/catalog.blood:103 | Call permission requires a direct edge from the requested caller to the target, never its reverse or a transitive path. |
-| declaration-resource-kind | sdk/catalog.blood:175 | A resource must have a kind in the action matrix even if no service uses it. |
-| declaration-resource-name | sdk/catalog.blood:71 | Resource names use ordinary labels except for topics allowing interior dots, databases using interior underscores instead of hyphens and excluding the senketsu_ prefix, and secret or config using 1–63 character ASCII identifiers. |
-| declaration-resource-owner | sdk/catalog.blood:159 | Each resource names a declared service except explicitly shared and global secrets, which have no private owner. |
-| declaration-resource-identity | sdk/catalog.blood:160 | Resource keys must be unique; service-scoped secret and config names can recur across owners. |
-| declaration-owner-lookup | sdk/catalog.blood:96 | Catalog membership requires an exact owner, kind and name match, not merely a matching use. |
-| declaration-subscription-topic | sdk/catalog.blood:165 | A subscription must name an existing topic in its detail, regardless of owner or declaration order. |
-| declaration-subscription-identity | sdk/catalog.blood:156 | Different topics may use the same local name; no topic can repeat a name, even across services. |
-| declaration-subscription-lookup | sdk/catalog.blood:91 | Membership requires the owning service and exact topic for a shared name. An unambiguous short lookup remains valid. |
-| declaration-subscription-consume | sdk/catalog.blood:180 | Consumption must name the owning service's exact declared queue and may not repeat the same grant. |
-| declaration-cron-schedule | sdk/catalog.blood:172 | A cron detail must pass job schedule validation before the catalog is accepted. |
-| declaration-use-service | sdk/catalog.blood:187 | A use must originate from a declared service. |
-| declaration-use-action | sdk/catalog.blood:45 | Each declared action must be valid for its resource kind under the action matrix. |
-| declaration-use-resolution | sdk/catalog.blood:184 | Uses must resolve a declared key; private secret and config uses are confined to their service. |
-| declaration-use-identity | sdk/catalog.blood:187 | No service may repeat a use of the same kind, name and action. |
-| declaration-source-isolation | bin/senketsu:213 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
+| declaration-app-name | sdk/catalog.blood:115 | The application name must be an ordinary label. |
+| declaration-service-count | sdk/catalog.blood:115 | A catalog must contain 1–65535 services. |
+| declaration-service-name | sdk/catalog.blood:121 | Service names must be components. |
+| declaration-service-identity | sdk/catalog.blood:121 | No two services may have the same name, even in different domains or folders. |
+| declaration-route-capacity | sdk/catalog.blood:124 | A service may declare at most 65536 routes, preserving distinct packed route IDs. |
+| declaration-route-form | sdk/catalog.blood:127 | A declared route needs a supported HTTP method and an absolute path with no query, fragment, space or doubled slash. |
+| declaration-route-identity | sdk/catalog.blood:132 | The same service cannot repeat a method and path even at different visibility levels. |
+| declaration-public-identity | sdk/catalog.blood:136 | Public method and path pairs must be unique across services. |
+| declaration-public-reservations | sdk/catalog.blood:135 | Public declarations may not claim /healthz, /readyz, /dev or its descendants. |
+| declaration-public-patterns | sdk/catalog.blood:205 | Public routes must compile together without malformed patterns or ambiguous captures. |
+| declaration-call-target | sdk/catalog.blood:144 | A service may call only a different declared service. |
+| declaration-call-identity | sdk/catalog.blood:144 | Each caller may declare a target at most once. |
+| declaration-call-direction | sdk/catalog.blood:109 | Call permission requires a direct edge from the requested caller to the target, never its reverse or a transitive path. |
+| declaration-resource-kind | sdk/catalog.blood:181 | A resource must have a kind in the action matrix even if no service uses it. |
+| declaration-resource-name | sdk/catalog.blood:77 | Resource names use ordinary labels except for topics allowing interior dots, databases using interior underscores instead of hyphens and excluding the senketsu_ prefix, and secret or config using 1–63 character ASCII identifiers. |
+| declaration-resource-owner | sdk/catalog.blood:165 | Each resource names a declared service except explicitly shared and global secrets, which have no private owner. |
+| declaration-resource-identity | sdk/catalog.blood:166 | Resource keys must be unique; service-scoped secret and config names can recur across owners. |
+| declaration-owner-lookup | sdk/catalog.blood:102 | Catalog membership requires an exact owner, kind and name match, not merely a matching use. |
+| declaration-subscription-topic | sdk/catalog.blood:171 | A subscription must name an existing topic in its detail, regardless of owner or declaration order. |
+| declaration-subscription-identity | sdk/catalog.blood:162 | Different topics may use the same local name; no topic can repeat a name, even across services. |
+| declaration-subscription-lookup | sdk/catalog.blood:97 | Membership requires the owning service and exact topic for a shared name. An unambiguous short lookup remains valid. |
+| declaration-subscription-consume | sdk/catalog.blood:186 | Consumption must name the owning service's exact declared queue and may not repeat the same grant. |
+| declaration-cron-schedule | sdk/catalog.blood:178 | A cron detail must pass job schedule validation before the catalog is accepted. |
+| declaration-use-service | sdk/catalog.blood:193 | A use must originate from a declared service. |
+| declaration-use-action | sdk/catalog.blood:49 | Each declared action must be valid for its resource kind under the action matrix. |
+| declaration-use-resolution | sdk/catalog.blood:190 | Uses must resolve a declared key; private secret and config uses are confined to their service. |
+| declaration-use-identity | sdk/catalog.blood:193 | No service may repeat a use of the same kind, name and action. |
+| declaration-source-isolation | bin/senketsu:219 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
 | declaration-source-package | bin/discover.mjs:90 | Discovery needs successful frozen checks, resolved symbols and at least one local production workspace member other than the SDK at or below the selected root. |
 | declaration-source-dependencies | bin/discover.mjs:93 | Analysis includes the transitive closure of local production dependencies, not unrelated workspace apps, downloaded packages, test-only members or the SDK. |
 | declaration-source-manifest | bin/discover.mjs:104 | Each app or member service manifest must be a canonical local file containing a single duplicate-free JSON object no larger than 1 MiB. |
@@ -113,38 +113,38 @@ DELETE, HEAD and OPTIONS.
 | declaration-source-services | bin/discover.mjs:120 | Both service forms require component names and distinct calls to other declared services, with only app-level entries specifying a root. |
 | declaration-source-components | bin/discover.mjs:139 | Member service files add only their own selected member root to the shared service namespace; duplicate names must identify both sites. |
 | declaration-source-roots | bin/discover.mjs:124 | Service roots must be real canonical directories within the app, containing or contained by a selected member, with no alias, overlap or nesting. |
-| declaration-source-attribution | bin/discover.mjs:336 | Tracked operations require an owning service subtree; importing a local library grants it neither ownership nor permissions. |
+| declaration-source-attribution | bin/discover.mjs:337 | Tracked operations require an owning service subtree; importing a local library grants it neither ownership nor permissions. |
 | declaration-source-tests | bin/discover.mjs:70 | Inline tests, tests.blood, *_tests.blood and *_spec.blood cannot add production resource uses. |
-| declaration-source-helpers | bin/discover.mjs:327 | A private operation helper is excluded only if it has direct callers and all are tests; exported, mixed-use and unused helpers remain analyzed. |
+| declaration-source-helpers | bin/discover.mjs:328 | A private operation helper is excluded only if it has direct callers and all are tests; exported, mixed-use and unused helpers remain analyzed. |
 | declaration-source-bindings | bin/discover.mjs:201 | Tracked resources require typed top-level zero-argument bindings with a single supported direct constructor and unique literal options. |
-| declaration-source-names | bin/discover.mjs:259 | Discovery validates literal names by resource kind, using slugs for cache, bucket, subscription and job. |
+| declaration-source-names | bin/discover.mjs:260 | Discovery validates literal names by resource kind, using slugs for cache, bucket, subscription and job. |
 | declaration-source-migrations | bin/discover.mjs:247 | A supplied migrations path must identify an existing canonical directory within the selected app root. |
 | declaration-source-private-secret | bin/discover.mjs:178 | A private secret binding must name its enclosing service. |
 | declaration-source-job | bin/discover.mjs:242 | A discovered job requires a slash-prefixed path and nonempty schedule preserved as its cron detail. |
 | declaration-source-topic | bin/discover.mjs:218 | Topic detail must distinguish JSON, raw and Protobuf encoding and standard versus confirmed delivery. |
-| declaration-source-subscription | bin/discover.mjs:297 | A subscription must resolve a topic binding and carry that topic's logical name. |
-| declaration-source-identity | bin/discover.mjs:305 | Distinct declarations across packages with the same normalized resource key must fail with both declaration sites, including underscore and hyphen aliases. |
-| declaration-source-queue-key | bin/discover.mjs:335 | Resolve a single topic edge before duplicate detection; references to the same topic collide regardless of spelling. Shared names produce distinct qualified consume edges and source sites. |
-| declaration-source-named | bin/discover.mjs:319 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
+| declaration-source-subscription | bin/discover.mjs:298 | A subscription must resolve a topic binding and carry that topic's logical name. |
+| declaration-source-identity | bin/discover.mjs:306 | Distinct declarations across packages with the same normalized resource key must fail with both declaration sites, including underscore and hyphen aliases. |
+| declaration-source-queue-key | bin/discover.mjs:336 | Resolve a single topic edge before duplicate detection; references to the same topic collide regardless of spelling. Shared names produce distinct qualified consume edges and source sites. |
+| declaration-source-named | bin/discover.mjs:320 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
 | declaration-source-shared-binding | bin/discover.mjs:211 | Unowned libraries may bind a named database, declare an app-wide secret or receive a restricted handle, but never declare a service-owned resource or acquire the handle themselves. |
 | declaration-source-rename | tests/discovery.sh:208 | File and migration moves must preserve resource identity while a logical rename must update all references and resulting grants together. |
-| declaration-source-symbols | bin/discover.mjs:341 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
-| declaration-source-direct-use | bin/discover.mjs:351 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
+| declaration-source-symbols | bin/discover.mjs:342 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
+| declaration-source-direct-use | bin/discover.mjs:352 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
 | declaration-source-operation | bin/discover.mjs:8 | A tracked method grants exactly its mapped actions at the caller, distinguishing database and cache readers from writers, cache dual access and all four bucket operations. |
 | declaration-source-consumer | bin/discover.mjs:20 | Subscription filter registration, inspection, release, replay and pause are consume uses only in the owning service; other resource kinds do not inherit them. |
-| declaration-source-scoped-use | bin/discover.mjs:354 | Private secret, subscription and cron operations must remain in the owning service. |
-| declaration-source-sites | bin/discover.mjs:358 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |
-| declaration-source-calls | bin/discover.mjs:372 | Every service lookup in a function must be a literal resolve call with the enclosing caller and a declared target; indirect references fail. |
-| declaration-source-locations | bin/discover.mjs:406 | Location output must distinguish selected packages and service roots from dependencies and preserve binding service, resource owner and source line independently. |
+| declaration-source-scoped-use | bin/discover.mjs:355 | Private secret, subscription and cron operations must remain in the owning service. |
+| declaration-source-sites | bin/discover.mjs:359 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |
+| declaration-source-calls | bin/discover.mjs:373 | Every service lookup in a function must be a literal resolve call with the enclosing caller and a declared target; indirect references fail. |
+| declaration-source-locations | bin/discover.mjs:407 | Location output must distinguish selected packages and service roots from dependencies and preserve binding service, resource owner and source line independently. |
 | declaration-source-option-diagnostic | bin/discover.mjs:42 | Duplicate literal fields must fail discovery with the compiler location and first occurrence, without echoing source text. |
-| declaration-source-drift-diagnostic | bin/discover.mjs:390 | Catalog mismatches must fail at the affected service, declaration or use site, or the app manifest for app, shape or excess-row errors. |
-| declaration-source-agreement | bin/discover.mjs:383 | Source checks require order-independent equality of app, services, calls, resource keys and owners, topic, subscription and cron details, and uses. |
-| declaration-source-gate | bin/senketsu:300 | With source checking enabled, failure must block plan publication, infrastructure startup and adoption of a rebuilt plan. |
+| declaration-source-drift-diagnostic | bin/discover.mjs:391 | Catalog mismatches must fail at the affected service, declaration or use site, or the app manifest for app, shape or excess-row errors. |
+| declaration-source-agreement | bin/discover.mjs:384 | Source checks require order-independent equality of app, services, calls, resource keys and owners, topic, subscription and cron details, and uses. |
+| declaration-source-gate | bin/senketsu:306 | With source checking enabled, failure must block plan publication, infrastructure startup and adoption of a rebuilt plan. |
 | declaration-local-manifest | bin/resources.jq:11 | The runner accepts one plan with a valid app and resource array and extracts only valid managed database and cache names. |
 | declaration-local-keys | bin/resources.jq:15 | Managed keys must be unique after kind prefixing, uppercasing and hyphen-to-underscore conversion, independent of declaration order. |
-| declaration-local-provision | bin/senketsu:445 | A supplied nonempty URL suppresses provisioning for that managed key and PostgreSQL template databases must never be provisioned. |
-| declaration-local-test-keys | bin/senketsu:442 | Test catalogs cannot claim the SDK test database or cache variable. |
-| declaration-local-reload | bin/senketsu:508 | A rebuilt app must not inherit old managed bindings if the app name or database and cache manifest changed. |
+| declaration-local-provision | bin/senketsu:453 | A supplied nonempty URL suppresses provisioning for that managed key and PostgreSQL template databases must never be provisioned. |
+| declaration-local-test-keys | bin/senketsu:450 | Test catalogs cannot claim the SDK test database or cache variable. |
+| declaration-local-reload | bin/senketsu:520 | A rebuilt app must not inherit old managed bindings if the app name or database and cache manifest changed. |
 | declaration-policy-input | bin/policy.jq:10 | Policy, catalog and optional baseline must each be a single readable JSON document without duplicate keys. |
 | declaration-policy-catalog | bin/policy.jq:97 | Policy independently checks catalog identity, service bounds and uniqueness, resource keys, owners, subscription references and explicit, well-formed unique uses. |
 | declaration-policy-schema | bin/policy.jq:101 | Policy must match the catalog app and contain only app, a required rules array and optional workloads. |

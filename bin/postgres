@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+: "${root:?}" "${home:?}" "${entry:?}" "${blood:?}" "${scratch:?}"
+
+pg_usage() {
+    cat <<'EOF'
+Usage: bin/senketsu postgres COMMAND -d DATABASE [-n CHECKOUT]
+  version     Print the current version (base displays 0) and dirty flag
+  status      Show the clean prefix, dirty attempt, paired files and pending count (JSON)
+  pending     List pending files (JSON)
+  migrate     Specify exactly one action:
+    --up[=N]       Apply all pending migrations or up to N (0 means ALL)
+    --down[=N]     Run down files in reverse order, all or up to N (0 means ALL)
+    --to N         Run up or down files through version N (gaps use the previous version)
+    --set N        Preview bookkeeping only (-1 is base). Inspect and reconcile data,
+                   then repeat with --review TOKEN to change history and clear that attempt.
+  mcp         Start a dedicated stdio migration server for this database
+Use -d/--database and optionally -n/--namespace (another local checkout path).
+Only checkout-managed PostgreSQL is supported. Down SQL can destroy data.
+EOF
+}
+
+pg_numeric() {
+    [[ $1 =~ ^0*([0-9]{1,19})$ ]] || die 'expected an unsigned decimal integer'
+    number=${BASH_REMATCH[1]}
+    [[ ${#number} -lt 19 || x$number < x9223372036854775808 ]] || die 'number exceeds PostgreSQL bigint'
+}
+
+pg_action() {
+    [[ $op == migrate ]] || die 'specify exactly one migration action'
+    op=$1
+    if [[ $1 == set && $2 == -1 ]]; then number=-1; else pg_numeric "$2"; fi
+}
+
+op=$1
+shift
+if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then pg_usage; exit; fi
+if [[ $op == migrations ]]; then op=status; fi
+db='' namespace='' review='' number=0
+while (( $# )); do
+    case $1 in
+        -d|--database|-n|--namespace|--to|--set|--review)
+            [[ $# -gt 1 && -n $2 ]] || die "missing value for $1"
+            flag=$1 value=$2
+            shift 2 ;;
+        --database=*|--namespace=*|--to=*|--set=*|--review=*|--up=*|--down=*)
+            flag=${1%%=*} value=${1#*=}
+            [[ -n $value ]] || die "missing value for $flag"
+            shift ;;
+        --up|--down) flag=$1 value=0; shift ;;
+        *) pg_usage >&2; exit 2 ;;
+    esac
+    case $flag in
+        -d|--database) [[ -z $db ]] || die 'duplicate database'; db=$value ;;
+        -n|--namespace) [[ -z $namespace && $value != -* ]] || die 'expected one checkout path'; namespace=$value ;;
+        --review) [[ -z $review && $value =~ ^[0-9a-f]{64}$ ]] || die 'expected one review token'; review=$value ;;
+        *) pg_action "${flag#--}" "$value" ;;
+    esac
+done
+[[ $op != migrate ]] || die 'specify exactly one of --up, --down, --to, --set'
+[[ $op == set || -z $review ]] || die '--review only applies to --set'
+[[ $db =~ ^[a-z]([a-z0-9_]{0,61}[a-z0-9])?$ && $db != senketsu_* && $db != template[01] ]] ||
+    die 'expected a database name with -d/--database'
+[[ ${SENKETSU_SECURITY_PROFILE-local} == local && ${SENKETSU_TARGET-self-hosted} == self-hosted &&
+    ${SENKETSU_BIND_ALL-0} == 0 && ${SENKETSU_DEV-1} == 1 && ${SENKETSU_DATA_MODE-mtls} == mtls &&
+    ! -v SENKETSU_PREVIEW_HOST && -z ${!SENKETSU_DB_@} && -z ${!SENKETSU_SERVICE_@} ]] ||
+    die 'requires local development and checkout-managed databases'
+[[ ${DOCKER_CONTEXT-default} == default && ${DOCKER_HOST-unix:///var/run/docker.sock} == unix:///* ]] ||
+    die 'requires a local Docker socket'
+unset DOCKER_CONTEXT SENKETSU_TEST_DATABASE_URL "${!SENKETSU_SECRET_@}" "${!SENKETSU_CACHE_@}"
+export DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}
+[[ -S ${DOCKER_HOST#unix://} ]] || die 'local Docker socket unavailable'
+[[ $entry =~ ^[a-zA-Z_][a-zA-Z_0-9]*(\.[a-zA-Z_][a-zA-Z_0-9]*)+$ ]] || die 'expected a qualified Blood entry'
+namespace=$(realpath -e -- "${namespace:-$root}") || die 'namespace checkout not found'
+[[ -O $namespace && -f $namespace/workspace.blood && -f $namespace/package.lock ]] || die 'expected a local Blood checkout'
+exec 4<"$namespace"
+flock -sn 4 || die 'namespace fork in progress'
+[[ $home == /* && $(realpath -m -- "$home") == "$home" ]] || die 'expected a canonical absolute data directory'
+
+{
+    build "$scratch/app" >&2
+    plan "$scratch/app" >"$scratch/postgres-plan"
+    manifest=$(jq -ersf bin/resources.jq "$scratch/postgres-plan")
+    key=$(printf '%s\0' "$namespace" "$entry" "${manifest%%$'\n'*}" | sha256sum)
+    project=senketsu-${key:0:16}
+    state=$home/$project
+    dir=$(jq -er --arg db "$db" '
+        [.resources[] | select(.kind=="database" and .name==$db)] |
+        if length != 1 then error("database not declared by app") else .[0].migrations // "" end |
+        if type == "string" and (test("[[:cntrl:]]") | not) then . else error("invalid migration path") end
+    ' "$scratch/postgres-plan")
+    if [[ -n ${SENKETSU_SOURCES:-} ]]; then
+        declared=$(discover "$SENKETSU_SOURCES" --locations | jq -er --arg db "$db" \
+            '.resources[] | select(.kind=="database" and .name==$db) | .migrations // ""')
+        [[ -z $dir || $dir == "$declared" ]] || die 'source and plan migration directories differ'
+        dir=$declared
+    fi
+    if [[ -n $dir ]]; then
+        [[ -d $dir && $(realpath -e -- "$dir") == "$root/${dir#./}" ]] || die 'expected a migration directory inside this checkout'
+    elif [[ $op != version && $op != status && $op != pending ]]; then
+        die 'database has no declared migrations directory'
+    fi
+    "$blood" --frozen build --dev pgcli.main -o "$scratch/pgcli" >&2
+} </dev/null
+
+[[ $namespace == "$root" || -d $state ]] || die 'unknown namespace for this application'
+mkdir -p -- "$state"
+[[ ! -L $state && -O $state && $(stat -c %a "$state") == 700 && ! -e $state/fork.pending && ! -L $state/fork.pending ]] ||
+    die 'unsafe or incomplete namespace'
+[[ ! -L $state/run.lock && ! -L $state/postgres-managed && ! -L $state/postgres-password ]] || die 'unsafe namespace files'
+exec 9>>"$state/run.lock"
+cold=0
+if flock -n 9; then cold=1; fi
+if [[ -f $state/postgres-managed ]]; then
+    mapfile -t bindings <"$state/postgres-managed"
+    printf '%s\n' "${bindings[@]:1}" | grep -Fxq "$db" || die 'not a managed database in this namespace'
+fi
+volume=$project-pg
+if [[ -f $state/postgres-password ]]; then
+    [[ -O $state/postgres-password && $(stat -c '%a:%h' "$state/postgres-password") == 600:1 &&
+        $(<"$state/postgres-password") =~ ^[a-f0-9]{48}$ ]] || die 'invalid namespace password file'
+    docker volume inspect "$volume" | jq -e '.[0] | .Driver=="local" and .Scope=="local" and (.Options | length)==0' >/dev/null ||
+        die 'missing or incompatible local volume'
+else
+    [[ $cold == 1 && $namespace == "$root" && ! -e $state/postgres-managed ]] || die 'uninitialized namespace'
+    existing_volume=$(docker volume ls -q --filter "name=^$volume$")
+    [[ -z $existing_volume ]] || die 'refusing an unowned volume'
+fi
+variable=SENKETSU_DB_${db^^}
+if (( cold )); then
+    busy=$(docker ps -aq --filter "volume=$volume")
+    [[ -z $busy ]] || die 'namespace volume in use'
+    database "$db" "$variable"
+else
+    [[ -f $state/postgres-managed && ${bindings[0]-} =~ ^[0-9a-f]{64}$ ]] || die 'namespace is busy'
+    postgres=${bindings[0]}
+    docker inspect "$postgres" | jq -e --arg volume "$volume" '.[0] | .State.Running and .Name==("/"+$volume)
+        and any(.Mounts[]; .Type=="volume" and .Name==$volume and .Destination=="/var/lib/postgresql/data")' >/dev/null ||
+        die 'cannot verify managed PostgreSQL session'
+    address=$(docker port "$postgres" 5432/tcp)
+    [[ $address =~ ^127\.0\.0\.1:[0-9]+$ ]] || die 'expected a single loopback database'
+    export "$variable=postgres://postgres:$(<"$state/postgres-password")@$address/$db?sslmode=disable"
+fi
+identity=$(docker exec "$postgres" psql -XAt -U postgres -d "$db" -v ON_ERROR_STOP=1 -c \
+    'SELECT system_identifier::text || chr(47) || oid FROM pg_control_system(), pg_database WHERE datname = current_database()')
+[[ $identity =~ ^[0-9]+/[0-9]+$ ]] || die 'cannot identify local database'
+"$scratch/pgcli" "$db" "$dir" "$project/$identity" "$op" "$number" "$review"

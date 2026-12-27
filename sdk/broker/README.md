@@ -107,7 +107,7 @@ let status = invoices.deliver(mut db) { mut conn, msg =>
 
 `deliver` handles at most one message. It returns `.Idle` (pause before polling again), `.Acked` or `.Stale`. A handler failure schedules a retry and propagates the original failure. If the worker disconnects, the lease expires on the database clock. The caller controls polling and concurrency; there is no automatic worker pool.
 
-For manual control, `invoices.claim(mut db)?` returns an optional `Delivery<OrderPlaced>` with `id`, `data`, `raw_data`, `meta`, `published_ms` (Unix milliseconds), `attempt` (from 1) and `ordering_key` (empty if unordered). Call `msg.ack(mut db)?` or `msg.retry(mut db, "upstream-busy")?`. By default both return `false` for a stale or already resolved lease. Pass only a non-sensitive reason code using the subscription naming rules; invalid codes become `handler-error`.
+For manual control, `invoices.claim(mut db)?` returns an optional `Delivery<OrderPlaced>` with `id`, `data`, `raw_data`, `meta`, `published_ms` (Unix milliseconds), `attempt` (from 1) and `ordering_key` (empty if unordered). Call `msg.ack(mut db)?` or `msg.retry(mut db, "upstream-busy")?`. By default both return `false` for a stale or already resolved lease. Starting before expiry is not enough: the database checks the matching lease again after acquiring the row lock, including for a new confirmed acknowledgement. Pass only a non-sensitive reason code using the subscription naming rules; invalid codes become `handler-error`.
 
 Set `policy` **before** registering. Defaults are a **30-second lease**, **100 attempts**, **seven days of retention** and exponential backoff from **10 seconds** to **10 minutes**. `max_attempts` includes the first delivery and must be 1–100. `lease_ms` is 1–86,400,000; backoff satisfies `0 ≤ retry_ms ≤ max_retry_ms ≤ 86,400,000`. `retention_ms` is 1–2,678,400,000 (31 days).
 
@@ -131,7 +131,7 @@ let status = invoices.deliver_renewing(mut db, heartbeat) { mut conn, msg =>
 }?
 ```
 
-The renewal task waits about a third of the lease between updates and stops when the handler finishes or a renewal fails. Use bounded connection timeouts and allow for scheduling and network delays. A lost lease cannot cancel a handler or undo its effects; the final acknowledgement remains fenced.
+The renewal task waits about a third of the lease between updates and stops when the handler finishes or a renewal fails. Extensions skip locked rows; do not hold a lock on the delivery while handling it. Allow for scheduling and network delays, and bound connection and lock waits. If the worker is suspended past the database deadline, the heartbeat cannot revive the lease. The handler can still complete its effects, but `deliver_renewing` returns `.Stale` on a successful handler with a lost lease, or propagates the original handler error on failure.
 
 ### Confirmed acknowledgements
 

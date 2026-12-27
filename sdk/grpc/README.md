@@ -1,7 +1,7 @@
 # Typed gRPC
 
-The generator uses the official `protoc` compiler for binary descriptors, then Blood 0.0.25's
-`proto.gen` for message codecs, clients, server traits and dispatchers. The generated code calls
+Generation uses Blood 0.0.25's `proto.gen` for source parsing, resolution, binary descriptors,
+message codecs, clients, server traits and dispatchers. **No `protoc` or plugin is needed.** The generated code calls
 Blood `grpc` over HTTP/2; `methods.json` is an inventory, **not** an RPC encoding or an access
 control list. Generation never starts a listener, modifies the app catalog or publishes a route.
 
@@ -9,7 +9,8 @@ control list. Generation never starts a listener, modifies the app catalog or pu
 
 Run from the repository root. This optional tool has a [separate locked workspace](../../codegen/grpc/workspace.blood);
 the ordinary app doesn't load the generator or acquire new network capabilities. The commands
-use Bash 5, GNU coreutils/findutils, `flock`, jq 1.7, Clang 18 and Blood 0.0.25. Put the
+use Bash 5, GNU coreutils/findutils, `flock`, jq 1.7, Clang 18 and Blood 0.0.25. Only for
+the independent interoperability tests, put the
 [official protobuf compiler](https://github.com/protocolbuffers/protobuf/releases/tag/v33.5)
 on `PATH` (tested `libprotoc 33.5`; `protoc-33.5-linux-x86_64.zip` SHA-256
 `24e58fb231d50306ee28491f33a170301e99540f7e29ca461e0e80fd1239f8d1`).
@@ -18,8 +19,15 @@ Tests also require curl with the `HTTP2` feature (`curl -V`) and Node 20+ for an
 ```sh
 bin/senketsu setup
 bin/senketsu generate grpc setup
+bash tests/grpc-sources.sh
+```
+
+The source test restricts `PATH` to exclude `protoc`, compiles the generated consumer and calls
+`ProductsClient.get_product` over loopback. For the complete interoperability suites run:
+
+```sh
 protoc --version
-bash tests/grpc.sh
+bash tests/grpc.sh  # also runs grpc-sources.sh
 bash tests/grpc-streaming.sh
 ```
 
@@ -74,12 +82,74 @@ bin/senketsu generate grpc --protos "$fixtures/streaming" --include "$fixtures/s
   not contain symlinks or special files. The tool stages at most 256 `.proto` files and 4 MiB
   total across all roots, with a 4 MiB descriptor cap and at most 256 selectors and 256
   selected RPCs. It rejects duplicate relative paths even for unused imports.
-  An import must come from a declared root; include well-known types explicitly if needed.
+  In this direct mode every import must come from a declared root. For well-known types use
+  `--include codegen/grpc/well-known` or your own vendored copy, not both.
 - `--out` is an independent, generator-owned directory with an existing parent. An absent or
   empty directory works. The generator stages output before replacing a prior generated tree;
   modified or extra files and links are refused. Keep `.senketsu-grpc` with the generated
   files. Its checksums detect accidental edits, not hostile changes. Don't mutate these
   directories concurrently or serve from them during regeneration.
+
+### Read a service spec
+
+Instead of `--protos`, `--include` and `--service`, supply the target **service manifest**.
+For example, with `catalog/encore.service.json` and `encore.app.json`:
+
+```json
+{"name":"catalog","api":{"specs":[
+  {"type":"grpc","protos":"./proto"},
+  {"type":"grpc","name":"admin","protos":"./proto","services":["catalog.v1.Inventory"]}
+]}}
+```
+
+```json
+{"api":{"protos":["shared","vendor/proto"]}}
+```
+
+```sh
+bin/senketsu generate grpc --spec catalog/encore.service.json --app encore.app.json \
+    --api admin --out .senketsu/catalog-admin
+```
+
+`--api` selects one gRPC entry by its case-sensitive identifier (default `grpc`). Spec names
+must be unique across `api.specs`. `protos` is relative to the service manifest; `services`,
+if present, must be a nonempty array of fully qualified service names. Omitting it selects
+all services defined under that directory, including subdirectories. `--app` is explicit:
+without it no app roots are searched. If supplied, the service must be inside the app tree
+and `api.protos` is an array of directories relative to the app manifest. Use local UTF-8
+JSON files up to 1 MiB; only the app manifest allows comments and trailing commas. Use `/`
+in paths, no absolute paths, control characters, colons, symlinks or `..`; relative declarations
+are limited to 1024 bytes. `--gateway`, `--expose` and `--streaming` work in either mode.
+The source selector doesn't discover consumers, read gateway rules or validate unrelated settings.
+
+In manifest mode the [ten proto3 well-known schemas](../../codegen/grpc/well-known)
+from the pinned protobuf 33.5 archive above (comments removed; [license](../../codegen/grpc/well-known/LICENSE))
+are an implicit **last** include root. A user path shadows the built-in, never another user path.
+Only imports reachable from service files are parsed and emitted. A shared service can be
+selected explicitly only if its file is reachable. A private transitive import isn't a direct
+type dependency: re-export it with `import public` or import it where used.
+
+The [source adapter](../../codegen/grpc/generator/source.blood) handles a single leading UTF-8
+BOM and adjacent protobuf string tokens across whitespace and comments, including escaped
+quotes and numeric escapes, before handing each file to Blood. These account for
+[blood#8949](https://github.com/anomalyco/blood/issues/8949) and
+[blood#8950](https://github.com/anomalyco/blood/issues/8950). Diagnostics point to the original
+file and byte column (a joined literal is one token). Imports are checked **after** decoding,
+before any lookup outside the staged list. Missing, repeated and cyclic imports, ambiguous
+relative types, unknown options and generated name or path collisions fail generation.
+The descriptor budget and `source-sha256` headers use Blood's canonical descriptor bytes
+before method filtering, so hashes may change once from `protoc` output, e.g. for declarations
+sorted by Blood or non-codec language options. Bindings retain file path order and RPC
+declaration order. A comment, BOM or equivalent spelling of a literal doesn't change the tree.
+
+Use packaged proto3 services and the [pinned generator's](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/proto/gen)
+supported types. This isn't an arbitrary `protoc` frontend: no proto2, editions or custom
+extensions (including `encore/annotations.proto`), and no telemetry redaction from options.
+Language-specific options don't change Blood bindings. Packages rooted at `grpc`, `proto`, `std`
+or `http` use the Blood prefix `rpcschema` (append `_` until unused), retaining wire names and
+RPC paths. Other generated collisions are errors. Compare the [Rust declarations](https://encore.dev/docs/rs/primitives/apis#grpc),
+[client guide](https://encore.dev/docs/typed-clients#grpc-clients), [v2.0.6 resolver](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_parser/src/apispec/grpc.rs)
+and [Rust emitter](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_clientgen/src/grpc/rust.rs).
 
 ## Consume from Blood
 
@@ -90,6 +160,13 @@ sockets. In an existing workspace with direct `http` and `schedule` dependencies
 existing HTTP grants; don't grant a direct dependency again. Refresh that workspace's
 `package.lock`. Check and build the caller, not just the schema: the generator doesn't compile
 your application or check for collisions with your own symbols.
+
+The output includes the request and reply types under their protobuf namespaces; no separate
+shared message package is needed. Instead of a Rust module's free functions, use the generated
+service client's snake-case methods with an explicit channel. Struct literals default omitted
+fields; the codecs retain unknown wire fields and enum numbers. See the
+[product call](../../codegen/grpc/fixtures/products.blood) for presence, maps, a oneof and a
+newer message echoed after a failed RPC.
 
 The [loopback helper](../../codegen/grpc/consumer/loopback.blood) and
 [executable fixture](../../codegen/grpc/fixtures/main.blood) show the full boundary. For example,

@@ -1,0 +1,101 @@
+namespace senketsu
+
+pub struct ClickHouseQuery {
+    priv db: ClickHouse,
+    priv sql: str,
+    priv params: Vec<(str, str)>,
+    priv settings: Vec<(str, str)> = [],
+    priv id: Option<str> = .None,
+}
+
+pub fn ClickHouse.prepare(db: ClickHouse, sql: str, params: Vec<(str, str)> = []) -> ClickHouseQuery from {} {
+    ClickHouseQuery { db: db.clone(), sql: sql.clone(), params: params.clone() }
+}
+
+pub fn ClickHouseQuery.param(move q: ClickHouseQuery, name: str, value: str) -> ClickHouseQuery from { q } {
+    q.params.push((name.clone(), value.clone()))
+    move q
+}
+
+pub fn ClickHouseQuery.setting(move q: ClickHouseQuery, name: str, value: str) -> ClickHouseQuery from { q } {
+    q.settings.push((name.clone(), value.clone()))
+    move q
+}
+
+pub fn ClickHouseQuery.query_id(move q: ClickHouseQuery, id: str) -> ClickHouseQuery from { q } {
+    q.id = .Some(id.clone())
+    move q
+}
+
+priv fn clickhouse_input_error(error: ClickHouseError) -> ClickHouseFetchError {
+    match error {
+        .Configuration => .Unavailable("invalid loopback database or port"),
+        .InvalidQuery => .InvalidArgument("SQL must be nonempty and NUL-free"),
+        .TooLarge => .TooLarge,
+        _ => .InvalidArgument("invalid or duplicate query parameter"),
+    }
+}
+
+priv fn clickhouse_transport_error(error: http.ClientError) -> ClickHouseFetchError {
+    match error {
+        .Request { kind: .Cancelled, .. } => .Canceled,
+        .Response { kind: .BodyTooLarge { .. }, .. } => .TooLarge,
+        .Response { .. } => .Decode("malformed HTTP response"),
+        .Request { kind: .Timeout { .. }, .. } => .Unavailable("ClickHouse request timed out"),
+        _ => .Unavailable("ClickHouse transport failed"),
+    }
+}
+
+priv fn clickhouse_reserved(name: str) -> bool {
+    if name.starts_with("param_") || name.starts_with("session_") || name.starts_with("http_")
+        || name.starts_with("output_format_") || name.starts_with("format_") { return true }
+    for key in ["database", "query", "query_id", "user", "password", "role", "quota_key", "profile", "readonly",
+        "compress", "decompress", "enable_http_compression", "buffer_size", "wait_end_of_query", "default_format",
+        "max_result_rows", "max_result_bytes", "result_overflow_mode", "timeout_overflow_mode", "replace_running_query",
+        "cancel_http_readonly_queries_on_client_close"] {
+        if key == name { return true }
+    }
+    false
+}
+
+priv fn clickhouse_read_request(q: ClickHouseQuery) -> http.ClientRequest fails { ClickHouseFetchError } {
+    let url = clickhouse_target(q.db, q.sql, q.params) catch { e => fail clickhouse_input_error(e) }
+    url.push("&default_format=RowBinaryWithNamesAndTypes&output_format_binary_write_json_as_string=1")
+    url.push("&wait_end_of_query=0&http_response_buffer_size=1&cancel_http_readonly_queries_on_client_close=1")
+    url.push("&max_result_rows=$CLICKHOUSE_ROW_LIMIT&max_result_bytes=$CLICKHOUSE_RESPONSE_LIMIT&result_overflow_mode=throw")
+    if q.id is .Some(id) {
+        if id.len() > 8192 { fail .TooLarge }
+        if id.trim().is_empty() || id.contains("\0") || id.contains("\r") || id.contains("\n") {
+            fail .InvalidArgument("invalid query ID")
+        }
+        url.push("&query_id=")
+        std.url.encode_component(mut url, id)
+    }
+    if q.settings.len() > 32 { fail .TooLarge }
+    let timeout: u64 = 10
+    let names: Set<str> = Set.new()
+    for (name, value) in q.settings {
+        if value.len() > 8192 { fail .TooLarge }
+        if !clickhouse_parameter(name) || clickhouse_reserved(name) || value.contains("\0") || !names.insert(name.clone()) {
+            fail .InvalidArgument("invalid, reserved or duplicate query setting")
+        }
+        for i in 0..name.len() {
+            if name.byte(i) >= 65 && name.byte(i) <= 90 { fail .InvalidArgument("settings must be lowercase") }
+        }
+        if name == "max_execution_time" {
+            timeout = std.num.parse_u64(value) ?? fail .InvalidArgument("invalid execution time")
+            if timeout == 0 || timeout > 10 { fail .InvalidArgument("execution time must be 1–10 seconds") }
+        } else {
+            url.push("&$name=")
+            std.url.encode_component(mut url, value)
+        }
+        if url.len() > 8192 { fail .TooLarge }
+    }
+    url.push("&max_execution_time=$timeout&readonly=2")
+    if url.len() > 8192 { fail .TooLarge }
+    clickhouse_bind(mut url, q.params) catch { e => fail clickhouse_input_error(e) }
+    http.ClientRequest {
+        method: .Post, url, body: .Text { data: q.sql.clone() },
+        timeout: clickhouse_timeout(), max_response_bytes: CLICKHOUSE_RESPONSE_LIMIT,
+    }
+}

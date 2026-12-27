@@ -135,10 +135,37 @@ test "broker does not roll back a previously committed write when publishing fai
     }
 }
 
+priv fn broker_test_connection(db: pg.Conn) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env }
+    fails { pg.Error } {
+    let url = std.sys.Env.var("SENKETSU_TEST_DATABASE_URL") ?? fail pg.Error.Config("missing test database")
+    let conn = pg.connect(pg.Config.from_url(url)?)?
+    errdefer conn.close()
+    let _ = conn.simple_query("SET search_path = broker_test_${db.backend_pid()}; SET statement_timeout = '10s'")?
+    conn
+}
+
+priv fn broker_past_lease(mut db: pg.Conn, msg: Delivery<str>)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let waited = db.query(r"
+        SELECT pg_sleep_until(lease_until + $2::bigint * interval '1 millisecond')
+        FROM senketsu_deliveries WHERE lease_token = $1",
+        [pg.Param.text("${msg.receipt.token}"), pg.Param.text("${msg.receipt.lease_ms}")], 0, .None)?
+    if waited.rows.len() != 1 { fail .Config("missing initial lease") }
+}
+
 priv fn broker_slow_handler(sub: Subscription<str>, mut db: pg.Conn, msg: Delivery<str>, id: i64)
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     if msg.id != id { fail .Config("unexpected id") }
-    let _ = db.simple_query("SELECT pg_sleep(0.5)")?
+    broker_past_lease(mut db, msg)?
+    let live = db.query(r"
+        SELECT 1 FROM senketsu_deliveries WHERE lease_token = $1 AND lease_until > clock_timestamp()
+          AND lease_until <= clock_timestamp() + $2::bigint * interval '1 millisecond'
+          AND available_at = lease_until
+          AND dead_at IS NOT DISTINCT FROM CASE WHEN attempt = $3 THEN lease_until END",
+        [pg.Param.text("${msg.receipt.token}"), pg.Param.text("${sub.policy.lease_ms}"),
+            pg.Param.text("${sub.policy.max_attempts}")], 0, .None)?
+    if live.rows.len() != 1 { fail .Config("heartbeat did not retain a live lease") }
     if sub.claim(mut db)?.is_some() { fail .Config("overlapping delivery") }
     if !sub.dead_letters(mut db, 1)?.is_empty() { fail .Config("premature dead letter") }
     if msg.attempt == 1 { fail .Config("handler failed") }
@@ -148,16 +175,12 @@ priv fn broker_slow_handler(sub: Subscription<str>, mut db: pg.Conn, msg: Delive
 test "broker renews a pull handler past the first deadline and stops on failure" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         broker_fixture { mut db, mut peer =>
-            let url = std.sys.Env.var("SENKETSU_TEST_DATABASE_URL") ?? fail pg.Error.Config("missing test database")
-            let conn = pg.connect(pg.Config.from_url(url)?)?
-            let _ = conn.simple_query("SET search_path = broker_test_${db.backend_pid()}") catch {
-                e => { conn.close(); fail e }
-            }
+            let conn = broker_test_connection(db)?
             let heartbeat = BrokerHeartbeat.new(move conn)
             defer heartbeat.close()
             let topic = Topic.new<str>("work")
             let sub = topic.subscription("process")
-            sub.policy = .{ lease_ms: 300, max_attempts: 2, retry_ms: 0 }
+            sub.policy = .{ lease_ms: 1_500, max_attempts: 2, retry_ms: 0 }
             sub.register(mut db)?
             let id = topic.publish(mut db, "slow")?
             let _ = db.simple_query("BEGIN")?
@@ -170,10 +193,116 @@ test "broker renews a pull handler past the first deadline and stops on failure"
                 try broker_slow_handler(sub, mut tx, msg, id)
             }
             assert failed is .Err(.Config(reason)) && reason == "handler failed"
-            let result = sub.deliver_renewing(mut db, heartbeat) { mut tx, msg =>
+            assert peer.query(r"
+                SELECT 1 FROM senketsu_deliveries WHERE attempt = 1 AND lease_token IS NULL
+                  AND reason = 'handler-error' AND dead_at IS NULL", [], 0, .None)?.rows.len() == 1
+            let result = try sub.deliver_renewing(mut db, heartbeat) { mut tx, msg =>
                 try broker_slow_handler(sub, mut tx, msg, id)
+            }
+            assert result is .Ok(.Acked) && sub.claim(mut peer)?.is_none()
+        }?
+    }
+}
+
+test "broker caps renewals at one hour or the original longer deadline" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("budget")
+            let sub = topic.subscription("process")
+            let leases: Vec<i64> = [30_000, 3_600_000, 7_200_000]
+            for lease in leases {
+                sub.policy.lease_ms = lease
+                sub.register(mut db)?
+                let _ = topic.publish(mut db, "work")?
+                let msg = broker_read(sub, mut db)?
+                let remaining = std.num.max(3_600_000 - lease, 0)
+                let budget = peer.query(r"
+                    SELECT 1 FROM senketsu_deliveries
+                    WHERE renew_until - lease_until = $1::bigint * interval '1 millisecond'",
+                    [pg.Param.text("$remaining")], 0, .None)?
+                assert budget.rows.len() == 1 && msg.extend(mut peer)? == (remaining > 0)
+                assert msg.ack(mut db)?
+            }
+        }?
+    }
+}
+
+priv fn broker_block_heartbeat(mut db: pg.Conn, msg: Delivery<str>)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = db.simple_query("BEGIN; SELECT 1 FROM senketsu_deliveries WHERE lease_token IS NOT NULL FOR UPDATE")?
+    defer { let _ = db.simple_query("ROLLBACK")? }
+    broker_past_lease(mut db, msg)?
+}
+
+test "broker loses a contended heartbeat lease and recovers the same key in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        broker_fixture { mut db, mut peer =>
+            let conn = broker_test_connection(db)?
+            let heartbeat = BrokerHeartbeat.new(move conn)
+            defer heartbeat.close()
+            let topic = Topic.utf8("work")
+            let sub = topic.subscription("process")
+            sub.policy = .{ lease_ms: 1_500, max_attempts: 2, retry_ms: 0 }
+            sub.register(mut db)?
+            let first = topic.publish_ordered(mut db, "head", "A")?
+            let next = topic.publish_ordered(mut db, "tail", "A")?
+            let lost = sub.deliver_renewing(mut db, heartbeat) { mut tx, msg =>
+                try broker_block_heartbeat(mut tx, msg)
             }?
-            assert result == .Acked && sub.claim(mut peer)?.is_none()
+            assert lost == .Stale
+            let recovered = broker_read(sub, mut peer)?
+            assert recovered.id == first && recovered.attempt == 2
+            assert sub.claim(mut db)?.is_none() && recovered.ack(mut peer)?
+            let tail = broker_read(sub, mut db)?
+            assert tail.id == next && tail.attempt == 1 && tail.ack(mut db)?
+        }?
+    }
+}
+
+priv fn broker_waiting_resolution(mut db: pg.Conn, msg: Delivery<str>, retry: bool) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.tasks.Tasks }
+    fails { pg.Error } {
+    let conn = broker_test_connection(db)?
+    let waiter = conn.backend_pid()
+    let worker = std.sync.Mutex.new(move conn)
+    defer pg.Conn.close(std.sync.Mutex.into_inner(move worker))
+    scope {
+        let task = fork {
+            worker.with { mut tx =>
+                if retry { try msg.retry(mut tx, "busy") } else { try msg.ack(mut tx) }
+            }
+        }
+        let wait = try db.simple_query("SELECT pg_sleep_until(lease_until) FROM senketsu_deliveries")
+        let blocked = try db.query("SELECT 1 WHERE pg_backend_pid() = ANY(pg_blocking_pids($waiter))", [], 0, .None)
+        let released = try db.simple_query("COMMIT")
+        let result = task.join_ok()
+        let _ = wait?
+        let _ = released?
+        if blocked?.rows.is_empty() { fail .Config("receipt was not waiting on the row lock") }
+        result?
+    }
+}
+
+test "broker rechecks a live receipt after a row lock delays ack or retry past expiry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        broker_fixture { mut db, mut peer =>
+            for op in ["ack", "confirm", "retry"] {
+                let topic = broker_binding(Topic.utf8(op), op == "confirm")
+                let sub = topic.subscription("process")
+                sub.policy = .{ lease_ms: 1_500, max_attempts: 2, retry_ms: 0 }
+                sub.register(mut db)?
+                let id = topic.publish(mut db, "work")?
+                let msg = broker_read(sub, mut db)?
+                let _ = db.simple_query("BEGIN; SELECT 1 FROM senketsu_deliveries FOR UPDATE")?
+                assert !msg.extend(mut peer)?
+                assert !broker_waiting_resolution(mut db, msg, op == "retry")?
+                assert peer.query(r"
+                    SELECT 1 FROM senketsu_deliveries WHERE lease_token = $1 AND reason = 'lease-expired'
+                      AND lease_until <= clock_timestamp()", [pg.Param.text("${msg.receipt.token}")], 0, .None)?.rows.len() == 1
+                assert !msg.extend(mut peer)? && !msg.ack(mut peer)? && !msg.retry(mut peer, "late")?
+                let recovered = broker_read(sub, mut peer)?
+                assert recovered.id == id && recovered.attempt == 2 && recovered.ack(mut peer)?
+            }
         }?
     }
 }

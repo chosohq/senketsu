@@ -1,0 +1,113 @@
+namespace senketsu
+
+pub fn ClickHouseValue.timestamp_micros(micros: i64) -> ClickHouseValue {
+    .DateTime64 { ticks: micros, precision: 6, tz: .Some("UTC") }
+}
+
+pub fn ClickHouseValue.date(date: std.time.Date) -> ClickHouseValue fails { ClickHouseFetchError } {
+    let days = std.time.days_from_civil(date)
+    if date.year < -262143 || date.year > 262142 || date.day > std.time.days_in_month(date.year, date.month) {
+        fail .InvalidArgument("date is outside the calendar range")
+    }
+    .Date(days.to_i32())
+}
+
+pub fn ClickHouseValue.as_naive_date(days: i32) -> Option<std.time.Date> {
+    let date = std.time.civil_from_days(days.to_i64())
+    if date.year < -262143 || date.year > 262142 { return .None }
+    .Some(date)
+}
+
+priv fn ch_tick_scale(precision: u8) -> Option<i64> {
+    if precision > 9 { return .None }
+    let scale: i64 = 1
+    for _ in 0..precision.to_u64() { scale *= 10 }
+    .Some(scale)
+}
+
+pub fn ClickHouseValue.epoch(value: ClickHouseValue) -> Option<(i64, u32)> {
+    match value {
+        .DateTime { secs, .. } => .Some((secs, 0)),
+        .DateTime64 { ticks, precision, .. } => {
+            let .Some(scale) = ch_tick_scale(precision) else { return .None }
+            let secs = ticks / scale
+            let fraction = ticks % scale
+            if fraction < 0 {
+                secs -= 1
+                fraction += scale
+            }
+            .Some((secs, (fraction * (1000000000 / scale)).to_u32()))
+        },
+        _ => .None,
+    }
+}
+
+priv fn ch_pad(n: u64, width: u64) -> str {
+    let s = "$n"
+    if s.len() >= width { return s }
+    "0".repeat(width - s.len()).concat(s)
+}
+
+priv fn ch_hms(secs: u64) -> str {
+    "${ch_pad(secs / 3600, 2)}:${ch_pad(secs / 60 % 60, 2)}:${ch_pad(secs % 60, 2)}"
+}
+
+priv fn ch_duration(ticks: i64, precision: u8) -> str fails { ClickHouseFetchError } {
+    let .Some(unit) = ch_tick_scale(precision) else { fail .Decode("invalid time precision") }
+    let scale = unit.to_u64()
+    let magnitude = if ticks < 0 { (-(ticks + 1)).to_u64() + 1 } else { ticks.to_u64() }
+    let s = if ticks < 0 { "-" } else { "" }
+    s.push(ch_hms(magnitude / scale))
+    if precision != 0 { s.push(".${ch_pad(magnitude % scale, precision.to_u64())}") }
+    s
+}
+
+priv fn ch_timestamp(value: ClickHouseValue, calendar: bool) -> str fails { ClickHouseFetchError } {
+    let .Some((secs, nanos)) = value.epoch() else { fail .Decode("invalid timestamp precision") }
+    let days = secs / 86400
+    let seconds = secs % 86400
+    if seconds < 0 {
+        days -= 1
+        seconds += 86400
+    }
+    if days < std.i32.MIN.to_i64() || days > std.i32.MAX.to_i64() { fail .Decode("timestamp outside calendar range") }
+    let .Some(date) = ClickHouseValue.as_naive_date(days.to_i32()) else { fail .Decode("timestamp outside calendar range") }
+    let text = std.time.format_date(date)
+    text.push(if calendar { " " } else { "T" })
+    text.push(ch_hms(seconds.to_u64()))
+    let digits: u64 = if calendar {
+        match value {
+            .DateTime64 { precision, .. } => precision.to_u64(),
+            _ => 0,
+        }
+    } else if nanos == 0 { 0 } else if nanos % 1000000 == 0 { 3 } else if nanos % 1000 == 0 { 6 } else { 9 }
+    if digits > 0 && digits <= 9 {
+        let fraction = ch_pad(nanos.to_u64(), 9)
+        text.push(".")
+        text.push(fraction[0..digits])
+    }
+    if !calendar { text.push("Z") }
+    text
+}
+
+pub fn ClickHouseValue.calendar_text(value: ClickHouseValue) -> str {
+    if value.epoch() is .Some((secs, _)) { return ch_timestamp(value, true) ?? "$secs" }
+    ch_text(value) ?? "NULL"
+}
+
+impl ClickHouseDecode for std.time.Date {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        let v = ch_scalar(source)?
+        if v is .Date(days) {
+            let .Some(date) = ClickHouseValue.as_naive_date(days) else { fail .Decode("date outside calendar range") }
+            return date
+        }
+        std.time.parse_date(ch_text(v)?) ?? fail .Decode("expected a calendar date")
+    }
+}
+
+impl ClickHouseDecode for std.time.Timestamp {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        std.time.parse_rfc3339(ch_text(ch_scalar(source)?)?) ?? fail .Decode("expected an in-range UTC timestamp")
+    }
+}
