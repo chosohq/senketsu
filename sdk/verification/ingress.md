@@ -10,6 +10,8 @@ Outbound models exercise the SDK's real follow decision, preparation, propagatio
 
 The server model abstracts startup, two connection arrivals, two ticks, either shutdown signal, completion, grace expiry and failures. It checks ownership, release ordering and work accounting, not timely shutdown or OS-level close success. The server's connection limits and mode flags are checked as configuration; timeout settings are replayed against Blood HTTP connection phases. Runtime composition, the listener options handoff, OS signal delivery and socket scheduling remain modeled, not verified against a live listener. No graph proves behavior for arbitrary bytes, arbitrary-length hook chains or an actual browser or deployment.
 
+The named gateway decisions exhaust finite combinations of zero to two gateways, service and gateway declarations, exact duplicates and conflicting captures, literal, parameter and catch-all paths, shadowing, aliases and verb choices. They compare the SDK projection against dispatch in memory, not arbitrary path languages, network delivery, shell execution or generated source. `tests/gateways.sh` checks those interfaces on loopback.
+
 This inventory covers the implemented subset in docs/release.md and docs/runtime.md, including sdk/routing/README.md, sdk/gateway_tests.blood, sdk/routing/*_tests.blood and tests/e2e.sh. Catalog and security-profile validation, authenticated peer listeners, field codecs, trace retention, SQL execution and job deduplication have separate contracts. The SQL opt-in here is the development handler's handoff to the explorer, not an automatic restriction on arbitrary Inspector implementations.
 
 AdminRouter is a separate, opt-in private listener. Its exact method check overrides implicit HEAD. At the test root, production Catalog.admin_policy, AdminRouter, OpenSSL comparison, Probes and JSON-lines audit run against synthetic values, a test clock, captured stdout and an injected failing audit sink. The pure graphs check the recorded results against a separate decision table. A request can arrive before or after rotation, expiry or audit failure. Each of 30 request classes crosses four credential epochs (original, overlap, expiry and restart without the previous key) and two sink states.
@@ -18,22 +20,30 @@ The access example's startup options and strict JSON queue handler are modeled i
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| ingress-public-mount | sdk/catalog.blood:227 | The default gateway mounts only public routes and dispatches a match to its declaring service, including when another service has private routes. |
+| ingress-public-mount | sdk/catalog.blood:245 | The default gateway mounts only public routes and dispatches a match to its declaring service, including when another service has private routes. |
 | ingress-method-match | sdk/gateway.blood:15 | A default gateway miss returns 404 and a method mismatch returns 405 with the allowed methods, without invoking the application. |
 | ingress-reserved-paths | sdk/routing/paths.blood:50 | Neither public gateway forwards /healthz, /readyz, /dev or its descendants to application code, even through a wildcard. |
 | ingress-path-form | sdk/routing/paths.blood:46 | Both gateways reject non-origin-form, non-ASCII, control, space, backslash, fragment, duplicate-separator or dot-segment paths before hooks and handlers. |
 | ingress-path-escapes | sdk/routing/paths.blood:22 | Both gateways reject malformed escapes, encoded separators, backslashes, unreserved bytes, invalid UTF-8 and encoded C0, DEL or C1 controls before hooks and handlers. |
-| ingress-rule-target | sdk/routing/rules.blood:109 | An explicit table cannot compile against an invalid catalog, an unknown service or a reserved public path. |
-| ingress-rule-template | sdk/routing/rules.blood:52 | Source and rewrite templates require valid paths of at most 8192 bytes, with at most 16 distinct whole-segment ASCII identifier captures and a catch-all only in final position. |
-| ingress-rule-conflict | sdk/routing/rules.blood:129 | Duplicate identical rules collapse while distinct rules with indistinguishable normalized patterns fail compilation regardless of insertion order. |
-| ingress-rewrite-bindings | sdk/routing/rules.blood:82 | Rewrites cannot repeat the source template, refer to unbound names or narrow a catch-all to one segment. |
+| ingress-rule-target | sdk/routing/rules.blood:117 | An explicit table cannot compile against an invalid catalog, an unknown service or a reserved public path. |
+| ingress-rule-template | sdk/routing/rules.blood:54 | Source and rewrite templates require valid paths of at most 8192 bytes, with at most 16 distinct whole-segment ASCII identifier captures and a catch-all only in final position. |
+| ingress-rule-conflict | sdk/routing/rules.blood:136 | Duplicate identical rules collapse while distinct rules with indistinguishable normalized patterns fail compilation regardless of insertion order. |
+| ingress-rewrite-bindings | sdk/routing/rules.blood:84 | Rewrites cannot repeat the source template, refer to unbound names or narrow a catch-all to one segment. |
 | ingress-explicit-exposure | sdk/routing/README.md:21 | Only paths in the separate explicit table are exposed, independent of catalog visibility and method, with an empty table returning 404. |
+| ingress-gateway-selection | sdk/routing/exposure.blood:69 | Select only an exact name or the sole gateway, never falling back to public flags for an explicitly configured catalog. |
+| ingress-gateway-declarations | sdk/routing/exposure.blood:47 | Validate every named table, component and destination; combine both declaration sites, fold exact duplicates and reject conflicting path claims regardless of service verbs. |
+| ingress-gateway-surface | sdk/routing/exposure.blood:179 | Use only the selected owner and table to project declared methods, preserving legacy method visibility for unconfigured catalogs. |
+| ingress-gateway-inverse | sdk/routing/exposure.blood:116 | Invert complete rewrites using endpoint capture names, including reordered and empty or multi-segment tail bindings; forwarding retains the original query. |
+| ingress-gateway-omission | sdk/routing/exposure.blood:196 | Distinguish unmatched destinations, hidden operations and partial or dropped bindings; prefer a complete alias over an omission. |
+| ingress-gateway-shadow | sdk/routing/exposure.blood:157 | Never advertise a candidate refused by the compiled trie or intercepted by a higher-priority different target or reserved path. |
+| ingress-gateway-dashboard | sdk/dashboard.blood:130 | Project only callable URLs into the developer catalog, preserving host and origin checks and dispatching non-dashboard paths on the selected gateway. |
+| ingress-gateway-admin | sdk/access/policy.blood:84 | A private admin action must not overlap any named public destination, including a rewrite or catch-all. |
 | ingress-route-priority | sdk/routing/README.md:22 | Explicit matching is case-sensitive and prefers a complete literal over a parameter over a catch-all, including fallback and a slash-delimited empty tail. |
 | ingress-literal-decoding | sdk/routing/rules.blood:164 | Explicit matching compares decoded literals once without promoting escaped syntax to a capture or decoding forwarded path bytes. |
-| ingress-rewrite-parameters | sdk/routing/rules.blood:195 | Only the selected service receives the rewritten path, pattern and raw capture values in destination order, including empty and multi-segment tails. |
+| ingress-rewrite-parameters | sdk/routing/rules.blood:222 | Only the selected service receives the rewritten path, pattern and raw capture values in destination order, including empty and multi-segment tails. |
 | ingress-rewrite-envelope | sdk/routing/README.md:23 | Rewriting preserves the method, original query including an empty delimiter, headers and body. |
-| ingress-rewrite-extent | sdk/routing/rules.blood:201 | Missing capture data or an unrepresentable 32-bit request span stops rewriting without a target call. |
-| ingress-rewrite-restore | sdk/routing/rules.blood:215 | After forwarding, response hooks and the caller see the original public request rather than the temporary destination view. |
+| ingress-rewrite-extent | sdk/routing/rules.blood:228 | Missing capture data or an unrepresentable 32-bit request span stops rewriting without a target call. |
+| ingress-rewrite-restore | sdk/routing/rules.blood:242 | After forwarding, response hooks and the caller see the original public request rather than the temporary destination view. |
 | ingress-private-context | sdk/routing/edge.blood:56 | A public request bearing any case variant of the internal context header prefix is forbidden before hooks, trace creation or service dispatch. |
 | ingress-browser-ambiguity | sdk/routing/edge.blood:59 | Repeated Origin or Sec-Fetch-Site headers are rejected before dispatch even on safe methods. |
 | ingress-origin-form | sdk/routing/edge.blood:74 | A supplied Origin must be a parseable HTTP or HTTPS origin without path, query, fragment or wildcard, even if trusted by policy. |
@@ -75,12 +85,12 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-propagate-batch | sdk/routing/propagate.blood:42 | Independent batch entries preserve order and outcomes, propagating only on eligible requests, with separate sampled children unless a parent was supplied. |
 | ingress-plan-only | sdk/server.blood:32 | Configuration validates catalog and security before emitting a plan or returning a runtime; plan emits only the catalog without serving and other commands fail. |
 | ingress-runtime-endpoint | sdk/server.blood:39 | Serving requires a port from 1 through 65535, default 9400, and forbids a development runtime binding all interfaces. |
-| ingress-dev-visibility | sdk/server.blood:88 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
+| ingress-dev-visibility | sdk/server.blood:117 | The configured runtime loads and mounts the dashboard and developer endpoints only in development and fails startup on a bad dashboard snapshot. |
 | ingress-redaction-selection | sdk/server.blood:67 | Only development plus explicit redaction selects the configured redacted gateway telemetry layer. |
-| ingress-probes | sdk/server.blood:119 | While serving, liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
-| ingress-server-limits | sdk/server.blood:165 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
-| ingress-server-drain | sdk/server.blood:170 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
-| ingress-server-release | sdk/server.blood:161 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
+| ingress-probes | sdk/server.blood:146 | While serving, liveness succeeds independently of readiness and readiness returns 503 exactly when Lifecycle.ready fails, without dispatching either probe to application code. |
+| ingress-server-limits | sdk/server.blood:192 | The listener defaults to loopback, 65536 body bytes and 512 connections and supplies the configured limits with 15-second idle, 5-second read-progress and 10-second write budgets. |
+| ingress-server-drain | sdk/server.blood:197 | Interrupt or termination starts drain, stopping new accepts and periodic ticks while active connections may finish within the configured grace interval, default five seconds. |
+| ingress-server-release | sdk/server.blood:188 | The server relinquishes each acquired signal watcher and listener on both normal shutdown and startup or service failure. |
 | ingress-dashboard-host | sdk/dashboard.blood:90 | Dashboard-wrapped requests require an exact localhost or IPv4 loopback Host with configured port, or an exact configured preview host. |
 | ingress-dashboard-origin | sdk/dashboard.blood:91 | Except for preview-enabled HTML and assets, the dashboard requires absent, same-origin or none fetch metadata and any Origin must match local HTTP or configured preview HTTPS. |
 | ingress-dashboard-dispatch | sdk/dashboard.blood:38 | Only registered method and path pairs reach their designated developer operations, with matched application routes delegated and no dashboard catch-all. |
@@ -88,26 +98,26 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-inspector-absent | sdk/dashboard.blood:9 | Disabled inspectors and unsupported replay return 404 rather than performing a management operation or falling back to a trigger. |
 | ingress-database-body | sdk/dashboard.blood:63 | Database inspection rejects bodies over 65536 bytes or invalid UTF-8 before invoking the inspector. |
 | ingress-queue-body | sdk/dashboard.blood:79 | Reject invalid UTF-8 and more than 1024 bytes before dispatching to the queue inspector. |
-| ingress-queue-control | sdk/dashboard.blood:131 | Only local dashboard intent permits a queue call. Configuring a preview host removes mutation authority even from loopback requests. |
-| ingress-queue-identity | sdk/dashboard.blood:140 | Reject undeclared or ambiguous queue requests before dispatch; qualified keys select only their declared queue, retaining bare single-queue inspector callbacks. |
-| ingress-queue-workload | sdk/dashboard.blood:150 | Mounted workload grants further restrict inspector access without making a shared short name unambiguous. |
+| ingress-queue-control | sdk/dashboard.blood:146 | Only local dashboard intent permits a queue call. Configuring a preview host removes mutation authority even from loopback requests. |
+| ingress-queue-identity | sdk/dashboard.blood:155 | Reject undeclared or ambiguous queue requests before dispatch; qualified keys select only their declared queue, retaining bare single-queue inspector callbacks. |
+| ingress-queue-workload | sdk/dashboard.blood:165 | Mounted workload grants further restrict inspector access without making a shared short name unambiguous. |
 | ingress-sql-permission | examples/storefront/runtime.blood:35 | The reference inspector selects only the configured database and permits custom SQL or inserts only with explicit SENKETSU_SQL=1. |
 | ingress-cron-replay | sdk/dashboard.blood:69 | An execution header selects replay, never a fresh trigger, and requires an empty body and 1 to 128 printable non-space ASCII bytes. |
 | ingress-asset-admission | sdk/dashboard_assets.blood:47 | Dashboard snapshots exclude hidden or unsafe names, the top-level dev tree, non-regular entries and media outside the static allowlist, including arbitrary JSON. |
 | ingress-asset-budget | sdk/dashboard_assets.blood:39 | Loading requires a readable regular UTF-8 index and fails on more than 4096 additional assets or more than 32 MiB total including the index. |
 | ingress-asset-snapshot | sdk/dashboard_assets.blood:68 | Exact static routes serve the startup snapshot's bytes and media type, not later file contents or an HTML fallback. |
 | ingress-cache-policy | sdk/dashboard_assets.blood:70 | Only non-JSON Nuxt assets matching the fingerprint convention receive private immutable caching; other files, HTML and developer responses use no-store. |
-| ingress-dashboard-headers | sdk/dashboard.blood:133 | Served dashboard and developer replies enforce nosniff, no-referrer and a self-only default CSP blocking frames, objects, form actions and base URLs. |
+| ingress-dashboard-headers | sdk/dashboard.blood:148 | Served dashboard and developer replies enforce nosniff, no-referrer and a self-only default CSP blocking frames, objects, form actions and base URLs. |
 | ingress-admin-owner | sdk/access/policy.blood:75 | An administrative policy requires a valid catalog and an existing service, even with no rules or principals. |
 | ingress-admin-private-route | sdk/access/policy.blood:45 | Each rule must match an exact private method and path declared on the selected service, never a public or different service's route. |
 | ingress-admin-path | sdk/access/policy.blood:43 | Administrative paths must be literal valid paths under /admin/ of at most 512 bytes with service-name segments and no templates. |
-| ingress-admin-rule-set | sdk/access/policy.blood:84 | The policy accepts at most 256 rules with distinct method-path pairs and distinct valid service-name actions. |
+| ingress-admin-rule-set | sdk/access/policy.blood:85 | The policy accepts at most 256 rules with distinct method-path pairs and distinct valid service-name actions. |
 | ingress-admin-role-list | sdk/access/policy.blood:53 | A rule grants only a list of at most 64 distinct valid role labels, never wildcard or inherited roles. |
-| ingress-admin-principals | sdk/access/policy.blood:90 | The policy accepts at most 64 principals with unique actor names and valid service-name actors and roles. |
+| ingress-admin-principals | sdk/access/policy.blood:91 | The policy accepts at most 64 principals with unique actor names and valid service-name actors and roles. |
 | ingress-admin-secret-scope | sdk/access/policy.blood:59 | Current and retiring credentials each require an owned declared secret, a same-service read use and a private value with no shared, global or other-service fallback. |
 | ingress-admin-key-format | sdk/access/policy.blood:64 | Every configured credential must be exactly 64 lowercase hexadecimal characters and remain redacted when displayed. |
 | ingress-admin-key-distinct | sdk/access/policy.blood:66 | No two credentials in one policy may share a value, including the current and retiring values of one actor. |
-| ingress-admin-rotation-window | sdk/access/policy.blood:94 | A retiring key requires a nonnegative policy clock and an absolute seconds deadline strictly in the future and no more than 86400 seconds ahead. |
+| ingress-admin-rotation-window | sdk/access/policy.blood:95 | A retiring key requires a nonnegative policy clock and an absolute seconds deadline strictly in the future and no more than 86400 seconds ahead. |
 | ingress-admin-route-match | sdk/access/router.blood:64 | Only an exact matched method and literal origin-form path select an action; unmatched requests including implicit HEAD get 404 without fallback. |
 | ingress-admin-header-isolation | sdk/access/router.blood:69 | A matched request with Origin, Sec-Fetch-Site or internal context headers is forbidden before credential or role evaluation. |
 | ingress-admin-bearer | sdk/access/router.blood:33 | Authentication requires exactly one valid Bearer header matching a configured key, otherwise 401 with a Bearer challenge even if identity is claimed elsewhere. |
