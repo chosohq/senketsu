@@ -35,7 +35,7 @@ func run() error {
 	if len(os.Args) != 1 {
 		return errors.New("usage: provider [health]")
 	}
-	bindings, err := proxy.Load(os.Getenv("SENKETSU_BINDINGS"))
+	scope, err := proxy.FromEnvironment()
 	if err != nil {
 		return err
 	}
@@ -58,7 +58,7 @@ func run() error {
 		return errors.New("provider loopback listener unavailable")
 	}
 	server := &http.Server{
-		Handler:           proxy.New(bindings, provider),
+		Handler:           scope.Handler(provider),
 		ReadHeaderTimeout: 3 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      20 * time.Second,

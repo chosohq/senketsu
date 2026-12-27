@@ -8,7 +8,13 @@ trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/examples"
 cp -R bin sdk workspace.blood package.lock "$tmp/"
 cp -R codegen/discovery/fixture "$tmp/$root"
+cp -R codegen/discovery/workspace "$tmp/apps"
 cd "$tmp"
+workspace=$(<workspace.blood)
+printf '%s\n' "${workspace/\"examples\/\*\"/\"examples\/*\", \"apps\/*\"}" >workspace.blood
+export BLOOD_TOOLCHAIN=local
+blood=${XDG_DATA_HOME:-"$HOME/.local/share"}/senketsu/blood-0.0.25/blood
+if [[ ! -x $blood ]]; then blood=blood; fi
 export SENKETSU_ENTRY=library.main SENKETSU_SOURCES=$root
 discover() { bin/senketsu discover "$root" "$@"; }
 reject() {
@@ -47,6 +53,7 @@ mv catalog.json original
 jq '.uses[0].action="read"' original >catalog.json
 if bin/senketsu plan >result 2>diag || [[ -s result ]]; then exit 1; fi
 grep -Fq 'compiled catalog does not match' diag
+grep -Fq 'examples/library/catalog/store.blood:16' diag
 store=$root/catalog/store.blood
 reader=$root/reports/reader.blood
 mv "$store" "$root/catalog/resources.blood"
@@ -95,3 +102,101 @@ discover | jq -e '
   and any(.uses[]; .kind == "subscription" and .action == "consume")
 ' >/dev/null
 printf 'Discovery: compiler bindings, reader grants, catalog agreement and rejected aliases passed\n'
+
+root=apps
+export SENKETSU_ENTRY=analytics.main SENKETSU_SOURCES=$root
+"$blood" --frozen lint apps
+BLOOD_NO_VERDICT_CACHE=1 "$blood" --frozen test apps
+discover --locations > locations
+jq -e '
+  [.packages[].name] == ["analytics","inventory","support"]
+  and [.components[].root] == ["apps/books","apps/views"]
+  and [.services[].name] == ["catalog","reports"]
+  and .services[1].calls == ["catalog"]
+  and (.resources | length) == 3
+  and ([.bindings[] | select(.resource.kind == "database")] | length == 2 and all(.resource.service == "catalog"))
+  and any(.bindings[]; .symbol == "support.books" and .service == null and .named)
+  and any(.sites[]; .binding == "support.books" and .at == "apps/views/reports.blood:6" and .operation == "read")
+  and any(.sites[]; .binding == "inventory.covers" and .operation == "download")
+  and any(.sites[]; .binding == "analytics.covers" and .operation == "upload")
+  and .uses == [
+    {service:"catalog",kind:"bucket",name:"book-covers",action:"write"},
+    {service:"catalog",kind:"database",name:"books",action:"write"},
+    {service:"reports",kind:"bucket",name:"book-covers",action:"read"},
+    {service:"reports",kind:"bucket",name:"previews",action:"write"},
+    {service:"reports",kind:"database",name:"books",action:"read"}
+  ]' locations >/dev/null
+discover > catalog.json
+bin/senketsu plan >compiled
+jq -e --slurpfile source catalog.json '.uses == $source[0].uses' compiled >/dev/null
+bin/senketsu policy check policy.json --catalog catalog.json | jq -e '.ok' >/dev/null
+bin/senketsu package plan catalog.json topology.json development |
+    jq -e '.workloads.analytics.runtime_env == ["SENKETSU_DB__READ_BOOKS","SENKETSU_STORAGE"]
+        and .workloads.analytics.service_discovery.catalog.env == "SENKETSU_SERVICE_CATALOG"' >/dev/null
+bin/senketsu package plan catalog.json grouped.json development |
+    jq -e '.workloads.all.colocated == ["catalog"] and (.workloads.all.workload_grants | length == 5)' >/dev/null
+mv catalog.json original
+jq '(.resources[] | select(.kind == "database")).service = "reports"' original >catalog.json
+if bin/senketsu plan >result 2>diag || [[ -s result ]]; then exit 1; fi
+grep -Fq 'compiled catalog does not match' diag
+grep -Fq 'apps/books/resources.blood:3' diag
+
+resources=apps/books/resources.blood
+bindings=apps/support/bindings.blood
+views=apps/views/reports.blood
+component=apps/views/senketsu.service.json
+mv apps/books/migrations apps/books/schema
+mv "$resources" saved
+source=$(<saved)
+resources=apps/books/declarations.blood
+printf '%s\n' "${source/\/migrations/\/schema}" >"$resources"
+discover | cmp - original
+cp "$resources" saved
+cp "$bindings" shared
+source=$(<saved)
+alias=$(<shared)
+printf '%s\n' "${source/\"books\"/\"novels\"}" >"$resources"
+reject 'unresolved named resource'
+grep -Fq 'apps/support/bindings.blood:3' diag
+printf '%s\n' "${alias/\"books\"/\"novels\"}" >"$bindings"
+discover | jq -e '([.resources[] | select(.kind == "database")] | length == 1 and .[0].name == "novels")
+  and ([.uses[] | select(.kind == "database")] | length == 2 and all(.name == "novels"))' >/dev/null
+cp saved "$resources"
+cp shared "$bindings"
+cp "$views" saved
+source=$(<saved)
+printf '%s\n' "${source/\"previews\"/\"book_covers\"}" >"$views"
+reject 'duplicate resource'
+grep -Fq 'apps/books/declarations.blood:7' diag
+grep -Fq 'apps/views/reports.blood:3' diag
+printf '%s\n' "${source/\"previews\"/\"previews\", name: \"duplicate\"}" >"$views"
+reject 'duplicate resource option'
+grep -Fq 'apps/views/reports.blood:3:' diag
+printf '%s\n' "${source/support.reader_key(support.books().read())/let db = support.books()$'\n'    support.reader_key(db.read())}" >"$views"
+reject 'direct tracked operation'
+grep -Fq 'apps/views/reports.blood:6' diag
+printf '%s\n' "${source/\"reports\", \"catalog\"/\"reports\", target()}" >"$views"
+printf '\npriv fn target() -> str { "catalog" }\n' >>"$views"
+reject 'indirect service lookup'
+grep -Fq 'apps/views/reports.blood:15' diag
+cp saved "$views"
+printf '\npriv fn unowned() -> str fails { pg.Error } { reader_key(books().read())? }\n' >>"$bindings"
+reject 'outside a service'
+grep -Fq 'apps/support/bindings.blood:9' diag
+cp shared "$bindings"
+printf '\npub fn private_key() -> senketsu.Secret { senketsu.Secret { name: "Access", service: "catalog" } }\n' >>"$resources"
+printf '\npriv fn cross_service() needs { std.sys.Env } { let _ = try inventory.private_key().optional() }\n' >>"$views"
+reject 'wrong service for scoped operation'
+grep -Fq 'apps/views/reports.blood:' diag
+cp saved "$views"
+cp "$component" saved
+printf '%s\n' '{"name":"catalog"}' >"$component"
+reject 'duplicate service'
+grep -Fq 'apps/views/senketsu.service.json' diag
+grep -Fq 'apps/senketsu.app.json:services[0]' diag
+printf '%s\n' '{"name":"reports","calls":["unknown"]}' >"$component"
+reject 'invalid service call'
+cp saved "$component"
+printf '%s\n' '{"app":"library","services":[{"name":"catalog","root":"books"},{"name":"web","root":"views"}]}' > apps/senketsu.app.json
+reject 'overlapping service roots'
+printf 'Discovery: local packages, shared readers, explicit owners, qualified operations and source diagnostics passed\n'

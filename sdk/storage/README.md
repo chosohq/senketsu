@@ -21,9 +21,11 @@ let data = bucket.download(saved.key)?
 
 `replace_metadata_if_match(key, tags, revision)` atomically replaces the entire metadata map, returning new attributes. It preserves the content type, bytes and ETag, advances the revision, and fails with `PreconditionFailed` on a missing or changed object. It copies and verifies the body in 64 KiB chunks before publishing.
 
+`Bucket.storage_class` defaults to `.Standard`. `UploadOptions.storage_class` can override it on a byte or stream upload. Read `attrs.effective_storage_class()` for the resulting class. These are local labels, not physical storage tiers. [Preview and explicitly apply lifecycle rules](CONDITIONS.md#local-lifecycle-execution) to change classes, expire live keys or clean up archived versions. Nothing runs on startup or on ordinary object access.
+
 Bucket names start with a lowercase letter and use up to 63 lowercase letters, digits and dashes. Keys are UTF-8 up to 1,024 bytes; no absolute paths, backslashes, colons, ASCII control characters, or empty, `.` or `..` components. Operations require `std.sys.Fs` and `std.sys.Env` and fail with `BucketError`.
 
-Use a private `SENKETSU_STORAGE` directory (default `.senketsu/storage`) on a local filesystem. Keep its parent directories trusted and stable; symlinks and `..` in the configured path are rejected. Keys are hashed into flat filenames, never used as paths. Bucket locks serialize mutations across processes. Header and bytes are flushed and renamed together; retained revisions use hard links and have no automatic expiry.
+Use a private `SENKETSU_STORAGE` directory (default `.senketsu/storage`) on a local filesystem. Keep its parent directories trusted and stable; symlinks and `..` in the configured path are rejected. Keys are hashed into flat filenames, never used as paths. Bucket locks serialize mutations across processes. Header and bytes are flushed and renamed together; retained revisions use hard links and have no automatic expiry. Check [migration and rollback](CONDITIONS.md#migration-and-rollback) before enabling cleanup on existing data.
 
 ## Secrets
 

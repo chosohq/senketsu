@@ -25,6 +25,7 @@ tar -xzf "$tmp/kubeconform.tar.gz" -C "$tmp" kubeconform
 chmod +x "$tmp/yq"
 export PATH="$tmp:$PATH"
 bash tests/autoscale.sh
+bash tests/split-chart.sh
 crds=https://raw.githubusercontent.com/datreeio/CRDs-catalog/949aa8790a8382b195262b7b0655f7c91989fb62/cert-manager.io
 fetch "$crds/certificate_v1.json" certificate.json aef729184b3ea75a74293509db5bec64a0568e61032c8c9a840a7818b5f045b9
 fetch "$crds/clusterissuer_v1.json" clusterissuer.json aaf42075335898ef5889e0370bec84325113e388635be1b8f720d11691cdfcba

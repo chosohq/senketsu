@@ -1,0 +1,77 @@
+namespace access
+
+fn catalog() -> senketsu.Catalog {
+    let plan = senketsu.Catalog { app: "library", services: [
+        senketsu.Service { name: "operations", routes: [
+            senketsu.Route { method: "GET", path: "/admin/queue" },
+            senketsu.Route { method: "POST", path: "/admin/queue" },
+        ] },
+    ] }
+    for name in ["Reader", "Operator", "OldOperator"] {
+        plan.resources.push(senketsu.Resource { service: "operations", kind: "secret", name: name.clone() })
+        plan.uses.push(senketsu.ResourceUse { service: "operations", kind: "secret", name: name.clone(), action: "read" })
+    }
+    plan
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+struct QueueState {
+    paused: bool,
+}
+
+layer Queue: senketsu.AdminApplication {
+    let paused: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn handle(actor: senketsu.AdminActor, action: str, body: [u8]) -> http.Response {
+        match action {
+            "read-queue" => http.Response.json(200, QueueState { paused: paused.with { value => value } })
+            "update-queue" => {
+                let change = std.json.decode_bytes<QueueState>(body) ?? return http.Response.status(400)
+                paused.with { mut value => value = change.paused }
+                http.Response.status(204)
+            }
+            _ => http.Response.status(404)
+        }
+    }
+}
+
+fn policy(plan: senketsu.Catalog) -> senketsu.AdminPolicy
+    needs { std.sys.Env, std.sys.Clock, senketsu.OpenSsl } fails { senketsu.AdminError } {
+    let previous: Option<senketsu.RetiringSecret> = if std.sys.Env.var("SENKETSU_ADMIN_PREVIOUS_UNTIL") is .Some(text) {
+        let until = std.num.parse_i64(text) ?? fail .Rotation
+        .Some(senketsu.RetiringSecret { name: "OldOperator", until })
+    } else { .None }
+    plan.admin_policy("operations", [
+        senketsu.AdminRule { method: "GET", path: "/admin/queue", action: "read-queue", roles: ["viewer", "operator"] },
+        senketsu.AdminRule { method: "POST", path: "/admin/queue", action: "update-queue", roles: ["operator"] },
+    ], [
+        senketsu.AdminPrincipal { name: "monitor", role: "viewer", secret: "Reader" },
+        senketsu.AdminPrincipal { name: "scheduler", role: "operator", secret: "Operator", previous },
+    ])?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, senketsu.OpenSsl } {
+        let plan = catalog()
+        if std.sys.Env.arg(0) is .Some(command) {
+            if command != "plan" || std.sys.Env.arg(1).is_some() { return 1 }
+            plan.validate() ?? return 1
+            std.sys.Stdio.write_out("${std.json.encode(plan)}\n") ?? return 1
+            return 0
+        }
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "9400") ?? return 1
+        if port == 0 || port > 65535 { return 1 }
+        let access = policy(plan) catch {
+            _ => {
+                std.sys.Stdio.eprintln("Invalid administrative access configuration")
+                return 1
+            }
+        }
+        let server = senketsu.Server { port: port.to_u16(), max_conns: 32, max_body: 1024 }
+        provide { Queue, senketsu.AdminAudit.JsonLines, senketsu.AdminRouter(move access), senketsu.Lifecycle.Idle } {
+            server.listen() ?? return 1
+        }
+        0
+    }
+}

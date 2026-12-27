@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -40,13 +39,9 @@ func validName(kind, name string) bool {
 }
 
 func Load(path string) (Bindings, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, errors.New("cannot read provider bindings")
-	}
 	var document map[string]json.RawMessage
-	if len(raw) > 1<<20 || json.Unmarshal(raw, &document) != nil {
-		return nil, errors.New("invalid bindings document")
+	if err := readDocument(path, "bindings", &document); err != nil {
+		return nil, err
 	}
 	out := make(Bindings)
 	total := 0
@@ -81,13 +76,17 @@ func Load(path string) (Bindings, error) {
 }
 
 type Handler struct {
-	bindings Bindings
+	scope    Scope
 	provider contract.Provider
 	slots    chan struct{}
 }
 
 func New(bindings Bindings, provider contract.Provider) *Handler {
-	return &Handler{bindings: bindings, provider: provider, slots: make(chan struct{}, 16)}
+	return Scope{bindings: bindings}.Handler(provider)
+}
+
+func (s Scope) Handler(provider contract.Provider) *Handler {
+	return &Handler{scope: s, provider: provider, slots: make(chan struct{}, 16)}
 }
 
 func validKey(s string, prefix bool) bool {
@@ -183,9 +182,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind, name, action := parts[2], parts[3], parts[4]
-	target := h.bindings[kind][name]
-	if target == "" || !actions[kind][action] ||
-		((action == "sign-download" || action == "sign-upload") && h.bindings[action][name] != target) {
+	target, permission := h.scope.resolve(operation{kind, name, action})
+	if permission == denied {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -208,6 +206,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&input) != nil || input == nil || decoder.Decode(new(any)) != io.EOF || !validInput(kind, action, input) {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if permission == createOnly && !input.IfAbsent {
+		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)

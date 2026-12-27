@@ -1,0 +1,121 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct WorkloadEnvironment {
+    pub name: str,
+    pub type: str,
+}
+
+@derive(std.Json)
+pub struct WorkloadMetadata {
+    pub app: str,
+    pub target: str,
+    pub environment: WorkloadEnvironment,
+    pub workload: str,
+}
+
+@derive(std.Json)
+pub struct WorkloadGrant {
+    pub kind: str,
+    pub name: str,
+    pub action: str,
+}
+
+@derive(std.Json)
+pub struct WorkloadPeer {
+    pub env: str,
+    pub base_url: str,
+}
+
+@derive(std.Json)
+pub struct Workload {
+    pub metadata: WorkloadMetadata,
+    pub hosted_services: Vec<str>,
+    pub hosted_workers: Vec<str>,
+    pub hosted_gateways: Vec<str>,
+    pub service_grants: Map<str, Vec<WorkloadGrant>>,
+    pub service_discovery: Map<str, WorkloadPeer>,
+    pub colocated: Vec<str>,
+}
+
+pub fn Workload.hosts(w: Workload, service: str) -> bool {
+    w.hosted_services.contains(service)
+}
+
+pub fn Workload.allows(w: Workload, use: ResourceUse) -> bool {
+    if !w.hosts(use.service) { return false }
+    let grants = w.service_grants.get(use.service) ?? return false
+    grants.any({ grant => grant.kind == use.kind && grant.name == use.name && grant.action == use.action })
+}
+
+pub fn Workload.check(w: Workload, plan: Catalog) fails { InvalidPlan } {
+    plan.validate()?
+    if plan.app != w.metadata.app || !valid_name(w.metadata.workload, "service") ||
+        w.hosted_services.is_empty() || w.hosted_services.len() != w.service_grants.len() {
+        fail InvalidPlan { reason: "Workload does not match this application" }
+    }
+    let members = Set.new<str>()
+    let local = Set.new<str>()
+    let remote = Set.new<str>()
+    let total: u64 = 0
+    for name in w.hosted_services {
+        if !members.insert(name.clone()) || !plan.services.any({ s => s.name == name }) {
+            fail InvalidPlan { reason: "Unknown or duplicate workload member" }
+        }
+        let grants = w.service_grants.get(name) ?? fail InvalidPlan { reason: "Missing service grants" }
+        total += grants.len()
+    }
+    for use in plan.uses {
+        if !members.contains(use.service) { continue }
+        if !w.allows(use) {
+            fail InvalidPlan { reason: "Missing declared service grant" }
+        }
+        total -= 1
+    }
+    if total != 0 { fail InvalidPlan { reason: "Unexpected workload grants" } }
+    for service in plan.services {
+        if !members.contains(service.name) { continue }
+        for target in service.calls {
+            if members.contains(target) {
+                if !w.colocated.contains(target) { fail InvalidPlan { reason: "Missing colocated call" } }
+                let _ = local.insert(target.clone())
+            } else {
+                let peer = w.service_discovery.get(target) ?? fail InvalidPlan { reason: "Missing service discovery" }
+                let key = std.text.ascii_upper_str(target).replace("-", "_")
+                if peer.env != "SENKETSU_SERVICE_$key" || (try plan.client(service.name, target, peer.base_url)).is_err() {
+                    fail InvalidPlan { reason: "Invalid service discovery" }
+                }
+                let _ = remote.insert(target.clone())
+            }
+        }
+    }
+    if remote.len() != w.service_discovery.len() || local.len() != w.colocated.len() {
+        fail InvalidPlan { reason: "Unexpected workload peer" }
+    }
+    let workers = Set.new<str>()
+    for worker in w.hosted_workers {
+        let parts = worker.split(".")
+        if parts.len() != 2 || !members.contains(parts[0]) || !valid_name(parts[1], "service") || !workers.insert(worker.clone()) {
+            fail InvalidPlan { reason: "Invalid worker placement" }
+        }
+    }
+}
+
+pub fn Workload.load(plan: Catalog, path: str = "runtime.json") -> Workload needs { std.sys.Fs, std.sys.Env } fails { InvalidPlan } {
+    let text = std.sys.Fs.read_text(path) ?? fail InvalidPlan { reason: "Cannot read workload bindings" }
+    let w = std.json.decode<Workload>(text) ?? fail InvalidPlan { reason: "Malformed workload bindings" }
+    w.check(plan)?
+    let target = match deployment_target()? {
+        .SelfHosted => "self-hosted"
+        .Aws => "aws"
+        .Gcp => "gcp"
+    }
+    if target != w.metadata.target { fail InvalidPlan { reason: "Workload target mismatch" } }
+    move w
+}
+
+priv fn restrict_routes(mut plan: Catalog, w: Workload) {
+    for i in 0..plan.services.len() {
+        if !w.hosts(plan.services[i].name) { plan.services[i].routes = [] }
+    }
+}

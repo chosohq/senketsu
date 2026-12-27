@@ -10,19 +10,50 @@ compose=(docker compose --project-name "$project" -f deploy/secure/compose.yaml)
 services=(storefront)
 workers=${SENKETSU_WORKERS-1}
 [[ $workers =~ ^[1-4]$ ]] || die 'SENKETSU_WORKERS must be 1..4'
+layout=${SENKETSU_LAYOUT-shared}
+[[ $layout == shared || $layout == split ]] || die 'SENKETSU_LAYOUT must be shared or split'
+if [[ $layout == split ]]; then
+    [[ ${SENKETSU_DATA_MODE-mtls} == mtls ]] || die 'split requires separate mTLS identities'
+    if [[ $action != migrate ]]; then
+        compose+=(-f deploy/isolated/compose.yaml)
+        if [[ $action == plan ]]; then
+            export SENKETSU_API_IMAGE=${SENKETSU_API_IMAGE:-senketsu-storefront-api:preview}
+            export SENKETSU_WORKER_IMAGE=${SENKETSU_WORKER_IMAGE:-senketsu-storefront-worker:preview}
+            export SENKETSU_API_BINDINGS=${SENKETSU_API_BINDINGS:-/preview/api.json}
+            export SENKETSU_WORKER_BINDINGS=${SENKETSU_WORKER_BINDINGS:-/preview/worker.json}
+        fi
+        [[ -n ${SENKETSU_API_IMAGE:-} && -n ${SENKETSU_WORKER_IMAGE:-} && $SENKETSU_API_IMAGE != "$SENKETSU_WORKER_IMAGE" ]] ||
+            die 'set distinct SENKETSU_API_IMAGE and SENKETSU_WORKER_IMAGE'
+    fi
+fi
 scale=()
 case $SENKETSU_TARGET in
     aws|gcp)
-        if [[ $action != migrate ]]; then compose+=(-f deploy/secure/cloud.yaml); fi
+        if [[ $action != migrate ]]; then
+            if [[ $layout == split ]]; then compose+=(-f deploy/isolated/cloud.yaml); else compose+=(-f deploy/secure/cloud.yaml); fi
+        fi
         services+=(worker)
         scale=(--scale "worker=$workers")
         if [[ $action == up ]]; then
-            [[ ${SENKETSU_BINDINGS:-} == /* && -f $SENKETSU_BINDINGS && -r $SENKETSU_BINDINGS ]] || die 'set SENKETSU_BINDINGS to an absolute JSON file'
-            jq -e '[.bucket.invoices, .topic["order-placed"], .subscription["issue-receipt"], .secret.ReportsKey] |
-                all(type=="string" and length>0)' "$SENKETSU_BINDINGS" >/dev/null || die 'missing storefront cloud bindings'
+            if [[ $layout == split ]]; then
+                [[ ${SENKETSU_API_BINDINGS:-} == /* && ${SENKETSU_WORKER_BINDINGS:-} == /* &&
+                   -f $SENKETSU_API_BINDINGS && -f $SENKETSU_WORKER_BINDINGS && ! $SENKETSU_API_BINDINGS -ef $SENKETSU_WORKER_BINDINGS ]] ||
+                    die 'set distinct absolute API and worker binding files'
+                jq -es 'length==2 and (.[0]|keys)==["bucket","secret"] and (.[1]|keys)==["bucket","subscription","topic"]
+                  and .[0].bucket == .[1].bucket and (.[0].bucket|keys)==["invoices"]
+                  and (.[0].secret|keys)==["ReportsKey"] and (.[1].topic|keys)==["order-placed"]
+                  and (.[1].subscription|keys)==["issue-receipt"] and all(.[][][]; type=="string" and length>0)' \
+                  "$SENKETSU_API_BINDINGS" "$SENKETSU_WORKER_BINDINGS" >/dev/null 2>&1 || die 'invalid split provider bindings'
+            else
+                [[ ${SENKETSU_BINDINGS:-} == /* && -f $SENKETSU_BINDINGS && -r $SENKETSU_BINDINGS ]] || die 'set SENKETSU_BINDINGS to an absolute JSON file'
+                jq -e '[.bucket.invoices, .topic["order-placed"], .subscription["issue-receipt"], .secret.ReportsKey] |
+                    all(type=="string" and length>0)' "$SENKETSU_BINDINGS" >/dev/null || die 'missing storefront cloud bindings'
+            fi
             if [[ $SENKETSU_TARGET == aws && -z ${AWS_REGION:-} ]]; then die 'AWS_REGION is required'; fi
         fi ;;
-    self-hosted) [[ $workers == 1 ]] || die 'self-hosted receipts use the local consumer' ;;
+    self-hosted)
+        if [[ $layout == split ]]; then services+=(worker); scale=(--scale "worker=$workers")
+        else [[ $workers == 1 ]] || die 'self-hosted receipts use the local consumer'; fi ;;
     *) die 'invalid target' ;;
 esac
 case ${SENKETSU_DATA_MODE-mtls} in

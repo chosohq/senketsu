@@ -2,9 +2,30 @@
 
 `bin/senketsu package plan` turns an explicit, validated Senketsu catalog and
 placement file into one JSON document. It doesn't run the app, contact a cloud,
-or read credentials. `build` demonstrates that contract with a small, native
-Blood library service. This is a **local synthetic-data example**, not a new
-deployment mode for the monolithic storefront.
+or read credentials. Use `build` with `--entries` for a Blood workspace or
+without that flag for a standalone library demonstration.
+
+## Build any workspace member
+
+```sh
+bin/senketsu setup
+mkdir -p .senketsu
+SENKETSU_ENTRY=hello.main bin/senketsu plan > .senketsu/hello.json
+printf '%s\n' '{"groups":{"web":["greeter"]},"gateways":{"edge":{"service":"greeter","origins":["http://hello.localhost"]}}}' > .senketsu/placement.json
+printf '%s\n' '{"web":"hello.main"}' > .senketsu/entries.json
+bin/senketsu package build .senketsu/hello.json .senketsu/placement.json development .senketsu/hello --entries .senketsu/entries.json
+docker compose -f .senketsu/hello/compose.json up -d
+docker compose -f .senketsu/hello/compose.json port web 9400
+docker compose -f .senketsu/hello/compose.json down
+```
+
+`--entries` maps each workload name to exactly one qualified entry from the locked workspace. Use a dedicated `namespace` and `pub fn main()` when an entry provides `std.sys.Host`. A group can host multiple services; multiple groups can share a program if it respects its bindings. The packager compiles each distinct entry once per build with `BLOOD_CPU=generic`. It does not automatically rewrite a monolith into independent programs. See the [split storefront](../isolated/README.md) for a working API and separate consumer.
+
+Outputs: `images.json` maps groups to entries and unique local tags. Each distroless nonroot image contains only the program, `runtime.json` and an initially empty data directory with the declared bucket lock files. Keep secrets out of source code and manifests. Bind public assets, secrets, migrations and persistent storage separately at launch. The output directory must be new. A failed build removes the staged images.
+
+`SENKETSU_RUNTIME=/app/runtime.json` selects the baked deployment file. The SDK's `Runtime` checks it against the compiled catalog and suppresses HTTP routes of unhosted services before listening. Workers can use `senketsu.Workload.load(plan, "/app/runtime.json")` to check their job names and grants before opening resources. This checks consistency, not authorization. Enforce privileges at the resource and network boundary; arbitrary application code can ignore the runtime.
+
+The generated `compose.json` is a **local HTTP wiring example**, not a production deployment. It exposes only declared gateway workloads, on random loopback ports. Direct service pairs share internal networks. Supply your own infrastructure and security overlays. Passing `aws BINDINGS` or `gcp BINDINGS` after `--entries FILE` filters provider identifiers and pins the target. Use the matching external profile, not the local HTTP example, for those images.
 
 ## Run it
 
@@ -57,7 +78,7 @@ library`. Expect one result (`PageSize: 1`), `discovery: colocated`, environment
 `pr-42` and `http://preview.localhost`. These origins are metadata, not DNS
 records, generated certificates or a Host-header authentication mechanism.
 
-`build` only accepts the library catalog, its worker and edge. It compiles a
+Without `--entries`, `build` only accepts the library catalog, its worker and edge. It compiles a
 single executable against the checkout's SDK and lockfile in a temporary
 workspace. Each nonroot image contains its own `runtime.json`; only the catalog
 image carries migration SQL. Build contexts contain no checkout or environment
@@ -137,7 +158,8 @@ DSNs, access tokens or secret values. The resulting
 map restricted to explicitly used buckets, topics, subscriptions and secret
 IDs. Don't run a bridge for an empty map. Ambiguous service-local secret names
 are refused for cloud maps. No API calls are made, and no IAM policy is
-installed. The bridge limits resource names, **not actions per caller**.
+installed. Binding maps limit resource names, **not actions per caller**.
+Use [operation grants](../roles/README.md) in separate role namespaces for additional checks.
 Actual action-level enforcement requires separately reviewed provider identities,
 SQL roles, ACLs and network controls. The generated maps do not verify O8 or
 grant cloud access.

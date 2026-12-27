@@ -21,6 +21,12 @@ checks its pinned SHA-256 before extraction and installs it under
 against `package.lock`. Repeat `setup` after dependency changes. Checks,
 builds and tests run with `--frozen`.
 
+## Starting a Blood app
+
+`bin/senketsu app new book-shop` creates `examples/book-shop` with an editable `greeter/handler.blood`, `main.blood`, package and discovery manifests, and a generated `registry.blood`. It prints the exact entry and source root to run. `bin/senketsu service new catalog --app examples/book-shop` adds `catalog/handler.blood` and updates registration. Start the app with `SENKETSU_ENTRY=app_book_shop.main SENKETSU_SOURCES=examples/book-shop bin/senketsu run`. A name such as `book-shop` becomes `app_book_shop` in Blood; registered service names and paths retain their hyphens.
+
+`service new` is for generated starters. It doesn't overwrite existing services or replace hand-edited registry or manifest contents. Once you customize registration, declare additional services manually. For an existing member, `bin/senketsu app init ROOT APP SERVICE DIR` writes only a `senketsu.app.json` for `SERVICE` at the existing subdirectory `ROOT/DIR`. It never rewrites the package, application or workspace; follow up with `bin/senketsu discover ROOT --locations` to verify the compiler can resolve it.
+
 ## Local development
 
 `bin/senketsu discover ROOT --locations` prints a [static infrastructure catalog](../codegen/discovery/README.md) for a package with service roots. Use `SENKETSU_SOURCES=ROOT` to cross-check a compiled plan. The ordinary explicit-catalog workflow does not require a manifest.
@@ -85,6 +91,7 @@ bin/senketsu cron trigger daily-summary --execution-id replay-42
 An explicit execution ID sends an empty POST and `X-Senketsu-Cron-Execution` (1–128 printable ASCII characters, no spaces). Implement `CronReplay` and call `runtime.run_with_replay()` to support it. The storefront deduplicates a repeated ID in PostgreSQL and reserves the `daily-summary:` prefix for scheduled runs. Use `cron NAME` without the flag to generate a fresh ID.
 
 `bin/senketsu run --detach` starts a [checkout-local watch session](../docs/sessions.md); `session status` prints the port, `session attach` follows its lifecycle and `session stop` shuts it down.
+`run list`, `run status`, `run attach` and `run stop` are aliases for the corresponding session commands.
 
 `bin/senketsu namespace fork SOURCE_CHECKOUT` [copies stopped development data](../docs/namespaces.md) into a fresh matching checkout without transferring queue or acknowledgement state. `namespace smoke /orders` checks the checkout's own app and data on a temporary loopback port.
 
@@ -92,11 +99,11 @@ Use [local inspection](../docs/inspect.md) to query the running process: `trace 
 
 Run `bin/senketsu policy check policy/storefront.json` to check [declared permissions](../policy/README.md). This is an offline review step, not an authorization grant. [OpenAPI generation](../codegen/README.md) writes typed Blood clients to stdout, separately for gateway and internal routes. [GraphQL generation](../codegen/graphql/README.md) validates a schema and named operations, then writes a typed Blood client to a separate source file.
 
-For [unary gRPC](../sdk/grpc/README.md), install `protoc`, run `bin/senketsu generate grpc setup`, then `bin/senketsu generate grpc --protos DIR --out DIR`. The generator and consumer have a separate locked Blood workspace. Exposing methods in a generated client does not configure a public listener.
+For [gRPC](../sdk/grpc/README.md), install `protoc`, run `bin/senketsu generate grpc setup`, then `bin/senketsu generate grpc --protos DIR --out DIR`. Add `--streaming` to opt into server, client and bidirectional streams. The generator and consumer have a separate locked Blood workspace. Exposing methods in a generated client does not configure a public listener.
 
 ## Deployment
 
-`bin/senketsu package plan CATALOG TOPOLOGY development` previews service placement, discovery and permission unions. Use `preview` to apply an explicit overlay. [Packaging examples](../deploy/workloads/README.md) include building and running the two-service library with split or grouped images. `package build` is specific to that example.
+`bin/senketsu package plan CATALOG TOPOLOGY development` previews service placement, discovery and permission unions. Use `preview` to apply an explicit overlay. `package build CATALOG TOPOLOGY development OUTPUT --entries FILE` builds a [native image for each workload](../deploy/workloads/README.md). Without `--entries` it runs the library demonstration. See [isolated storefront roles](../deploy/isolated/README.md) for two independent entries, database grants and provider scopes.
 
 `bin/senketsu provider` builds a static bridge with Go 1.26+ and packages it as `senketsu-provider` (override with `SENKETSU_PROVIDER_IMAGE`). This is not needed for local development or self-hosting.
 
