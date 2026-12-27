@@ -29,7 +29,7 @@ The native HTTP, parallel and CLI scenarios exercise those boundaries separately
 | settings-secret-reader | sdk/storage/secrets.blood:241 | A registered reader needs a matching private owner and grant, a shared grant or a global declaration; handle requirements cannot drift. |
 | settings-secret-admission | sdk/storage/secrets.blood:144 | Only selected deployed optional secrets must be present before use; empty and malformed bytes are present. |
 | settings-secret-target | sdk/storage/secrets.blood:186 | The implicit target is production; local and test targets require explicit local loopback development. |
-| settings-secret-startup | sdk/server.blood:42 | A matching missing optional secret rejects ordinary serving without printing a value, but not catalog inspection or a repaired launch. |
+| settings-secret-startup | sdk/server.blood:43 | A matching missing optional secret rejects ordinary serving without printing a value, but not catalog inspection or a repaired launch. |
 | settings-secret-workload | sdk/storage/secrets.blood:222 | Workload targets accept deployed types only, map ephemeral to preview and limit private and shared requirements to hosted readers. |
 | settings-secret-snapshot | sdk/storage/secrets.blood:260 | Cache a successful lookup, including optional absence and explicit local defaults, across reads but not across restarts; retry strict failures. |
 | settings-secret-source | sdk/storage/secrets.blood:110 | Missing, unreadable and invalid UTF-8 are distinct; failed file reads do not poison recovery. |

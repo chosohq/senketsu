@@ -97,7 +97,7 @@ network identities and broker connections must still be isolated externally.
 | declaration-route-identity | sdk/catalog.blood:140 | The same service cannot repeat a method and path even at different visibility levels. |
 | declaration-public-identity | sdk/catalog.blood:144 | Public method and path pairs must be unique across services. |
 | declaration-public-reservations | sdk/catalog.blood:143 | Public declarations may not claim /healthz, /readyz, /dev or its descendants. |
-| declaration-public-patterns | sdk/catalog.blood:216 | Public routes must compile together without malformed patterns or ambiguous captures. |
+| declaration-public-patterns | sdk/catalog.blood:215 | Public routes must compile together without malformed patterns or ambiguous captures. |
 | declaration-call-target | sdk/catalog.blood:152 | A service may call only a different declared service. |
 | declaration-call-identity | sdk/catalog.blood:152 | Each caller may declare a target at most once. |
 | declaration-call-direction | sdk/catalog.blood:114 | Call permission requires a direct edge from the requested caller to the target, never its reverse or a transitive path. |
@@ -225,12 +225,12 @@ network identities and broker connections must still be isolated externally.
 | declaration-graph-literal | bin/discover.mjs:221 | Only a direct typed named constructor in a binding may select a literal; a computed value, wrapper or option chain never reconfigures a reference. |
 | declaration-graph-clickhouse | sdk/catalog.blood:170 | ClickHouse names use the native database name rules with internal hyphens or underscores, reserved prefixes and normalized duplicate checks independent of PostgreSQL. Lookup is exact. |
 | declaration-graph-edges | sdk/catalog.blood:52 | Only read and write apply to ClickHouse; an exact declared kind and name, known caller and nonrepeated action are required. |
-| declaration-graph-options | sdk/resource_bindings.blood:77 | Reject port zero, port on another kind, unrelated bucket options and invalid public URLs before binding. |
-| declaration-graph-owner | sdk/resource_bindings.blood:104 | A service with a use resolves that kind and exact name to the sole declaring owner even after a move. No lookup for a missing service, resource or grant, or a duplicate declaration. |
-| declaration-graph-bucket | sdk/resource_bindings.blood:171 | Named buckets retain the declaration's versioning, retention, storage class and public URL, with private unversioned defaults. |
-| declaration-graph-analytics | sdk/resource_bindings.blood:181 | Named ClickHouse access inherits only the declared loopback port or its SDK default, never a second migration owner. |
+| declaration-graph-options | sdk/resource_bindings.blood:78 | Reject port zero, port on another kind, unrelated bucket options and invalid public URLs before binding. |
+| declaration-graph-owner | sdk/resource_bindings.blood:105 | A service with a use resolves that kind and exact name to the sole declaring owner even after a move. No lookup for a missing service, resource or grant, or a duplicate declaration. |
+| declaration-graph-bucket | sdk/resource_bindings.blood:173 | Named buckets retain the declaration's versioning, retention, storage class and public URL, with private unversioned defaults. |
+| declaration-graph-analytics | sdk/resource_bindings.blood:183 | Named ClickHouse access inherits only the declared loopback port or its SDK default, never a second migration owner. |
 | declaration-graph-topic | bin/discover.mjs:356 | A named topic must agree with its declaration's ordering, encoding and resolved payload type before granting publication or subscription. |
-| declaration-graph-subscription | sdk/resource_bindings.blood:115 | A consume edge resolves only its own topic binding, never another same-name queue or a new publish grant. |
+| declaration-graph-subscription | sdk/resource_bindings.blood:116 | A consume edge resolves only its own topic binding, never another same-name queue or a new publish grant. |
 | declaration-graph-operations | sdk/resource_bindings.blood:33 | Source operations must cover all and only the declared bucket, cache and checked PostgreSQL reader grants, rejecting duplicates, unsupported operations and wrong-service substitutions. |
 | declaration-graph-queries | bin/discover.mjs:10 | Tracked query and prepared query accessors are reads, exec is a write, cache readers grant no writes, and unsupported methods fail closed. |
 | declaration-graph-recheck | bin/check-source:12 | Source-backed plans, policy, permission previews and packaging must recheck the canonical graph before projecting it, including owner options, operation evidence and uses. Explicit source selection also checks legacy input. |
