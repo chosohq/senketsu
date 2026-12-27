@@ -1,0 +1,232 @@
+namespace senketsu
+
+priv fn recording_flow_plan() -> Catalog fails { std.json.Bad } {
+    Catalog { app: "shop", services: [
+        Service { name: "portal", calls: ["library"],
+            routes: [Route { method: "POST", path: "/submit/{id}", public: true }],
+            recording: .Some(senketsu.portal_policy.policy()?),
+        },
+        Service { name: "library", routes: [Route { method: "POST", path: "/stage" }],
+            recording: .Some(senketsu.library_policy.policy()?),
+        },
+    ] }
+}
+
+priv fn recording_subscription() -> Subscription<str> {
+    let sub = Topic.utf8("books.submitted").subscription("archive")
+    sub.policy = .{ retry_ms: 0, max_attempts: 2 }
+    sub
+}
+
+priv layer SubmitBook(peer: Client, data: TestData): Application needs { http.Client, std.sys.Clock } {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        data.attach(mut ctx) ?? return http.Response.status(403)
+        let input = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+        ctx.log(service, req.header("X-Private") ?? "")
+        ctx.log_json(.Request, input)
+        let reply = peer.call<str, str>(mut ctx, "POST", "/stage", input) ?? return http.Response.status(502)
+        ctx.log_json(.Response, reply)
+        http.Response.ok(reply.clone())
+    }
+}
+
+priv layer StageBook(data: TestData): Application
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        let input = req.json<str>() ?? return http.Response.status(400)
+        let db = data.open() ?? return http.Response.status(503)
+        defer db.close()
+        ctx.log_json(.Request, req.body_bytes())
+        ctx.begin(Operation { service: service.clone(), kind: "pubsub", name: input.clone(), resource: input.clone() })
+        let publication = try recording_subscription().topic.publish(mut db, input, ctx.message())
+        ctx.log(service, input)
+        ctx.end(publication.is_ok())
+        if publication.is_err() { return http.Response.status(503) }
+        http.Response.json(200, input)
+    }
+}
+
+priv shareable service RecordedBatches {
+    fn accept(bytes: [u8]) -> bool
+    fn bodies() -> Vec<Vec<u8>>
+}
+
+priv layer CaptureBatches: RecordedBatches {
+    let state: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new([])
+    fn accept(bytes: [u8]) -> bool {
+        state.with { mut batches =>
+            let body: Vec<u8> = []
+            body.push_bytes(bytes)
+            batches.push(move body)
+            batches.len() != 1
+        }
+    }
+    fn bodies() -> Vec<Vec<u8>> { state.with { batches => batches.clone() } }
+}
+
+priv layer RecordingReceiver: http.App needs { RecordedBatches } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/v1/traces", 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id != 1 || req.header("Content-Type") != .Some("application/x-protobuf") {
+            return http.Response.status(400)
+        }
+        if !RecordedBatches.accept(req.body_bytes()) { return http.Response.status(503) }
+        http.Response.ok("")
+    }
+}
+
+priv fn recording_listen(listener: std.os.Fd, stop: std.sync.Atomic<bool>) -> bool
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    http.serve_on(listener, tick_ms: .Some(5), drain_ms: 100) { _ =>
+        if stop.load(.Acquire) { .Stop } else { .Continue }
+    } ?? return false
+    true
+}
+
+priv fn recording_roundtrip(port: u16, mut db: pg.Conn, input: str) -> bool
+    needs { http.Client, Telemetry, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let target = "http://127.0.0.1:$port/submit/canary-path?key=canary-key"
+    let request = http.ClientRequest.new(.Post, target).with_json_body(input)
+        .with_timeout(http.ClientTimeout { total_ms: 5000 })
+        .with_header("X-Private", "canary-header") ?? return false
+    let response = http.Client.execute(request) ?? return false
+    let id = response.header("X-Trace-Id") ?? return false
+    if response.status != 200 || (response.text() ?? "") != input { return false }
+    let sub = recording_subscription()
+    let first: i64 = 0
+    for attempt in 1..3 {
+        let .Some(msg) = sub.claim(mut db) ?? return false else { return false }
+        if msg.data != input || msg.raw_data != std.bytes.of_str(input) || msg.attempt != attempt.to_i64() { return false }
+        if attempt == 1 { first = msg.id } else if msg.id != first { return false }
+        let ctx = msg.context("archive") ?? return false
+        if ctx.id() != id { return false }
+        ctx.log("archive", msg.data)
+        ctx.log_json(.Request, msg.raw_data)
+        ctx.begin(Operation { service: "archive", name: msg.data.clone(), kind: "database", detail: msg.data.clone() })
+        let ok = attempt == 2
+        let done = if ok { msg.ack(mut db) ?? false } else { msg.retry(mut db, "busy") ?? false }
+        if !done { return false }
+        ctx.end(ok)
+        Telemetry.record(ctx.finish(if ok { 200 } else { 503 }))
+    }
+    if (sub.claim(mut db) ?? return false).is_some() { return false }
+    let traces = std.json.decode<Vec<Trace>>(Telemetry.recent()) ?? return false
+    if traces.len() < 4 { return false }
+    let gateway = traces[2]
+    let peer = traces[3]
+    if gateway.id != id || peer.id != id || gateway.path != "/submit/{id}" || gateway.spans.len() != 5
+        || gateway.spans[3].kind != "client" || peer.spans.len() != 3 || peer.spans[0].parent != gateway.spans[3].id
+        || peer.spans[1].kind != "pubsub" || peer.spans[2].parent != peer.spans[1].id { return false }
+    for i in 0..2 {
+        let t = traces[i]
+        if t.id != id || t.method != "SUB" || t.spans[0].parent != peer.spans[1].id
+            || t.status != (if i == 0 { 200 } else { 503 }) || t.spans[1].parent != t.spans[0].id { return false }
+    }
+    traces[0].spans[0].id != traces[1].spans[0].id
+}
+
+priv fn recording_traffic(port: u16, receiver: u16, mut db: pg.Conn) -> bool
+    needs { http.Client, Telemetry, TraceExport, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig {
+        endpoint: "http://127.0.0.1:$receiver/v1/traces", max_retries: 0,
+    })
+    let nested = r#"{"items":[[{"title":"visible","pin":"canary-first"}],[{"pin":"canary-second"}]],"featured":{"pin":"canary-third"}}"#
+    let ambiguous = r#"{"items":[[{"pin":"canary-dup","p\u0069n":"canary-alias"}]]}"#
+    if !recording_roundtrip(port, mut db, nested) || !recording_roundtrip(port, mut db, "canary-not-json") { return false }
+    let full = TraceExport.stats()
+    if full.queued != 16 || full.dropped == 0 { return false }
+    if !((try TraceExport.flush(mut exporter)) is .Err(.Http { status: 503, .. })) { return false }
+    let failed = TraceExport.stats()
+    if failed.queued != 13 || failed.dropped != full.dropped + 3 || failed.export_errors != 1 { return false }
+    let retry = TraceExport.flush(mut exporter) ?? return false
+    if retry.queued != 0 || retry.exported != 13 { return false }
+    for input in [ambiguous, nested] {
+        if !recording_roundtrip(port, mut db, input) { return false }
+        let stats = TraceExport.flush(mut exporter) ?? return false
+        if stats.queued != 0 || stats.export_errors != 1 || stats.dropped != failed.dropped { return false }
+    }
+    TraceExport.stats().exported == 41
+}
+
+test "real HTTP gateway peer publication and retry keep markers out of a failing and recovering collector" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        Telemetry.Local, Telemetry.Otlp(otel.Resource.empty(), otel.BatchConfig { max_queue_size: 16, max_export_batch_size: 3 }),
+        CaptureBatches } {
+        if !test_services_available() { return }
+        let owner = TestScope.create(Database { name: "shop" })?
+        defer owner.close()?
+        let data = owner.data()?
+        let db = data.open()?
+        defer db.close()
+        recording_subscription().register(mut db)?
+        let plan = recording_flow_plan()?
+        plan.validate()?
+        let internal = plan.clone()
+        internal.services[0].routes[0].public = false
+        internal.services[1].routes[0].public = true
+        internal.validate()?
+        let ingress = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move ingress)
+        let private = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move private)
+        let collector = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move collector)
+        let port = std.sys.Net.local_port(ingress)?
+        let peer_port = std.sys.Net.local_port(private)?
+        let client = plan.system_peer("portal", "library", peer_port)?
+        let receiver = std.sys.Net.local_port(collector)?
+        let stop = std.sync.Atomic.new(false)
+        let ok = scope {
+            let sink = fork {
+                provide { RecordingReceiver } { recording_listen(collector, stop) }
+            }
+            let peer = fork {
+                provide { StageBook(data), SystemTestPeer(internal.clone(), [data.clone()]) } {
+                    recording_listen(private, stop)
+                }
+            }
+            let gateway = fork {
+                provide { SubmitBook(client, data), Gateway(plan.clone()) } { recording_listen(ingress, stop) }
+            }
+            let passed = recording_traffic(port, receiver, mut db)
+            stop.store(true, .Release)
+            let served = gateway.join_ok()
+            let staged = peer.join_ok()
+            let received = sink.join_ok()
+            passed && served && staged && received
+        }
+        assert ok
+        let journal = Telemetry.recent()
+        assert !journal.contains("canary") && !Telemetry.metrics().contains("canary")
+        let rows = std.json.decode<Vec<Trace>>(journal)?
+        assert rows.len() == 16
+        for i in [2u64, 6u64, 10u64, 14u64] {
+            let masked = i == 2 || i == 14
+            for j in [2u64, 4u64] {
+                let detail = rows[i].spans[j].detail
+                if masked { assert detail.contains("visible") && detail.contains("[REDACTED]") }
+                else { assert detail == "[WITHHELD]" }
+            }
+        }
+        provide { std.sys.Stdio.Capture, Telemetry.Structural } {
+            for row in rows { Telemetry.record(row.clone()) }
+            let lines = std.sys.Stdio.Capture.stdout_text()?
+            assert lines.lines().len() == 16 && !lines.contains("canary") && !lines.contains("visible")
+        }
+        let count: u64 = 0
+        let deliveries: u64 = 0
+        for bytes in RecordedBatches.bodies() {
+            assert std.bytes.rfind(bytes, "canary").is_none() && std.bytes.rfind(bytes, "visible").is_none()
+            let batch = otel.decode_export_trace_request(bytes)?
+            for span in batch.resource_spans[0].scope_spans[0].spans {
+                count += 1
+                if span.context.span.trace_id.to_hex() == rows[0].id && span.kind == .Consumer {
+                    assert span.parent_span_id == std.log.SpanId.from_hex(rows[3].spans[1].id)
+                    deliveries += 1
+                }
+            }
+        }
+        assert count == 44 && deliveries == 2
+    }
+}

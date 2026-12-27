@@ -29,10 +29,32 @@ The plan is always JSON. As in [Encore Rust's OpenAPI docs](https://encore.dev/d
 
 ## Supported subset
 
-- OpenAPI `3.0.x` or `3.1.x` with `info.title`, `info.version`, `paths`, and optional `components.schemas`. No external files, `servers`, `x-encore` sensitivity handling or security-scheme generation.
+- OpenAPI `3.0.x` or `3.1.x` with `info.title`, `info.version`, `paths`, and optional `components.schemas`. No external files, `servers` or security-scheme generation.
 - GET without a body; POST, PUT, PATCH and DELETE with a required `application/json` body. Exactly one documented 200–203 JSON response. `Client.call` decodes successful 2xx responses into that type; non-2xx returns `CallError.Status`, not a typed error body. No stream or empty response support.
 - Unique `operationId`, parameter and field names: ASCII identifiers starting with a letter, up to 63 characters, excluding reserved words. Operation IDs cannot be `resolve`, `copy` or `clone`. Model names start with an uppercase letter; generated `Client` and `Query_…` names are reserved.
 - Literal unreserved path segments and whole `{name}` segments. Path and operation parameters may be combined without overrides. At most 16 required path arguments, in URL order. Query parameters form `Query_<operationId>` with optional fields defaulting to `.None`. Parameters are strings, booleans, or integers. String path values must be nonempty, at most 2,048 bytes, and not dot segments or contain slashes, backslashes or ASCII controls. Path segments and query values are percent-encoded; the rendered target is limited to 8,192 bytes.
 - JSON values: strings, booleans, integers (`i64`, or `i32` for `int32`), numbers (`f64`, or `f32` for `float`), arrays, and literal `{"$ref":"#/components/schemas/Name"}` references to nonrecursive object models. Models have 1–128 properties; optional properties use `Option<T>` and omit `.None` on write. No inline objects, polymorphism, custom codecs or general JSON Schema validation.
 
-`bash tests/codegen.sh` compares [JSON](testdata/books.json) and [YAML](testdata/books.yaml) against the same internal and gateway snapshots, rejects invalid documents, checks and tests the generated code and makes real calls to separate loopback listeners. It needs Bash, jq, Clang, OpenSSL development headers and `bin/senketsu setup`; no Docker or cloud account.
+## Recording policy for a service
+
+Use the same validated plan and spec to generate a **server-side** module. Generating an `internal` or `gateway` client validates annotations but does not install a policy, change the wire types or publish any routes.
+
+```sh
+bin/senketsu generate recording codegen/testdata/plan.json book-store codegen/testdata/books.yaml hello.recording
+```
+
+Attach the generated policy to the matching `senketsu.Service` before `senketsu.configure` or `plan.validate()` (see the [loopback fixture](testdata/recording.blood)). Propagate generation, decoding and validation errors; never substitute an unprotected service on failure.
+
+```blood
+let books = senketsu.Service {
+    name: "book-store", routes: move routes,
+    recording: .Some(hello.recording.policy()?),
+}
+```
+
+- Write `x-encore: { sensitive: true }` on a document, path item or operation to withhold endpoint payloads. The nearest explicit boolean wins, including `false`; the default is false. `x-encore: {}` inherits, as in the [v2.0.6 annotation tests](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_api_annotations/src/lib.rs#L131-L164). Unknown extension keys, misplaced blocks and non-booleans fail generation, even for hidden operations and unused schemas. See [ENC0044](https://encore.dev/docs/errors/ENC0044).
+- On a JSON schema the same mark masks that node in an [explicit log copy](../sdk/export/README.md#openapi-recording). Every use of a repeated reference and every array item gets its own matching path. A marked object or array is masked whole. A false mark on a reference does not unmark the referenced schema. `format: password` on strings and scalar `writeOnly` are not marks. Review **every** unmarked field before logging.
+- Path/query parameter and schema marks are accepted. Recording mode also accepts scalar header parameters and response headers (up to 32 per response, ASCII letters, digits, `_` and `-`, 1–63 characters); typed clients still reject headers. Senketsu omits **all** raw headers, parameter values and query strings from framework telemetry; it never emits an unmarked subset.
+- Recording includes private operations but does not alter visibility. It requires the client subset's JSON signatures and acyclic model graph. At most 128 operations, 128 KiB compact policy, 256 projected nodes per direction including the root, depth 16 and 256 bytes per projected path. Excess expansion fails rather than dropping later marks. Responses with distinct documented JSON body schemas get **no** response projection; missing bodies have no shape.
+
+`bash tests/codegen.sh` compares [JSON](testdata/books.json) and [YAML](testdata/books.yaml) against the same internal and gateway snapshots, rejects invalid documents, checks and tests generated code and makes real calls to client and policy-bound loopback listeners. It needs Bash, jq, Clang, OpenSSL development headers and `bin/senketsu setup`; no Docker or cloud account.
