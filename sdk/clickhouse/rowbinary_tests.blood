@@ -1,0 +1,217 @@
+namespace senketsu
+
+priv fn assert_clickhouse_wire(ty: ClickHouseType, wire: Vec<u8>, expected: ClickHouseValue)
+    needs { std.r#test.Asserts } {
+    let data = std.bytes.Bytes.new()
+    data.push_byte(42)
+    data.push_bytes(wire)
+    data.push_byte(43)
+    let pos: u64 = 1
+    for end in 1..wire.len() + 1 {
+        let result = try clickhouse_value(data.view_of()[..end], mut pos, ty)
+        assert result is .Err(.Incomplete)
+        assert pos == 1
+    }
+    let .Ok(value) = try clickhouse_value(data, mut pos, ty) else { assert false; return }
+    assert value == expected
+    assert pos == wire.len() + 1
+}
+
+test "clickhouse RowBinary integer signs and widths" {
+    assert_clickhouse_wire(.Int8, [128], .Int(-128))
+    assert_clickhouse_wire(.Int16, [0, 128], .Int(-32768))
+    assert_clickhouse_wire(.Int32, [0, 0, 0, 128], .Int(-2147483648))
+    assert_clickhouse_wire(.Int64, [0, 0, 0, 0, 0, 0, 0, 128], .Int(std.i64.MIN))
+    assert_clickhouse_wire(.Interval, Vec.filled(8, 255), .Int(-1))
+    assert_clickhouse_wire(.UInt8, [255], .UInt(255))
+    assert_clickhouse_wire(.UInt16, [1, 2], .UInt(513))
+    assert_clickhouse_wire(.UInt32, [1, 2, 3, 4], .UInt(0x04030201))
+    assert_clickhouse_wire(.UInt64, Vec.filled(8, 255), .UInt(std.u64.MAX))
+}
+
+test "clickhouse RowBinary exact 128 and 256 bit magnitudes" {
+    let min128 = Vec.filled<u8>(16, 0)
+    min128[15] = 128
+    let min256 = Vec.filled<u8>(32, 0)
+    min256[31] = 128
+    assert_clickhouse_wire(.Int128, min128, .Int128("-170141183460469231731687303715884105728"))
+    assert_clickhouse_wire(.UInt128, Vec.filled(16, 255), .UInt128("340282366920938463463374607431768211455"))
+    assert_clickhouse_wire(.Int256, Vec.filled(32, 0), .BigInt("0"))
+    assert_clickhouse_wire(.Int256, Vec.filled(32, 255), .BigInt("-1"))
+    assert_clickhouse_wire(.Int256, min256,
+        .BigInt("-57896044618658097711785492504343953926634992332820282019728792003956564819968"))
+    assert_clickhouse_wire(.UInt256, Vec.filled(32, 255),
+        .BigInt("115792089237316195423570985008687907853269984665640564039457584007913129639935"))
+}
+
+test "clickhouse RowBinary decimal scales retain padding and sign" {
+    assert_clickhouse_wire(.Decimal { precision: 9, scale: 3 }, [251, 255, 255, 255], .Decimal("-0.005"))
+    assert_clickhouse_wire(.Decimal { precision: 10, scale: 2 }, [50, 251, 255, 255, 255, 255, 255, 255], .Decimal("-12.30"))
+    assert_clickhouse_wire(.Decimal { precision: 19, scale: 0 },
+        [21, 129, 233, 125, 244, 16, 34, 17, 0, 0, 0, 0, 0, 0, 0, 0], .Decimal("1234567890123456789"))
+    assert_clickhouse_wire(.Decimal { precision: 38, scale: 16 },
+        [0, 0, 193, 111, 242, 134, 35, 0, 0, 0, 0, 0, 0, 0, 0, 0], .Decimal("1.0000000000000000"))
+    assert_clickhouse_wire(.Decimal { precision: 39, scale: 21 },
+        [1, 0, 160, 222, 197, 173, 201, 53, 54, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        .Decimal("1.000000000000000000001"))
+    assert_clickhouse_wire(.Decimal { precision: 76, scale: 76 },
+        [1, 0, 0, 0, 0, 0, 0, 0, 0, 240, 106, 142, 14, 90, 138, 136, 134, 214, 154, 23, 84, 75, 155, 248, 74, 234, 102, 238, 88, 51, 228, 233],
+        .Decimal("-0.${"9".repeat(76)}"))
+}
+
+test "clickhouse RowBinary preserves float bits and expands bfloat" {
+    assert_clickhouse_wire(.Float32, [0, 0, 192, 63], .Float32(1.5))
+    assert_clickhouse_wire(.Float64, [0, 0, 0, 0, 0, 0, 2, 64], .Float64(2.25))
+    assert_clickhouse_wire(.BFloat16, [192, 63], .Float32(1.5))
+    let pos: u64 = 0
+    let wire: Vec<u8> = [1, 2, 192, 127, 0, 0, 0, 0, 0, 0, 0, 128, 128, 255]
+    let .Ok(.Float32(nan)) = try clickhouse_value(wire, mut pos, .Float32) else { assert false; return }
+    let .Ok(.Float64(zero)) = try clickhouse_value(wire, mut pos, .Float64) else { assert false; return }
+    let .Ok(.Float32(inf)) = try clickhouse_value(wire, mut pos, .BFloat16) else { assert false; return }
+    assert nan.to_bits() == 0x7fc00201
+    assert zero.to_bits() == 0x8000000000000000
+    assert inf.to_bits() == 0xff800000
+    assert pos == wire.len()
+}
+
+test "clickhouse RowBinary strings are bytes but JSON is one UTF-8 document" {
+    assert_clickhouse_wire(.String, [0], .String([]))
+    assert_clickhouse_wire(.String, [3, 0, 255, 128], .String([0, 255, 128]))
+    assert_clickhouse_wire(.FixedString(4), [97, 98, 0, 0], .String([97, 98, 0, 0]))
+    let long = std.bytes.Bytes.new()
+    long.push_byte(128)
+    long.push_byte(1)
+    long.push_bytes("x".repeat(128))
+    assert_clickhouse_wire(.String, long.into_vec(), .String(Vec.filled(128, 120)))
+    let doc = " { \"é\" : [true,null,9007199254740993] } "
+    let data = std.bytes.Bytes.new()
+    data.push_byte(doc.len().to_u8())
+    data.push_str(doc)
+    assert_clickhouse_wire(.Json, data.into_vec(), .Json(doc))
+    let invalid: Vec<Vec<u8>> = [[0], [1, 255], [3, 34, 255, 34], [1, 123], [3, 49, 32, 50]]
+    let pos: u64 = 0
+    for bytes in invalid {
+        assert (try clickhouse_value(bytes, mut pos, .Json)) is .Err(.Invalid(_))
+        assert pos == 0
+    }
+}
+
+test "clickhouse RowBinary UUID halves and IP byte orders" {
+    assert_clickhouse_wire(.Uuid, [231, 17, 179, 92, 4, 196, 240, 97, 160, 219, 211, 106, 0, 166, 123, 144],
+        .Uuid("61f0c404-5cb3-11e7-907b-a6006ad3dba0"))
+    assert_clickhouse_wire(.Ipv4, [1, 0, 0, 10], .Ipv4("10.0.0.1"))
+    assert_clickhouse_wire(.Ipv6, [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], .Ipv6("2001:db8::1"))
+    assert_clickhouse_wire(.Ipv6, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1], .Ipv6("::ffff:127.0.0.1"))
+}
+
+test "clickhouse RowBinary time units retain signed ticks and zone" {
+    assert_clickhouse_wire(.Date, [255, 255], .Date(65535))
+    assert_clickhouse_wire(.Date32, [255, 255, 255, 255], .Date(-1))
+    assert_clickhouse_wire(.DateTime(.None), [255, 255, 255, 255], .DateTime { secs: 4294967295, tz: .None })
+    assert_clickhouse_wire(.DateTime64(6, .Some("Asia/Tokyo")), [160, 28, 233, 255, 255, 255, 255, 255],
+        .DateTime64 { ticks: -1500000, precision: 6, tz: .Some("Asia/Tokyo") })
+    assert_clickhouse_wire(.Time, [0, 0, 0, 128], .Time(-2147483648))
+    assert_clickhouse_wire(.Time64(9), [235, 50, 164, 248, 255, 255, 255, 255], .Time64 { ticks: -123456789, precision: 9 })
+}
+
+test "clickhouse RowBinary nested values restart safely on every prefix" {
+    let ty: ClickHouseType = .Tuple([(.None, .Nullable(.String)), (.None, .Array(.UInt16)), (.None, .Map(.String, .Int8))])
+    assert_clickhouse_wire(ty, [0, 2, 104, 105, 2, 1, 0, 2, 0, 1, 1, 107, 255],
+        .Tuple([.String([104, 105]), .Array([.UInt(1), .UInt(2)]), .Map([(.String([107]), .Int(-1))])]))
+    let nested: ClickHouseType = .Array(.Tuple([(.Some("id"), .UInt8), (.Some("values"), .Map(.String, .Array(.Nullable(.UInt16))))]))
+    assert_clickhouse_wire(nested, [2, 7, 2, 2, 97, 98, 3, 0, 1, 0, 1, 0, 2, 0, 1, 99, 0, 8, 0],
+        .Array([.Tuple([.UInt(7), .Map([(.String([97, 98]), .Array([.UInt(1), .Null, .UInt(2)])), (.String([99]), .Array([]))])]),
+            .Tuple([.UInt(8), .Map([])])]))
+    assert_clickhouse_wire(.Map(.UInt8, .Int8), [2, 1, 3, 1, 4], .Map([(.UInt(1), .Int(3)), (.UInt(1), .Int(4))]))
+    assert_clickhouse_wire(.Array(.Nothing), [0], .Array([]))
+}
+
+test "clickhouse RowBinary flags names and variants" {
+    assert_clickhouse_wire(.Bool, [0], .Bool(false))
+    assert_clickhouse_wire(.Bool, [1], .Bool(true))
+    assert_clickhouse_wire(.Nothing, [48], .Null)
+    assert_clickhouse_wire(.Nullable(.Nothing), [1], .Null)
+    assert_clickhouse_wire(.Enum8([("ready", 2), ("off", -1)]), [255], .Enum("off"))
+    assert_clickhouse_wire(.Enum16([("unknown", -32768), ("ready", 2)]), [0, 128], .Enum("unknown"))
+    assert_clickhouse_wire(.Variant([.String, .Int8]), [1, 254], .Int(-2))
+    assert_clickhouse_wire(.Variant([.String, .Int8]), [255], .Null)
+    let invalid: Vec<ClickHouseType> = [.Bool, .Nullable(.UInt8), .Enum8([("ready", 1)]), .Enum16([("ready", 1)]),
+        .Variant([.UInt8]), .Time64(10), .DateTime64(10, .None), .Decimal { precision: 0, scale: 0 },
+        .Decimal { precision: 77, scale: 0 }, .Decimal { precision: 9, scale: 10 }, .FixedString(0), .Unsupported("Dynamic")]
+    let wire: Vec<u8> = [2, 0]
+    let pos: u64 = 0
+    for ty in invalid {
+        assert (try clickhouse_value(wire, mut pos, ty)) is .Err(.Invalid(_))
+        assert pos == 0
+    }
+}
+
+test "clickhouse RowBinary lengths must be canonical and fit u64" {
+    let bytes: Vec<u8> = [0, 127, 128, 1, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    let pos: u64 = 0
+    assert (try clickhouse_varint(bytes, mut pos)) == .Ok(0)
+    assert (try clickhouse_varint(bytes, mut pos)) == .Ok(127)
+    assert (try clickhouse_varint(bytes, mut pos)) == .Ok(128)
+    for i in 4..14 {
+        assert (try clickhouse_varint(bytes.view_of()[..i], mut pos)) is .Err(.Incomplete)
+        assert pos == 4
+    }
+    assert (try clickhouse_varint(bytes, mut pos)) == .Ok(std.u64.MAX)
+    assert pos == bytes.len()
+    let invalid: Vec<Vec<u8>> = [[128, 0], [255, 0], Vec.filled(10, 128), [255, 255, 255, 255, 255, 255, 255, 255, 255, 2]]
+    pos = 0
+    for wire in invalid {
+        assert (try clickhouse_varint(wire, mut pos)) is .Err(.Invalid(_))
+        assert pos == 0
+    }
+    pos = std.u64.MAX
+    assert (try clickhouse_varint(bytes, mut pos)) is .Err(.Incomplete)
+    assert (try clickhouse_value(bytes, mut pos, .UInt8)) is .Err(.Incomplete)
+    assert pos == std.u64.MAX
+}
+
+test "clickhouse RowBinary wire and aggregate container budgets" {
+    let pos: u64 = 0
+    let full = Vec.filled<u8>(1048577, 0)
+    let .Ok(.String(bytes)) = try clickhouse_value(full, mut pos, .FixedString(1048576)) else { assert false; return }
+    assert bytes.len() == 1048576 && pos == 1048576
+    pos = 0
+    assert (try clickhouse_value(full, mut pos, .FixedString(std.u64.MAX))) is .Err(.TooLarge)
+    assert (try clickhouse_value(full, mut pos, .Tuple([(.None, .FixedString(1048576)), (.None, .Int8)]))) is .Err(.TooLarge)
+    let huge: Vec<u8> = [255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    assert (try clickhouse_value(huge, mut pos, .Map(.UInt8, .Int16))) is .Err(.TooLarge)
+    assert (try clickhouse_value(huge, mut pos, .String)) is .Err(.TooLarge)
+    let nested: Vec<u8> = [2, 255, 255, 3]
+    assert (try clickhouse_value(nested, mut pos, .Array(.Array(.UInt8)))) is .Err(.TooLarge)
+    let repeated: Vec<u8> = [2, 0, 0]
+    let ty: ClickHouseType = .Array(.Enum8([("x".repeat(524289), 0)]))
+    assert (try clickhouse_value(repeated, mut pos, ty)) is .Err(.TooLarge)
+    assert pos == 0
+}
+
+test "clickhouse RowBinary bounds nesting even for a zero-width leaf" {
+    let ty: ClickHouseType = .Tuple([])
+    for _ in 0..127 { ty = .Array(move ty) }
+    let wire = Vec.filled<u8>(128, 1)
+    let pos: u64 = 0
+    assert (try clickhouse_value(wire, mut pos, ty)) is .Ok(_)
+    assert pos == 127
+    pos = 0
+    ty = .Array(move ty)
+    assert (try clickhouse_value(wire, mut pos, ty)) is .Err(.TooLarge)
+    assert pos == 0
+}
+
+test "clickhouse RowBinary can share limits across columns without double charging retries" {
+    let budget = ClickHouseBinaryBudget { wire: 5, children: 3, labels: 6 }
+    let ty: ClickHouseType = .Array(.Enum8([("ok", 1)]))
+    let data: Vec<u8> = [1, 1, 2, 1, 1, 0]
+    let pos: u64 = 0
+    assert (try clickhouse_budgeted_value(data, mut pos, ty, mut budget)) == .Ok(.Array([.Enum("ok")]))
+    assert (try clickhouse_budgeted_value(data.view_of()[..4], mut pos, ty, mut budget)) is .Err(.Incomplete)
+    assert pos == 2 && budget.wire == 3 && budget.children == 2 && budget.labels == 4
+    assert (try clickhouse_budgeted_value(data, mut pos, ty, mut budget)) == .Ok(.Array([.Enum("ok"), .Enum("ok")]))
+    assert pos == 5 && budget.wire == 0 && budget.children == 0 && budget.labels == 0
+    assert (try clickhouse_budgeted_value(data, mut pos, .UInt8, mut budget)) is .Err(.TooLarge)
+    assert pos == 5
+}

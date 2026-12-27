@@ -1,0 +1,149 @@
+namespace senketsu
+
+pub enum ClickHouseColumnIndex {
+    Name(str),
+    Index(u64),
+}
+
+pub fn ClickHouseRow.columns(row: ClickHouseRow) -> [ClickHouseColumn] { row.columns.view_of() }
+pub fn ClickHouseRow.values(row: ClickHouseRow) -> [ClickHouseValue] { row.values.view_of() }
+pub fn ClickHouseRow.into_values(move row: ClickHouseRow) -> Vec<ClickHouseValue> { row.values }
+pub fn ClickHouseRow.len(row: ClickHouseRow) -> u64 { row.values.len() }
+pub fn ClickHouseRow.is_empty(row: ClickHouseRow) -> bool { row.values.is_empty() }
+
+priv fn ch_check_shape(row: ClickHouseRow) fails { ClickHouseFetchError } {
+    if row.columns.len() != row.len() { fail .Decode("column and value counts differ") }
+}
+
+priv fn ClickHouseRow.column_index(row: ClickHouseRow, column: ClickHouseColumnIndex) -> u64 fails { ClickHouseFetchError } {
+    match column {
+        .Name(name) => {
+            for i in 0..row.columns.len() {
+                if row.columns[i].name == name { return i }
+            }
+            fail .InvalidArgument("the row has no column ${std.json.encode(name)}")
+        },
+        .Index(i) => {
+            if i >= row.columns.len() { fail .InvalidArgument("the row has no column at $i") }
+            i
+        },
+    }
+}
+
+pub fn ClickHouseRow.try_get<T: ClickHouseDecode>(row: ClickHouseRow, column: ClickHouseColumnIndex)
+    -> T from {} fails { ClickHouseFetchError } {
+    ch_check_shape(row)?
+    let i = row.column_index(column)?
+    ch_column<T>(row.columns[i].name, row.values[i])?
+}
+
+pub fn ClickHouseRow.get<T: ClickHouseDecode>(row: ClickHouseRow, column: ClickHouseColumnIndex) -> T from {} {
+    loop {
+        if (try row.try_get<T>(column)) is .Ok(value) { return value }
+        assert false
+    }
+}
+
+pub fn ClickHouseRow.deserialize<T: ?Discard + ClickHouseDecode>(row: ClickHouseRow) -> T from {} fails { ClickHouseFetchError } {
+    ch_check_shape(row)?
+    T.decode_clickhouse(.Row(row)) catch {
+        ClickHouseFetchError.Decode(reason) => {
+            if row.len() == 1 && !reason.starts_with("column ") {
+                fail .Decode("column ${std.json.encode(row.columns[0].name)}: $reason")
+            }
+            fail .Decode(reason.clone())
+        },
+        _ => ?,
+    }
+}
+
+priv fn clickhouse_decode_row<T: ClickHouseDecode>(move row: ClickHouseRow) -> T fails { ClickHouseFetchError } {
+    T.take_clickhouse_row(move row)?
+}
+
+@derive(Copy)
+pub enum ClickHouseInput {
+    Row(view ClickHouseRow),
+    Value(view ClickHouseValue),
+    Missing,
+}
+
+pub struct ClickHouseDecodeAttrs {
+    pub rename: str = "",
+    pub alias: str = "",
+}
+
+@deriver(senketsu.derive_clickhouse, attrs: senketsu.ClickHouseDecodeAttrs, uses: [
+    senketsu.ch_decode_field, senketsu.ch_decode_label, senketsu.ch_decode_unknown, senketsu.ch_decode_unit,
+    senketsu.ch_decode_payload, senketsu.ch_check_record,
+])
+pub trait ClickHouseDecode {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self from {} fails { ClickHouseFetchError }
+
+    fn take_clickhouse_row(move row: ClickHouseRow) -> Self from {} fails { ClickHouseFetchError } {
+        row.deserialize<Self>()?
+    }
+
+    fn decode_clickhouse_json(text: str) -> Self from {} fails { ClickHouseFetchError } {
+        let value = ch_read_json(text)?
+        Self.decode_clickhouse(.Value(value))?
+    }
+}
+
+impl ClickHouseDecode for ClickHouseRow {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        let .Row(row) = source else { fail .Decode("expected a complete row") }
+        row.to_owned()
+    }
+
+    fn take_clickhouse_row(move row: ClickHouseRow) -> Self fails { ClickHouseFetchError } {
+        ch_check_shape(row)?
+        row
+    }
+}
+
+impl ClickHouseDecode for ClickHouseValue {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        ch_scalar(source)?.to_owned()
+    }
+
+    fn decode_clickhouse_json(text: str) -> Self fails { ClickHouseFetchError } { .Json(text.clone()) }
+}
+
+priv fn ch_scalar(source: ClickHouseInput) -> view ClickHouseValue fails { ClickHouseFetchError } {
+    match source {
+        .Row(row) => {
+            if row.len() != 1 { fail .Decode("a row of ${row.len()} columns cannot be read as a scalar") }
+            row.values[0]
+        },
+        .Value(value) => value,
+        .Missing => fail .Decode("missing field"),
+    }
+}
+
+priv fn ch_cell<T: ClickHouseDecode>(value: ClickHouseValue) -> T from {} fails { ClickHouseFetchError } {
+    if value is .Json(text) { return T.decode_clickhouse_json(text)? }
+    T.decode_clickhouse(.Value(value))?
+}
+
+priv fn ch_column<T: ClickHouseDecode>(name: str, value: ClickHouseValue) -> T from {} fails { ClickHouseFetchError } {
+    ch_cell<T>(value) catch {
+        ClickHouseFetchError.Decode(reason) => fail .Decode("column ${std.json.encode(name)}: $reason"),
+        _ => ?,
+    }
+}
+
+impl<T: ClickHouseDecode> ClickHouseDecode for Option<T> {
+    fn decode_clickhouse(source: ClickHouseInput) -> Self fails { ClickHouseFetchError } {
+        match source {
+            .Missing => .None,
+            .Value(v) if v is .Null => .None,
+            .Row(row) if row.len() == 1 && row.values[0] is .Null => .None,
+            _ => .Some(T.decode_clickhouse(source)?),
+        }
+    }
+
+    fn decode_clickhouse_json(text: str) -> Self fails { ClickHouseFetchError } {
+        .Some(T.decode_clickhouse_json(text)?)
+    }
+}
