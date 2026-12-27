@@ -130,7 +130,7 @@ DELETE, HEAD and OPTIONS.
 | declaration-source-rename | tests/discovery.sh:186 | File and migration moves must preserve resource identity while a logical rename must update all references and resulting grants together. |
 | declaration-source-symbols | bin/discover.mjs:290 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
 | declaration-source-direct-use | bin/discover.mjs:298 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
-| declaration-source-operation | bin/discover.mjs:7 | A tracked method grants exactly its mapped actions at the caller, distinguishing database reader from writer, cache dual access and all four bucket operations. |
+| declaration-source-operation | bin/discover.mjs:7 | A tracked method grants exactly its mapped actions at the caller, distinguishing database and cache readers from writers, cache dual access and all four bucket operations. |
 | declaration-source-consumer | bin/discover.mjs:18 | Subscription filter registration, inspection, release, replay and pause are consume uses only in the owning service; other resource kinds do not inherit them. |
 | declaration-source-scoped-use | bin/discover.mjs:301 | Secret, subscription and cron operations must remain in the owning service. |
 | declaration-source-sites | bin/discover.mjs:305 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |

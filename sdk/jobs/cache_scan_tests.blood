@@ -1,0 +1,292 @@
+namespace senketsu
+
+test "Redis scans: all four typed iterators round trip members and fields with independent globs" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let set = "$key:set"
+        let sorted = "$key:sorted"
+        let hash = "$key:hash"
+        let opts = ScanOptions.default().count(1)
+        let names = opts.clone().pattern("user:[12]")
+        assert conn.hset_multiple(hash, [("user:1", "13"), ("user:2", "20"), ("other", "user:1")])? == 3
+        assert conn.sadd(set, ["1", "2", "3"])? == 3
+        assert conn.zadd_multiple(sorted, [(1.25, "user:1"), (-2.0, "user:2"), (7.0, "other")])? == 3
+        let group = conn.scans()
+        let keys = group.scan<str>(opts.clone().pattern("$key:*"))
+        let seen = Set.new<str>()
+        while keys.next() is .Some(item) { let _ = seen.insert(item?) }
+        assert seen.len() == 3 && seen.contains(set) && seen.contains(sorted) && seen.contains(hash)
+        assert keys.next().is_none()
+        let fields = group.hscan<(str, i64), str>(hash, names)
+        let pairs = Map.new<str, i64>()
+        while fields.next() is .Some(item) {
+            let (name, value) = item?
+            pairs.insert(move name, value)
+        }
+        assert pairs.len() == 2 && pairs.get("user:1")? == 13 && pairs.get("user:2")? == 20
+        let members = group.sscan<i64, str>(set, opts)
+        let numbers = Set.new<i64>()
+        while members.next() is .Some(item) { let _ = numbers.insert(item?) }
+        assert numbers.len() == 3 && numbers.contains(1) && numbers.contains(2) && numbers.contains(3)
+        let scores = group.zscan<(str, f64), str>(sorted, names)
+        let leaders = Map.new<str, f64>()
+        while scores.next() is .Some(item) {
+            let (member, score) = item?
+            leaders.insert(move member, score)
+        }
+        assert leaders.len() == 2 && leaders.get("user:1")? == 1.25 && leaders.get("user:2")? == -2.0
+        assert conn.del_many([set, sorted, hash])? == 3
+    }
+}
+
+test "Redis scans: stable keys survive many pages, interleaved changes and another namespace" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let other = Cache { name: "test-redis-2" }
+        let foreign = provide { std.sys.Env.Fixed(channel_env(other, url, "shop")) } { other.connect()? }
+        defer foreign.close()
+        let pool = cache.pool(1)?
+        defer pool.close()
+        let writer = cache.connect()?
+        defer writer.close()
+        let keys: Vec<str> = []
+        let entries: Vec<(str, str)> = []
+        for i in 0..96 {
+            keys.push("$key:user:$i")
+            entries.push(("$key:user:$i", "stable"))
+        }
+        let before = "$key:user:before"
+        let after = "$key:user:after"
+        let outside = "$key:user:foreign"
+        writer.mset(entries)?
+        foreign.set(outside, "other", 60)?
+        writer.set("$key:unrelated", "other", 60)?
+        let group = pool.scans()
+        let it = group.scan<str>(ScanOptions.default().count(1).pattern("$key:user:*"))
+        assert pool.stats().misses == 0
+        writer.set(before, "transient", 60)?
+        let seen = Set.new<str>()
+        let first = it.next() ?? fail CacheError.Closed
+        let _ = seen.insert(first?)
+        assert pool.stats().idle == 1 && pool.stats().in_use == 0
+        writer.set(after, "transient", 60)?
+        assert writer.del(before)?
+        while it.next() is .Some(item) { let _ = seen.insert(item?) }
+        let _ = seen.remove(before)
+        let _ = seen.remove(after)
+        assert seen.len() == keys.len() && pool.stats().hits > 1 && pool.stats().misses == 1
+        for name in keys { assert seen.contains(name) }
+        assert writer.del_many(keys)? == keys.len() && writer.del(after)? && writer.del("$key:unrelated")?
+        assert foreign.get_del(outside)? == .Some("other")
+    }
+}
+
+test "Redis scans: large hashes, sets and sorted sets each follow their own cursor through empty matches" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let writer = cache.connect()?
+        defer writer.close()
+        let reader = cache.read()?
+        defer reader.close()
+        let set = "$key:s"
+        let hash = "$key:h"
+        let sorted = "$key:z"
+        let fields: Vec<(str, str)> = []
+        let names: Vec<str> = []
+        let scores: Vec<(f64, str)> = []
+        for i in 0..600 {
+            fields.push(("u:$i", "$i"))
+            names.push("u:$i")
+            scores.push((i.to_f64(), "u:$i"))
+        }
+        let group = reader.scans()
+        let options = ScanOptions.default().pattern("u:5??").count(7)
+        let pairs = group.hscan<(str, u64), str>(hash, options)
+        let members = group.sscan<str, str>(set, options)
+        let ranks = group.zscan<redis.ScoredMember, str>(sorted, options)
+        assert writer.hset_multiple(hash, fields)? == 600
+        assert writer.sadd(set, names)? == 600
+        assert writer.zadd_multiple(sorted, scores)? == 600
+        let hashes = Set.new<str>()
+        let sets = Set.new<str>()
+        let ordered = Set.new<str>()
+        let previous = reader.pool.stats().hits
+        while pairs.next() is .Some(item) {
+            let (name, value) = item?
+            assert name == "u:$value"
+            let _ = hashes.insert(move name)
+        }
+        assert reader.pool.stats().hits > previous
+        previous = reader.pool.stats().hits
+        while members.next() is .Some(item) { let _ = sets.insert(item?) }
+        assert reader.pool.stats().hits > previous + 1
+        previous = reader.pool.stats().hits
+        while ranks.next() is .Some(item) {
+            let scored = item?
+            assert scored.member == "u:${scored.score.to_u64()}"
+            let _ = ordered.insert(move scored.member)
+        }
+        assert reader.pool.stats().hits > previous + 1
+        assert hashes.len() == 100 && sets.len() == 100 && ordered.len() == 100
+        for i in 500..600 {
+            assert hashes.contains("u:$i") && sets.contains("u:$i") && ordered.contains("u:$i")
+        }
+        assert writer.del_many([set, hash, sorted])? == 3
+    }
+}
+
+test "Redis scans: binary keys and members, one-item conversion failures and raw pairs" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let raw = redis.Client.connect(cache_config(cache)?)?
+        defer raw.close()
+        let conn = cache.connect()?
+        defer conn.close()
+        let suffix: Vec<u8> = [0, 255, 42]
+        let logical = cache_prefixed_bytes("$key:", suffix)
+        let physical = cache_prefixed_bytes(cache_prefix(cache), logical)
+        let _ = raw.cmd([.Str("SADD"), .Bytes(physical.clone()), .Bytes(suffix.clone()), .Str("42")])?
+        let group = conn.scans()
+        let keys = group.scan<Vec<u8>>(ScanOptions.default().pattern("$key:*"))
+        assert keys.next() == .Some(.Ok(logical.clone())) && keys.next().is_none()
+        let data = group.sscan<Vec<u8>, Vec<u8>>(logical)
+        let seen = Set.new<Vec<u8>>()
+        while data.next() is .Some(item) { let _ = seen.insert(item?) }
+        assert seen.contains(suffix) && seen.contains(std.bytes.of_str("42"))
+        let words = group.sscan<str, Vec<u8>>(logical)
+        let a = words.next()
+        let b = words.next()
+        assert (a == .Some(.Err(.WrongType)) && b == .Some(.Ok("42"))) ||
+            (b == .Some(.Err(.WrongType)) && a == .Some(.Ok("42")))
+        assert words.next().is_none()
+        let _ = raw.cmd([.Str("DEL"), .Bytes(physical.clone())])?
+        let _ = raw.cmd([.Str("HSET"), .Bytes(physical.clone()), .Bytes(suffix.clone()), .Bytes([0, 254])])?
+        let bytes = group.hscan<(Vec<u8>, Vec<u8>), Vec<u8>>(logical)
+        assert bytes.next() == .Some(.Ok((suffix.clone(), [0, 254]))) && bytes.next().is_none()
+        let values = group.hscan<redis.Value, Vec<u8>>(logical)
+        assert values.next() == .Some(.Ok(.Array([.Bulk(suffix.clone()), .Bulk([0, 254])])))
+        let _ = raw.cmd([.Str("DEL"), .Bytes(physical.clone())])?
+        let _ = raw.cmd([.Str("ZADD"), .Bytes(physical.clone()), .Str("-3.25"), .Bytes(suffix.clone())])?
+        let scored = group.zscan<(Vec<u8>, f64), Vec<u8>>(logical)
+        assert scored.next() == .Some(.Ok((suffix, -3.25))) && scored.next().is_none()
+        let _ = raw.cmd([.Str("DEL"), .Bytes(physical)])?
+    }
+}
+
+test "Redis scans: server errors and capacity stop only that cursor; early drops release the pool" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let pool = cache.pool(1)?
+        defer pool.close()
+        let group = pool.scans()
+        let failed = group.hscan<(str, str), str>(key)
+        let full = group.sscan<str, str>(key)
+        {
+            let lease = pool.acquire()?
+            defer lease.release()
+            lease.conn.set(key, "wrong type", 60)?
+            assert full.next() == .Some(.Err(.PoolFull))
+            let direct = lease.conn.scans()
+            let wrong = direct.zscan<(str, f64), str>(key)
+            assert wrong.next() == .Some(.Err(.WrongType)) && wrong.next().is_none()
+        }
+        assert full.next().is_none()
+        assert failed.next() == .Some(.Err(.WrongType)) && failed.next().is_none()
+        let bad = group.scan<str>(ScanOptions.default().count(0))
+        assert bad.next() == .Some(.Err(.Server)) && bad.next().is_none()
+        {
+            let lease = pool.acquire()?
+            defer lease.release()
+            assert lease.conn.get_del(key)? == .Some("wrong type")
+            assert lease.conn.hset_multiple(key, [("a", "1"), ("b", "2"), ("c", "3")])? == 3
+        }
+        {
+            let early = group.hscan<(str, i64), str>(key, ScanOptions.default().count(1))
+            assert early.next() is .Some(.Ok(_))
+            early.cancel()
+            assert early.next().is_none()
+            assert pool.stats().in_use == 0
+        }
+        let mismatch = group.hscan<str, str>(key)
+        for _ in 0..3 { assert mismatch.next() == .Some(.Err(.WrongType)) }
+        assert mismatch.next().is_none()
+        let missing = group.sscan<str, str>("$key:absent")
+        assert missing.next().is_none() && missing.next().is_none()
+        let fresh = pool.acquire()?
+        defer fresh.release()
+        assert pool.stats().misses == 1 && fresh.conn.del(key)?
+    }
+}
+
+test "Redis scans: fixture names stay private and WATCH re-reads on the pinned connection" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let id = "skt_${std.sys.Clock.wall().ns}"
+        let one = TestData { id: id.clone(), database: Database { name: "sdk_test" },
+            env: std.sys.EnvMap.empty(), redis_config: cache_config(cache)? }
+        let two = one.clone()
+        two.id = "${id}b"
+        let a = one.cache(cache)?
+        defer a.close()
+        let b = two.cache(cache)?
+        defer b.close()
+        let peer = one.cache(cache)?
+        defer peer.close()
+        let nested = "$id:${cache.name}:page:a"
+        assert a.hset(key, "visits", "1")? == 1
+        a.set(nested, "ours", 60)?
+        b.set("page:b", "other", 60)?
+        assert b.hset(key, "visits", "100")? == 1
+        let source = a.scans()
+        let all = source.scan<str>()
+        let seen = Set.new<str>()
+        while all.next() is .Some(item) { let _ = seen.insert(item?) }
+        assert seen.len() == 2 && seen.contains(nested) && seen.contains(key)
+        let attempts: u64 = 0
+        let result = a.watch([key.clone()]) { mut read, mut tx =>
+            attempts += 1
+            let group = read.scans()
+            let fields = group.hscan<(str, i64), str>(key)
+            let next = fields.next() ?? fail CacheError.Closed
+            let (_, previous) = next?
+            if attempts == 1 { let _ = peer.hset(key, "visits", "8")? }
+            tx.hset(key, "visits", "${previous + 1}")
+            previous
+        }?
+        assert result == 8 && attempts == 2 && a.hget(key, "visits")? == .Some("9")
+        assert b.hget(key, "visits")? == .Some("100")
+        assert a.del_many([key.clone(), nested])? == 2 && b.del_many([key, "page:b"])? == 2
+    }
+}
+
+test "Redis scans: disconnected pooled cursor fails once, retires its socket and reconnects on a fresh scan" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let admin = redis.Client.connect(cache_config(cache)?)?
+        defer admin.close()
+        let writer = cache.connect()?
+        defer writer.close()
+        let reader = cache.read_primary()?
+        defer reader.close()
+        let id = {
+            let lease = reader.pool.acquire()?
+            defer lease.release()
+            lease.conn.command(["CLIENT", "ID"])?.into_i64()?
+        }
+        let group = reader.scans()
+        let opts = ScanOptions.default().pattern(key)
+        let broken = group.scan<str>(opts)
+        writer.set(key, "before", 60)?
+        assert admin.cmd_strs(["CLIENT", "KILL", "ID", "$id"])? == .Int(1)
+        assert broken.next() is .Some(.Err(.Connection)) | .Some(.Err(.Closed))
+        assert reader.pool.stats().idle == 0 && reader.pool.stats().in_use == 0
+        assert broken.next().is_none()
+        let fresh = group.scan<str>(opts)
+        assert fresh.next() == .Some(.Ok(key.clone())) && fresh.next().is_none()
+        assert reader.pool.stats().misses == 2 && reader.pool.stats().idle == 1
+        assert writer.del(key)?
+    }
+}

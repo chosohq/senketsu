@@ -1,0 +1,205 @@
+namespace senketsu
+
+@derive(Eq, Show)
+pub struct ScanOptions {
+    priv glob: Option<str> = .None,
+    priv hint: Option<u64> = .None,
+}
+
+pub fn ScanOptions.default() -> ScanOptions { ScanOptions {} }
+
+pub fn ScanOptions.pattern(move options: ScanOptions, pattern: str) -> ScanOptions {
+    options.glob = .Some(pattern.clone())
+    move options
+}
+
+pub fn ScanOptions.count(move options: ScanOptions, count: u64) -> ScanOptions {
+    options.hint = .Some(count)
+    move options
+}
+
+impl<A: CachePayload, B: CachePayload> CachePayload for (A, B) {
+    fn from_payload(bytes: [u8]) -> Self fails { CacheError } { fail .WrongType }
+    fn from_pair(first: [u8], second: [u8]) -> Self fails { CacheError } {
+        (A.from_payload(first)?, B.from_payload(second)?)
+    }
+}
+
+impl CachePayload for redis.ScoredMember {
+    fn from_payload(bytes: [u8]) -> Self fails { CacheError } { fail .WrongType }
+    fn from_pair(first: [u8], second: [u8]) -> Self fails { CacheError } {
+        redis.ScoredMember { member: std.text.from_utf8_slice(first) ?? fail .WrongType,
+            score: std.num.parse_f64_bytes(second) ?? fail .WrongType }
+    }
+}
+
+pub linear struct CacheScanReader {
+    priv pool: CachePool,
+}
+
+pub fn Cache.read(cache: Cache, max_size: u64 = 1) -> CacheScanReader needs { std.sys.Env } fails { CacheError } {
+    let target = cache_target(cache)?
+    if cache_replica(cache, target.config)? is .Some(config) { target.config = move config }
+    CacheScanReader { pool: cache_pool(cache, move target, max_size)? }
+}
+
+pub fn Cache.read_primary(cache: Cache, max_size: u64 = 1) -> CacheScanReader needs { std.sys.Env } fails { CacheError } {
+    CacheScanReader { pool: cache.pool(max_size)? }
+}
+
+pub fn CacheScanReader.close(move reader: CacheScanReader) needs { std.sys.Net, std.sys.Poll } {
+    let CacheScanReader { pool } = move reader
+    pool.close()
+}
+
+@derive(Copy) priv enum ScanTarget {
+    Pool(view CachePool),
+    Socket(view CacheWire),
+    Closed,
+}
+
+pub struct CacheScans {
+    priv prefix: str,
+    priv target: ScanTarget,
+}
+
+pub fn CachePool.scans(p: CachePool) -> CacheScans from { p } {
+    CacheScans { prefix: p.prefix.clone(), target: .Pool(p) }
+}
+
+pub fn CacheScanReader.scans(reader: CacheScanReader) -> CacheScans from { reader } {
+    CacheScans { prefix: reader.pool.prefix.clone(), target: .Pool(reader.pool) }
+}
+
+pub fn CacheRead.scans(reader: CacheRead) -> CacheScans from { reader } {
+    CacheScans { prefix: reader.prefix.clone(), target: .Socket(reader.client) }
+}
+
+pub fn CacheConnection.scans(conn: CacheConnection) -> CacheScans from { conn } {
+    let target: ScanTarget = if conn.poisoned { .Closed } else { .Socket(conn.reader.client) }
+    CacheScans { prefix: conn.reader.prefix.clone(), target }
+}
+
+@derive(Copy, Eq)
+priv enum ScanKind { Keys, Hash, Set, SortedSet }
+
+pub struct CacheScan<T> {
+    priv source: view CacheScans,
+    priv kind: ScanKind,
+    priv key: Vec<u8>,
+    priv options: ScanOptions,
+    priv cursor: Option<u64> = .Some(0),
+    priv batch: Vec<Vec<u8>> = [],
+}
+
+pub fn CacheScans.scan<T: CachePayload>(source: CacheScans, options: ScanOptions = ScanOptions {}) -> CacheScan<T>
+    from { source } {
+    CacheScan { source, kind: .Keys, key: [], options: options.clone() }
+}
+
+pub fn CacheScans.hscan<T: CachePayload, K: CacheArgument>(source: CacheScans, key: K, options: ScanOptions = ScanOptions {})
+    -> CacheScan<T> from { source } {
+    CacheScan { source, kind: .Hash, key: key.redis_bytes(), options: options.clone() }
+}
+
+pub fn CacheScans.sscan<T: CachePayload, K: CacheArgument>(source: CacheScans, key: K, options: ScanOptions = ScanOptions {})
+    -> CacheScan<T> from { source } {
+    CacheScan { source, kind: .Set, key: key.redis_bytes(), options: options.clone() }
+}
+
+pub fn CacheScans.zscan<T: CachePayload, K: CacheArgument>(source: CacheScans, key: K, options: ScanOptions = ScanOptions {})
+    -> CacheScan<T> from { source } {
+    CacheScan { source, kind: .SortedSet, key: key.redis_bytes(), options: options.clone() }
+}
+
+priv fn scan_key_glob(prefix: str, pattern: Option<str>) -> str {
+    let escaped = prefix.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[").replace("]", "\\]")
+    escaped.push(pattern ?? "*")
+    escaped
+}
+
+priv fn scan_request<T>(scan: CacheScan<T>, cursor: u64) -> Vec<redis.Arg> {
+    let command = match scan.kind {
+        .Keys => "SCAN", .Hash => "HSCAN", .Set => "SSCAN", .SortedSet => "ZSCAN",
+    }
+    let args: Vec<redis.Arg> = [.Str(command)]
+    if scan.kind != .Keys { args.push(.Bytes(cache_prefixed_bytes(scan.source.prefix, scan.key))) }
+    args.push(.Uint(cursor))
+    if scan.kind == .Keys {
+        args.push(.Str("MATCH"))
+        args.push(.Str(scan_key_glob(scan.source.prefix, scan.options.glob)))
+    } else if scan.options.glob is .Some(pattern) {
+        args.push(.Str("MATCH"))
+        args.push(.Str(pattern.clone()))
+    }
+    if scan.options.hint is .Some(count) {
+        args.push(.Str("COUNT"))
+        args.push(.Uint(count))
+    }
+    args
+}
+
+priv fn scan_reply(source: CacheScans, args: [redis.Arg]) -> redis.Value
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { CacheError } {
+    match source.target {
+        .Closed => fail .Closed,
+        .Socket(wire) => wire.request() { mut c => try c.cmd(args) }?,
+        .Pool(p) => {
+            let lease = p.acquire()?
+            defer lease.release()
+            if lease.conn.is_closed() { fail .Closed }
+            lease.conn.reader.client.request() { mut c => try c.cmd(args) }?
+        },
+    }
+}
+
+priv fn scan_batch<T>(mut scan: CacheScan<T>, move reply: redis.Value) fails { CacheError } {
+    let .Array(parts) = move reply else { fail .WrongType }
+    if parts.len() != 2 { fail .WrongType }
+    let .Array(values) = parts.pop() ?? fail .WrongType else { fail .WrongType }
+    let .Bulk(raw) = parts.pop() ?? fail .WrongType else { fail .WrongType }
+    let cursor = std.num.parse_u64(std.text.from_utf8(raw) ?? fail .WrongType) ?? fail .WrongType
+    if (scan.kind is .Hash | .SortedSet) && values.len() % 2 != 0 { fail .WrongType }
+    let batch: Vec<Vec<u8>> = Vec.with_capacity(values.len())
+    for value in move values {
+        let .Bulk(bytes) = move value else { fail .WrongType }
+        if scan.kind == .Keys {
+            if !std.bytes.starts_with(bytes, scan.source.prefix) { fail .WrongType }
+            batch.push(bytes.slice(scan.source.prefix.len(), bytes.len()))
+        } else {
+            batch.push(move bytes)
+        }
+    }
+    batch.reverse()
+    scan.batch = move batch
+    scan.cursor = if cursor == 0 { .None } else { .Some(cursor) }
+}
+
+priv fn scan_item<T: CachePayload>(mut scan: CacheScan<T>) -> T fails { CacheError } {
+    let first = scan.batch.pop() ?? fail .WrongType
+    if scan.kind is .Hash | .SortedSet {
+        let second = scan.batch.pop() ?? fail .WrongType
+        return T.from_pair(first, second)?
+    }
+    T.from_payload(first)?
+}
+
+pub fn CacheScan.next<T: CachePayload>(mut scan: CacheScan<T>) -> Option<Result<T, CacheError>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    loop {
+        if std.tasks.scope_cancelled() && (scan.cursor.is_some() || !scan.batch.is_empty()) {
+            scan.cancel()
+            return .Some(.Err(.Aborted))
+        }
+        if !scan.batch.is_empty() { return .Some(try scan_item(mut scan)) }
+        let .Some(cursor) = scan.cursor else { return .None }
+        scan.cursor = .None
+        let reply = scan_reply(scan.source, scan_request(scan, cursor)) catch { e => return .Some(.Err(e)) }
+        scan_batch(mut scan, move reply) catch { e => return .Some(.Err(e)) }
+    }
+}
+
+pub fn CacheScan.cancel<T>(mut scan: CacheScan<T>) {
+    scan.batch = []
+    scan.cursor = .None
+}

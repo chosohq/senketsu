@@ -6,7 +6,7 @@ import { queueNames } from "./subscriptions.mjs"
 const [compiler, directory, mode, compiled] = process.argv.slice(2)
 const types = {
   Database: { read: "read read_primary", write: "open pool" },
-  Cache: { "read write": "connect pool" },
+  Cache: { read: "read read_primary", "read write": "connect pool" },
   Bucket: {
     read: "attrs attrs_version exists download download_if_etag download_range download_range_if_match download_range_if_etag download_version download_version_range",
     write: "upload upload_with upload_if_absent upload_if_match upload_if_etag upload_stream replace_metadata_if_match replace_metadata_if_etag extend_retention release_expired_retention",

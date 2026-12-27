@@ -658,6 +658,288 @@ test "proof cache-stream-fields" {
     }
 }
 
+priv fn scan_access_proof(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let cache = Cache { name: "a-b" }
+        let url = "redis://127.0.0.1:6380/0"
+        std.sys.Env.Test.set(cache.env_key(), url)
+        let options = ["", "redis://127.0.0.1:6381/0", "redis://127.0.0.1:6382/1", "bad", "redis://reader:6383/0"]
+        let index = i % 5
+        if index != 0 { std.sys.Env.Test.set("SENKETSU_CACHE__READ_A_B", options[index]) }
+        if i >= 5 { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+        let primary = cache.read_primary() ?? return .Violation
+        defer primary.close()
+        if primary.pool.target.config.port != 6380 || primary.pool.prefix != "senketsu:a-b:" { return .Violation }
+        let invalid = index == 2 || index == 3 || (i >= 5 && index == 4)
+        match move (try cache.read()) {
+            .Err(e) => observe(invalid && e == .InvalidConfig, true),
+            .Ok(reader) => {
+                defer reader.close()
+                let port: u16 = if index == 1 { 6381 } else if index == 4 { 6383 } else { 6380 }
+                observe(!invalid && reader.pool.target.config.port == port && reader.pool.prefix == primary.pool.prefix
+                    && reader.pool.stats().misses == 0 && std.sim.NetCtrl.open_socket_count() == 0, false)
+            },
+        }
+    }
+}
+
+priv fn scan_raw_proof(i: u64) -> Observation {
+    let names = ["GET", "SCAN", "hScAn", "SSCAN", "zscan"]
+    let args = [names[i].clone(), "k", "0"]
+    let tx = CacheTransaction { prefix: "p:", pipe: redis.Pipeline.new() }
+    defer discard_cache_queue(move tx)
+    let sent = try cache_command("p:", args)
+    let queued = try tx.command(args)
+    if i == 0 { return observe(sent == .Ok(["GET", "p:k", "0"]) && queued.is_ok(), false) }
+    observe(sent == .Err(.InvalidCommand) && queued == .Err(.InvalidCommand) && tx.pipe.is_empty(), true)
+}
+
+priv fn scan_options_proof(i: u64) -> Observation {
+    let base = ScanOptions.default()
+    let options = base.clone().pattern("old").count(2)
+    let pattern = ["", "*", r"user:[0-9]\?", "x\r\n*"][i % 4]
+    let n: u64 = [0u64, 1u64, std.u64.MAX][i / 4]
+    let revised = options.clone().count(n).pattern(pattern)
+    let source = CacheScans { prefix: "p:", target: .Closed }
+    let original = source.sscan<str, str>("s", base)
+    let filtered = source.sscan<str, str>("s", revised)
+    let key = std.bytes.of_str("p:s")
+    observe(base == ScanOptions {} && options.glob == .Some("old") && options.hint == .Some(2)
+        && scan_request(original, 0) == [.Str("SSCAN"), .Bytes(key.clone()), .Uint(0)]
+        && scan_request(filtered, 7) == [.Str("SSCAN"), .Bytes(key), .Uint(7), .Str("MATCH"), .Str(pattern.clone()),
+            .Str("COUNT"), .Uint(n)], n == 0 || pattern.is_empty())
+}
+
+priv fn scan_request_proof(i: u64) -> Observation {
+    let special = i >= 8
+    let prefix = if special { "p*?[x]\\:" } else { "db:" }
+    let escaped = if special { r"p\*\?\[x\]\\:" } else { "db:" }
+    let group = CacheScans { prefix: prefix.clone(), target: .Closed }
+    let key: Vec<u8> = [0, 255, 42]
+    let physical = std.bytes.of_str(prefix)
+    for byte in key { physical.push(byte) }
+    let filtered = i / 4 % 2 == 1
+    let pattern = "m:*[12]"
+    let options = if filtered { ScanOptions.default().pattern(pattern).count(1) } else { ScanOptions.default() }
+    let actual = match i % 4 {
+        0 => scan_request(group.scan<str>(options), 11),
+        1 => scan_request(group.hscan<(str, str), Vec<u8>>(key, options), 11),
+        2 => scan_request(group.sscan<str, Vec<u8>>(key, options), 11),
+        _ => scan_request(group.zscan<(str, f64), Vec<u8>>(key, options), 11),
+    }
+    let expected: Vec<redis.Arg> = [.Str(["SCAN", "HSCAN", "SSCAN", "ZSCAN"][i % 4].clone())]
+    if i % 4 != 0 { expected.push(.Bytes(physical)) }
+    expected.push(.Uint(11))
+    if i % 4 == 0 || filtered {
+        expected.push(.Str("MATCH"))
+        let glob = if filtered { pattern.clone() } else { "*" }
+        expected.push(.Str(if i % 4 == 0 { "$escaped$glob" } else { glob }))
+    }
+    if filtered { expected.push(.Str("COUNT")); expected.push(.Uint(1)) }
+    observe(actual == expected, special)
+}
+
+test "proof cache-scan-access" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-scan-access", 10, scan_access_proof)
+        assert_inputs("cache-scan-raw", 5, scan_raw_proof)
+        assert_inputs("cache-scan-options", 12, scan_options_proof)
+        assert_inputs("cache-scan-request", 16, scan_request_proof)
+    }
+}
+
+@derive(Copy)
+priv enum ScanProof { Namespace, Cursor, Order, Decode, Shape, Failure, Pool, Watch }
+
+priv fn scan_frame(cursor: str, items: [str]) -> str {
+    "*2\r\n${redis_blob(cursor)}\r\n${redis_frame(items)}"
+}
+
+priv fn scan_watch_proof_wire(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+    fails { CacheError, std.sys.IoError } {
+    let request = ""
+    let response = ""
+    for attempt in 0..=(i % 2) {
+        request.push(redis_frame(["WATCH", "senketsu:a:k"]))
+        request.push(redis_frame(["SSCAN", "senketsu:a:k", "0"]))
+        response.push("+OK\r\n")
+        if attempt == i % 2 && i >= 2 {
+            request.push(redis_frame(["UNWATCH"]))
+            response.push("-WRONGTYPE no\r\n+OK\r\n")
+        } else {
+            request.push(redis_frame(["MULTI"]))
+            request.push(redis_frame(["SET", "senketsu:a:out", "$attempt"]))
+            request.push(redis_frame(["EXEC"]))
+            response.push(scan_frame("0", ["$attempt"]))
+            response.push("+OK\r\n+QUEUED\r\n")
+            response.push(if attempt == i % 2 { "*1\r\n+OK\r\n" } else { "*-1\r\n" })
+        }
+    }
+    std.sys.Net.send(peer, response)?
+    let result = try conn.watch(["k"]) { mut read, mut tx =>
+        let group = read.scans()
+        let it = group.sscan<u64, str>("k")
+        let item = it.next() ?? fail CacheError.Closed
+        let value = item?
+        tx.set("out", "$value", 0)
+        value
+    }
+    let valid = if i >= 2 { result == .Err(.WrongType) } else { result == .Ok(i % 2) }
+    valid && redis_received(peer)? == request && !conn.is_closed()
+}
+
+priv fn scan_pool_proof_wire(i: u64, listener: std.os.Fd) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+    fails { CacheError, std.sys.IoError } {
+    let p = (Cache { name: "a" }).pool(1)?
+    defer p.close()
+    let group = p.scans()
+    let scan = group.sscan<str, str>("k")
+    if p.stats().misses != 0 { return false }
+    let lease = p.acquire()?
+    let peer = std.sys.Net.accept(listener) ?? { lease.release(); return false }
+    defer std.sys.Net.close_quiet(move peer)
+    let blocked = i == 1 && scan.next() == .Some(.Err(.PoolFull))
+    lease.release()
+    if i == 1 { return blocked && scan.next().is_none() && redis_received(peer)?.is_empty() && p.stats().idle == 1 }
+    if i == 2 { std.sys.Net.shutdown_write(peer)? }
+    else { std.sys.Net.send(peer, scan_frame("8", ["a", "b"]))? }
+    if i == 3 { scan.cancel() }
+    let result = scan.next()
+    if i == 3 { return result.is_none() && redis_received(peer)?.is_empty() && p.stats().hits == 0 }
+    let ok = if i == 2 { result == .Some(.Err(.Connection)) && p.stats().idle == 0 }
+        else { result == .Some(.Ok("a")) && p.stats().idle == 1 }
+    if i != 2 { scan.cancel() }
+    ok && scan.next().is_none() && p.stats().in_use == 0 && p.stats().hits == 1
+        && redis_received(peer)? == redis_frame(["SSCAN", "senketsu:a:k", "0"])
+}
+
+priv fn scan_exchange(kind: ScanProof, i: u64) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+    fails { CacheError, std.sys.IoError } {
+    let listener = redis_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    if kind is .Pool { return scan_pool_proof_wire(i, listener)? }
+    let conn = (Cache { name: "a" }).connect()?
+    defer conn.close()
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    if kind is .Watch { return scan_watch_proof_wire(i, mut conn, peer)? }
+    let group = conn.scans()
+    let key = "senketsu:a:k"
+    let request = redis_frame(["SSCAN", key.clone(), "0"])
+    if kind is .Namespace {
+        let name = ["senketsu:a:", "senketsu:a:senketsu:a:k", "senketsu:ab:k", "senketsu:", "k"][i]
+        std.sys.Net.send(peer, scan_frame("0", [key.clone(), name.clone()]))?
+        let it = group.scan<str>()
+        let ok = if i >= 2 { it.next() == .Some(.Err(.WrongType)) }
+            else { it.next() == .Some(.Ok("k")) && it.next() == .Some(.Ok(if i == 0 { "" } else { key.clone() })) }
+        return ok && it.next().is_none() && redis_received(peer)? == redis_frame(["SCAN", "0", "MATCH", "senketsu:a:*"])
+    }
+    if kind is .Cursor {
+        let it = group.sscan<str, str>("k")
+        let transcript = request.clone()
+        let pages = ""
+        for n in 0..(i % 4) {
+            let next = ["18446744073709551615", "2", "17"][n]
+            pages.push(scan_frame(next, []))
+            transcript.push(redis_frame(["SSCAN", key.clone(), next.clone()]))
+        }
+        pages.push(if i < 4 { scan_frame("0", ["last"]) } else { scan_frame("0", []) })
+        std.sys.Net.send(peer, pages)?
+        if i < 4 && it.next() != .Some(.Ok("last")) { return false }
+        return it.next().is_none() && it.next().is_none() && redis_received(peer)? == transcript
+    }
+    if kind is .Order {
+        let duplicate = i >= 2
+        let second = if duplicate { "a" } else { "b" }
+        let cmd = if i % 2 == 0 { "HSCAN" } else { "ZSCAN" }
+        let options = ScanOptions.default().count(1)
+        let it = if i % 2 == 0 { group.hscan<(str, i64), str>("k", options) }
+            else { group.zscan<(str, i64), str>("k", options) }
+        if !redis_received(peer)?.is_empty() { return false }
+        std.sys.Net.send(peer, scan_frame("5", ["a", "1", second.clone(), "2"]))?
+        if it.next() != .Some(.Ok(("a", 1))) ||
+            redis_received(peer)? != redis_frame([cmd.clone(), key.clone(), "0", "COUNT", "1"]) { return false }
+        if it.next() != .Some(.Ok((second, 2))) || !redis_received(peer)?.is_empty() { return false }
+        std.sys.Net.send(peer, scan_frame("0", ["a", "1"]))?
+        return it.next() == .Some(.Ok(("a", 1))) && it.next().is_none()
+            && redis_received(peer)? == redis_frame([cmd, key, "5", "COUNT", "1"])
+    }
+    if kind is .Decode {
+        let bad = ["0", "oops", "256", "-1"][i % 4]
+        let bad_first = i >= 4
+        let part = if bad_first { [bad.clone(), "2"] } else { ["2", bad.clone()] }
+        let it = group.hscan<(u8, u8), str>("k")
+        std.sys.Net.send(peer, scan_frame("4", [part[0].clone(), part[1].clone(), "3", "4"]))?
+        let first = it.next()
+        let ok = if i % 4 != 0 { first == .Some(.Err(.WrongType)) }
+            else { first == .Some(.Ok(if bad_first { (0, 2) } else { (2, 0) })) }
+        std.sys.Net.send(peer, scan_frame("0", ["5", "6"]))?
+        return ok && it.next() == .Some(.Ok((3, 4))) && it.next() == .Some(.Ok((5, 6))) && it.next().is_none()
+    }
+    if kind is .Shape {
+        let mode = i % 10
+        let pages = [scan_frame("0", ["k", "v"]), "*0\r\n", "*1\r\n:0\r\n", "+OK\r\n",
+            scan_frame("18446744073709551616", []), scan_frame("bad", []), scan_frame("9", ["k", "v", "odd"]),
+            "*2\r\n$$1\r\n0\r\n:0\r\n", "*2\r\n:0\r\n*0\r\n", "*2\r\n$$1\r\n0\r\n*2\r\n:0\r\n:1\r\n"]
+        std.sys.Net.send(peer, pages[mode])?
+        let it = if i < 10 { group.hscan<(str, str), str>("k") } else { group.zscan<(str, str), str>("k") }
+        let valid = if mode == 0 { it.next() == .Some(.Ok(("k", "v"))) } else { it.next() == .Some(.Err(.WrongType)) }
+        return valid && it.next().is_none() && !conn.is_closed()
+    }
+    let mode = i % 5
+    let wire = request.clone()
+    if i >= 5 {
+        std.sys.Net.send(peer, scan_frame("9", []))?
+        wire.push(redis_frame(["SSCAN", key.clone(), "9"]))
+    }
+    let it = group.sscan<str, str>("k")
+    if mode == 4 { std.sys.Net.shutdown_write(peer)? }
+    else if mode == 0 { std.sys.Net.send(peer, scan_frame("0", ["ok"]))? }
+    else { redis_reply(peer, ["", "-WRONGTYPE x", "-ERR x", "-NOPERM x"][mode])? }
+    let expected: Result<str, CacheError> = match mode {
+        0 => .Ok("ok"), 1 => .Err(.WrongType), 2 => .Err(.Server), 3 => .Err(.Unauthorized), _ => .Err(.Connection),
+    }
+    if it.next() != .Some(expected) || it.next().is_some() || redis_received(peer)? != wire { return false }
+    let fresh = group.sscan<str, str>("k")
+    if mode == 4 { return fresh.next() == .Some(.Err(.Closed)) && redis_received(peer)?.is_empty() }
+    std.sys.Net.send(peer, scan_frame("0", ["ok"]))?
+    fresh.next() == .Some(.Ok("ok")) && fresh.next().is_none() && redis_received(peer)? == request
+}
+
+priv fn check_scan(kind: ScanProof, i: u64, adverse: bool) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2")
+        let ok = scan_exchange(kind, i) ?? false
+        observe(ok && std.sim.NetCtrl.open_socket_count() == 0, adverse)
+    }
+}
+
+priv fn scan_namespace_proof(i: u64) -> Observation { check_scan(.Namespace, i, i >= 2) }
+priv fn scan_cursor_proof(i: u64) -> Observation { check_scan(.Cursor, i, i % 4 > 0) }
+priv fn scan_order_proof(i: u64) -> Observation { check_scan(.Order, i, i >= 2) }
+priv fn scan_decode_proof(i: u64) -> Observation { check_scan(.Decode, i, i % 4 != 0) }
+priv fn scan_shape_proof(i: u64) -> Observation { check_scan(.Shape, i, i % 10 != 0) }
+priv fn scan_failure_proof(i: u64) -> Observation { check_scan(.Failure, i, i % 5 != 0) }
+priv fn scan_pool_proof(i: u64) -> Observation { check_scan(.Pool, i, i != 0) }
+priv fn scan_watch_proof(i: u64) -> Observation { check_scan(.Watch, i, i != 0) }
+
+test "proof cache-scan-namespace" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-scan-namespace", 5, scan_namespace_proof)
+        assert_inputs("cache-scan-cursor", 8, scan_cursor_proof)
+        assert_inputs("cache-scan-order", 4, scan_order_proof)
+        assert_inputs("cache-scan-decode", 8, scan_decode_proof)
+        assert_inputs("cache-scan-shape", 20, scan_shape_proof)
+        assert_inputs("cache-scan-failure", 10, scan_failure_proof)
+        assert_inputs("cache-scan-pool", 4, scan_pool_proof)
+        assert_inputs("cache-scan-watch", 4, scan_watch_proof)
+    }
+}
+
 priv fn channel_scope_proof(i: u64) -> Observation {
     let apps: Vec<Option<str>> = [.Some("a"), .Some("ab"), .Some("a-b"), .None, .Some(""), .Some("x:y"),
         .Some("*"), .Some("[a]"), .Some("a?"), .Some("a\\")]
