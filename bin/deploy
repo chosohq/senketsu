@@ -2,10 +2,42 @@
 set -euo pipefail
 umask 077
 die() { printf 'senketsu: %s\n' "$*" >&2; exit 1; }
-[[ $# == 2 ]] || die 'usage: bin/senketsu deploy <self-hosted|aws|gcp> <plan|migrate|up|status|stop>'
+[[ $# -ge 2 ]] || die 'usage: bin/senketsu deploy TARGET ACTION (see bin/senketsu help)'
 export SENKETSU_TARGET=$1
 action=$2
 project=${SENKETSU_PROJECT:-senketsu-$SENKETSU_TARGET}
+shift 2
+operation=execute
+case $action in
+    preview|approve|reject)
+        operation=$action
+        action=${1-}
+        [[ $action == up || $action == migrate || $action == stop ]] || die 'expected up, migrate or stop'
+        shift ;;
+    up|migrate|stop) ;;
+    protect) operation=protect ;;
+    plan|status) [[ $# == 0 ]] || die 'unexpected deployment arguments' ;;
+    *) die 'invalid deployment action' ;;
+esac
+[[ $SENKETSU_TARGET =~ ^(self-hosted|aws|gcp)$ && $project =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die 'invalid target or Compose project'
+control=${XDG_STATE_HOME:-"$HOME/.local/state"}/senketsu/deploy/$project
+guarded=false
+release() { bun --no-env-file --no-install bin/release.mjs "$control" "$operation" "$action" "$@"; }
+if [[ $operation == protect ]]; then
+    [[ $# == 1 || ( $# == 3 && $2 == --baseline ) ]] || die 'expected RELEASE [--baseline REPORT]'
+    release "$@"
+    exit
+elif [[ $action != plan && $action != status ]]; then
+    if [[ -e $control || -L $control ]]; then
+        [[ -d $control && ! -L $control && -O $control && $(stat -c %a "$control") == 700 ]] || die 'unsafe project state'
+        exec 8<"$control"
+        flock -n 8 || die 'project change in progress'
+        guarded=true
+        [[ $operation != execute || ( $# == 2 && $1 == --plan ) ]] || die 'protected project: preview and pass --plan ID'
+    elif [[ $operation != execute || $# != 0 ]]; then
+        die 'protect this project first'
+    fi
+fi
 compose=(docker compose --project-name "$project" -f deploy/secure/compose.yaml)
 services=(storefront)
 workers=${SENKETSU_WORKERS-1}
@@ -76,6 +108,26 @@ case ${SENKETSU_ACME_MODE:-off} in
         services+=(acme) ;;
     *) die 'SENKETSU_ACME_MODE must be off, staging or production' ;;
 esac
+engine=(docker)
+if $guarded; then
+    host=${DOCKER_HOST:-}
+    if [[ -z $host || -n ${DOCKER_CONTEXT:-} ]]; then
+        host=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+    fi
+    [[ $host == unix:///* ]] || die 'protected releases require a local Docker socket'
+    unset DOCKER_CONTEXT DOCKER_HOST COMPOSE_PROFILES COMPOSE_ENV_FILES COMPOSE_REMOVE_ORPHANS
+    export COMPOSE_DISABLE_ENV_FILE=1
+    engine+=(--host "$host")
+    gate=${SENKETSU_TOOLCHAIN:-}/blood
+    if [[ ! -x $gate ]]; then gate=blood; fi
+    "$gate" --frozen build --dev gate.main -o "$control/gate" >&2
+    release "$host" "${#compose[@]}" "${compose[@]}" "$@"
+    if [[ $operation != execute ]]; then exit; fi
+    compose=("${engine[@]}" compose --project-name "$project" -f "$control/compose.json")
+elif [[ $action == up || $action == migrate || $action == stop ]]; then
+    protected=$(docker ps -aq --filter "label=com.docker.compose.project=$project" --filter label=io.senketsu.protected=true)
+    [[ -z $protected ]] || die 'restore the protected project state first'
+fi
 case $action in
     plan)
         export SENKETSU_NETWORK=${SENKETSU_NETWORK:-preview}
@@ -91,7 +143,7 @@ case $action in
         "${migrate[@]}" run --no-deps --rm migrate ;;
     up)
         if [[ ${SENKETSU_ACME_MODE:-off} == off ]]; then
-            active=$(docker ps -aq --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=acme)
+            active=$("${engine[@]}" ps -aq --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=acme)
             [[ -z $active ]] || die 'stop the existing public deployment before switching ACME off'
         fi
         "${compose[@]}" up -d --wait --wait-timeout 120 "${scale[@]}" "${services[@]}" ;;
@@ -99,3 +151,4 @@ case $action in
     stop) "${compose[@]}" --profile migrate down --remove-orphans ;;
     *) die 'invalid deployment action' ;;
 esac
+if $guarded; then mv -T "$control/next.json" "$control/state.json"; fi

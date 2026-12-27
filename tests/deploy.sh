@@ -47,3 +47,4 @@ for target in aws gcp; do
     [[ $output == *"Cannot load the cloud reports secret"* ]]
 done
 echo 'Deployment plans and target isolation passed'
+bash tests/approval.sh

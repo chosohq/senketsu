@@ -48,6 +48,16 @@ independent API and worker restarts. The upgrade graph crosses two configuration
 intervening or batched rendering; distinct checksum inputs stand for distinct revisions.
 Policy parity models matching and stale artifact classes, not a live filesystem comparison.
 
+The protected-project decisions call `ReleaseChange` directly with representative
+digests, policy outcomes and removal lists. A projection models the host CLI's
+canonical proposal, provider operation filters, effective grants, pinned images
+and staged mount contents. The lifecycle model explores one protected project,
+two revisions, rejection, drift, failure and retry under exclusive ownership.
+Assume trusted local release inputs, private state, an authorized operator, intact
+release tooling, collision-free digests and a cooperative local daemon. This is
+not proof of Bash/Bun/jq, locking, filesystem atomicity, image provenance, Docker,
+live IAM, agent identity, provider drift detection or authorization of a person.
+
 The boundary follows docs/release.md:17 and docs/release.md:61. Approval to serve customers,
 staging validation against real infrastructure, operator sequencing outside the shipped
 commands, continuous availability, online backups, live failover and schema downgrade are
@@ -55,22 +65,36 @@ not automated release gates. A successful preview, startup or smoke run is not t
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| release-deploy-command | bin/deploy:5 | Deploy accepts exactly one self-hosted, aws or gcp target and one plan, migrate, up, status or stop action before dispatch. |
-| release-deploy-modes | bin/deploy:59 | Compose accepts only mtls or managed data and off, staging or production ACME, defaulting to mtls and off. |
-| release-worker-count | bin/deploy:55 | Compose accepts 1 through 4 workers on cloud or split deployments; shared self-hosting requires 1 and starts no worker service. |
-| release-cloud-bindings | bin/deploy:48 | Shared cloud up requires an absolute readable file with nonempty string bindings for invoices, order-placed, issue-receipt and ReportsKey. |
-| release-compose-layout | bin/deploy:14 | The default shared layout and opt-in split are the only Compose layouts; split requires mtls data even when migrating. |
-| release-split-images | bin/deploy:25 | Split nonmigration actions require distinct nonempty API and worker image references, with separate placeholders supplied only for plan. |
-| release-split-migration | bin/deploy:17 | Split migration uses the standard owner job and image without split runtime overlays, images, binding maps or public ingress. |
-| release-split-binding-files | bin/deploy:39 | Split cloud up requires two absolute regular binding files that do not resolve to the same underlying file. |
-| release-split-binding-content | bin/deploy:42 | Split cloud up requires exactly the API invoices and ReportsKey map and worker invoices, order-placed and issue-receipt map with nonempty string values and identical bucket IDs. |
-| release-aws-region | bin/deploy:52 | AWS up requires a nonempty region; other targets and offline previews do not. |
-| release-compose-preview | bin/deploy:84 | Plan renders only project, worker count and service image, ports, namespace and command without starting anything or exposing environment or mount contents. |
-| release-compose-status | bin/deploy:98 | Status only inspects services in the selected project. |
-| release-compose-migration | bin/deploy:90 | Migrate waits for the isolated owner provider before a single one-shot job and starts neither runtime nor cloud nor public ingress services. |
-| release-migration-cleanup | bin/deploy:89 | The deploy wrapper requests owner-provider removal on both successful and failed migration exits. |
-| release-private-transition | bin/deploy:94 | Private up refuses a project with an existing ACME container, even if that container is stopped. |
-| release-compose-stop | bin/deploy:99 | Stop removes this project's containers and orphans, not named volumes, external networks or provisioned resources. |
+| release-deploy-command | bin/deploy:11 | Legacy dispatch accepts one self-hosted, aws or gcp target and one plan, migrate, up, status or stop action; review and protected execution have separate argument checks. |
+| release-deploy-modes | bin/deploy:91 | Compose accepts only mtls or managed data and off, staging or production ACME, defaulting to mtls and off. |
+| release-worker-count | bin/deploy:87 | Compose accepts 1 through 4 workers on cloud or split deployments; shared self-hosting requires 1 and starts no worker service. |
+| release-cloud-bindings | bin/deploy:80 | Shared cloud up requires an absolute readable file with nonempty string bindings for invoices, order-placed, issue-receipt and ReportsKey. |
+| release-compose-layout | bin/deploy:46 | The default shared layout and opt-in split are the only Compose layouts; split requires mtls data even when migrating. |
+| release-split-images | bin/deploy:57 | Split nonmigration actions require distinct nonempty API and worker image references, with separate placeholders supplied only for plan. |
+| release-split-migration | bin/deploy:49 | Split migration uses the standard owner job and image without split runtime overlays, images, binding maps or public ingress. |
+| release-split-binding-files | bin/deploy:71 | Split cloud up requires two absolute regular binding files that do not resolve to the same underlying file. |
+| release-split-binding-content | bin/deploy:74 | Split cloud up requires exactly the API invoices and ReportsKey map and worker invoices, order-placed and issue-receipt map with nonempty string values and identical bucket IDs. |
+| release-aws-region | bin/deploy:84 | AWS up requires a nonempty region; other targets and offline previews do not. |
+| release-compose-preview | bin/deploy:136 | Plan renders only project, worker count and service image, ports, namespace and command without starting anything or exposing environment or mount contents. |
+| release-compose-status | bin/deploy:150 | Status only inspects services in the selected project. |
+| release-compose-migration | bin/deploy:142 | Migrate waits for the isolated owner provider before a single one-shot job and starts neither runtime nor cloud nor public ingress services. |
+| release-migration-cleanup | bin/deploy:141 | The deploy wrapper requests owner-provider removal on both successful and failed migration exits. |
+| release-private-transition | bin/deploy:146 | Private up refuses a project with an existing ACME container, even if that container is stopped. |
+| release-compose-stop | bin/deploy:151 | Stop removes this project's containers and orphans, not named volumes, external networks or provisioned resources. |
+| release-enrollment | bin/deploy:31 | A protected project never falls back to legacy execution when its arguments, private state or exclusive lock are missing; a surviving protected container blocks unguarded execution. |
+| release-change-inputs | bin/release.mjs:50 | Reject invalid, duplicate-key, ambiguous or oversized review documents and corrupt or foreign state. |
+| release-change-placement | bin/release.mjs:210 | Use actual grouped or split placement for policy evaluation; require one distinct target-specific provider principal per cloud workload. |
+| release-change-scopes | bin/release.mjs:174 | Project only authorized operations and require matching physical bindings in the actual role, not its peer. |
+| release-change-grants | bin/release.mjs:190 | Compare declared workload grants, bridge operations and provider actions per identity, preserving changes that leave the other layers unchanged. |
+| release-change-physical | bin/release.mjs:250 | A removed or replaced physical resource needs confirmation even with retained logical grants; deduplicate overlapping logical removals. |
+| release-change-policy | sdk/release.blood:25 | No deny, invalid action or absent current plan can be overridden by an approval. |
+| release-change-digest | cli/release/gate/main.blood:21 | Execution and any approval must name the recomputed plan, binding the revision, baseline, deployment, workloads, identities, effective grants and exact removals. |
+| release-change-required | sdk/release.blood:19 | Only up with known unchanged infrastructure and no removal may proceed without approval, still naming the current plan. |
+| release-change-removals | sdk/release.blood:28 | Require each pending removal exactly once, ignoring order but rejecting missing, duplicate and extraneous IDs. |
+| release-change-snapshot | bin/release.mjs:322 | Execute only a reproducible pinned Compose snapshot with reviewed read-only non-secret mount bytes, not mutable input files or rebuilt images. |
+| release-change-decision | bin/release.mjs:309 | Preview, approval and rejection do not execute; rejecting invalidates the old revision and any outstanding approval. |
+| release-change-replay | bin/release.mjs:327 | Consume the decision and advance the revision before an execution attempt, including failed attempts. |
+| release-change-commit | bin/deploy:154 | Only successful up advances the active workload baseline; failures require a fresh review and a successful retry can recover. |
 | release-compose-topology | deploy/isolated/compose.yaml:48 | Compose keeps application and provider ports unpublished and the edge HTTPS binding on loopback, separating the split worker namespace from the API edge. |
 | release-runtime-hardening | deploy/secure/compose.yaml:1 | Deployment containers use nonroot identities and read-only roots with all capabilities dropped and privilege escalation disabled. |
 | release-runtime-profile | tests/chart.sh:62 | Release application processes select external security, disable wildcard binding and connect to the role-specific passwordless loopback provider. |
