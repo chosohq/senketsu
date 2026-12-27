@@ -49,6 +49,43 @@ priv fn delivery_queue_scope(i: u64) -> Observation {
     }
 }
 
+priv fn delivery_resolution_wire(i: u64) -> Observation {
+    let op = i / 2
+    let stale = i % 2 == 1
+    let msg = Delivery { id: 7, data: "event", raw_data: [], published_ms: 0, attempt: 1,
+        ordering_key: "", meta: MessageContext {}, receipt: BrokerReceipt { topic: "orders",
+            subscription: "notify", id: 7, token: 9, lease_ms: 1000, confirmed: op == 1 } }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let reply: Vec<u8> = []
+        let tag = match op { 0 => "DELETE", 1 => "INSERT 0", _ => "UPDATE" }
+        let count: u64 = if stale { 0 } else { 1 }
+        sql_exec_reply(mut reply, "$tag $count")
+        if op == 1 && stale { sql_rows(mut reply, "confirmed", pg.TEXT, .None, 0, 'I') }
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = sql_sent(server) ?? return .Violation
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let accepted = match op {
+            0 | 1 => msg.ack(mut conn) ?? return .Violation,
+            2 => msg.retry(mut conn, "busy") ?? return .Violation,
+            _ => msg.extend(mut conn) ?? return .Violation,
+        }
+        let wire = sql_sent(server) ?? return .Violation
+        let guard = if op == 3 {
+            wire.contains("FOR UPDATE SKIP LOCKED") && wire.contains("lease_until AS previous_until") &&
+                wire.contains("previous_until > clock_timestamp() AND until_at > previous_until")
+        } else {
+            wire.contains("WITH locked AS MATERIALIZED") && wire.contains("FOR UPDATE") &&
+                wire.contains("SELECT FROM locked WHERE lease_until > clock_timestamp()") &&
+                wire.contains(r"AND lease_token = $4 AND EXISTS (SELECT FROM live)")
+        }
+        observe(accepted != stale && guard &&
+            wire.contains(r"topic = $1 AND subscription = $2 AND message_id = $3 AND lease_token = $4"), stale)
+    }
+}
+
 priv fn delivery_defaults(i: u64) -> Observation {
     let t = if i % 2 == 0 { Topic.utf8("x") } else { Topic.new<str>("x") }
     let a = t.subscription("a")
@@ -209,6 +246,7 @@ test "proof delivery-binding-names" {
     provide { std.sys.SystemStdio } {
         assert_inputs("delivery-binding-names", 22, delivery_name_case)
         assert_inputs("delivery-queue-scope", 12, delivery_queue_scope)
+        assert_inputs("delivery-resolution-lock", 8, delivery_resolution_wire)
         assert_inputs("delivery-policy-defaults", 4, delivery_defaults)
         assert_inputs("delivery-policy-bounds", 36, delivery_bounds)
         assert_inputs("delivery-confirmed-binding", 4, delivery_confirmed)
@@ -1242,6 +1280,9 @@ impl SafetyRule<DeliveryExchange, DeliveryRequest> for DeliveryFence {
         for cmd in cmds {
             out.push(DeliveryRequest { cmd, receipt: r.seq })
             if r.seq > 1 { out.push(DeliveryRequest { cmd, receipt: r.seq - 1 }) }
+            if !(cmd is .Extend) && r.until > r.now {
+                out.push(DeliveryRequest { cmd, receipt: r.token, locked: true })
+            }
         }
         out.push(DeliveryRequest { cmd: .Extend, receipt: r.seq, locked: true })
     }
@@ -1272,7 +1313,9 @@ impl SafetyRule<DeliveryExchange, DeliveryRequest> for DeliveryFence {
                 }
             },
             .Ack | .Retry | .Extend => {
-                if !a.locked && r.token == a.receipt && r.until > r.now {
+                let skipped = a.locked && a.cmd is .Extend
+                if a.locked && !skipped { r.now = r.until }
+                if !skipped && r.token == a.receipt && r.until > r.now {
                     if a.cmd is .Extend {
                         let deadline = std.num.min(r.renew, r.now + r.duration)
                         if deadline > r.until {
@@ -1304,6 +1347,11 @@ impl SafetyRule<DeliveryExchange, DeliveryRequest> for DeliveryFence {
         let owned = old.token > 0 && old.token == a.receipt && old.now < old.until
         let waits: Vec<i64> = [0, 5, 10, 12]
         if r.attempt > 3 { return .Violation }
+        if a.locked && ((a.cmd is .Ack && m.rule is .Ack) || (a.cmd is .Retry && m.rule is .Retry)) {
+            let expired = old.clone()
+            expired.now = old.until
+            return observe(owned && !s.accepted && r == expired, true)
+        }
         match m.rule {
             .Claim => {
                 if a.cmd is .Rollback { return observe(r.seq > old.seq && r.attempt == old.attempt && r.token == 0, true) }
