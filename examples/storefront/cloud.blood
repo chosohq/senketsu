@@ -1,0 +1,72 @@
+namespace storefront
+
+fn cloud_invoices() -> senketsu.CloudBucket { senketsu.CloudBucket { name: invoices().name } }
+
+fn forward_order(pool: sql.pg.Pool) -> bool
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error, pg.Error, senketsu.CloudError } {
+    let lease = pool.acquire()?
+    defer pool.release(move lease)
+    let .Some(delivery) = receipts().claim(mut lease.conn)? else { return false }
+    let topic: senketsu.CloudTopic<Order> = senketsu.CloudTopic { name: placed().name }
+    let _ = topic.publish(delivery.data) catch {
+        e => {
+            let _ = delivery.retry(mut lease.conn, "publish")?
+            fail e
+        }
+    }
+    delivery.ack(mut lease.conn)?
+}
+
+fn store_receipt(order: Order) needs { http.Client } fails { senketsu.CloudError } {
+    if order.id <= 0 { fail .Invalid }
+    let key = "${order.id}.json"
+    let bytes = std.bytes.of_str(std.json.encode(order))
+    cloud_invoices().put(key, bytes, true) catch {
+        senketsu.CloudError.Exists => {
+            if cloud_invoices().get(key)? != bytes { fail .Exists }
+        }
+        _ => ?
+    }
+}
+
+fn pull_receipt() -> bool needs { http.Client } fails { senketsu.CloudError } {
+    let sub: senketsu.CloudSubscription<Order> = senketsu.CloudSubscription { name: receipts().name }
+    let .Some(msg) = sub.pull()? else { return false }
+    store_receipt(msg.data) catch {
+        e => {
+            msg.retry()?
+            fail e
+        }
+    }
+    msg.ack()?
+    true
+}
+
+fn cloud_worker() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, http.Client } {
+    let pool = orders_db().pool(2) ?? return problem("Invalid worker database binding")
+    defer pool.close()
+    {
+        let lease = pool.acquire() ?? return problem("Worker database unavailable")
+        defer pool.release(move lease)
+        if !runtime_access(mut lease.conn) { return problem("Worker requires a migrated runtime database") }
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? return problem("Cannot register worker signals")
+    defer signals.close() ?? ()
+    let delay: u64 = 0
+    loop {
+        let signal = std.sys.Signals.wait(signals, .Some(delay)) ?? return problem("Worker signal failure")
+        if signal.is_some() { break }
+        let sent = forward_order(pool) ?? {
+            std.sys.Stdio.eprintln("Order forwarding failed; retrying")
+            false
+        }
+        let received = pull_receipt() ?? {
+            std.sys.Stdio.eprintln("Receipt delivery failed; retrying")
+            false
+        }
+        delay = if sent || received { 0 } else { 500_000_000 }
+    }
+    0
+}

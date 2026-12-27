@@ -63,7 +63,20 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | [Caches and jobs](sdk/jobs/README.md) | Redis leases, pipelines, transactions, UTC scheduling |
 | [Tracing](sdk/export/README.md) | Optional bounded OTLP/HTTP export |
 | [External security profile](deploy/secure/README.md) | Mutual TLS, separate database identities and OpenSSL-backed operations |
-| [Deployment](deploy/README.md) · [Release checks](docs/release.md) | Offline AWS/GCP plans, nonroot container, measurements and known gaps |
+| [Cloud SDK](sdk/cloud/README.md) · [Deployment](deploy/targets.md) | AWS, Google Cloud and self-hosted runtimes, workload identity, automatic HTTPS |
+| [Infrastructure](deploy/README.md) · [Release checks](docs/release.md) | Terraform plans, container checks, measurements and known gaps |
+
+## Preview a deployment
+
+With Docker Compose 2.24.4+ these commands render service summaries without starting containers, contacting cloud APIs or requesting certificates:
+
+```sh
+bin/senketsu deploy self-hosted plan
+bin/senketsu deploy aws plan
+bin/senketsu deploy gcp plan
+```
+
+The storefront uses the same Blood application and PostgreSQL/Redis security profile on all three targets. AWS and Google Cloud add a Blood worker and an isolated Go bridge to the official cloud SDKs for objects, messaging and secrets. Self-hosting needs no cloud identity or bridge. See [deployment prerequisites](deploy/targets.md) before running a migration or starting a stack. Automatic Let's Encrypt issuance and renewal are opt-in via [Caddy](deploy/acme/README.md) or [cert-manager on Kubernetes](deploy/chart/README.md#tls-and-renewal). Clients still need a trusted certificate.
 
 ## Verify
 
@@ -75,10 +88,17 @@ BLOOD_CPU=generic bin/senketsu build
 docker build -t senketsu-storefront .
 docker run --rm --read-only senketsu-storefront plan
 bash tests/container.sh
-bash tests/external.sh
+bash tests/deploy.sh
+bin/senketsu provider
+(cd providers/bridge && go mod verify && go vet ./... && go test -race ./...)
+bash tests/cloud.sh
+bash tests/chart.sh
+bash tests/acme.sh
 ```
 
 `test` needs Docker. It checks and lints the workspace, builds the selected entry, disables cached test verdicts, and runs the native suite plus a live HTTP exercise with temporary resources. Running plain `blood test` alone does **not** establish integration coverage.
+
+The provider build and tests need Go 1.26+; the deployment tests need current Docker Compose, OpenSSL 3 and curl 7.88+ with OpenSSL. `tests/cloud.sh` includes `tests/external.sh`. These checks use ephemeral databases, certificates, mock cloud transports and a local ACME CA, not cloud accounts or public DNS.
 
 ## Research and scope
 
