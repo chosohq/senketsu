@@ -1,0 +1,52 @@
+namespace senketsu
+
+test "request context crosses configured peers only and never enters telemetry" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()) } {
+        let plan = Catalog { app: "team", services: [
+            Service { name: "api", calls: ["backend"] }, Service { name: "backend" },
+        ] }
+        std.sys.Env.Test.set("SENKETSU_SERVICE_BACKEND", "http://backend")
+        let peer = plan.resolve("api", "backend")?
+        let other = plan.client("api", "backend", "http://other")?
+        let info = RequestInfo { method: "GET", service: "api", pattern: "/teams" }
+        let ctx = Context.start(info)?
+        let tenant: RequestField<str> = RequestField { name: "tenant", pubsub: true }
+        let user: RequestField<u64> = RequestField { name: "user" }
+        tenant.set(mut ctx, "north")?
+        user.set(mut ctx, 42)?
+        assert tenant.get(Context.start(info)?)?.is_none()
+        http.ClientStubCtrl.on_get("/teams", 200, "42")
+        assert peer.call<str, u64>(mut ctx, "GET", "/teams", "")? == 42
+        let _ = other.call<str, u64>(mut ctx, "GET", "/teams", "")?
+        let reqs = http.ClientStubCtrl.requests()
+        let encoded = reqs[0].headers.get("x-senketsu-meta-ctx-tenant") ?? ""
+        assert tenant.decode(encoded)? == "north"
+        assert reqs[1].headers.get("x-senketsu-meta-ctx-tenant").is_none()
+        assert ctx.message_fields().len() == 1
+        assert ctx.message_fields().get("tenant")? == encoded
+        let json = std.json.encode(ctx.finish(200))
+        assert !json.contains("north") && !json.contains(encoded)
+    }
+}
+
+test "context limits apply to encoded values and rejected changes preserve previous fields" {
+    provide { std.sys.Host } {
+        let ctx = Context.start(RequestInfo { method: "POST", service: "api", pattern: "/send" })?
+        let a: RequestField<str> = RequestField { name: "first" }
+        let b: RequestField<str> = RequestField { name: "second" }
+        let small: RequestField<str> = RequestField { name: "small", pubsub: true }
+        let part: str = ""
+        for _ in 0..766 { part.push("x") }
+        small.set(mut ctx, part)?
+        assert (try small.set(mut ctx, "${part}x")) is .Err(.TooLarge)
+        assert (small.get(ctx)? ?? "") == part
+        let full = "$part$part$part${part}xxxxxx"
+        a.set(mut ctx, full)?
+        assert (try a.set(mut ctx, "${full}x")) is .Err(.TooLarge)
+        assert (try b.set(mut ctx, full)) is .Err(.TooLarge)
+        assert (a.get(ctx)? ?? "") == full
+        assert b.get(ctx)?.is_none()
+        a.set(mut ctx, "short")?
+        b.set(mut ctx, full)?
+    }
+}

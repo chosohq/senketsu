@@ -1,0 +1,100 @@
+namespace senketsu
+
+priv fn db_test_request(action: str, table: str) -> DbExploreRequest {
+    DbExploreRequest {
+        database: "sdk_test", action: action.clone(), table: table.clone(),
+        sql: "", limit: 0, offset: 0, columns: [], values: [],
+    }
+}
+
+priv fn db_test_explore(mut conn: pg.Conn, req: DbExploreRequest, allow: bool) -> DbExploreResult
+    needs { std.sys.Net, std.sys.Poll } fails { std.json.Bad } {
+    std.json.decode<DbExploreResult>(explore(mut conn, std.json.encode(req), allow))?
+}
+
+test "explorer escapes quoted identifiers and rejects invalid lengths" {
+    assert explorer_identifier("a\"b")? == "\"a\"\"b\""
+    assert (try explorer_identifier("")).is_err()
+    assert (try explorer_identifier("a\nb")).is_err()
+    assert (try explorer_identifier("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab")).is_err()
+}
+
+test "postgres explorer supports public table browsing, metadata and opt-in parameterized inserts" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SENKETSU_DB_SDK_TEST").is_none() { return }
+        let conn = Database { name: "sdk_test" }.open()?
+        defer conn.close()
+        let table = "senketsu_explore_${conn.backend_pid()}"
+        let _ = conn.simple_query("CREATE TABLE public.$table (id int PRIMARY KEY, title text, note text DEFAULT 'none')")?
+        defer { let _ = conn.simple_query("DROP TABLE public.$table")? }
+
+        let tables = db_test_explore(mut conn, db_test_request("tables", table), false)?
+        assert tables.error.is_empty()
+        let found = false
+        for row in tables.rows {
+            if row[0] == .Some(table.clone()) { found = true }
+        }
+        assert found
+        let schema = db_test_explore(mut conn, db_test_request("structure", table), false)?
+        assert schema.columns == ["name", "type", "nullable", "default", "key"]
+        assert schema.total == 3
+        assert schema.rows[0] == [.Some("id"), .Some("integer"), .Some("NO"), .None, .Some("PRIMARY KEY")]
+        assert schema.rows[2][3] == .Some("'none'::text")
+
+        let insert = db_test_request("insert", table)
+        insert.columns = ["id", "title", "note"]
+        insert.values = [.Some("1"), .Some("O'Reilly; $1"), .None]
+        assert !db_test_explore(mut conn, insert, false)?.error.is_empty()
+        let created = db_test_explore(mut conn, insert, true)?
+        assert created.error.is_empty() && created.total == 1
+        assert created.rows[0] == insert.values
+        assert db_test_explore(mut conn, insert, true)?.error.contains("23505")
+        insert.values = [.Some("2"), .Some("done")]
+        assert !db_test_explore(mut conn, insert, true)?.error.is_empty()
+        insert.columns = ["id", "title"]
+        assert db_test_explore(mut conn, insert, true)?.error.is_empty()
+
+        let rows = db_test_request("rows", table)
+        rows.limit = 1
+        let first = db_test_explore(mut conn, rows, false)?
+        assert first.columns == ["id", "title", "note"] && first.total == 2
+        assert first.rows.len() == 1 && first.rows[0] == created.rows[0]
+        rows.offset = 1
+        let second = db_test_explore(mut conn, rows, false)?
+        assert second.total == 2 && second.rows[0][2] == .Some("none")
+        rows.offset = 20
+        let empty = db_test_explore(mut conn, rows, false)?
+        assert empty.total == 2 && empty.rows.is_empty()
+        rows.table = "$table; SELECT 1"
+        assert !db_test_explore(mut conn, rows, false)?.error.is_empty()
+        assert conn.tx_status() is .Idle
+    }
+}
+
+test "postgres explorer limits exports and runs one read-only statement" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SENKETSU_DB_SDK_TEST").is_none() { return }
+        let conn = Database { name: "sdk_test" }.open()?
+        defer conn.close()
+        let bad = std.json.decode<DbExploreResult>(explore(mut conn, "{", true))?
+        assert !bad.error.is_empty() && bad.rows.is_empty() && bad.total == 0
+        let req = db_test_request("query", "")
+        req.sql = "SELECT current_setting('transaction_read_only') AS mode, NULL::text AS note;"
+        assert !db_test_explore(mut conn, req, false)?.error.is_empty()
+        let result = db_test_explore(mut conn, req, true)?
+        assert result.error.is_empty() && result.columns == ["mode", "note"]
+        assert result.rows[0] == [.Some("on"), .None]
+        req.limit = 501
+        req.sql = "SELECT generate_series(1, 501)"
+        let page = db_test_explore(mut conn, req, true)?
+        assert page.total == 501 && page.rows.len() == 200
+        req.offset = 1_000_001
+        assert !db_test_explore(mut conn, req, true)?.error.is_empty()
+        req.offset = 0
+        for sql_text in ["SELECT 1; SELECT 2", "CREATE TEMP TABLE unused (n int)", "SELECT 1 / 0"] {
+            req.sql = sql_text.clone()
+            assert !db_test_explore(mut conn, req, true)?.error.is_empty()
+            assert conn.tx_status() is .Idle
+        }
+    }
+}

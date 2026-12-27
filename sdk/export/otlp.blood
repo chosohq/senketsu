@@ -1,0 +1,69 @@
+namespace senketsu
+
+priv fn otlp_kind(kind: str) -> otel.SpanKind {
+    match kind {
+        "server" => .Server,
+        "client" | "database" | "cache" | "bucket" => .Client,
+        "pubsub" | "producer" => .Producer,
+        "consumer" => .Consumer,
+        _ => .Internal,
+    }
+}
+
+priv fn enqueue_spans(queue: otel.SharedBatchProcessor, trace: Trace) {
+    if !trace.sampled { return }
+    let .Some(trace_id) = std.log.TraceId.from_hex(trace.id) else { return }
+    if trace.started_ms < 0 { return }
+    let base = trace.started_ms.to_u64().checked_mul(1_000_000) ?? return
+    for i in 0..trace.spans.len() {
+        let span = trace.spans[i]
+        let .Some(span_id) = std.log.SpanId.from_hex(span.id) else { continue }
+        let parent = std.log.SpanId.from_hex(span.parent)
+        if !span.parent.is_empty() && parent.is_none() { continue }
+        let start = base.checked_add(span.start_us.checked_mul(1000) ?? continue) ?? continue
+        let end = start.checked_add(span.duration_us.checked_mul(1000) ?? continue) ?? continue
+        let attrs: Vec<otel.Attribute> = [
+            otel.Attribute.str("senketsu.service", span.service),
+            otel.Attribute.str("senketsu.kind", span.kind),
+        ]
+        if !span.resource.is_empty() { attrs.push(otel.Attribute.str("senketsu.resource", span.resource)) }
+        if i == 0 && span.kind == "server" {
+            attrs.push(otel.Attribute.str("http.request.method", trace.method))
+            attrs.push(otel.Attribute.str("http.route", trace.path))
+            attrs.push(otel.Attribute.int("http.response.status_code", trace.status.to_i64()))
+        }
+        let context = std.log.SpanContext { trace_id, span_id, flags: otel.TRACE_FLAG_SAMPLED }
+        let _ = queue.on_end(otel.SpanData {
+            context: otel.TraceContext { span: context },
+            parent_span_id: parent, parent_is_remote: i == 0 && parent.is_some(),
+            name: span.name.clone(), kind: otlp_kind(span.kind),
+            start_time_unix_nano: start, end_time_unix_nano: end,
+            attributes: move attrs, scope: otel.Scope.new("senketsu"),
+            status: if span.ok { otel.SpanStatus.ok() } else { otel.SpanStatus.error("") },
+        })
+    }
+}
+
+pub shareable service TraceExport {
+    fn flush(mut exporter: otel.OtlpHttpExporter) -> otel.BatchStats fails { otel.Error }
+    fn stats() -> otel.BatchStats
+}
+
+pub layer Telemetry.Otlp(move resource: otel.Resource, batch: otel.BatchConfig): Telemetry, TraceExport
+    needs { Telemetry, http.Client, std.sys.Clock } {
+    let queue: otel.SharedBatchProcessor = otel.SharedBatchProcessor.new(move resource, batch)
+    defer otel.SharedBatchProcessor.release(move queue)
+
+    fn record(move trace: Trace) {
+        enqueue_spans(queue, trace)
+        Telemetry.record(move trace)
+    }
+
+    fn recent() -> str { Telemetry.recent() }
+    fn metrics() -> str { Telemetry.metrics() }
+    fn stats() -> otel.BatchStats { queue.stats() }
+
+    fn flush(mut exporter: otel.OtlpHttpExporter) -> otel.BatchStats fails { otel.Error } {
+        exporter.flush_shared_all(queue)?
+    }
+}

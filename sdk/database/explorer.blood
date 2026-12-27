@@ -1,0 +1,155 @@
+namespace senketsu
+
+@derive(std.Json)
+priv struct DbExploreRequest {
+    database: str,
+    action: str,
+    table: str = "",
+    sql: str = "",
+    limit: u64 = 0,
+    offset: u64 = 0,
+    columns: Vec<str> = [],
+    values: Vec<Option<str>> = [],
+}
+
+@derive(std.Json)
+priv struct DbExploreResult {
+    columns: Vec<str> = [],
+    rows: Vec<Vec<Option<str>>> = [],
+    total: u64 = 0,
+    error: str = "",
+}
+
+priv fn explorer_identifier(name: str) -> str fails { pg.Error } {
+    if name.len() > 63 { fail pg.Error.Config("PostgreSQL identifiers cannot exceed 63 bytes") }
+    pg.quote_ident(name)?
+}
+
+priv fn explorer_result(result: pg.QueryResult) -> DbExploreResult fails { pg.Error } {
+    let out = DbExploreResult { total: result.rows.len() }
+    for field in result.fields { out.columns.push(field.name.clone()) }
+    for row in result.rows {
+        let cells: Vec<Option<str>> = []
+        for cell in row {
+            if cell is .Some(bytes) {
+                let value = std.text.from_utf8(bytes) ?? fail pg.Error.Config("Database returned non-UTF-8 text")
+                cells.push(.Some(value))
+            } else {
+                cells.push(.None)
+            }
+        }
+        out.rows.push(move cells)
+    }
+    out
+}
+
+priv fn explorer_page(mut tx: pg.Conn, statement: str, limit: u64, offset: u64) -> DbExploreResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if offset > 1_000_000 { fail pg.Error.Config("Offset cannot exceed 1000000") }
+    let size = if limit == 0 { 50 } else { std.num.min<u64>(limit, 200) }
+    let _ = tx.exec("DECLARE senketsu_page NO SCROLL CURSOR FOR $statement", [], 0, .None)?
+    let skipped = if offset > 0 { tx.exec("MOVE FORWARD $offset FROM senketsu_page", [], 0, .None)? } else { 0 }
+    let page = tx.query("FETCH FORWARD $size FROM senketsu_page", [], 0, .None)?
+    let result = explorer_result(page)?
+    result.total += skipped.to_u64()
+    if page.rows.len() == size {
+        result.total += tx.exec("MOVE FORWARD ALL FROM senketsu_page", [], 0, .None)?.to_u64()
+    }
+    result
+}
+
+priv fn explorer_insert(mut tx: pg.Conn, req: DbExploreRequest) -> DbExploreResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if req.columns.len() != req.values.len() || req.columns.len() > 1600 {
+        fail pg.Error.Config("Supply one value per column (up to 1600 columns)")
+    }
+    let table = explorer_identifier(req.table)?
+    let params: Vec<pg.Param> = []
+    let names: Vec<str> = []
+    let binds: Vec<str> = []
+    for i in 0..req.columns.len() {
+        names.push(explorer_identifier(req.columns[i])?)
+        binds.push("$$${i + 1}")
+        params.push(match req.values[i] {
+            .Some(value) => pg.Param.text(value),
+            .None => pg.Param.null(),
+        })
+    }
+    let values = if names.is_empty() {
+        "DEFAULT VALUES"
+    } else {
+        "(${std.text.join(names, ", ")}) VALUES (${std.text.join(binds, ", ")})"
+    }
+    explorer_result(tx.query("INSERT INTO public.$table $values RETURNING *", params, 0, .None)?)?
+}
+
+priv fn explorer_structure(mut tx: pg.Conn, table: str) -> DbExploreResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let result = tx.query("""
+        SELECT a.attname AS name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+               CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS nullable,
+               pg_get_expr(d.adbin, d.adrelid) AS "default",
+               COALESCE((
+                   SELECT string_agg(DISTINCT CASE c.contype
+                       WHEN 'p' THEN 'PRIMARY KEY' WHEN 'u' THEN 'UNIQUE' WHEN 'f' THEN 'FOREIGN KEY'
+                   END, ', ')
+                   FROM pg_catalog.pg_constraint c
+                   WHERE c.conrelid = t.oid AND a.attnum = ANY(c.conkey)
+               ), '') AS key
+        FROM pg_catalog.pg_class t
+        JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid
+        LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = t.oid AND d.adnum = a.attnum
+        WHERE n.nspname = 'public' AND t.relname::text = $1 AND t.relkind IN ('r', 'p')
+          AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum
+    """, [pg.Param.text(table)], 0, .None)?
+    if result.rows.is_empty() { fail pg.Error.Config("No columns found for this public table") }
+    explorer_result(result)?
+}
+
+priv fn run_explorer(mut conn: pg.Conn, req: DbExploreRequest, allow_sql: bool) -> DbExploreResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if !allow_sql && (req.action == "query" || req.action == "insert") {
+        fail pg.Error.Config("SQL queries and inserts are disabled for this dashboard")
+    }
+    let opts = pg.TxOptions { read_only: req.action != "insert" }
+    conn.tx_with<DbExploreResult>(opts, |mut tx: pg.Conn| -> DbExploreResult {
+        let _ = tx.simple_query("SET LOCAL statement_timeout = '5s'")?
+        match req.action {
+            "tables" => explorer_result(tx.query(
+                "SELECT tablename AS name FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename LIMIT 1000",
+                [], 0, .None,
+            )?)?,
+            "structure" => explorer_structure(mut tx, req.table)?,
+            "rows" => {
+                let table = explorer_identifier(req.table)?
+                explorer_page(mut tx, "SELECT * FROM public.$table ORDER BY tableoid, ctid", req.limit, req.offset)?
+            },
+            "query" => {
+                let _ = tx.simple_query("SAVEPOINT senketsu_query")?
+                let page = explorer_page(mut tx, req.sql, req.limit, req.offset)?
+                let _ = tx.simple_query("ROLLBACK TO SAVEPOINT senketsu_query")?
+                page
+            },
+            "insert" => explorer_insert(mut tx, req)?,
+            _ => fail pg.Error.Config("Unknown database action"),
+        }
+    })?
+}
+
+pub fn explore(mut conn: pg.Conn, body: str, allow_sql: bool) -> str needs { std.sys.Net, std.sys.Poll } {
+    if body.len() > 1_048_576 {
+        return std.json.encode(DbExploreResult { error: "Database request exceeds 1 MiB" })
+    }
+    let req = std.json.decode<DbExploreRequest>(body) ?? return std.json.encode(DbExploreResult { error: "Invalid database request" })
+    let result = run_explorer(mut conn, req, allow_sql) catch {
+        pg.Error.Config(message) => DbExploreResult { error: message },
+        pg.Error.Server(e) => DbExploreResult { error: "${e.code}: ${e.message}" },
+        pg.Error.Tls(_) | pg.Error.Auth(_) | pg.Error.Io(_) | pg.Error.Closed =>
+            DbExploreResult { error: "PostgreSQL connection error" },
+        pg.Error.Unsupported(_) | pg.Error.Codec(_) | pg.Error.Protocol(_) =>
+            DbExploreResult { error: "PostgreSQL protocol error" },
+    }
+    std.json.encode(result)
+}

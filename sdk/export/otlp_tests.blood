@@ -1,0 +1,166 @@
+namespace senketsu
+
+priv fn export_fixture() -> Trace {
+    Trace {
+        id: "1234567890abcdef1234567890abcdef", service: "shop", method: "GET", path: "/items/:id",
+        started_ms: 1_700_000_000_123, status: 500, duration_us: 91,
+        spans: [
+            Span {
+                id: "0000000000000001", parent: "0000000000000009", service: "shop",
+                name: "GET /items/:id", kind: "server", resource: "", detail: "",
+                start_us: 2, duration_us: 89, ok: false,
+            },
+            Span {
+                id: "0000000000000002", parent: "0000000000000001", service: "catalog",
+                name: "load", kind: "database", resource: "products", detail: "private detail",
+                start_us: 12, duration_us: 41,
+            },
+        ],
+    }
+}
+
+priv fn posted_batch() -> otel.ResourceSpans needs { http.ClientStubCtrl } fails { otel.Error } {
+    let requests = http.ClientStubCtrl.requests()
+    assert requests.len() == 1
+    let req = requests[0]
+    assert req.method == .Post
+    assert req.url == otel.DEFAULT_OTLP_HTTP_ENDPOINT
+    assert req.headers.get("content-type") == .Some("application/x-protobuf")
+    let .Bytes { data } = req.body else { fail otel.Error.Encode { detail: "expected a protobuf body" } }
+    let decoded = otel.decode_export_trace_request(data)?
+    assert decoded.resource_spans.len() == 1
+    decoded.resource_spans[0].clone()
+}
+
+test "OTLP defers export and preserves request ancestry, timing and status on the wire" {
+    let resource = otel.Resource.with_service_name("storefront")
+    provide {
+        std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()),
+        Telemetry.Local, Telemetry.Otlp(resource.clone(), otel.BatchConfig.default()),
+    } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "")
+        let trace = export_fixture()
+        Telemetry.record(trace.clone())
+        assert Telemetry.recent().contains(trace.id)
+        assert Telemetry.metrics().contains("senketsu_errors_total 1\n")
+        assert TraceExport.stats().enqueued == 2
+        assert http.ClientStubCtrl.request_count() == 0
+        let exporter = otel.OtlpHttpExporter.new()
+        assert TraceExport.flush(mut exporter)?.exported == 2
+        assert TraceExport.flush(mut exporter)?.exported == 2
+        let group = posted_batch()?
+        assert group.resource == resource
+        assert group.scope_spans.len() == 1
+        assert group.scope_spans[0].scope.name == "senketsu"
+        let spans = group.scope_spans[0].spans
+        assert spans.len() == 2
+        let root = spans[0]
+        assert root.context.span.trace_id.to_hex() == trace.id
+        assert root.context.span.span_id.to_hex() == trace.spans[0].id
+        assert root.parent_span_id == std.log.SpanId.from_hex(trace.spans[0].parent)
+        assert root.parent_is_remote
+        assert root.kind == .Server && root.status.code == .Error
+        assert root.attributes.contains(otel.Attribute.int("http.response.status_code", 500))
+        assert root.start_time_unix_nano == 1_700_000_000_123_002_000
+        assert root.duration_ns() == 89_000
+        let child = spans[1]
+        assert child.context.span.trace_id == root.context.span.trace_id
+        assert child.context.span.span_id.to_hex() == trace.spans[1].id
+        assert child.parent_span_id == .Some(root.context.span.span_id)
+        assert !child.parent_is_remote
+        assert child.name == "load" && child.kind == .Client && child.status.code == .Ok
+        assert child.attributes.contains(otel.Attribute.str("senketsu.resource", "products"))
+        assert child.attributes.contains(otel.Attribute.str("senketsu.service", "catalog"))
+        assert !std.text.show(child).contains("private detail")
+    }
+}
+
+test "OTLP counts queue overflow and collector rejections separately" {
+    let batch = otel.BatchConfig { max_queue_size: 3, max_export_batch_size: 2 }
+    provide {
+        std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()),
+        Telemetry.Local, Telemetry.Otlp(otel.Resource.with_service_name("shop"), batch),
+    } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200, r#"{"partialSuccess":{"rejectedSpans":"1"}}"#)
+        Telemetry.record(export_fixture())
+        Telemetry.record(export_fixture())
+        assert TraceExport.stats().dropped == 1
+        let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { protocol: .Json })
+        let stats = TraceExport.flush(mut exporter)?
+        assert http.ClientStubCtrl.request_count() == 2
+        assert stats.enqueued == 3 && stats.rejected == 2 && stats.exported == 1
+        assert stats.dropped == 1 && stats.export_errors == 0
+    }
+}
+
+test "OTLP keeps unsampled traces local without consuming batch capacity" {
+    provide {
+        std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()),
+        Telemetry.Local, Telemetry.Otlp(otel.Resource.with_service_name("shop"), otel.BatchConfig.default()),
+    } {
+        let trace = export_fixture()
+        trace.sampled = false
+        Telemetry.record(move trace)
+        assert Telemetry.metrics().contains("senketsu_requests_total 1\n")
+        assert Telemetry.recent().contains("GET /items/:id")
+        let exporter = otel.OtlpHttpExporter.new()
+        assert TraceExport.flush(mut exporter)? == otel.BatchStats {}
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "OTLP reports collector failure without losing the next queued batch" {
+    let batch = otel.BatchConfig { max_export_batch_size: 1 }
+    provide {
+        std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()),
+        Telemetry.Local, Telemetry.Otlp(otel.Resource.with_service_name("shop"), batch),
+    } {
+        http.ClientStubCtrl.on_post("/v1/traces", 503, "")
+        Telemetry.record(export_fixture())
+        let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { max_retries: 0 })
+        assert (try TraceExport.flush(mut exporter)) is .Err(.Http { status: 503, .. })
+        assert TraceExport.stats().export_errors == 1 && TraceExport.stats().dropped == 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "")
+        assert TraceExport.flush(mut exporter)?.exported == 1
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "OTLP can flush a finished local request from a separate task" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        Telemetry.Local, Telemetry.Otlp(otel.Resource.with_service_name("shop"), otel.BatchConfig.default()),
+    } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "")
+        let ctx = Context.start(RequestInfo { service: "shop", method: "GET", pattern: "/stock" })?
+        ctx.begin(Operation { service: "shop", kind: "pubsub", name: "notify" })
+        ctx.end(true)
+        Telemetry.record(Context.finish(move ctx, 200))
+        scope {
+            let task = fork {
+                let exporter = otel.OtlpHttpExporter.new()
+                try TraceExport.flush(mut exporter)
+            }
+            assert task.join_ok()?.exported == 2
+        }
+        let group = posted_batch()?
+        let spans = group.scope_spans[0].spans
+        assert spans[0].parent_span_id.is_none() && !spans[0].parent_is_remote
+        assert spans[1].kind == .Producer
+    }
+}
+
+test "OTLP skips malformed identities and unrepresentable timestamps" {
+    let queue = otel.SharedBatchProcessor.new(otel.Resource.empty())
+    defer queue.release()
+    let trace = export_fixture()
+    trace.spans[0].parent = "invalid"
+    trace.spans[1].duration_us = std.u64.MAX
+    enqueue_spans(queue, trace)
+    trace = export_fixture()
+    trace.id = "00000000000000000000000000000000"
+    enqueue_spans(queue, trace)
+    assert queue.is_empty()
+}

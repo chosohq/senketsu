@@ -1,0 +1,91 @@
+namespace senketsu
+
+priv fn sample_job(expr: str) -> Job {
+    Job { name: "refresh-rates", path: "/internal/rates", schedule: expr.clone() }
+}
+
+test "Every runs on a UTC day grid rather than from process startup" {
+    let start = std.time.parse_rfc3339("2025-03-01T10:08:23Z")?.ns
+    let next = std.time.parse_rfc3339("2025-03-01T10:30:00Z")?.ns
+    assert sample_job("1h30m").next_due(start)? == next
+    assert sample_job("45m").next_due(next)? == std.time.parse_rfc3339("2025-03-01T11:15:00Z")?.ns
+    assert sample_job("24h").next_due(start)? == std.time.parse_rfc3339("2025-03-02T00:00:00Z")?.ns
+    assert sample_job("8h").next_due(-1)? == 0
+    assert (try sample_job("1m").next_due(std.i64.MAX)).is_err()
+    assert (try JobRunner.start([sample_job("1m")], false, std.i64.MAX)).err() == .Some(.OutOfRange)
+}
+
+test "Every rejects malformed durations and suggests a divisor of 24 hours" {
+    for expr in ["", "h", "m", "0m", "7h", "25h", "1.5h", "30s", "1m2h", "1h1h", "+5m", "1h 30m", "18446744073709551616h"] {
+        assert (try sample_job(expr).validate()).is_err()
+    }
+    assert (try sample_job("50m").validate()).err() == .Some(.InvalidInterval { nearest_minutes: 48 })
+}
+
+test "five field cron uses UTC dates, named ranges, lists and steps" {
+    let friday = std.time.parse_rfc3339("2025-01-03T17:31:00Z")?.ns
+    let monday = std.time.parse_rfc3339("2025-01-06T09:00:00Z")?.ns
+    assert sample_job("0,30 9-17 * Jan-mar mon-FRI").next_due(friday)? == monday
+    assert sample_job("0-30/10 9 * * 1").next_due(monday)? == monday + 600_000_000_000
+    assert sample_job("*/15 * * * 0").next_due(friday)? == std.time.parse_rfc3339("2025-01-05T00:00:00Z")?.ns
+    for expr in ["@daily", "* * * *", "* * * * * *", "0 24 * * *", "0 0 31 feb *", "*/0 * * * *", "0 0 * * 7", "0 0 * * 1,5-07/2"] {
+        assert (try sample_job(expr).validate()).is_err()
+    }
+}
+
+test "job declarations reject bad names, paths and duplicates even when local scheduling is off" {
+    let job = sample_job("30m")
+    assert (try JobRunner.start([job.clone(), job.clone()], true, 0)).is_err()
+    job.path = "relative"
+    assert (try job.validate()).is_err()
+    job.path = "/cleanup"
+    for name in ["", "1foo", "Bar", "foo_bar"] {
+        job.name = name.clone()
+        assert (try job.validate()).is_err()
+    }
+}
+
+test "scheduled runs coalesce late ticks once, respect local opt-in and keep stable IDs" {
+    let local = sample_job("1m")
+    local.run_in_local = true
+    let remote = sample_job("*/2 * * * *")
+    remote.name = "cleanup"
+    let jobs: Vec<Job> = [local, remote]
+    let runner = JobRunner.start(jobs, true, 0)?
+    let hosted = JobRunner.start(jobs, false, 0)?
+    let minute: i64 = 60_000_000_000
+    assert runner.take_due(minute - 1).is_empty()
+    let runs = runner.take_due(2 * minute)
+    assert runs.len() == 1
+    assert runs[0].trigger == "scheduled"
+    let both = hosted.take_due(2 * minute)
+    assert both.len() == 2 && both[0] == runs[0]
+    assert runner.take_due(2 * minute).is_empty()
+    assert runner.take_due(minute).is_empty()
+    assert runner.take_due(3 * minute)[0].execution_id != runs[0].execution_id
+}
+
+test "manual job dispatch retries the same execution with exponential backoff and stops on success" {
+    provide { std.sys.Clock.Test } {
+        let job = sample_job("6h")
+        assert (try job.manual("bad\r\nheader")).is_err()
+        let run = job.manual("replay-42")?
+        let calls: u64 = 0
+        let ok = run.dispatch() { request =>
+            calls += 1
+            assert request.attempt == calls
+            assert request.trigger == "manual" && request.execution_id == "replay-42"
+            assert request.path == job.path
+            calls == 2
+        }
+        assert ok && calls == 2
+        assert std.sys.Clock.Test.reading() == 100_000_000
+        let exhausted = run.dispatch() { request =>
+            calls += 1
+            assert request.execution_id == run.execution_id
+            false
+        }
+        assert !exhausted && calls == 5
+        assert std.sys.Clock.Test.reading() == 400_000_000
+    }
+}

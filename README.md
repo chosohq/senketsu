@@ -1,0 +1,83 @@
+# Senketsu
+
+Declare services and infrastructure in Blood. Run them with local PostgreSQL, Redis, durable messages and object storage. Inspect the resulting application in a browser.
+
+**Experimental, not a production release.** The SDK and example services are native [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). The CLI uses Bash and jq to supervise processes and Docker. The local dashboard uses browser-native HTML, CSS, JS and SVG. The project is independent of Encore, not a drop-in implementation of its managed platform.
+
+## Run a service
+
+On Linux x86-64 with an AVX2-capable CPU, Clang 16+, Bash, curl, jq and `flock`:
+
+```sh
+bin/senketsu setup
+SENKETSU_ENTRY=hello.main bin/senketsu run
+```
+
+Open `http://127.0.0.1:9400/hello/Ada` and then `http://127.0.0.1:9400/#traces`. The [hello service](examples/hello/main.blood) needs no database or Docker. Stop with Ctrl+C.
+
+## Try all six resources
+
+Start Docker locally. The default example is a small storefront built with the same public SDK:
+
+```sh
+bin/senketsu plan
+bin/senketsu run --watch
+```
+
+The CLI reads the compiled application's catalog, brings up the declared databases and caches on dynamically assigned loopback ports, and starts the app. The app applies migrations and registers its subscription before listening. In another terminal:
+
+```sh
+curl -fsS http://127.0.0.1:9400/orders \
+  --json '{"shopper":"shp_104","total":49000,"currency":"IDR"}'
+bin/senketsu cron daily-summary
+bin/senketsu inspect
+```
+
+The order ID is in the response. Read `/orders/{id}` twice to see a database lookup followed by a Redis hit. `/receipts/{id}` becomes available after the consumer runs. For a busier demo, `bash examples/storefront/traffic.sh` creates 21 **real local orders** and a report. It is never run on startup.
+
+| Open on `http://127.0.0.1:9400` | What to try |
+| --- | --- |
+| `/#requests` | Send a request to a public route and follow its trace. |
+| `/#traces` | Inspect parent/child timing, resource names, SQL templates and logs. |
+| `/#databases` | Browse live PostgreSQL rows and structure. `SENKETSU_SQL=1 bin/senketsu run` also enables the query console and inserts. Use only with disposable local data. |
+| `/#catalog` | Filter services, group by domain or folder, and expand the directed architecture map. |
+| `/#buckets`, `/#cron` | Inspect generated receipts or trigger the daily summary manually. |
+
+The developer plane is loopback-only by default. Don't proxy it to an untrusted network or point it at production data. Only metadata about secrets belongs in a catalog. The sample's optional `ReportsKey` protects `/reports` when supplied through `SENKETSU_SECRET_SERVICE_REPORTS__ReportsKey`; the sample is **not** a production authorization model.
+
+## Build your own application
+
+Use `examples/hello` as a workspace member template. Choose a new package name, namespace and entry in `package.blood` and `main.blood`. Select it with `SENKETSU_ENTRY=<namespace>.main`. The only entry-specific instruction to the runner is `plan`: the app must be able to validate and print a JSON catalog **without** connecting to infrastructure.
+
+1. Return a `senketsu.Catalog` from Blood. Declare service names, domains, downstream calls and routes. A route is private unless `public: true`. `senketsu.configure` validates the plan before acquiring resources.
+2. Use `senketsu.Application` for the optional gateway adapter, or call the resource types directly from another Blood HTTP app. `provide` wires layers and `needs` declares dependencies. Blood services are interfaces, not OS processes.
+3. Open pools once per application, bound their sizes, use `defer` for every lease and close, and bind query parameters. Connect `senketsu.Lifecycle` for readiness and background work. Provide a `senketsu.Inspector` only for the development operations the app should offer.
+4. Set `SENKETSU_ENTRY` before `bin/senketsu run` or `build`. Re-run `setup` after lockfile changes. The CLI respects explicit database/cache URLs in development and uses fresh resources for tests.
+
+| Guide | Focus |
+| --- | --- |
+| [CLI](bin/README.md) · [Runtime](docs/runtime.md) | Version pin, watch, planning, inter-service calls, request context and shutdown |
+| [PostgreSQL](sdk/database/README.md) | Pools, migrations, transactions, local explorer |
+| [Messages](sdk/broker/README.md) | Ordered keys, transaction boundaries, retry and replay |
+| [Objects and settings](sdk/storage/README.md) | Binary buckets, preconditions, revisions, scoped secrets, typed configuration |
+| [Caches and jobs](sdk/jobs/README.md) | Redis leases, pipelines, transactions, UTC scheduling |
+| [Tracing](sdk/export/README.md) | Optional bounded OTLP/HTTP export |
+| [Deployment](deploy/README.md) · [Release checks](docs/release.md) | Offline AWS/GCP plans, nonroot container, measurements and known gaps |
+
+## Verify
+
+```sh
+bin/senketsu check
+bin/senketsu test
+SENKETSU_ENTRY=hello.main bin/senketsu test
+BLOOD_CPU=generic bin/senketsu build
+docker build -t senketsu-storefront .
+docker run --rm --read-only senketsu-storefront plan
+bash tests/container.sh
+```
+
+`test` needs Docker. It checks and lints the workspace, builds the selected entry, disables cached test verdicts, and runs the native suite plus a live HTTP exercise with temporary resources. Running plain `blood test` alone does **not** establish integration coverage.
+
+## Research and scope
+
+Read the [Blood engineering notes](docs/blood.md), [versioned Encore.rs reference](docs/encore-rs.md), [design targets](docs/design.md) and [release gaps](docs/release.md). Blood's maintainers explicitly [warn against production use of its cryptography and TLS](https://github.com/anomalyco/blood/blob/v0.0.25/README.md). This affects more than HTTPS, including database authentication. Do not deploy this stack with customer data.

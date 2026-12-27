@@ -1,0 +1,61 @@
+# Plan infrastructure from a Blood catalog
+
+`aws/` and `gcp/` are **alternative Terraform/OpenTofu roots**. Both read the same JSON snapshot through `catalog/`. They describe infrastructure, not application deployment. Nothing here runs an apply, creates a gateway, deploys services or changes Blood's runtime.
+
+Blood currently delivers durable messages through PostgreSQL and stores bucket objects on the local filesystem. **Creating cloud buckets or queues will not switch those adapters.** PostgreSQL and Redis endpoints also need separate runtime configuration, private connectivity, users, TLS support and migrations. In particular, do not assume the Redis client supports Google cluster routing or IAM token renewal.
+
+## Preview without cloud access
+
+From the repository root, capture `GET /dev/catalog` from the running local app (`BASE` is its printed origin), or substitute `deploy/fixture.json` for a sample. Keep catalog snapshots free of secret values.
+
+```sh
+curl -fsS "$BASE/dev/catalog" -o deploy/catalog.json
+jq '{prefix: "shop-dev", catalog: .}' deploy/catalog.json > deploy/catalog/preview.tfvars.json
+terraform -chdir=deploy/catalog init -backend=false -input=false
+terraform -chdir=deploy/catalog plan -input=false -var-file=preview.tfvars.json
+```
+
+This shared module has no providers or managed resources. It checks ownership, references and names and previews identifiers and UTC cron metadata. `fixture.json` shows the expected `{app, services, resources}` shape. Routes and service calls do not imply cloud permissions. Only subscription (exact topic name) and cron (five fields, not a full syntax check) use `detail`.
+
+Use a stable, unique app/environment `prefix` beginning with a lowercase letter and containing lowercase letters, digits and single hyphens. Cloud names are `prefix-kind-name` (`prefix-dlq-name` for dead letters). Resource names accept alphanumerics separated by single `.`, `_` or `-`. Case and separators normalize to lowercase and hyphens; collisions within a kind fail. Full names must fit 63 characters, 40 for caches. The module rejects common reserved names; the provider still checks availability, including globally unique bucket names.
+
+## What the cloud roots declare
+
+| Catalog kind | AWS | Google Cloud |
+| --- | --- | --- |
+| `bucket` | S3, ACLs disabled, all four public access blocks, SSE-S3 | Cloud Storage, uniform access, public access prevention, default Google-managed encryption |
+| `topic` / `subscription` | SNS with AWS-managed key → encrypted SQS queue and consumer DLQ | Pub/Sub pull subscription, dead-letter topic and durable DLQ subscription, narrowly scoped service-agent grants |
+| `secret` | Secrets Manager container | Secret Manager container |
+| `database` (opt-in) | Private encrypted RDS PostgreSQL 16, RDS-managed admin password | Private Cloud SQL PostgreSQL 16, TLS required |
+| `cache` (opt-in) | ElastiCache Redis OSS 7.1, TLS and existing user group | Memorystore for Redis Cluster, Private Service Connect, TLS and IAM |
+| `config` / `cron` | External config names / UTC plan only | External config names / UTC plan only |
+
+There are no secret versions, scheduled invocations or application principals. `bindings` contains resource identifiers and endpoints, `external` lists unprovisioned data/config names and `cron_plan` lists schedules. `service_policies` (AWS JSON) and `service_bindings` (Google resource/role pairs) are **outputs, not grants**. They cover only the owner’s bucket objects, publishing, consuming and reading catalog secrets. Review before attaching to individual service identities. No project-wide roles, database users, cache logins, DLQ operators or cross-account access are inferred. AWS dead letters cover consumer failures, not SNS delivery failures; Google forwarding is best effort.
+
+Both roots require `catalog_path` (e.g. `../catalog.json`, relative to the root module directory) and `prefix`. AWS uses the provider's region configuration, e.g. `AWS_REGION`. Google also requires `project_id` and `region`, enabled APIs, permission to read the project number and an existing Pub/Sub service agent for subscriptions.
+
+Managed stores are **off by default**. Each non-null setting below opts in every resource of that kind, one database instance (database `blood`) or cache per declaration. These are development sizes, not HA/production defaults.
+
+- AWS `postgres`: `{ private_subnet_group = "db-private", security_group_ids = ["sg-12345678"] }`. Use an existing private RDS subnet group.
+- AWS `redis`: `{ private_subnet_group = "cache-private", security_group_ids = ["sg-abcdef12"], user_groups = { recent = "orders-users" } }`. Use an existing private ElastiCache subnet group and authenticated, least-privilege user groups keyed by logical cache name. Disable anonymous/default access there.
+- Google `postgres_network` and `redis_network`: independently supply `projects/PROJECT/global/networks/NETWORK`. Cloud SQL needs private services access; Redis needs a regional service connection policy for `gcp-memorystore-redis`.
+
+These settings validate identifiers, not network isolation. Verify private routes, restrictive security groups/firewalls, regional SKU availability and backups separately. Use protected remote state and review replacement/deletion plans, especially after catalog removals or prefix changes. Cloud plans require credentials and may contact APIs. Applying either root would incur charges **even with managed stores off**.
+
+## Verification
+
+Tested with Terraform 1.12.2. Provider initialization downloads signed plugins unless a mirror is configured. After initialization, validation and the mock-only plan tests require no cloud account.
+
+```sh
+set -eu
+terraform fmt -check -recursive deploy
+for module in catalog aws gcp; do
+  terraform -chdir="deploy/$module" init -backend=false -input=false
+  terraform -chdir="deploy/$module" validate
+done
+terraform -chdir=deploy/catalog test
+terraform -chdir=deploy/aws test -test-directory=terraform-tests
+terraform -chdir=deploy/gcp test -test-directory=terraform-tests
+```
+
+OpenTofu 1.13.13 also validated all three modules and ran the shared catalog tests. Use a separate checkout for `tofu init`: it rewrites the Terraform registry lock entries. The cloud mocks are in `terraform-tests/` because plan-time `override_during` is Terraform-specific. These checks do not exercise live APIs, prove account permissions or test SDK/cloud interoperability.

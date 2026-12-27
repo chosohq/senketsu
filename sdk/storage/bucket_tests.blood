@@ -1,0 +1,158 @@
+namespace senketsu
+
+test "bucket persists arbitrary bytes and metadata, lists by prefix, and deletes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-objects")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.join("nested/store")?)
+        let bucket = Bucket { name: "images" }
+        let key = "users/猫.bin"
+        let bytes: Vec<u8> = [0, 255, 128, 13, 10, 0]
+        let tags: Map<str, str> = Map.new()
+        tags.insert("owner", "42")
+        let saved = bucket.upload_with(key, bytes, content_type: "image/png", metadata: tags)?
+        assert saved.size == 6
+        assert bucket.exists(key)?
+        assert bucket.download(key)? == bytes
+        let fresh = Bucket { name: "images" }
+        let attrs = fresh.attrs(key)?
+        assert attrs.content_type == "image/png"
+        assert attrs.metadata.get("owner")? == "42"
+        assert attrs.revision == saved.revision
+        assert fresh.download(key)? == bytes
+        let _ = bucket.upload("users/a", b"")?
+        let _ = bucket.upload("users", b"hello")?
+        let _ = (Bucket { name: "images2" }).upload(key, b"other")?
+        assert bucket.download("users/a")?.is_empty()
+        let objects = bucket.list("users/")?
+        assert objects.len() == 2
+        assert objects[0].key == "users/a"
+        assert objects[1].key == key
+        assert objects[1].size == 6
+        assert bucket.list("")?.len() == 3
+        bucket.delete(key)?
+        assert !bucket.exists(key)?
+        assert (try bucket.download(key)) is .Err(.NotFound)
+        assert (try bucket.delete(key)) is .Err(.NotFound)
+        assert bucket.list("users/")?.len() == 1
+    }
+}
+
+test "bucket conditional writes reject stale revisions and preserve version history" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-versions")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "docs", versioned: true }
+        let key = "report"
+        assert (try bucket.upload_if_match(key, b"no", "unknown")) is .Err(.PreconditionFailed)
+        let one = bucket.upload_if_absent(key, b"v1")?
+        assert (try bucket.upload_if_absent(key, b"no")) is .Err(.PreconditionFailed)
+        let two = bucket.upload_if_match(key, b"v1", one.revision)?
+        assert two.revision != one.revision
+        assert two.etag == one.etag
+        let three = bucket.upload(key, b"v3")?
+        assert (try bucket.upload_if_match(key, b"stale", one.revision)) is .Err(.PreconditionFailed)
+        assert (try bucket.delete_if_match(key, two.revision)) is .Err(.PreconditionFailed)
+        assert bucket.download(key)? == std.bytes.of_str("v3")
+        assert bucket.download_version(key, one.revision)? == std.bytes.of_str("v1")
+        assert bucket.download_version(key, three.revision)? == std.bytes.of_str("v3")
+        assert bucket.list("")?.len() == 1
+        bucket.delete_if_match(key, three.revision)?
+        assert bucket.list("")?.is_empty()
+        assert bucket.download_version(key, three.revision)? == std.bytes.of_str("v3")
+        assert bucket.download_version(key, two.revision)? == std.bytes.of_str("v1")
+        assert (try bucket.download_version(key, "../outside")) is .Err(.InvalidRevision)
+        let four = bucket.upload_if_absent(key, b"v1")?
+        assert four.revision != one.revision
+    }
+}
+
+test "bucket rejects unsafe keys and names without touching disk" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "safe" }
+        let keys: Vec<str> = ["", ".", "..", "../x", "a/./x", "a/../x", "a//x", "/abs", "x/", "a\\x", "a\0x", "x\n", "c:drive"]
+        for key in keys {
+            assert (try bucket.upload(key, b"no")) is .Err(.InvalidKey)
+            assert (try bucket.attrs(key)) is .Err(.InvalidKey)
+            assert (try bucket.download(key)) is .Err(.InvalidKey)
+            assert (try bucket.delete(key)) is .Err(.InvalidKey)
+        }
+        let names: Vec<str> = ["", "../escape", "a/b", "UPPER", "0-a", "-bad"]
+        for name in names {
+            let invalid = Bucket { name: name.clone() }
+            assert (try invalid.upload("object", b"no")) is .Err(.InvalidName)
+        }
+        assert !std.sys.Fs.exists(".senketsu")?
+    }
+}
+
+test "bucket defaults to a local storage root and counts UTF-8 key bytes" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "series" }
+        let key = "é"
+        for _ in 0..9 { key = "$key$key" }
+        assert key.len() == 1024
+        let saved = bucket.upload(key, b"ok")?
+        assert saved.key == key
+        assert std.sys.Fs.exists(".senketsu/storage")?
+        assert (try bucket.upload("${key}a", b"no")) is .Err(.InvalidKey)
+        assert bucket.download(key)? == std.bytes.of_str("ok")
+    }
+}
+
+test "bucket refuses symlinks at the root, lock, and object and never follows key paths" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-links")?
+        defer std.r#test.TempDir.close(move temp)?
+        let external = temp.join("outside")?
+        let dir = temp.join("store")?
+        std.sys.Fs.make_dir_all(external)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.symlink(external, "$dir/alias")?
+        let bucket = Bucket { name: "docs" }
+        std.sys.Env.Test.set("SENKETSU_STORAGE", "$dir/alias/nested")
+        assert (try bucket.upload("test", b"no")) is .Err(.InvalidRoot)
+        assert std.sys.Fs.list(external)?.is_empty()
+        std.sys.Env.Test.set("SENKETSU_STORAGE", dir)
+        let _ = bucket.upload("alias/leak", b"safe")?
+        assert std.sys.Fs.list(external)?.is_empty()
+        let target = "$external/target"
+        std.sys.write_text(target, "untouched")?
+        let leaf = bucket_leaf(bucket, "key")
+        std.sys.Fs.symlink(target, "$dir/$leaf")?
+        assert (try bucket.download("key")) is .Err(.Io { .. })
+        assert (try bucket.upload("key", b"no")) is .Err(.Io { .. })
+        assert (try bucket.delete("key")) is .Err(.Io { .. })
+        assert (try bucket.list("")) is .Err(.Io { .. })
+        std.sys.Fs.remove("$dir/docs.lock")?
+        std.sys.Fs.symlink(target, "$dir/docs.lock")?
+        assert (try bucket.upload("foo", b"no")) is .Err(.Io { .. })
+        assert std.sys.Fs.read_text(target)? == "untouched"
+    }
+}
+
+test "bucket detects bad lengths and content and keeps old data on rejected writes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-records")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "docs", versioned: true }
+        let saved = bucket.upload("key", b"old")?
+        let long = "a"
+        for _ in 0..16 { long = "$long$long" }
+        assert (try bucket.upload_with("key", b"new", content_type: long)) is .Err(.InvalidMetadata)
+        assert bucket.download("key")? == std.bytes.of_str("old")
+        let _ = bucket.upload_if_match("key", b"end", saved.revision)?
+        let path = temp.join(bucket_leaf(bucket, "key"))?
+        let raw = std.sys.Fs.read(path)?
+        let last = raw.len() - 1
+        raw[last] = 0
+        std.sys.Fs.write(path, raw)?
+        assert (try bucket.download("key")) is .Err(.Corrupt)
+        std.sys.Fs.write(path, [255, 255, 255, 255])?
+        assert (try bucket.attrs("key")) is .Err(.Corrupt)
+        assert (try bucket.exists("key")) is .Err(.Corrupt)
+        assert bucket.download_version("key", saved.revision)? == std.bytes.of_str("old")
+    }
+}

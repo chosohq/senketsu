@@ -1,0 +1,202 @@
+namespace senketsu
+
+@derive(std.Json, Eq, Show)
+pub struct Job {
+    pub name: str,
+    pub path: str,
+    pub schedule: str,
+    pub run_in_local: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum JobError {
+    InvalidName,
+    DuplicateName(str),
+    InvalidPath,
+    InvalidSchedule,
+    InvalidInterval { nearest_minutes: u64 },
+    InvalidCron(schedule.CronError),
+    InvalidExecutionId,
+    OutOfRange,
+}
+
+@derive(Copy)
+priv enum JobTiming {
+    Every(i64),
+    Cron(schedule.CronSchedule),
+}
+
+priv const JOB_DAY_MINUTES: u64 = 1440
+
+priv fn valid_job_resource_name(name: str) -> bool {
+    if name.is_empty() || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        if b != '-' && !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+priv fn nearest_job_interval(minutes: u64) -> u64 {
+    if minutes >= JOB_DAY_MINUTES { return JOB_DAY_MINUTES }
+    let nearest: u64 = 1
+    for i in 1..=JOB_DAY_MINUTES {
+        if JOB_DAY_MINUTES % i != 0 { continue }
+        if i >= minutes {
+            if minutes == 0 || i - minutes < minutes - nearest { return i }
+            break
+        }
+        nearest = i
+    }
+    nearest
+}
+
+priv fn job_interval_part(digits: str) -> u64 fails { JobError } {
+    if digits.is_empty() { fail .InvalidSchedule }
+    let bytes: [u8] = digits
+    for b in bytes {
+        if !std.text.is_ascii_digit(b) { fail .InvalidSchedule }
+    }
+    let amount = std.num.parse_u64(digits) ?? std.u64.MAX
+    if amount > JOB_DAY_MINUTES { fail .InvalidInterval { nearest_minutes: JOB_DAY_MINUTES } }
+    amount
+}
+
+priv fn parse_job_interval(expr: str) -> JobTiming fails { JobError } {
+    let hour_end = expr.find("h") ?? expr.len()
+    let minutes: u64 = 0
+    let start: u64 = 0
+    if hour_end < expr.len() {
+        minutes = job_interval_part(expr[0..hour_end])? * 60
+        start = hour_end + 1
+    }
+    if start < expr.len() {
+        if !expr.ends_with("m") { fail .InvalidSchedule }
+        minutes += job_interval_part(expr[start..expr.len() - 1])?
+    }
+    if minutes == 0 || JOB_DAY_MINUTES % minutes != 0 {
+        fail .InvalidInterval { nearest_minutes: nearest_job_interval(minutes) }
+    }
+    .Every(minutes.to_i64() * 60_000_000_000)
+}
+
+priv fn Job.timing(job: Job) -> JobTiming fails { JobError } {
+    if !valid_job_resource_name(job.name) { fail .InvalidName }
+    if !job.path.starts_with("/") { fail .InvalidPath }
+    let path: [u8] = job.path
+    for b in path {
+        if b <= 32 || b == 127 { fail .InvalidPath }
+    }
+    if job.schedule.len() > schedule.MAX_CRON_LEN { fail .InvalidSchedule }
+    let fields = job.schedule.split_whitespace()
+    if fields.len() == 1 { return parse_job_interval(fields[0])? }
+    if fields.len() != 5 { fail .InvalidSchedule }
+    let cron = schedule.CronSchedule.parse(job.schedule) catch { e => fail .InvalidCron(e) }
+    for item in fields[4].split(",") {
+        let base = item.split("/")
+        for atom in base[0].split("-") {
+            if (std.num.parse_u64(atom) ?? 0) == 7 { fail .InvalidSchedule }
+        }
+    }
+    .Cron(cron)
+}
+
+priv fn JobTiming.next(timing: JobTiming, after_ns: i64) -> Option<i64> {
+    match timing {
+        .Cron(cron) => cron.next_after_utc(after_ns),
+        .Every(interval_ns) => {
+            let delta = interval_ns - std.i64.rem_floor(after_ns, interval_ns)
+            if after_ns > std.i64.MAX - delta { return .None }
+            .Some(after_ns + delta)
+        },
+    }
+}
+
+pub fn Job.validate(job: Job) fails { JobError } {
+    let _ = job.timing()?
+}
+
+pub fn Job.next_due(job: Job, after_ns: i64) -> i64 fails { JobError } {
+    let .Some(due) = job.timing()?.next(after_ns) else { fail .OutOfRange }
+    due
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JobRun {
+    pub name: str,
+    pub path: str,
+    pub execution_id: str,
+    pub trigger: str,
+    pub attempt: u64 = 1,
+}
+
+pub fn Job.manual(job: Job, execution_id: str) -> JobRun fails { JobError } {
+    job.validate()?
+    if execution_id.is_empty() { fail .InvalidExecutionId }
+    let id: [u8] = execution_id
+    for b in id {
+        if b <= 32 || b >= 127 { fail .InvalidExecutionId }
+    }
+    JobRun {
+        name: job.name.clone(),
+        path: job.path.clone(),
+        execution_id: execution_id.clone(),
+        trigger: "manual",
+    }
+}
+
+@inline
+pub fn JobRun.dispatch(run: JobRun, send: JobRun -> bool) -> bool needs { std.sys.Clock } {
+    let request = run.clone()
+    let backoff = schedule.exponential(100_000_000).start()
+    for attempt in 1..=3 {
+        request.attempt = attempt
+        if send(request) { return true }
+        if attempt == 3 { break }
+        if backoff.step(std.sys.Clock.now(), 0, .None) is .Continue { delay_ns, .. } {
+            std.sys.Clock.sleep(std.time.nanos(delay_ns))
+        }
+    }
+    false
+}
+
+priv struct JobSlot {
+    priv job: Job,
+    priv timing: JobTiming,
+    priv due_ns: Option<i64>,
+}
+
+pub struct JobRunner {
+    priv slots: Vec<JobSlot>,
+}
+
+pub fn JobRunner.start(jobs: Vec<Job>, local: bool, now_ns: i64) -> JobRunner fails { JobError } {
+    let names: Set<str> = Set.new()
+    let slots: Vec<JobSlot> = []
+    for job in jobs {
+        let timing = job.timing()?
+        if !names.insert(job.name.clone()) { fail .DuplicateName(job.name.clone()) }
+        if !local || job.run_in_local {
+            let due_ns = timing.next(now_ns)
+            if due_ns.is_none() { fail .OutOfRange }
+            slots.push(JobSlot { job: job.clone(), timing, due_ns })
+        }
+    }
+    JobRunner { slots: move slots }
+}
+
+pub fn JobRunner.take_due(mut runner: JobRunner, now_ns: i64) -> Vec<JobRun> {
+    let runs: Vec<JobRun> = []
+    for slot in mut runner.slots {
+        let .Some(due) = slot.due_ns else { continue }
+        if due > now_ns { continue }
+        runs.push(JobRun {
+            name: slot.job.name.clone(),
+            path: slot.job.path.clone(),
+            execution_id: "${slot.job.name}:$due",
+            trigger: "scheduled",
+        })
+        slot.due_ns = slot.timing.next(now_ns)
+    }
+    runs
+}
