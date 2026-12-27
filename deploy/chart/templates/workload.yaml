@@ -1,29 +1,19 @@
+{{- define "senketsu.workload" -}}
 {{- $migration := .Values.migration.enabled }}
 {{- $cloud := and (not $migration) (eq .Values.target "aws" "gcp") }}
 {{- $autoscaling := .Values.autoscaling }}
-{{- if and $autoscaling.enabled (not $cloud) }}
-  {{- fail "Autoscaling requires an AWS or GCP runtime Deployment" }}
-{{- end }}
-{{- $secrets := list .Values.postgres.runtimeSecret .Values.postgres.ownerSecret .Values.tls.edgeSecret .Values.tls.secretName }}
-{{- if and $cloud (eq .Values.bindings.kind "Secret") }}
-  {{- $secrets = append $secrets .Values.bindings.name }}
-{{- else if and $cloud (eq .Values.bindings.name .Release.Name) }}
-  {{- fail "Bindings and provider configuration must use distinct ConfigMaps" }}
-{{- end }}
-{{- if ne (len $secrets) (len (uniq $secrets)) }}
-  {{- fail "PostgreSQL identities, edge, server TLS and bindings must use distinct Secrets" }}
-{{- end }}
+{{- $split := .Values.split.enabled }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ .Release.Name | quote }}
+  name: {{ .name | quote }}
   {{- if $cloud }}
   annotations:
     {{- if eq .Values.target "aws" }}
-    eks.amazonaws.com/role-arn: {{ .Values.identity.roleArn | quote }}
+    eks.amazonaws.com/role-arn: {{ .config.identity.roleArn | quote }}
     eks.amazonaws.com/sts-regional-endpoints: "true"
     {{- else }}
-    iam.gke.io/gcp-service-account: {{ .Values.identity.serviceAccount | quote }}
+    iam.gke.io/gcp-service-account: {{ .config.identity.serviceAccount | quote }}
     {{- end }}
   {{- end }}
 automountServiceAccountToken: false
@@ -36,14 +26,14 @@ apiVersion: apps/v1
 kind: Deployment
 {{- end }}
 metadata:
-  name: {{ .Release.Name | quote }}
+  name: {{ .name | quote }}
 spec:
   {{- if $migration }}
   backoffLimit: 0
   activeDeadlineSeconds: 300
   {{- else }}
   {{- if not $autoscaling.enabled }}
-  replicas: {{ .Values.replicas }}
+  replicas: {{ .config.replicas }}
   {{- end }}
   {{- if $cloud }}
   minReadySeconds: 5
@@ -62,16 +52,23 @@ spec:
       labels:
         {{- include "senketsu.labels" . | nindent 8 }}
       annotations:
-        checksum/providers: {{ include (print $.Template.BasePath "/providers.yaml") . | sha256sum }}
+        checksum/providers: {{ include "senketsu.providers" . | sha256sum }}
+        {{- if $split }}
+        checksum/identity: {{ .config.identity | mustToJson | sha256sum }}
+        {{- end }}
         {{- if and $cloud (eq .Values.target "aws") }}
+        {{- if $split }}
+        eks.amazonaws.com/skip-containers: {{ ternary "pgbouncer,edge,api" "pgbouncer,worker" .edge | quote }}
+        {{- else }}
         eks.amazonaws.com/skip-containers: "pgbouncer,edge,storefront,worker"
         {{- end }}
+        {{- end }}
     spec:
-      serviceAccountName: {{ .Release.Name | quote }}
+      serviceAccountName: {{ .name | quote }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 60
-      {{- if and $cloud (or $autoscaling.enabled (gt (int .Values.replicas) 1)) }}
+      {{- if and $cloud (or $autoscaling.enabled (gt (int .config.replicas) 1)) }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -105,7 +102,7 @@ spec:
             - {name: PGSSLMODE, value: disable}
           startupProbe:
             exec:
-              command: [psql, -X, -h, "127.0.0.1", -p, "6432", -d, orders, -U, {{ include "senketsu.role" . }}, -Atqc, "SELECT 1"]
+              command: [psql, -X, -h, "127.0.0.1", -p, "6432", -d, orders, -U, {{ .role }}, -Atqc, "SELECT 1"]
             timeoutSeconds: 5
             periodSeconds: 5
             failureThreshold: 12
@@ -129,16 +126,20 @@ spec:
           env:
             - {name: SENKETSU_TARGET, value: {{ .Values.target | quote }}}
             - {name: SENKETSU_BINDINGS, value: /config/bindings.json}
+            {{- if $split }}
+            - {name: SENKETSU_GRANTS, value: /config/grants.json}
+            - {name: SENKETSU_PROVIDER_ROLE, value: {{ .component | quote }}}
+            {{- end }}
             {{- if eq .Values.target "aws" }}
             - {name: AWS_REGION, value: {{ .Values.region | quote }}}
             - {name: AWS_EC2_METADATA_DISABLED, value: "true"}
-            {{- else if .Values.identity.signer }}
-            - {name: SENKETSU_GCS_SIGNER, value: {{ .Values.identity.signer | quote }}}
+            {{- else if .config.identity.signer }}
+            - {name: SENKETSU_GCS_SIGNER, value: {{ .config.identity.signer | quote }}}
             {{- end }}
           volumeMounts:
             - {name: bindings, mountPath: /config, readOnly: true}
         {{- end }}
-        {{- if not $migration }}
+        {{- if .edge }}
         - name: edge
           image: haproxy:3.2-alpine@sha256:b0277d2d1dd31051fc74fe5f81b3ed1c9df10046b43a5ec3cf7eb3ce1e7a7d62
           restartPolicy: Always
@@ -188,16 +189,18 @@ spec:
         {{- end }}
       containers:
         {{- $containers := list (ternary "migrate" "storefront" $migration) }}
-        {{- if $cloud }}
+        {{- if $split }}
+          {{- $containers = list .component }}
+        {{- else if $cloud }}
           {{- $containers = append $containers "worker" }}
         {{- end }}
         {{- range $name := $containers }}
         - name: {{ $name }}
-          image: {{ $.Values.images.storefront | quote }}
+          image: {{ $.config.image | quote }}
           {{- if $autoscaling.enabled }}
           resources: {requests: {cpu: {{ index $autoscaling.cpuRequestMillicores $name }}m}}
           {{- end }}
-          {{- if ne $name "storefront" }}
+          {{- if and (not $split) (ne $name "storefront") }}
           args: [{{ $name | quote }}]
           {{- end }}
           {{- include "senketsu.restricted" 65532 | nindent 10 }}
@@ -206,22 +209,35 @@ spec:
             - {name: SENKETSU_BIND_ALL, value: "0"}
             - {name: SENKETSU_TARGET, value: {{ $.Values.target | quote }}}
             - name: SENKETSU_DB_ORDERS
-              value: postgres://{{ include "senketsu.role" $ }}@127.0.0.1:6432/orders?sslmode=disable
-            {{- if not $migration }}
+              value: postgres://{{ $.role }}@127.0.0.1:6432/orders?sslmode=disable
+            {{- if $.edge }}
             - {name: SENKETSU_CACHE_SESSIONS, value: "redis://127.0.0.1:6380/0"}
-            {{- if not $cloud }}
+            {{- if $split }}
+          volumeMounts:
+            - {name: checkout, mountPath: /app/examples/storefront, readOnly: true}
+            {{- else if not $cloud }}
             - {name: SENKETSU_STORAGE, value: /data}
           volumeMounts:
             - {name: receipts, mountPath: /data}
             {{- end }}
+            {{- else if $split }}
+            - {name: SENKETSU_WORKER_CHECK, value: "1"}
+          readinessProbe:
+            exec:
+              command: ["/app/app", "health"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 1
+          volumeMounts:
+            - {name: progress, mountPath: /run/senketsu}
             {{- end }}
         {{- end }}
       volumes:
         - name: providers
-          configMap: {name: {{ .Release.Name | quote }}}
+          configMap: {name: {{ .name | quote }}}
         - name: postgres
           secret:
-            secretName: {{ ternary .Values.postgres.ownerSecret .Values.postgres.runtimeSecret $migration | quote }}
+            secretName: {{ .config.postgresSecret | quote }}
             defaultMode: 0440
             items:
               - {key: ca.crt, path: ca.crt}
@@ -229,18 +245,35 @@ spec:
               - {key: client.key, path: client.key}
         {{- if $cloud }}
         - name: bindings
-          {{- if eq .Values.bindings.kind "Secret" }}
+          {{- if $split }}
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: {{ .name | quote }}
+                  items: [{key: grants.json, path: grants.json}]
+              - {{ ternary "secret" "configMap" (eq .config.bindings.kind "Secret") }}:
+                  name: {{ .config.bindings.name | quote }}
+                  items: [{key: bindings.json, path: bindings.json}]
+          {{- else }}
+          {{- if eq .config.bindings.kind "Secret" }}
           secret:
-            secretName: {{ .Values.bindings.name | quote }}
+            secretName: {{ .config.bindings.name | quote }}
           {{- else }}
           configMap:
-            name: {{ .Values.bindings.name | quote }}
+            name: {{ .config.bindings.name | quote }}
           {{- end }}
             defaultMode: 0440
             items: [{key: bindings.json, path: bindings.json}]
+          {{- end }}
         {{- end }}
-        {{- if not $migration }}
-        {{- if not $cloud }}
+        {{- if .edge }}
+        {{- if $split }}
+        - name: checkout
+          configMap:
+            name: {{ .name | quote }}
+            items: [{key: checkout.json, path: checkout.json}]
+        {{- else if not $cloud }}
         - name: receipts
           persistentVolumeClaim:
             claimName: {{ .Values.receipts.claimName | quote }}
@@ -267,4 +300,10 @@ spec:
                     - {key: tls.crt, path: ingress.pem}
                     - {key: tls.key, path: ingress.pem.key}
               {{- end }}
+        {{- else if $split }}
+        - name: progress
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
         {{- end }}
+{{- end }}
+{{- include "senketsu.validate" . }}
+{{- include "senketsu.render" (dict "root" . "template" "senketsu.workload") }}

@@ -1,7 +1,7 @@
 namespace storefront
 
 layer Shop(pool: sql.pg.Pool, cache: senketsu.CachePool, key: Option<std.Redacted<str>>, move job: Option<senketsu.DurableJob>,
-    cloud: bool, created: senketsu.Counter):
+    cloud: bool, created: senketsu.Counter, isolated: bool):
     senketsu.Application, senketsu.Inspector, senketsu.Lifecycle, senketsu.CronReplay
     needs { Pricing, http.Client, senketsu.Telemetry, senketsu.OpenSsl, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Dns,
         std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
@@ -75,7 +75,7 @@ layer Shop(pool: sql.pg.Pool, cache: senketsu.CachePool, key: Option<std.Redacte
             }
             if poll && !scheduled_report(pool, schedule) { std.sys.Stdio.eprintln("Daily summary failed") }
         }
-        if cloud { return }
+        if cloud || isolated { return }
         let lease = pool.acquire() ?? return
         defer pool.release(move lease)
         for _ in 0..8 {
@@ -108,19 +108,22 @@ fn prepare_database(db: senketsu.Database)
     }
 }
 
-fn runtime_access(mut conn: pg.Conn) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Poll } {
+fn runtime_access(mut conn: pg.Conn, isolated: bool = false) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Poll } {
     senketsu.verify_database_provider(mut conn) ?? return false
     let result = conn.query(r"
         SELECT 1 FROM senketsu_subscriptions
-        WHERE topic = $1 AND name = $2 AND current_user = 'senketsu_app'
+        WHERE topic = $1 AND name = $2 AND current_user = $5::name
           AND NOT has_schema_privilege('public', 'CREATE')
           AND NOT has_database_privilege(current_database(), 'CREATE')
           AND has_table_privilege('orders', 'INSERT') AND has_table_privilege('orders', 'SELECT')
           AND has_table_privilege('reports', 'INSERT') AND has_table_privilege('reports', 'SELECT')
-          AND has_table_privilege('senketsu_deliveries', 'SELECT')
           AND has_table_privilege('senketsu_deliveries', 'INSERT')
-          AND has_table_privilege('senketsu_deliveries', 'UPDATE')
-          AND has_table_privilege('senketsu_deliveries', 'DELETE')
+          AND CASE WHEN current_user = 'senketsu_api' THEN
+            NOT has_table_privilege('senketsu_deliveries', 'SELECT,UPDATE,DELETE,TRUNCATE')
+            AND NOT has_table_privilege('senketsu_subscriptions', 'INSERT,UPDATE,DELETE,TRUNCATE')
+          ELSE has_table_privilege('senketsu_deliveries', 'SELECT')
+            AND has_table_privilege('senketsu_deliveries', 'UPDATE')
+            AND has_table_privilege('senketsu_deliveries', 'DELETE') END
           AND has_sequence_privilege('senketsu_broker_seq', 'USAGE')
           AND EXISTS (SELECT FROM senketsu_cron WHERE name = $3 AND schedule = $4)
           AND has_sequence_privilege('senketsu_cron_seq', 'USAGE')
@@ -132,11 +135,12 @@ fn runtime_access(mut conn: pg.Conn) -> bool needs { std.sys.Env, std.sys.Net, s
               SELECT FROM unnest(ARRAY['due_ns','attempt','lease_token','available_at','failures','last_failed_ns']) col
               WHERE NOT has_column_privilege('senketsu_cron', col, 'UPDATE'))",
         [pg.Param.text(placed().name), pg.Param.text(receipts().name),
-         pg.Param.text(daily().name), pg.Param.text(daily().schedule)], 0, .None) ?? return false
+         pg.Param.text(daily().name), pg.Param.text(daily().schedule),
+         pg.Param.text(if isolated { "senketsu_api" } else { "senketsu_app" })], 0, .None) ?? return false
     result.rows.len() == 1
 }
 
-fn serve(move runtime: senketsu.Runtime) -> u8
+fn serve(move runtime: senketsu.Runtime, isolated: bool = false) -> u8
     needs { senketsu.Telemetry, senketsu.OpenSsl, http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals,
         std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let config: senketsu.Config<Checkout> = senketsu.Config { path: "examples/storefront/checkout.json" }
@@ -159,7 +163,7 @@ fn serve(move runtime: senketsu.Runtime) -> u8
     if senketsu.external_security() {
         let lease = pool.acquire() ?? return problem("Cannot connect to orders database")
         defer pool.release(move lease)
-        if !runtime_access(mut lease.conn) { return problem("Check migrations and runtime database permissions") }
+        if !runtime_access(mut lease.conn, isolated) { return problem("Check migrations and runtime database permissions") }
         let client = cache.acquire() ?? return problem("Cannot connect to cache provider")
         defer client.release()
         let _ = client.conn.get("orders:ready") ?? return problem("Cache provider not ready")
@@ -171,7 +175,7 @@ fn serve(move runtime: senketsu.Runtime) -> u8
     ], runtime.dev) ?? return problem("Invalid application metrics")
     defer registry.close()
     let created = registry.counter("orders", "orders.created", [("source", .Text("http"))]) ?? return problem("Invalid order counter")
-    provide { senketsu.Telemetry.WithMetrics(registry), Policy(policy), Shop(pool, cache, key, move job, cloud, created) } {
+    provide { senketsu.Telemetry.WithMetrics(registry), Policy(policy), Shop(pool, cache, key, move job, cloud, created, isolated) } {
         runtime.run_with_replay() ?? return problem("HTTP server failed")
     }
     0

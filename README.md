@@ -47,6 +47,17 @@ The developer plane is loopback-only by default. Don't proxy it to an untrusted 
 
 ## Build your own application
 
+Create a local Blood workspace member and add a second service:
+
+```sh
+bin/senketsu app new book-shop
+bin/senketsu service new catalog --app examples/book-shop
+export SENKETSU_ENTRY=app_book_shop.main SENKETSU_SOURCES=examples/book-shop
+bin/senketsu run --watch
+```
+
+Open `/greeter/Ada` and `/catalog/Ada` on the local app. The [starter](bin/README.md#starting-a-blood-app) creates editable handlers, a registry and a discovery manifest. No cloud account is involved. Unset `SENKETSU_ENTRY` and `SENKETSU_SOURCES` to return to the storefront.
+
 Use `examples/hello` as a workspace member template. Choose a new package name, namespace and entry in `package.blood` and `main.blood`. Select it with `SENKETSU_ENTRY=<namespace>.main`. The only entry-specific instruction to the runner is `plan`: the app must be able to validate and print a JSON catalog **without** connecting to infrastructure.
 
 1. Return a `senketsu.Catalog` from Blood. Declare service names, domains, downstream calls and routes. A route is private unless `public: true`. `senketsu.configure` validates the plan before acquiring resources.
@@ -58,7 +69,7 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | --- | --- |
 | [CLI](bin/README.md) · [Sessions](docs/sessions.md) · [Inspection](docs/inspect.md) · [Runtime](docs/runtime.md) | Watch, detach, reattach, planning, trace lookup, request context and shutdown |
 | [Gateway](sdk/routing/README.md) · [Private calls](sdk/peers/README.md) | Explicit path rules, rewrites, hooks, browser write protection and authenticated private calls |
-| [OpenAPI](codegen/README.md) · [GraphQL](codegen/graphql/README.md) · [Unary gRPC](sdk/grpc/README.md) | Generate typed Blood clients from service contracts |
+| [OpenAPI](codegen/README.md) · [GraphQL](codegen/graphql/README.md) · [gRPC](sdk/grpc/README.md) | Generate typed Blood clients, including opt-in streaming RPC |
 | [Source discovery](codegen/discovery/README.md) · [MCP](cli/mcp/README.md) | Infer resource permissions from restricted Blood declarations and inspect a running app over stdio |
 | [PostgreSQL](sdk/database/README.md) · [Readers](sdk/database/READERS.md) · [ClickHouse](sdk/clickhouse/README.md) | Pools, migrations, typed cardinality checks, read-only roles and dirty migration recovery |
 | [Messages](sdk/broker/README.md) | Attribute filters, trace propagation, ordered keys, batches, retry and replay |
@@ -68,9 +79,10 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | [Tracing](sdk/export/README.md) · [Metrics](sdk/metrics/README.md) | Redacted local spans, optional bounded OTLP/HTTP trace export and Prometheus measurements |
 | [Namespaces](docs/namespaces.md) | Fork stopped development data, then smoke-test a checkout |
 | [External security profile](deploy/secure/README.md) | Mutual TLS, separate database identities and OpenSSL-backed operations |
+| [Admin roles](sdk/access/README.md) · [Provider grants](deploy/roles/README.md) | Private routes with key rotation and audit records, role-specific cloud operations |
 | [Managed connections](deploy/managed/README.md) · [Recovery drills](deploy/operations/README.md) | Opt-in SCRAM and Redis authentication over TLS, backup, restore and rollback |
 | [Cloud SDK](sdk/cloud/README.md) · [Deployment](deploy/targets.md) | AWS, Google Cloud and self-hosted runtimes, workload identity, automatic HTTPS |
-| [Workload packaging](deploy/workloads/README.md) | Plan grouped permissions and service discovery, run split and grouped local images |
+| [Workload packaging](deploy/workloads/README.md) · [Split storefront](deploy/isolated/README.md) | Build images from workspace entries; separate API and worker process, data and network access |
 | [Infrastructure](deploy/README.md) · [Release checks](docs/release.md) | Terraform plans, container checks, measurements and known gaps |
 
 ## Preview a deployment
@@ -95,8 +107,12 @@ bash tests/policy.sh
 bash tests/codegen.sh
 bash tests/graphql.sh
 bash tests/discovery.sh
+bash tests/scaffold.sh
 bin/senketsu generate grpc setup
 bash tests/grpc.sh
+bash tests/grpc-streaming.sh
+bash tests/access.sh
+bash tests/images.sh
 bash tests/sessions.sh
 bash tests/namespaces.sh
 bash tests/debug.sh
@@ -111,6 +127,9 @@ bash tests/deploy.sh
 bin/senketsu provider
 (cd providers/bridge && go mod verify && go vet ./... && go test -race ./...)
 bash tests/multiworker.sh
+bash tests/roles.sh
+bash tests/permissions.sh
+bash tests/isolated-cloud.sh
 bash tests/managed.sh
 bash tests/recovery.sh
 bash tests/staging.sh

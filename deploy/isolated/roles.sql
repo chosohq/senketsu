@@ -1,0 +1,14 @@
+BEGIN;
+CREATE ROLE senketsu_api LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE senketsu_worker LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+ALTER ROLE senketsu_api SET statement_timeout = '15s';
+ALTER ROLE senketsu_api SET lock_timeout = '5s';
+ALTER ROLE senketsu_api SET idle_in_transaction_session_timeout = '30s';
+ALTER ROLE senketsu_api SET search_path = pg_catalog, public;
+ALTER ROLE senketsu_worker SET statement_timeout = '15s';
+ALTER ROLE senketsu_worker SET lock_timeout = '5s';
+ALTER ROLE senketsu_worker SET idle_in_transaction_session_timeout = '30s';
+ALTER ROLE senketsu_worker SET search_path = pg_catalog, public;
+GRANT CONNECT ON DATABASE orders TO senketsu_api, senketsu_worker;
+GRANT USAGE ON SCHEMA public TO senketsu_api, senketsu_worker;
+COMMIT;

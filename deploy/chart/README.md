@@ -15,7 +15,7 @@ bash tests/chart.sh
 
 The test needs Linux amd64, Bash, curl, tar, sha256sum, jq, OpenSSL 3 and Docker. It downloads checksum-pinned Helm, yq and kubeconform, uses revision-pinned Kubernetes and cert-manager schemas, checks eleven renders and both issuer examples, and runs the rendered HAProxy command locally with disposable certificates. It simulates kubelet restarting the edge after rotation. It does **not** contact a cluster, ACME, DNS providers or cloud APIs, or test controller behavior.
 
-With Helm 4.3.0, yq 4.55.1, jq and kubeconform 0.8.0 on `PATH`, run `bash tests/autoscale.sh` for the scaling matrix. It renders installs and upgrades, checks rejected values, compares the scaled and fixed workloads (including mTLS, identity and NetworkPolicy), and validates the manifests against the same pinned Kubernetes 1.33 schemas. It does not exercise a metrics server, scaling decisions, evictions or live rollouts.
+With Helm 4.3.0, yq 4.55.1, jq and kubeconform 0.8.0 on `PATH`, run `bash tests/autoscale.sh` for the scaling matrix or `bash tests/split-chart.sh` for [separate API and worker pods](#split-cloud-workloads). These tests render installs and upgrades, check rejected values and validate the manifests against pinned Kubernetes 1.33 schemas. They do not exercise a metrics server, scaling decisions, evictions or live rollouts.
 
 ## Target prerequisites
 
@@ -27,9 +27,42 @@ Use Kubernetes 1.33+ (native sidecars), Linux amd64 nodes, a dedicated restricte
 | [gcp](values-gcp.yaml) | GKE Standard, external passthrough Network Load Balancer | Set `identity.serviceAccount`. Enable Workload Identity Federation for GKE and metadata-server node pools; grant the exact namespace/release KSA `roles/iam.workloadIdentityUser` on that GSA only. The node selector targets Standard, not Autopilot. |
 | [self-hosted](values-self-hosted.yaml) | Existing `LoadBalancer` implementation such as MetalLB | No bridge, worker container, cloud account or cloud annotations. |
 
-The runtime ServiceAccount is named after the release. No Kubernetes API token or RBAC grant is requested. On AWS/GCP set `images.bridge` and `bindings.kind` (`ConfigMap` or `Secret`) and `bindings.name`. Create that object separately with **only identifiers**, key `bindings.json`, from the matching Terraform `bindings` output. The bridge alone mounts `/config/bindings.json` read-only. Provision the `ReportsKey` secret version separately; do not put credentials or secret values in Helm values, Terraform outputs or bindings. Scope the runtime cloud identity to the storefront's exact objects, publish/consume operations and secret read. Keep DNS privileges separate.
+In the default shared layout, the runtime ServiceAccount is named after the release. No Kubernetes API token or RBAC grant is requested. On AWS/GCP set `images.bridge` and `bindings.kind` (`ConfigMap` or `Secret`) and `bindings.name`. Create that object separately with **only identifiers**, key `bindings.json`, from the matching Terraform `bindings` output. The bridge alone mounts `/config/bindings.json` read-only. Provision the `ReportsKey` secret version separately; do not put credentials or secret values in Helm values, Terraform outputs or bindings. Scope the runtime cloud identity to the storefront's exact objects, publish/consume operations and secret read. Keep DNS privileges separate.
 
-The storefront and cloud-only `worker` share the pod with PgBouncer, HAProxy and, on cloud targets, the bridge on `127.0.0.1:9410`. The edge startup probe waits for the loopback providers before application containers start. **The entire pod is trusted**: all containers can reach loopback, and GKE metadata identity is pod-wide even without a mounted token. Restrict pod creation, exec, port forwarding, ephemeral containers and admission webhooks. Do not inject untrusted sidecars. The cloud bridge does not replace the data connections below.
+By default, the storefront and cloud-only `worker` share the pod with PgBouncer, HAProxy and, on cloud targets, the bridge on `127.0.0.1:9410`. The edge startup probe waits for the loopback providers before application containers start. **The entire pod is trusted**: all containers can reach loopback, and GKE metadata identity is pod-wide even without a mounted token. Restrict pod creation, exec, port forwarding, ephemeral containers and admission webhooks. Do not inject untrusted sidecars. The cloud bridge does not replace the data connections below.
+
+## Split cloud workloads
+
+Use [values-aws-split.yaml](values-aws-split.yaml) or [values-gcp-split.yaml](values-gcp-split.yaml) **instead of** the shared target file. With `split.enabled: true`, `<release>-api` and `<release>-worker` each get a Deployment, ServiceAccount, provider ConfigMap and NetworkPolicy. Only the API is selected by the Service. Set `split.api.replicas` and `split.worker.replicas` independently (1–16); counts above one get their own disruption budget and topology spread. Keep top-level `replicas: 1`. Split self-hosting, migrations, autoscaling, shared identity/bindings and signing are rejected.
+
+Build the two [native entries](../isolated/entries.json) for **the selected target** with an identifiers-only bindings JSON file and a fresh output directory. For example, from the repository root after `bin/senketsu setup`:
+
+```sh
+target=aws
+chart=deploy/chart
+out=.senketsu/split-$target
+mkdir -p .senketsu
+SENKETSU_ENTRY=storefront.api.main bin/senketsu plan > .senketsu/split-catalog.json
+bin/senketsu package build .senketsu/split-catalog.json deploy/isolated/topology.json \
+  development "$out" --entries deploy/isolated/entries.json "$target" /secure/bindings.json
+for role in api worker; do
+  jq -e '.provider_bindings' "$out/$role.runtime.json" > "$out/$role-bindings.json"
+done
+SENKETSU_PROVIDER_IMAGE=senketsu-bridge:local bin/senketsu provider
+helm template shop "$chart" -f "$chart/values-$target-split.yaml" --kube-version 1.33.0 \
+  --set-string "split.api.image=$(jq -er '.api.image' "$out/images.json")" \
+  --set-string "split.worker.image=$(jq -er '.worker.image' "$out/images.json")"
+```
+
+This previews local tags; use trusted registry digests for a cluster. The [distroless images](../workloads/Blood.Dockerfile) run `/app/app` directly with their own `/app/runtime.json`. The API mounts the [checkout policy](files/checkout.json) read-only at `/app/examples/storefront/checkout.json`. Only the worker mounts a private memory-backed `/run/senketsu`. Its `SENKETSU_WORKER_CHECK=1` readiness probe runs `/app/app health` and fails on a missing or stale progress tick (over 45 seconds). Readiness does not restart the worker, pause delivery or prove that the queue is draining.
+
+Before any rollout, use a dedicated namespace and prepare the following separately:
+
+- **Data:** follow the [isolated database sequence](../isolated/README.md#network-migration-and-credentials). Install [roles.sql](../isolated/roles.sql) on a new database. Run the one-shot [owner Job](#operator-sequence) using the **shared** target file and standard storefront image, not the split values. Then apply [isolated grants.sql](../isolated/grants.sql) **instead of** the shared grants. `split.api.postgresSecret` and `split.worker.postgresSecret` must each hold `ca.crt`, `client.crt`, `client.key`, with client CN `senketsu_api` and `senketsu_worker` respectively. Restrict PostgreSQL certificate authentication to the intended users and network. Do not grant the old shared login access. The worker has no ingress rule, Redis egress rule, edge proxy or API certificate mounts.
+- **Cloud:** bind each KSA only to its own `split.<role>.identity.roleArn` (IRSA) or `split.<role>.identity.serviceAccount` (GKE). Apply the [operation grants](../roles/README.md) to the corresponding cloud principals as narrowly as the provider permits. Each loopback bridge gets just its role from [grants.json](files/grants.json). Use the current bridge; older binaries may ignore the grants. The API can get receipts and read `ReportsKey`; the worker can get/create receipts, publish and pull/ack/retry, not read secrets. A role map does not provision IAM or protect access to cloud metadata.
+- **Bindings:** create two distinct external `split.<role>.bindings` objects (`kind: ConfigMap` or `Secret`, plus `name`), each with key `bindings.json` from that role's extracted file. Both must refer to the same physical bucket. Do not give the API topic/subscription bindings or the worker a secret binding. Helm validates references, not external contents, image provenance, certificate subjects, IAM permissions or network enforcement. Roll the affected Deployment after changing external bindings or keys.
+
+`tests/split-chart.sh` checks the packaged chart against the [source grants](../roles/grants.json), [checkout policy](../../examples/storefront/checkout.json) and [SQL identities](../isolated/). This is local render evidence, not live identity or cluster verification.
 
 ## Site values and private material
 
@@ -38,7 +71,7 @@ Put environment-specific overrides in a separate file, e.g. `site.yaml` outside 
 - `postgres.host` and `redis.host` must resolve in the pod and match the respective server certificate SANs. Set `postgres.cidr` and `redis.cidr` to narrow, reachable external IPv4 ranges. The policy permits TCP 5432 and 6379 respectively and cluster DNS; set `dnsCIDR` for a node-local or custom DNS resolver. Verify CNI behavior after NAT. Cloud runtimes additionally allow outbound HTTPS and, on GKE, metadata. Limit HTTPS to the required provider endpoints using a separate egress firewall. NetworkPolicies are additive.
 - Follow the [secure profile](../secure/README.md) for a clean PostgreSQL `orders` database (`hostssl cert`, role = client CN), and a dedicated TLS-only, client-certificate-required Redis with restricted ACLs. PgBouncer verifies the PostgreSQL server name and chain; HAProxy verifies the Redis name and chain and sends SNI. These are **not** drop-in RDS, Cloud SQL, ElastiCache or Memorystore authentication adapters.
 - **Self-hosted only:** `receipts.claimName` must reference a dedicated private PVC writable by UID/GID 65532. Prefer encrypted `ReadWriteOncePod` storage with backups. Only the storefront mounts `/data`. The claim is not deleted by Helm. This mode requires one replica and `Recreate` updates.
-- **Cloud only:** use fixed `replicas` (1–16, default 1) or [CPU autoscaling](#cloud-autoscaling). Each pod runs an API, scheduler and worker against shared infrastructure. Run migrations first and ensure overlapping versions use compatible payloads, grants and schedules.
+- **Shared cloud only:** use fixed `replicas` (1–16, default 1) or [CPU autoscaling](#cloud-autoscaling). Each pod runs an API, scheduler and worker against shared infrastructure. Run migrations first and ensure overlapping versions use compatible payloads, grants and schedules.
 - Pre-create distinct namespace Secrets from a trusted PKI via a secret manager. Use separate trust domains for callers, PostgreSQL and Redis clients. Keep all CA signing keys elsewhere.
 
 | Value | Required PEM keys | Mounted by |
@@ -76,7 +109,7 @@ Replace the email, host selector, zone and account/project identifiers. Restrict
 
 ## Operator sequence
 
-Review rendered manifests first. In a maintenance window, bootstrap a **new** database as described in [bootstrap.sql](../secure/bootstrap.sql). Use a separate release for the one-shot owner Job, not a runtime upgrade. For example, with the prepared namespace `shop`:
+Review rendered manifests first. In a maintenance window, bootstrap a **new** database as described in [bootstrap.sql](../secure/bootstrap.sql). Use a separate release for the one-shot owner Job, not a runtime upgrade. This example uses the shared layout; for [split deployments](#split-cloud-workloads), use the separate roles, grants and runtime values above. For example, with the prepared namespace `shop`:
 
 ```sh
 values=(-f "$chart/values-$target.yaml" -f /secure/site.yaml)

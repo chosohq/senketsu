@@ -19,6 +19,7 @@ type fixture struct {
 	queue     []event
 	inflight  map[string]event
 	objects   map[string]string
+	directory *os.Root
 	published int
 	leases    int
 	failFirst bool
@@ -38,21 +39,15 @@ func (f *fixture) Do(_ context.Context, kind, target, action string, req contrac
 	var response contract.Response
 	switch kind + "/" + action {
 	case "secret/get":
+		if f.secret == "" {
+			return response, contract.ErrForbidden
+		}
 		response.Data = f.secret
 	case "bucket/put":
-		if !req.IfAbsent {
-			return response, contract.ErrInvalid
-		}
-		if _, ok := f.objects[req.Key]; ok {
-			return response, contract.ErrExists
-		}
-		f.objects[req.Key] = req.Data
+		return response, f.create(req)
 	case "bucket/get":
-		value, ok := f.objects[req.Key]
-		if !ok {
-			return response, contract.ErrNotFound
-		}
-		response.Data = value
+		value, err := f.get(req.Key)
+		return contract.Response{Data: value}, err
 	case "topic/publish":
 		if f.failFirst {
 			f.failFirst = false
@@ -97,19 +92,29 @@ func main() {
 		}
 		return
 	}
-	bindings, err := proxy.Load(os.Getenv("SENKETSU_BINDINGS"))
+	scope, err := proxy.FromEnvironment()
 	if err != nil {
-		os.Exit(1)
-	}
-	key, err := os.ReadFile("/fixture/key")
-	if err != nil || len(key) == 0 {
 		os.Exit(1)
 	}
 	driver := &fixture{
 		objects: make(map[string]string), inflight: make(map[string]event),
-		secret: base64.StdEncoding.EncodeToString(key), failFirst: os.Getenv("FIXTURE_FAIL_FIRST") == "1",
+		failFirst: os.Getenv("FIXTURE_FAIL_FIRST") == "1",
 	}
-	server := http.Server{Addr: proxy.Address, Handler: proxy.New(bindings, driver), ReadHeaderTimeout: 3 * time.Second}
+	if os.Getenv("SENKETSU_PROVIDER_ROLE") != "worker" {
+		key, err := os.ReadFile("/fixture/key")
+		if err != nil || len(key) == 0 {
+			os.Exit(1)
+		}
+		driver.secret = base64.StdEncoding.EncodeToString(key)
+	}
+	if dir, enabled := os.LookupEnv("FIXTURE_OBJECTS"); enabled {
+		driver.directory, err = os.OpenRoot(dir)
+		if err != nil {
+			os.Exit(1)
+		}
+		defer driver.directory.Close()
+	}
+	server := http.Server{Addr: proxy.Address, Handler: scope.Handler(driver), ReadHeaderTimeout: 3 * time.Second}
 	if server.ListenAndServe() != nil {
 		os.Exit(1)
 	}

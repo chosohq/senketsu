@@ -1,0 +1,96 @@
+namespace senketsu
+
+pub service AdminApplication {
+    fn handle(actor: AdminActor, action: str, body: [u8]) -> http.Response from {}
+}
+
+@derive(std.Json)
+pub struct AdminRecord {
+    pub at_ms: i64,
+    pub service: str,
+    pub method: str,
+    pub action: str = "",
+    pub actor: str = "",
+    pub role: str = "",
+    pub retiring: bool = false,
+    pub decision: str,
+}
+
+pub service AdminAudit {
+    fn write(record: AdminRecord) -> bool
+}
+
+pub layer AdminAudit.JsonLines: AdminAudit needs { std.sys.Stdio } {
+    fn write(record: AdminRecord) -> bool {
+        std.sys.Stdio.write_out("${std.json.encode(record)}\n") ?? return false
+        true
+    }
+}
+
+priv fn AdminPolicy.authenticate(policy: AdminPolicy, req: http.Request, now: i64)
+    -> Option<view AdminKey> from { policy } needs { OpenSsl } {
+    let rx = req.rx.view_of()
+    let value = http.header(rx, req.head, "Authorization") ?? return .None
+    let start = value.off + value.len
+    let rest = std.bytes.Span { off: start, len: req.head.headers.off + req.head.headers.len - start }
+    if (try http.header_in(rx, rest, "Authorization")) is .Ok { return .None }
+    let .Some(token) = req.bearer() else { return .None }
+    if token.len() != 64 || !std.enc.is_lower_hex(token) { return .None }
+    for key in policy.keys {
+        if secure_equal(key.value, token) {
+            if key.until is .Some(until) && (now < 0 || now >= until) { return .None }
+            return .Some(key)
+        }
+    }
+    .None
+}
+
+priv fn deny_admin(mut record: AdminRecord, decision: str, status: u16) -> http.Response needs { AdminAudit } {
+    record.decision = decision.clone()
+    if !AdminAudit.write(record) { return http.Response.status(503) }
+    if status == 401 { return http.Response.status(401).with_header("WWW-Authenticate", "Bearer") }
+    http.Response.status(status)
+}
+
+priv fn AdminPolicy.dispatch(policy: AdminPolicy, req: http.Request)
+    -> http.Response needs { AdminApplication, AdminAudit, OpenSsl, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let record = AdminRecord {
+        at_ms: now / 1_000_000, service: policy.service.clone(), method: http.method_name(req.method()), decision: "allow",
+    }
+    let .Some(rule) = policy.rules.get_view(req.route_id.to_u64()) else {
+        return deny_admin(mut record, "unmatched", 404)
+    }
+    if req.match_status != 200 || record.method != rule.method || !std.bytes.eq(req.path(), rule.path)
+        || !valid_gateway_path(req) {
+        return deny_admin(mut record, "unmatched", 404)
+    }
+    record.action = rule.action.clone()
+    let .Some(state) = browser_headers(req) else { return deny_admin(mut record, "invalid_headers", 403) }
+    if state.origin || state.site { return deny_admin(mut record, "invalid_headers", 403) }
+    let .Some(key) = policy.authenticate(req, now / 1_000_000_000) else {
+        return deny_admin(mut record, "unauthenticated", 401)
+    }
+    record.actor = key.actor.name.clone()
+    record.role = key.actor.role.clone()
+    record.retiring = key.until.is_some()
+    if !rule.roles.contains(key.actor.role) { return deny_admin(mut record, "forbidden", 403) }
+    if !AdminAudit.write(record) { return http.Response.status(503) }
+    AdminApplication.handle(key.actor, rule.action, req.body_bytes())
+}
+
+pub layer AdminRouter(move policy: AdminPolicy): http.App
+    needs { AdminApplication, AdminAudit, OpenSsl, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..policy.rules.len() {
+            let rule = policy.rules[i]
+            if routing_method(rule.method) is .Some(method) {
+                b.add(method, rule.path, i.to_u32())?
+            }
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        policy.dispatch(req).with_header("Cache-Control", "no-store")
+    }
+}

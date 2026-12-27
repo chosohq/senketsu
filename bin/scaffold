@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+die() { printf 'senketsu: %s\n' "$1" >&2; exit 1; }
+valid() {
+    [[ $1 =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ && ${#1} -le 63 && $1 != all && $1 != shared ]] ||
+        die 'use a lowercase name with up to 63 characters and single internal hyphens'
+}
+member() {
+    [[ $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*(/[a-zA-Z0-9_-]+)*$ && -f $1/package.blood &&
+        $(realpath -e -- "$1") == "$PWD/$1" && ! -L $1/package.blood ]] || die 'expected a local Blood workspace member'
+}
+case "${1-}:${2-}" in
+    app:new)
+        [[ $# == 3 ]] || die 'usage: app new NAME'
+        app=$3 service=greeter dest=examples/$3
+        valid "$app"
+        [[ -d examples && ! -L examples && -f workspace.blood && -d sdk ]] || die 'expected the Senketsu workspace layout' ;;
+    app:init)
+        [[ $# == 6 ]] || die 'usage: app init ROOT NAME SERVICE DIR'
+        dest=$3 app=$4 service=$5 dir=$6
+        valid "$app"
+        member "$dest"
+        [[ $dir =~ ^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$ && -d $dest/$dir &&
+            $(realpath -e -- "$dest/$dir") == "$PWD/$dest/$dir" ]] || die 'expected a service directory inside the package' ;;
+    service:new)
+        [[ $# == 5 && $4 == --app ]] || die 'usage: service new NAME --app examples/APP'
+        dest=$5 service=$3 app=${5#examples/}
+        valid "$app"
+        [[ $dest == "examples/$app" ]] || die 'expected a generated app in examples'
+        member "$dest" ;;
+    *) die 'expected app new, app init or service new' ;;
+esac
+valid "$service"
+ns=app_${app//-/_}
+mkdir -p .senketsu
+exec 7>.senketsu/scaffold.lock
+flock 7
+tmp=$(mktemp -d .senketsu/create.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+
+manifest() {
+    jq -n --arg app "$app" --args '{app:$app,services:[$ARGS.positional[] | {name:.,root:.}]}' -- "$@"
+}
+
+handler() {
+    mkdir "$tmp/$service"
+    cat >"$tmp/$service/handler.blood" <<EOF
+namespace $ns
+
+fn route_${service//-/_}() -> senketsu.Service {
+    senketsu.Service {
+        name: "$service",
+        routes: [senketsu.Route { method: "GET", path: "/$service/{name}", public: true }],
+    }
+}
+
+fn handle_${service//-/_}(req: http.Request, mut ctx: senketsu.Context) -> http.Response {
+    http.Response.json(200, Greeting { service: "$service", hello: req.param(0) ?? "world" })
+}
+EOF
+}
+
+registry() {
+    local name
+    printf 'namespace %s\n\nfn catalog() -> senketsu.Catalog {\n    senketsu.Catalog {\n        app: "%s",\n        services: [\n' "$ns" "$app"
+    for name; do printf '            route_%s(),\n' "${name//-/_}"; done
+    printf '        ],\n    }\n}\n\nlayer Services: senketsu.Application {\n'
+    printf '    fn handle(service: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {\n        match service {\n'
+    for name; do printf '            "%s" => handle_%s(req, mut ctx)\n' "$name" "${name//-/_}"; done
+    printf '            _ => http.Response.status_json(404)\n        }\n    }\n}\n'
+}
+
+file=senketsu.app.json
+case "$1:$2" in
+    app:init)
+        [[ ! -e $dest/senketsu.service.json && ! -L $dest/senketsu.service.json ]] || die 'package already has a service manifest'
+        jq -n --arg app "$app" --arg name "$service" --arg root "$dir" '{app:$app,services:[{$name,$root}]}' >"$tmp/$file"
+        ln -T "$tmp/$file" "$dest/$file" || die 'cannot create manifest without overwriting an existing file'
+        printf 'Added %s/%s. Review with bin/senketsu discover %s --locations\n' "$dest" "$file" "$dest"
+        exit ;;
+    app:new)
+        [[ ! -e $dest && ! -L $dest ]] || die 'app directory already exists'
+        handler
+        manifest "$service" >"$tmp/$file"
+        registry "$service" >"$tmp/registry.blood"
+        cat >"$tmp/package.blood" <<EOF
+Package {
+    name: "$ns"
+    entry: "$ns.main"
+    deps: [
+        Dep { name: "senketsu", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
+EOF
+        cat >"$tmp/main.blood" <<EOF
+namespace $ns
+
+@derive(std.Json)
+struct Greeting { service: str, hello: str }
+
+pub fn main() fails { senketsu.InvalidPlan, std.sys.IoError, std.Malformed, http.RouteConflict } {
+    provide { std.sys.Host, Services, senketsu.Telemetry.Local, senketsu.Lifecycle.Idle, senketsu.Inspector.None } {
+        let .Some(app) = senketsu.configure(catalog())? else { return }
+        app.run()?
+    }
+}
+EOF
+        mv -nT "$tmp" "$dest"
+        [[ ! -d $tmp ]] || die 'app directory already exists' ;;
+    service:new)
+        [[ ! -e $dest/$service && ! -L $dest/$service ]] || die 'service directory already exists'
+        for part in "$file" registry.blood; do
+            [[ -f $dest/$part && ! -L $dest/$part ]] || die 'missing generated files'
+        done
+        jq -er '.services[].name' "$dest/$file" >"$tmp/names"
+        mapfile -t names <"$tmp/names"
+        for name in "${names[@]}"; do valid "$name"; [[ $name != "$service" ]] || die 'service already registered'; done
+        manifest "${names[@]}" | cmp -s - "$dest/$file" || die 'manifest was edited; register this service manually'
+        registry "${names[@]}" | cmp -s - "$dest/registry.blood" || die 'registry was edited; register this service manually'
+        handler
+        manifest "${names[@]}" "$service" >"$tmp/$file"
+        registry "${names[@]}" "$service" >"$tmp/registry.blood"
+        mv -nT "$tmp/$service" "$dest/$service"
+        [[ ! -e $tmp/$service ]] || die 'service directory already exists'
+        mv -T "$tmp/registry.blood" "$dest/registry.blood"
+        mv -T "$tmp/$file" "$dest/$file" ;;
+esac
+printf 'Created %s/%s. Run SENKETSU_ENTRY=%s.main SENKETSU_SOURCES=%s bin/senketsu run\n' "$dest" "$service" "$ns" "$dest"

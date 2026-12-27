@@ -1,10 +1,19 @@
 namespace senketsu
 
+@derive(Copy, std.Json, Eq)
+pub enum StorageClass {
+    Standard,
+    Infrequent,
+    Cold,
+    Auto,
+}
+
 pub struct Bucket {
     pub name: str,
     pub versioned: bool = false,
     pub public_base_url: Option<str> = .None,
     pub object_retention: bool = false,
+    pub storage_class: StorageClass = .Standard,
 }
 
 @derive(std.Json)
@@ -17,6 +26,12 @@ pub struct ObjectAttrs {
     pub metadata: Map<str, str>,
     @std.Json(omit_empty)
     pub retain_until: Option<i64> = .None,
+    @std.Json(omit_empty)
+    pub storage_class: Option<StorageClass> = .None,
+}
+
+pub fn ObjectAttrs.effective_storage_class(attrs: ObjectAttrs) -> StorageClass {
+    attrs.storage_class ?? .Standard
 }
 
 @derive(std.Json)
@@ -37,6 +52,12 @@ pub struct UploadOptions {
     pub metadata: Map<str, str> = Map.new(),
     pub condition: UploadCondition = .Any,
     pub retain_until: Option<i64> = .None,
+    pub storage_class: Option<StorageClass> = .None,
+}
+
+priv fn bucket_upload_class(bucket: Bucket, options: UploadOptions) -> Option<StorageClass> {
+    let tier = options.storage_class ?? bucket.storage_class
+    if tier is .Standard { .None } else { .Some(tier) }
 }
 
 @derive(Copy, std.Show)
@@ -51,6 +72,7 @@ pub enum BucketError {
     InvalidPublicUrl,
     PrivateBucket,
     InvalidLifecycle,
+    InvalidClock,
     InvalidRetention,
     Retained,
     InvalidLimit,
@@ -90,7 +112,8 @@ priv fn storage_key_valid(key: str) -> bool {
     true
 }
 
-priv fn bucket_root() -> str needs { std.sys.Fs, std.sys.Env, BucketHashes } fails { BucketError, std.sys.IoError } {
+priv fn bucket_root(create: bool = true)
+    -> str needs { std.sys.Fs, std.sys.Env, BucketHashes } fails { BucketError, std.sys.IoError } {
     validate_security() ?? fail .SecurityProvider
     let configured = match std.sys.Env.var_bytes("SENKETSU_STORAGE") {
         .Some(raw) => raw.to_str() catch { std.Malformed { .. } => fail .InvalidRoot },
@@ -105,6 +128,10 @@ priv fn bucket_root() -> str needs { std.sys.Fs, std.sys.Env, BucketHashes } fai
         let child = std.path.join(root, part)
         let stat = std.sys.Fs.lstat(child) catch {
             std.sys.IoError { kind: .NotFound, .. } => {
+                if !create {
+                    root = child
+                    continue
+                }
                 let created = try std.sys.Fs.create_dir_mode(child, 0o700)
                 if created is .Err(error) {
                     if !(error.kind is .Exists) { fail error }
@@ -120,10 +147,17 @@ priv fn bucket_root() -> str needs { std.sys.Fs, std.sys.Env, BucketHashes } fai
     root
 }
 
-priv fn bucket_lock(root: str, bucket: Bucket, mode: std.os.FlockMode)
+priv fn bucket_lock(root: str, bucket: Bucket, mode: std.os.FlockMode, create: bool = true)
     -> std.os.Fd needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
     let lock = std.path.join(root, "${bucket.name}.lock")
-    let fd = std.sys.Fs.open(lock, .ReadWriteCreateNoFollow)?
+    let fd = if mode is .Shared {
+        std.sys.Fs.open(lock, .ReadNonBlockNoFollow) catch {
+            std.sys.IoError { kind: .NotFound, .. } if create => std.sys.Fs.open(lock, .ReadWriteCreateNoFollow)?,
+            e => fail e,
+        }
+    } else {
+        std.sys.Fs.open(lock, .ReadWriteCreateNoFollow)?
+    }
     errdefer std.sys.Fs.close_quiet(move fd)
     if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail .InvalidRoot }
     std.sys.Fs.lock(fd, mode)?
@@ -261,6 +295,9 @@ priv fn bucket_stage_copy(path: str, attrs: ObjectAttrs, fd: std.os.Fd, start: u
     let staged = bucket_stage(path, attrs)?
     errdefer std.sys.AtomicFile.abort(move staged)
     if BucketHashes.copy(staged, fd, start, attrs.size)? != attrs.etag { fail .Corrupt }
+    let modified = std.sys.Fs.stat_fd(fd)?.modified
+    let temp = staged.temp_path().to_str() ?? fail .InvalidRoot
+    std.sys.Fs.set_times_nofollow(temp, .Omit, .At { value: modified })?
     staged
 }
 
@@ -323,6 +360,7 @@ priv fn bucket_upload_with(bucket: Bucket, key: str, bytes: [u8], options: Uploa
             content_type: options.content_type.clone(),
             metadata: options.metadata.clone(),
             retain_until: bucket_retention(bucket, options.retain_until)?,
+            storage_class: bucket_upload_class(bucket, options),
         }
         let path = std.path.join(root, leaf)
         let staged = bucket_stage_bytes(path, attrs, bytes)?
@@ -356,6 +394,16 @@ pub fn Bucket.upload_if_etag(bucket: Bucket, key: str, bytes: [u8], etag: str)
     bucket.upload_with(key, bytes, condition: .MatchEtag { etag: etag.clone() })?
 }
 
+priv fn bucket_rewrite_attrs(root: str, bucket: Bucket, leaf: str, fd: std.os.Fd, start: u64, move attrs: ObjectAttrs)
+    -> ObjectAttrs needs { std.sys.Fs, BucketHashes } fails { BucketError, std.sys.IoError } {
+    let path = std.path.join(root, leaf)
+    let previous = attrs.revision.clone()
+    attrs.revision = bucket_revision(leaf, previous, attrs.etag)?
+    let staged = bucket_stage_copy(path, attrs, fd, start)?
+    bucket_publish(root, bucket, path, previous, move staged)?
+    attrs
+}
+
 priv fn bucket_update_attrs(bucket: Bucket, key: str, condition: UploadCondition,
     update: (mut ObjectAttrs) -> () from { update } fails E)
     -> ObjectAttrs needs { std.sys.Fs, std.sys.Env, BucketHashes } fails { BucketError, E } {
@@ -371,13 +419,8 @@ priv fn bucket_update_attrs(bucket: Bucket, key: str, condition: UploadCondition
         }
         defer std.sys.Fs.close_quiet(move fd)
         bucket_check(attrs, condition)?
-        let path = std.path.join(root, leaf)
-        let previous = attrs.revision.clone()
         update(mut attrs)?
-        attrs.revision = bucket_revision(leaf, previous, attrs.etag)?
-        let staged = bucket_stage_copy(path, attrs, fd, start)?
-        bucket_publish(root, bucket, path, previous, move staged)?
-        attrs
+        bucket_rewrite_attrs(root, bucket, leaf, fd, start, move attrs)?
     } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
 }
 
@@ -528,16 +571,20 @@ pub fn Bucket.list_page(bucket: Bucket, prefix: str, limit: u64, cursor: Option<
     provide { LocalBucketHashes } { bucket_list_page(bucket, prefix, limit, cursor)? }
 }
 
+priv fn bucket_remove(root: str, path: str, archive: bool, revision: str)
+    needs { std.sys.Fs } fails { BucketError, std.sys.IoError } {
+    if archive { bucket_archive(root, path, revision)? }
+    std.sys.Fs.remove(path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+}
+
 priv fn bucket_delete(bucket: Bucket, key: str, condition: UploadCondition)
     needs { std.sys.Fs, std.sys.Env, BucketHashes } fails { BucketError } {
     if !storage_key_valid(key) { fail .InvalidKey }
     bucket_access(bucket, .Exclusive) { root =>
         let leaf = bucket_object(bucket, key)?
         let previous = bucket_previous(root, bucket, leaf, condition)? ?? fail .NotFound
-        let path = std.path.join(root, leaf)
-        if bucket.versioned { bucket_archive(root, path, previous)? }
-        std.sys.Fs.remove(path)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        bucket_remove(root, std.path.join(root, leaf), bucket.versioned, previous)?
     } catch { std.sys.IoError { kind, .. } => fail .Io { kind }, _ => ? }
 }
 
