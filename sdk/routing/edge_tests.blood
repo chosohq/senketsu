@@ -89,6 +89,111 @@ test "response hooks fail closed on deadline or a reserved header edit" {
     }
 }
 
+priv fn book_edit(service: str, req: http.Request, mut ctx: Context, reply: http.Response)
+    -> Result<Option<HookHeader>, ResponseHookError> {
+    match req.header("X-Edit") ?? "" {
+        "error" => .Err(.Failed)
+        "overload" => .Err(.Unavailable)
+        "timeout" => .Err(.TimedOut)
+        "observe" => .Ok(.None)
+        "invalid" => .Ok(.Some(HookHeader { name: "X-Hooks", value: "private\r\nX-Forged: yes" }))
+        _ => .Ok(second_response(service, req, mut ctx, reply))
+    }
+}
+
+priv fn check_book(_service: str, req: http.Request, mut _ctx: Context) -> HookAction {
+    if req.header("X-Reject").is_some() { return .Respond(http.Response.text(403, "denied")) }
+    .Proceed
+}
+
+priv fn tag_book(_service: str, _req: http.Request, mut _ctx: Context, reply: http.Response) -> Option<HookHeader> {
+    .Some(HookHeader { name: "X-Hooks", value: "${reply.header("X-Hooks") ?? ""}C" })
+}
+
+priv fn book_hooks() -> GatewayPlan fails { InvalidPlan } {
+    let plan = with_hooks()?
+    plan.policy.response_hooks = .DropFailedEdits
+    plan.hooks[0].timeout_ms = 5001
+    plan.hooks[1] = GatewayHook.fallible(second_request, book_edit)
+    plan.hooks.push(GatewayHook { on_request: check_book, on_response: tag_book, timeout_ms: 5001 })
+    plan
+}
+
+priv layer WriteBook(table: str): Application needs { sql.Db, std.sys.Clock.TestControl } {
+    fn handle(_service: str, req: http.Request, mut _ctx: Context) -> http.Response {
+        let id = req.param(0) ?? return http.Response.status(400)
+        let rows = sql.exec("INSERT INTO $table VALUES ($1)", [sql.text(id)]) ?? return http.Response.status(500)
+        if rows != 1 { return http.Response.status(500) }
+        if id == "X-Late" { std.sys.Clock.Test.set_step(std.time.seconds(5)) }
+        http.Response.text(201, "created $id").with_header("Location", "/v2/$id").with_header("X-Hooks", "T")
+    }
+}
+
+test "dropping a failed response edit keeps the committed 201 and never retries the write" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SENKETSU_DB_SDK_TEST").is_none() {
+            std.r#test.skip("set SENKETSU_DB_SDK_TEST to a disposable PostgreSQL database")
+            return
+        }
+        let db = Database { name: "sdk_test" }
+        let observer = db.open()?
+        defer observer.close()
+        let table = "edge_books_${observer.backend_pid()}"
+        let _ = observer.exec("CREATE TABLE $table (id text)", [], 0, .None)?
+        defer { let _ = observer.exec("DROP TABLE $table", [], 0, .None)? }
+        let pool = db.pool(1)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), std.sys.Clock.Test, WriteBook(table), Telemetry.Local, Gateway.Explicit(book_hooks()?) } {
+            for edit in ["error", "X-Trace-Id", "invalid", "X-Late"] {
+                let reply = http.call(.Post, "/v2/$edit", "X-Edit: $edit")
+                assert reply.status == 201 && content(reply) == "created $edit"
+                assert reply.header("Location") == .Some("/v2/$edit")
+                assert reply.header("X-Hooks") == .Some("TCA")
+                assert reply.header("X-Late").is_none()
+                let committed = observer.query("SELECT id FROM $table WHERE id = $1", [pg.Param.text(edit)], 0, .None)?
+                assert committed.rows.len() == 1
+            }
+            assert http.call(.Post, "/v2/7").status == 503
+            std.sys.Clock.Test.set_step(std.time.millis(1))
+            assert http.call(.Post, "/v2/7", "X-Failed: yes").status == 500
+            assert http.call(.Post, "/v2/7", "X-Busy: yes").status == 503
+            assert http.call(.Post, "/v2/7", "X-Stop: yes").status == 401
+            assert http.call(.Post, "/v2/7", "X-Reject: yes\r\nX-Edit: error").status == 403
+            assert observer.query("SELECT id FROM $table", [], 0, .None)?.rows.len() == 4
+        }
+    }
+}
+
+test "a late middle response loses its edit but earlier hooks still see the inner edit" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SlowReply, Telemetry.Local, Gateway.Explicit(book_hooks()?) } {
+        let reply = http.call(.Post, "/v2/7", "X-Edit: X-Late")
+        assert reply.status == 200 && content(reply) == "target response"
+        assert reply.header("X-Hooks") == .Some("CA") && reply.header("X-Late").is_none()
+        assert Telemetry.recent().contains("response hook timed out")
+        let denied = http.call(.Post, "/v2/7")
+        assert denied.status == 503 && denied.header("X-Hooks").is_none()
+    }
+}
+
+test "dropping edits keeps reserved headers private, preserves denials and records only safe diagnostics" {
+    provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(book_hooks()?) } {
+        for edit in ["X-Trace-Id", "X-SenKetsu-Meta-Ctx-user", "X-Encore-Token", "X-Encore_Meta",
+            "Content-Length", "Access-Control-Allow-Origin", "invalid", "error", "overload", "timeout", "observe"] {
+            let reply = http.call(.Post, "/v2/7", "X-Edit: $edit")
+            assert reply.status == 200 && reply.header("X-Hooks") == .Some("CA")
+            assert (reply.header("X-Trace-Id") ?? "").len() == 32
+            if edit != "X-Trace-Id" { assert reply.header(edit).is_none() }
+            assert reply.header("X-Forged").is_none()
+        }
+        let denied = http.call(.Post, "/v2/7", "X-Reject: yes\r\nX-Edit: error")
+        assert denied.status == 403 && content(denied) == "denied" && denied.header("X-Hooks") == .Some("A")
+        assert http.call(.Post, "/v2/7", "Origin: https://other.example\r\nCookie: x").status == 403
+        assert http.call(.Post, "/v2/7", "X-Senketsu-Meta-Ctx-user: forged").status == 403
+        let log = Telemetry.recent()
+        assert log.contains("response hook failed") && !log.contains("private") && !log.contains("X-Encore-Token")
+    }
+}
+
 test "raw path validation runs before matching, hooks or service code" {
     provide { std.sys.Host, Library, Telemetry.Local, Gateway.Explicit(with_hooks()?) } {
         for path in ["/v2/%", "/v2/%1", "/v2/%zz", "/v2/%00", "/v2/%09", "/v2/%7F", "/v2/%c2%80", "/v2/%FF",
