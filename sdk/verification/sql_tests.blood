@@ -692,6 +692,367 @@ test "proof sql-pg-migration-lock" {
     }
 }
 
+priv fn sql_pg_file_selection(i: u64) -> Observation {
+    if i == 128 {
+        provide { std.sys.Env.Test, std.sys.MemFs, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+            std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.sys.Dns.Memory } {
+            return observe((try Database.named("db").migrate_per_file()) is .Ok(0), false)
+        }
+    }
+    provide { std.sys.MemFs } {
+        let db = Database { name: "db", migrations: "/db" }
+        std.sys.Fs.make_dir_all("/db/5_directory.up.sql") ?? return .Violation
+        for name in ["1.up.sql", "x_bad.up.sql", "2x_bad.up.sql", "1_note.sql"] {
+            std.sys.write_text("/db/$name", "other") ?? return .Violation
+        }
+        let names = ["002_first.up.sql", "10_last.up.sql", "2_first.down.sql", "2_more.up.sql", "02_more.down.sql",
+            "9223372036854775807_max.up.sql", "9223372036854775808_over.up.sql"]
+        for k in 0..7 {
+            if i & (1u64 << k) != 0 {
+                std.sys.write_text("/db/${names[k]}", if k == 2 || k == 4 { "down" } else { "up" }) ?? return .Violation
+            }
+        }
+        let invalid = i >= 64 || i & 9 == 9 || i & 20 == 20
+        let files = list_migrations("/db", true) ?? return observe(invalid, true)
+        let versions: Vec<u64> = []
+        if i & 29 != 0 { versions.push(2) }
+        if i & 2 != 0 { versions.push(10) }
+        if i & 32 != 0 { versions.push(std.i64.MAX.to_u64()) }
+        if invalid || files.len() != versions.len() { return .Violation }
+        for k in 0..files.len() {
+            if files[k].version != versions[k] { return .Violation }
+            let script = try migration_script(db, files[k])
+            if versions[k] == 2 && i & 9 == 0 {
+                if script.is_ok() { return .Violation }
+            } else if !(script is .Ok("up")) { return .Violation }
+        }
+        .Normal
+    }
+}
+
+priv fn sql_pg_ledger(mut reply: Vec<u8>, columns: Vec<str>, values: Vec<str>, count: u64) {
+    sql_frame(mut reply, '1', [])
+    sql_frame(mut reply, '2', [])
+    let desc: Vec<u8> = []
+    let row: Vec<u8> = []
+    desc.push_u16_be(columns.len().to_u16())
+    row.push_u16_be(columns.len().to_u16())
+    for i in 0..columns.len() {
+        let name = columns[i]
+        desc.push_str("$name\0")
+        desc.push_u32_be(0)
+        desc.push_u16_be(0)
+        desc.push_u32_be(if name == "version" || name == "attempt" { pg.INT8 } else { pg.TEXT })
+        desc.push_u16_be(0xffff)
+        desc.push_u32_be(0xffffffff)
+        desc.push_u16_be(0)
+        row.push_u32_be(values[i].len().to_u32())
+        row.push_str(values[i])
+    }
+    sql_frame(mut reply, 'T', desc)
+    for _ in 0..count { sql_frame(mut reply, 'D', row) }
+    sql_done(mut reply, "SELECT $count", 'I')
+}
+
+priv fn sql_pg_file_prefix(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let db = Database { name: "db", migrations: "/db" }
+        std.sys.Fs.make_dir_all("/db") ?? return .Violation
+        if i & 8 == 0 { std.sys.write_text("/db/2_create.up.sql", "SELECT 1") ?? return .Violation }
+        let files = list_migrations("/db", true) ?? return .Violation
+        let reply: Vec<u8> = []
+        sql_pg_ledger(mut reply, ["version", "filename", "checksum"], [
+            if i & 1 == 0 { "2" } else { "3" }, if i & 2 == 0 { "2_create.up.sql" } else { "2_other.up.sql" },
+            if i & 4 == 0 { "digest" } else { "edited" },
+        ], 1)
+        sql_rows(mut reply, "encode", pg.TEXT, .Some("digest"), 1, 'I')
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let prefix = try migration_prefix(mut conn, db, files)
+        observe(if i == 0 { prefix is .Ok(1) } else { prefix.is_err() }, i != 0)
+    }
+}
+
+priv fn sql_pg_dirty_reply(mut reply: Vec<u8>, count: u64, invalid: bool) {
+    sql_rows(mut reply, "present", pg.INT4, .Some("1"), 1, 'I')
+    sql_pg_ledger(mut reply, ["resource", "version", "filename", "checksum", "attempt"],
+        ["orders", "10", "10_insert.up.sql", "digest", if invalid { "x" } else { "3" }], count)
+}
+
+priv fn sql_pg_file_inspection(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let reply: Vec<u8> = []
+        if i == 0 { sql_rows(mut reply, "present", pg.INT4, .Some("1"), 0, 'I') }
+        else if i == 5 { sql_fail(mut reply, "42501", 'I') }
+        else { sql_pg_dirty_reply(mut reply, if i == 4 { 1 } else { i - 1 }, i == 4) }
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let result = try read_dirty(mut conn, "orders")
+        let wire = sql_sent(server) ?? return .Violation
+        if wire.contains("CREATE ") || wire.contains("INSERT ") || wire.contains("DELETE ") || wire.contains("UPDATE ") { return .Violation }
+        if i > 0 && i < 5 && (!wire.contains("WHERE resource = $1") || !wire.contains("orders")) { return .Violation }
+        let valid = match result {
+            .Ok(.None) => i < 2,
+            .Ok(.Some(m)) => i == 2 && m.resource == "orders" && m.version == 10 && m.filename == "10_insert.up.sql"
+                && m.checksum == "digest" && m.attempt == 3,
+            .Err(_) => i >= 3,
+        }
+        observe(valid, i >= 3)
+    }
+}
+
+priv fn sql_pg_file_admission(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let per_file = i % 2 == 0
+        let dirty = i >= 2
+        let reply: Vec<u8> = []
+        sql_done(mut reply, "SELECT 1", 'I')
+        sql_done(mut reply, "CREATE TABLE", 'I')
+        if per_file { sql_done(mut reply, "CREATE TABLE", 'I') }
+        sql_pg_dirty_reply(mut reply, if dirty { 1 } else { 0 }, false)
+        sql_rows(mut reply, "version", pg.INT8, .Some("1"), 0, 'I')
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let result = try apply_migrations(mut conn, Database.named("orders"), [], per_file)
+        let wire = sql_sent(server) ?? return .Violation
+        let lock = if per_file { "pg_advisory_lock" } else { "pg_advisory_xact_lock" }
+        let start = wire.find("$lock(hashtext('senketsu_internal'), hashtext('migrations'))") ?? return .Violation
+        let probe = wire.find("SELECT resource, version, filename, checksum, attempt") ?? return .Violation
+        let read = wire.contains("SELECT version, filename, checksum FROM senketsu_internal.migrations")
+        let valid = if dirty { result is .Err(.Config(message)) && message.contains("10 is dirty") } else { result is .Ok(0) }
+        observe(valid && start < probe && read != dirty, dirty)
+    }
+}
+
+priv fn sql_pg_file_review(i: u64) -> Observation {
+    let marker = DirtyMigration { resource: "db", version: 10, filename: "10_insert.up.sql", checksum: "original", attempt: 2 }
+    let expected = DirtyMigration {
+        resource: if i & 1 == 0 { "db" } else { "other" }, version: if i & 2 == 0 { 10 } else { 2 },
+        filename: if i & 4 == 0 { "10_insert.up.sql" } else { "10_edit.up.sql" },
+        checksum: if i & 8 == 0 { "original" } else { "stale" }, attempt: if i & 16 == 0 { 2 } else { 1 },
+    }
+    let next = MigrationFile {
+        version: if i & 32 == 0 { 10 } else { 2 }, name: if i & 64 == 0 { "10_insert.up.sql" } else { "10_edit.up.sql" },
+    }
+    observe(repair_matches(marker, expected, next) == (i == 0), i != 0)
+}
+
+test "proof sql-pg-file-selection" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-pg-file-selection", 129, sql_pg_file_selection)
+        assert_inputs("sql-pg-file-prefix", 16, sql_pg_file_prefix)
+        assert_inputs("sql-pg-file-inspection", 6, sql_pg_file_inspection)
+        assert_inputs("sql-pg-file-admission", 4, sql_pg_file_admission)
+        assert_inputs("sql-pg-file-review", 128, sql_pg_file_review)
+    }
+}
+
+@derive(Copy)
+priv enum SqlFileCheck { Marker, Batch, Publish }
+
+priv fn sql_file_replies(i: u64) -> Vec<u8> {
+    let reply: Vec<u8> = []
+    if i == 1 { sql_fail(mut reply, "42501", 'I'); return reply }
+    if i == 2 { return reply }
+    sql_frame(mut reply, '1', [])
+    sql_frame(mut reply, '2', [])
+    let affected = match i { 3 => "0", 4 => "2", _ => "1" }
+    sql_done(mut reply, "INSERT 0 $affected", 'I')
+    if i == 5 { sql_fail(mut reply, "23505", 'I'); return reply }
+    if i == 6 { return reply }
+    let tag = match i { 7 => "ROLLBACK", 8 => "PREPARE TRANSACTION", _ => "INSERT 0 1" }
+    sql_frame(mut reply, 'C', "$tag\0")
+    sql_done(mut reply, "SELECT 1", if i == 9 { 'T' } else { 'I' })
+    sql_done(mut reply, "BEGIN", 'T')
+    sql_exec_reply(mut reply, match i { 10 => "INSERT 0 0", 11 => "INSERT 0 2", _ => "INSERT 0 1" })
+    if i != 10 && i != 11 {
+        sql_exec_reply(mut reply, match i { 12 => "DELETE 0", 13 => "DELETE 2", _ => "DELETE 1" })
+    }
+    if i == 14 { sql_fail(mut reply, "40001", 'I') }
+    else if i != 15 { sql_done(mut reply, if i == 0 { "COMMIT" } else { "ROLLBACK" }, 'I') }
+    reply
+}
+
+priv fn sql_pg_file_exchange(i: u64, rule: SqlFileCheck) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (conn, server) = sql_connect(sql_file_replies(i)) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let file = MigrationFile { version: 10, name: "10_data.up.sql" }
+        let script = "INSERT INTO items VALUES (10); SELECT 1"
+        let params = [pg.Param.text("db"), pg.Param.text("10"), pg.Param.text(file.name), pg.Param.text("digest")]
+        let outcome = try apply_migration_file(mut conn, file, script, params)
+        let wire = sql_sent(server) ?? return .Violation
+        let mark = wire.find("INSERT INTO senketsu_internal.dirty_migrations") ?? return .Violation
+        let sent = wire.contains(script)
+        let publishing = wire.contains("BEGIN\0")
+        let recorded = wire.contains("INSERT INTO senketsu_internal.migrations")
+        let cleared = wire.contains("DELETE FROM senketsu_internal.dirty_migrations")
+        let committed = wire.contains("COMMIT\0")
+        if outcome.is_ok() != (i == 0) { return .Violation }
+        match rule {
+            .Marker => {
+                if !wire.contains("10_data.up.sql") || !wire.contains("digest") { return .Violation }
+                if !sent { return observe(i >= 1 && i <= 4 && !publishing, true) }
+                let batch = wire.find(script) ?? return .Violation
+                observe((i == 0 || i >= 5) && mark < batch && wire.split(script).len() == 2, false)
+            },
+            .Batch => {
+                if i >= 5 && i <= 9 { return observe(sent && !publishing && !recorded && !cleared, true) }
+                observe(publishing == sent && recorded == sent, false)
+            },
+            .Publish => {
+                if !publishing { return observe(!recorded && !cleared && !committed, false) }
+                let begin = wire.find("BEGIN\0") ?? return .Violation
+                let insert = wire.find("INSERT INTO senketsu_internal.migrations") ?? return .Violation
+                if begin >= insert || begin <= (wire.find(script) ?? return .Violation) { return .Violation }
+                if i == 10 || i == 11 { return observe(!cleared && !committed && wire.contains("ROLLBACK\0"), true) }
+                let remove = wire.find("DELETE FROM senketsu_internal.dirty_migrations") ?? return .Violation
+                if remove <= insert || !wire.contains("WHERE resource = $1 AND version = $2 AND filename = $3 AND checksum = $4") { return .Violation }
+                if i == 12 || i == 13 { return observe(!committed && wire.contains("ROLLBACK\0"), true) }
+                observe(remove < (wire.find("COMMIT\0") ?? return .Violation), i != 0)
+            },
+        }
+    }
+}
+
+priv fn sql_pg_file_marker(i: u64) -> Observation { sql_pg_file_exchange(i, .Marker) }
+priv fn sql_pg_file_batch(i: u64) -> Observation { sql_pg_file_exchange(i, .Batch) }
+priv fn sql_pg_file_publish(i: u64) -> Observation { sql_pg_file_exchange(i, .Publish) }
+
+test "proof sql-pg-file-marker" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-pg-file-marker", 16, sql_pg_file_marker)
+        assert_inputs("sql-pg-file-batch", 16, sql_pg_file_batch)
+        assert_inputs("sql-pg-file-publish", 16, sql_pg_file_publish)
+    }
+}
+
+@derive(Copy)
+priv enum SqlFileRule { Lock, Progress, Restart, Repair }
+@derive(Copy)
+priv struct SqlFileRunner { rule: SqlFileRule }
+
+@derive(Copy, Eq, Hash)
+priv enum SqlFilePhase { Idle, Inspect, Mark, Batch, Publish, Review }
+@derive(Copy, Eq, Hash)
+priv enum SqlFileEvent { Start(u8), Inspect, Mark, Commit, Fail, SelfCommitFail, Publish, Disconnect, Reconcile, Repair, Stale }
+
+@derive(Copy, Eq, Hash)
+priv struct SqlFileRun {
+    owner: u8 = 0, phase: SqlFilePhase = .Idle,
+    clean: u8 = 0, visible: u8 = 0, dirty: u8 = 0,
+    previous_owner: u8 = 0, previous_clean: u8 = 0, previous_visible: u8 = 0, previous_dirty: u8 = 0,
+    event: SqlFileEvent = .Disconnect,
+}
+
+impl SafetyRule<SqlFileRun, SqlFileEvent> for SqlFileRunner {
+    fn init(_m: Self, mut out: Vec<SqlFileRun>) { out.push(SqlFileRun {}) }
+    fn actions(_m: Self, s: SqlFileRun, mut out: Vec<SqlFileEvent>) {
+        for id: u8 in 1..4 { if id != s.owner { out.push(.Start(id)) } }
+        if s.owner != 0 { out.push(.Disconnect) }
+        match s.phase {
+            .Idle => { if s.visible > s.clean { out.push(.Reconcile) } },
+            .Inspect => out.push(.Inspect),
+            .Mark => out.push(.Mark),
+            .Batch => { out.push(.Commit); out.push(.Fail); out.push(.SelfCommitFail) },
+            .Publish => out.push(.Publish),
+            .Review => {
+                out.push(.Stale)
+                if s.visible == s.clean { out.push(.Repair) }
+            },
+        }
+    }
+    fn step(_m: Self, s: SqlFileRun, a: SqlFileEvent) -> Option<SqlFileRun> {
+        let n = SqlFileRun { previous_owner: s.owner, previous_clean: s.clean, previous_visible: s.visible,
+            previous_dirty: s.dirty, event: a, ..s }
+        match a {
+            .Start(id) => {
+                if s.owner != 0 { return .Some(n) }
+                n.owner = id
+                n.phase = if id == 3 { .Review } else { .Inspect }
+            },
+            .Inspect => n.phase = if s.dirty != 0 || s.clean == 2 { .Idle } else { .Mark },
+            .Mark => { n.dirty = s.clean + 1; n.phase = .Batch },
+            .Commit => { n.visible += 1; n.phase = .Publish },
+            .Fail | .Disconnect | .Stale => n.phase = .Idle,
+            .SelfCommitFail => { n.visible += 1; n.phase = .Idle },
+            .Publish => { n.clean = s.dirty; n.dirty = 0; n.phase = .Inspect },
+            .Reconcile => n.visible = s.clean,
+            .Repair => { if s.dirty != 0 { n.dirty = 0 }; n.phase = .Idle },
+        }
+        if n.phase is .Idle { n.owner = 0 }
+        .Some(n)
+    }
+    fn audit(m: Self, s: SqlFileRun) -> Observation {
+        let unchanged = s.visible == s.previous_visible && s.clean == s.previous_clean
+        let retained = s.dirty == s.previous_dirty
+        match m.rule {
+            .Lock => {
+                if (s.owner == 0) != (s.phase is .Idle) || (s.owner == 3) != (s.phase is .Review) { return .Violation }
+                if s.event is .Start(id) {
+                    let busy = s.previous_owner != 0
+                    return observe(unchanged && retained && s.owner == (if busy { s.previous_owner } else { id }), busy)
+                }
+                observe(s.owner == 0 || s.owner == s.previous_owner, false)
+            },
+            .Progress => {
+                if s.clean > 2 || s.clean < s.previous_clean || s.visible < s.clean || s.visible > s.clean + 1 { return .Violation }
+                if s.dirty != 0 && s.dirty != s.clean + 1 { return .Violation }
+                if s.phase is .Batch | .Publish && s.dirty == 0 { return .Violation }
+                if s.event is .Publish {
+                    return observe(s.clean == s.previous_clean + 1 && s.clean == s.visible && s.dirty == 0, false)
+                }
+                if s.previous_clean != s.clean { return .Violation }
+                if s.event is .Fail | .SelfCommitFail {
+                    let effects = if s.event is .Fail { s.clean } else { s.clean + 1 }
+                    return observe(retained && s.dirty == s.clean + 1 && s.visible == effects && s.owner == 0, s.clean == 1)
+                }
+                .Pending
+            },
+            .Restart => {
+                if s.event is .Disconnect && (!unchanged || !retained || s.owner != 0) { return .Violation }
+                if s.event is .Inspect {
+                    let blocked = s.previous_dirty != 0
+                    let finished = s.previous_clean == 2
+                    return observe(unchanged && retained && (s.phase is .Idle) == (blocked || finished), blocked && s.visible > s.clean)
+                }
+                if s.phase is .Mark && s.dirty != 0 { return .Violation }
+                .Pending
+            },
+            .Repair => {
+                if s.event is .Repair | .Stale {
+                    let accepted = s.event is .Repair && s.previous_dirty != 0
+                    return observe(unchanged && s.owner == 0 && s.previous_owner == 3 &&
+                        (if accepted { s.dirty == 0 } else { retained }), !accepted)
+                }
+                if s.previous_dirty != 0 && !retained && !(s.event is .Publish) { return .Violation }
+                .Pending
+            },
+        }
+    }
+}
+
+test "proof sql-pg-file-lock" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SqlFileRunner, SqlFileRun, SqlFileEvent>("sql-pg-file-lock", SqlFileRunner { rule: .Lock })
+        assert_rule<SqlFileRunner, SqlFileRun, SqlFileEvent>("sql-pg-file-progress", SqlFileRunner { rule: .Progress })
+        assert_rule<SqlFileRunner, SqlFileRun, SqlFileEvent>("sql-pg-file-restart", SqlFileRunner { rule: .Restart })
+        assert_rule<SqlFileRunner, SqlFileRun, SqlFileEvent>("sql-pg-file-repair", SqlFileRunner { rule: .Repair })
+    }
+}
+
 priv fn sql_identifiers(i: u64) -> Observation {
     let starts = ["", "a", "a".repeat(62), "a".repeat(63)]
     let ends = ["", "b", "\"", ";", "é", "\n", "\0", "\u{7f}"]
