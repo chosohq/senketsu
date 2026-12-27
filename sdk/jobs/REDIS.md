@@ -54,7 +54,21 @@ let visits = lease.conn.watch(["visits:ada"]) { mut read, mut tx =>
 
 The callback's typed result is returned only after successful `EXEC`. A watched-key conflict reruns the callback with a fresh queue; **64 conflicting attempts** fail with `CacheError.Aborted`. Keep irreversible side effects outside the callback. Callback failures discard the queue and clear the watch. Server and transport failures are not retried; an interrupted `EXEC` may already have committed. Failed cleanup retires the connection.
 
-`command`, `pipeline`, `transaction` and `tx.command` accept separate arguments for [allowlisted commands](cache_commands.blood) with known key positions. Scripts, global key discovery, administration, blocking operations and session changes are refused. A pipeline returns an ordered `Result` per slot, including `InvalidCommand` for local refusals, and still sends valid neighbors. A transaction rejects an invalid batch before execution. Redis does **not** roll back other commands for an execution-time error: `transaction` exposes each result; `watch` reports the first such error without replaying.
+`command`, `pipeline_exec`, `pipeline`, `transaction` and `tx.command` accept separate arguments for [allowlisted commands](cache_commands.blood) with known key positions. Scripts, global key discovery, administration, blocking operations and session changes are refused. A transaction rejects an invalid batch before execution. Redis does **not** roll back other commands for an execution-time error: `transaction` exposes each result; `watch` reports the first such error without replaying.
+
+## Pipelines
+
+Use `pipeline_exec` for the [Encore Rust execution contract](https://github.com/encoredev/encore/blob/v2.0.6/sdk/rs/encore/src/storage/redis/mod.rs#L633-L699) on a direct connection or a lease. On success it returns `Vec<redis.Value>` in input order (empty input sends nothing). For a typed tuple, convert the ordered values explicitly with methods such as `into_i64()` and `into_str()`. It sends one batch without `MULTI` or `EXEC`; other clients may interleave. Handle `CachePipelineError` separately from `CacheError`:
+
+| Outcome | What reached Redis |
+| --- | --- |
+| `.Rejected { index, error }` | Nothing. The first locally refused command (e.g. `BLPOP` or malformed `MSET`) rejects **every** slot. Indices start at zero. |
+| `.Server(errors)` | The batch ran. All replies have been drained; `errors` contains every failed `(index, CacheError)` in order, not successful values. A `WRONGTYPE` or a server-side arity error does not stop a later write. The connection is ready to reuse. |
+| `.Transport(error)` | A closed connection sends nothing. If communication breaks mid-batch, writes may have landed. Retire the failed connection; do not blindly replay the batch. |
+
+For example, if `visits` holds a string, `pipeline_exec([["HGET", "visits", "name"], ["SET", "seen", "yes"]])` fails with `.Server([(0, .WrongType)])` **and still sets `seen`**. As elsewhere in this SDK, errors carry no server text or values. The older `pipeline` returns `[.Err(.WrongType), .Ok(.SimpleString("OK"))]` for the same input. Use it only if you also want valid neighbors sent around **local** errors: `[["BLPOP", "jobs", "1"], ["SET", "seen", "yes"]]` returns `[.Err(.InvalidCommand), .Ok(.SimpleString("OK"))]` there, but `pipeline_exec` rejects slot zero and sends neither command.
+
+## Limits and testing
 
 Typed operations prefix **every** source and destination, including logical keys already resembling physical keys. `copy_key` does not accept Redis `DB` options; raw `COPY` remains disabled. The sorted-set stores accept only the exact source count, without trailing options. This is not full Encore parity: no typed blocking commands, Redis Pub/Sub, stream consumers, scripts, cluster routing, replica selection or automatic call-site permission tracking.
 
