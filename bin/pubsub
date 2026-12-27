@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+operator_local() {
+    [[ ${SENKETSU_SECURITY_PROFILE-local} == local && ${SENKETSU_TARGET-self-hosted} == self-hosted &&
+       ${SENKETSU_DATA_MODE-mtls} == mtls && ${SENKETSU_BIND_ALL-0} == 0 && ${SENKETSU_DEV-1} == 1 &&
+       ${SENKETSU_REDACT-0} == 0 && ${SENKETSU_SQL-0} == 0 && ! -v SENKETSU_PREVIEW_HOST &&
+       ! -v SENKETSU_RUNTIME && ! -v SENKETSU_TEST_DATABASE_URL && ${DOCKER_CONTEXT-default} == default &&
+       ${DOCKER_HOST-unix:///var/run/docker.sock} == unix:///* ]] || die 'operator requires private local development'
+    unset DOCKER_CONTEXT
+    export DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}
+}
+
+operator_key() { printf '%s\0' "$1" "$entry" | sha256sum | cut -d' ' -f1; }
+
+operator_private() {
+    [[ ! -L $1 && -O $1 && $(stat -c %a "$1") == "$2" ]] || die 'unsafe namespace metadata'
+}
+
+operator_prepare() {
+    local registry=$home/operators workspace binding epoch db
+    workspace=$(operator_key "$root")
+    unset SENKETSU_OPERATOR_SCOPE
+    if [[ -d $registry ]]; then
+        operator_private "$registry" 700
+        rm -f -- "$registry/$workspace"
+    fi
+    [[ ${SENKETSU_PUBSUB-0} == 1 ]] || return 0
+    operator_local
+    if [[ -z ${postgres:-} ]]; then
+        [[ -z ${!SENKETSU_DB_@} ]] || die 'operator requires checkout-managed PostgreSQL'
+    fi
+    operator_private "$state" 700
+    mkdir -p "$registry"
+    operator_private "$registry" 700
+    db=$(jq -er --arg db "${SENKETSU_PUBSUB_DB:-}" '
+        [.resources[] | select(.kind=="database" and ($db=="" or .name==$db)) | .name]
+        | select(length==1) | .[0]' "$scratch/catalog.json") || die 'select one broker database with SENKETSU_PUBSUB_DB'
+    epoch=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    binding=$(jq -ce --arg db "$db" --arg workspace "$workspace" --arg epoch "$epoch" \
+        --arg ordered "${SENKETSU_PUBSUB_ORDERED:-}" --arg capture "${SENKETSU_PUBSUB_CAPTURE:-}" '
+        .resources as $r | ($ordered|split(",")) as $keys
+        | (if $capture=="" then {} else $capture|fromjson end) as $projection
+        | [$r[]|select(.kind=="topic")|.name] as $topics
+        | select(($projection|type)=="object" and (($keys+($projection|keys))-$topics)==[])
+        | {database:$db, $workspace, $epoch, topics:[$topics[] as $name |
+            {$name,ordered:($keys|index($name)!=null),capture:$projection[$name],
+            subscriptions:[$r[]|select(.kind=="subscription" and .detail==$name)|{name,service}]}]}' \
+        "$scratch/catalog.json" 2>/dev/null) || die 'invalid operator topic settings'
+    jq -cn --arg root "$root" --arg entry "$entry" --arg app "$(jq -er .app "$scratch/catalog.json")" --argjson binding "$binding" \
+        '{$root,$entry,$app,$binding}' >"$registry/$workspace.$epoch"
+    mv -T "$registry/$workspace.$epoch" "$registry/$workspace"
+    export SENKETSU_OPERATOR_SCOPE=$binding
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return; fi
+
+die() { printf 'senketsu pubsub: %s\n' "$1" >&2; exit 1; }
+root=$(pwd -P)
+entry=${SENKETSU_ENTRY:-storefront.main}
+home=${XDG_DATA_HOME:-"$HOME/.local/share"}/senketsu
+mode=$1
+shift
+if [[ $mode == cli && ( ${1:-} == --help || ${1:-} == -h ) ]]; then
+    bash bin/debug pubsub --help
+    cat <<'EOF'
+Private operator: use SENKETSU_PUBSUB=1 at run, then pubsub [--operator] ACTION [-n NAMESPACE]
+  list|ls
+  queue TOPIC SUBSCRIPTION [--state STATE...] [-l LIMIT]
+  history [TOPIC [SUBSCRIPTION]] [--before ID] [-l LIMIT]
+  show ID [--payloads]
+  publish TOPIC JSON [--attr NAME=VALUE...] [--ordering-key KEY] --confirm
+  pause|resume TOPIC [SUBSCRIPTION] --confirm
+  discard TOPIC [SUBSCRIPTION] (--id ID... | --state STATE... | --all) --confirm
+  release TOPIC [SUBSCRIPTION] [--id ID...] [--state dead|retrying...] --confirm
+  purge [TOPIC] --confirm
+Repeat --id and --state. Use --operator to distinguish legacy dashboard forms.
+EOF
+    exit
+fi
+
+workspace='' payloads=0 operator=0 args=()
+if [[ ${1-} == --operator && $mode == cli ]]; then operator=1; shift; fi
+while (( $# )); do
+    case $1 in
+        --namespace|-n)
+            [[ -z $workspace && ${2-} =~ ^[a-f0-9]{64}$ ]] || die 'expected one namespace ID from status'
+            workspace=$2
+            operator=1
+            shift ;;
+        --payloads) (( payloads == 0 )) || die 'duplicate payload flag'; operator=1; payloads=1 ;;
+        --state|--all|--id|--before|--confirm|-l) operator=1; args+=("$1") ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+if [[ $mode == mcp ]]; then
+    (( ${#args[@]} == 0 )) || die 'expected only --namespace and/or --payloads'
+    args=(mcp)
+else
+    case ${args[0]-} in
+        list|ls|publish|discard|purge) operator=1 ;;
+        show) if (( ${#args[@]} == 2 )); then operator=1; fi ;;
+        history) if (( ${#args[@]} == 1 )) || [[ ${args[1]-} == --limit ]]; then operator=1; fi ;;
+        mcp) die 'use mcp --pubsub' ;;
+    esac
+    if (( !operator )) && [[ ${SENKETSU_PUBSUB-0} != 1 ]]; then exec bash bin/debug pubsub "${args[@]}"; fi
+fi
+
+operator_local
+[[ -z ${!SENKETSU_DB_@} && $home == /* && ! -L $home ]] || die 'operator requires checkout-managed resources'
+unset "${!SENKETSU_SECRET_@}" "${!SENKETSU_CACHE_@}" SENKETSU_OPERATOR_URL SENKETSU_OPERATOR_SCOPE
+workspace=${workspace:-$(operator_key "$root")}
+record=$home/operators/$workspace
+operator_private "$home/operators" 700
+operator_private "$record" 600
+checkout=$(jq -er --arg entry "$entry" --arg workspace "$workspace" \
+    'select(.entry==$entry and .binding.workspace==$workspace)|.root' "$record") || die 'invalid namespace'
+[[ -d $checkout && $(operator_key "$checkout") == "$workspace" ]] || die 'unknown checkout'
+if [[ $checkout != "$root" ]]; then
+    common=$(git rev-parse --path-format=absolute --git-common-dir) || die 'not a worktree'
+    [[ $(git -C "$checkout" rev-parse --path-format=absolute --git-common-dir) == "$common" ]] || die 'unrelated checkout'
+fi
+exec 4<"$checkout"
+flock -sn 4 || die 'namespace fork in progress'
+app=$(jq -er .app "$record")
+key=$(printf '%s\0' "$checkout" "$entry" "$app" | sha256sum)
+project=senketsu-${key:0:16}
+state=$home/$project
+operator_private "$state" 700
+operator_private "$state/postgres-password" 600
+[[ ! -e $state/fork.pending && ! -L $state/fork.pending && $(<"$state/postgres-password") =~ ^[0-9a-f]{48}$ ]] ||
+    die 'incomplete namespace'
+binding=$(jq -ce .binding "$record")
+db=$(jq -er '.database|select(test("\\A[a-z][a-z0-9_]{0,62}\\z"))' <<<"$binding")
+scratch=$(mktemp -d)
+started=''
+cleanup() {
+    if [[ -n $started ]]; then docker stop --time 5 "$started" >/dev/null || true; fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+blood=$home/blood-0.0.25/blood
+if [[ ! -x $blood ]]; then blood=blood; fi
+export BLOOD_TOOLCHAIN=local
+"$blood" --frozen build --dev operator.main -o "$scratch/operator" >&2
+exec 9<"$state/run.lock"
+if flock -n 9; then
+    docker volume inspect "$project-pg" | jq -e '.[0]|.Driver=="local" and (.Options|length)==0' >/dev/null ||
+        die 'no local broker volume'
+    [[ $(jq -ce .binding "$record") == "$binding" ]] || die 'namespace changed'
+    started=$(docker run --rm --detach --publish 127.0.0.1::5432 --name "$project-pg" \
+        --mount "type=volume,src=$project-pg,dst=/var/lib/postgresql/data" postgres:17-alpine)
+    deadline=$((SECONDS+30))
+    until docker exec "$started" pg_isready -qh 127.0.0.1 -U postgres >/dev/null; do
+        (( SECONDS < deadline )) || die 'local broker startup timed out'
+        sleep .2
+    done
+fi
+docker inspect "$project-pg" | jq -e --arg volume "$project-pg" '
+    .[0] | .State.Running and .Config.Image=="postgres:17-alpine"
+        and any(.Mounts[];.Name==$volume and .Destination=="/var/lib/postgresql/data")' >/dev/null || die 'wrong database container'
+address=$(docker port "$project-pg" 5432/tcp)
+[[ $address =~ ^127\.0\.0\.1:[1-9][0-9]{3,4}$ ]] || die 'not a private broker'
+export SENKETSU_PUBSUB=1 SENKETSU_DEV=1 SENKETSU_OPERATOR_SCOPE=$binding SENKETSU_OPERATOR_READ=$payloads
+SENKETSU_OPERATOR_URL="postgres://postgres:$(<"$state/postgres-password")@$address/$db?sslmode=disable"
+export SENKETSU_OPERATOR_URL
+"$scratch/operator" "${args[@]}"

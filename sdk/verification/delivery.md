@@ -39,7 +39,7 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | Rule | Source | Safety contract |
 | --- | --- | --- |
 | delivery-broker-schema | sdk/broker/schema.blood:5 | Serialized, repeated broker setup preserves existing registrations, queued deliveries, sequence progress and confirmations. |
-| delivery-broker-identity | sdk/broker/schema.blood:32 | Each delivery belongs to a registered topic and subscription and is unique there by message ID. |
+| delivery-broker-identity | sdk/broker/schema.blood:33 | Each delivery belongs to a registered topic and subscription and is unique there by message ID. |
 | delivery-queue-scope | sdk/broker/dead_letters.blood:67 | Claims, replay and confirmed acknowledgements use the original topic and local name separately, even for identical subscription names and message IDs. |
 | delivery-legacy-upgrade | sdk/broker/README.md:19 | Legacy topics default to JSON and ordinary acknowledgements, retaining queued bytes without retroactive expiry or a fabricated policy. |
 | delivery-binding-names | sdk/broker/README.md:17 | Broker names use 1–63 lowercase ASCII letters, digits or hyphens, starting with a letter and ending alphanumeric, with internal periods allowed only in topics. |
@@ -71,29 +71,29 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | delivery-claim-binding | sdk/broker/delivery.blood:31 | A missing or mismatched registration, policy, wire or acknowledgement mode fails claim without consuming an attempt or cleaning rows. |
 | delivery-claim-selection | sdk/broker/delivery.blood:48 | A claim takes at most one ready, nonexpired, nonterminal, unlocked candidate in availability then position order. |
 | delivery-consumer-order | sdk/broker/delivery.blood:50 | A pending earlier position blocks its own subscription and nonempty key through locks, backoff and live leases, not other keys or unordered messages. |
-| delivery-claim-lease | sdk/broker/delivery.blood:68 | Each committed claim increments the attempt from one and reserves the delivery for its configured lease with a fresh token not reused after rollback. |
-| delivery-message-envelope | sdk/broker/delivery.blood:119 | A claimed delivery exposes the stored ID, bytes, decoded value, publication milliseconds, attempt, key and metadata, with empty context for legacy nulls. |
-| delivery-context-rejection | sdk/broker/delivery.blood:98 | Malformed or invalid stored context causes a codec failure and a retry with invalid-context rather than invoking a handler. |
-| delivery-codec-rejection | sdk/broker/delivery.blood:109 | Inconsistent wire columns or invalid typed payloads retry as invalid-payload only on the affected subscription and never reach its handler. |
+| delivery-claim-lease | sdk/broker/delivery.blood:69 | Each committed claim increments the attempt from one and reserves the delivery for its configured lease with a fresh token not reused after rollback. |
+| delivery-message-envelope | sdk/broker/delivery.blood:120 | A claimed delivery exposes the stored ID, bytes, decoded value, publication milliseconds, attempt, key and metadata, with empty context for legacy nulls. |
+| delivery-context-rejection | sdk/broker/delivery.blood:99 | Malformed or invalid stored context causes a codec failure and a retry with invalid-context rather than invoking a handler. |
+| delivery-codec-rejection | sdk/broker/delivery.blood:110 | Inconsistent wire columns or invalid typed payloads retry as invalid-payload only on the affected subscription and never reach its handler. |
 | delivery-retention-start | sdk/broker/topic.blood:170 | Each new delivery expires relative to publication using the receiving subscription's retention policy. |
 | delivery-retention-cleanup | sdk/broker/delivery.blood:35 | Claim cleanup removes at most 64 expired unlocked waiting rows in expiry order, never live leases or dead letters. |
-| delivery-backoff | sdk/broker/delivery.blood:64 | Retry delay doubles from the configured base per attempt up to the cap and starts at lease expiry on abandonment or release on explicit retry. |
-| delivery-retry-fence | sdk/broker/delivery.blood:209 | Only a current live matching receipt can release its lease for retry, invalidating the token immediately. |
-| delivery-retry-reason | sdk/broker/delivery.blood:207 | Retry stores a subscription-name-shaped reason or substitutes handler-error instead of retaining arbitrary error text. |
-| delivery-attempt-limit | sdk/broker/delivery.blood:72 | The final attempt is live until resolved or expired, with failure or expiry making a dead letter rather than another claim and unblocking the key. |
-| delivery-extend-fence | sdk/broker/delivery.blood:151 | Extension succeeds only on the matching unlocked live token when the deadline can advance. |
+| delivery-backoff | sdk/broker/delivery.blood:65 | Retry delay doubles from the configured base per attempt up to the cap and starts at lease expiry on abandonment or release on explicit retry. |
+| delivery-retry-fence | sdk/broker/delivery.blood:210 | Only a current live matching receipt can release its lease for retry, invalidating the token immediately. |
+| delivery-retry-reason | sdk/broker/delivery.blood:208 | Retry stores a subscription-name-shaped reason or substitutes handler-error instead of retaining arbitrary error text. |
+| delivery-attempt-limit | sdk/broker/delivery.blood:73 | The final attempt is live until resolved or expired, with failure or expiry making a dead letter rather than another claim and unblocking the key. |
+| delivery-extend-fence | sdk/broker/delivery.blood:152 | Extension succeeds only on the matching unlocked live token when the deadline can advance. |
 | delivery-extend-budget | sdk/broker/README.md:122 | Renewal uses the database clock, cannot pass the later of one hour from claim or the original deadline, and preserves retry delay and final-attempt expiry. |
-| delivery-ack-fence | sdk/broker/delivery.blood:193 | Ordinary acknowledgement removes only the matching live delivery once, rejecting expired, replaced, rolled-back and resolved tokens. |
-| delivery-confirmation-atomicity | sdk/broker/delivery.blood:172 | A confirmed acknowledgement deletes the live delivery and stores its token without body or context atomically, undoing both on failure or rollback. |
+| delivery-ack-fence | sdk/broker/delivery.blood:194 | Ordinary acknowledgement removes only the matching live delivery once, rejecting expired, replaced, rolled-back and resolved tokens. |
+| delivery-confirmation-atomicity | sdk/broker/delivery.blood:173 | A confirmed acknowledgement deletes the live delivery and stores its token without body or context atomically, undoing both on failure or rollback. |
 | delivery-confirmation-retry | sdk/broker/README.md:140 | After a lost acknowledgement response only the accepted token for that topic, subscription and message confirms again within 24 hours. |
-| delivery-confirmation-cleanup | sdk/broker/delivery.blood:178 | Confirmed acknowledgement prunes at most 64 expired unlocked receipts, oldest expiry first. |
-| delivery-handler-result | sdk/broker/delivery.blood:228 | A delivery call handles at most one claim, returning Idle without work and Acked or Stale according to the fenced acknowledgement after success. |
-| delivery-handler-failure | sdk/broker/delivery.blood:230 | A failing handler attempts a handler-error retry instead of acknowledgement and propagates its original error even if retry fails. |
+| delivery-confirmation-cleanup | sdk/broker/delivery.blood:179 | Confirmed acknowledgement prunes at most 64 expired unlocked receipts, oldest expiry first. |
+| delivery-handler-result | sdk/broker/delivery.blood:229 | A delivery call handles at most one claim, returning Idle without work and Acked or Stale according to the fenced acknowledgement after success. |
+| delivery-handler-failure | sdk/broker/delivery.blood:231 | A failing handler attempts a handler-error retry instead of acknowledgement and propagates its original error even if retry fails. |
 | delivery-heartbeat-connections | sdk/broker/heartbeat.blood:30 | Automatic renewal refuses to claim unless the worker and dedicated heartbeat connections are open and idle. |
 | delivery-heartbeat-lifetime | sdk/broker/heartbeat.blood:18 | Heartbeats renew short leases at intervals of at least 1 ms near a third of the lease, stop on renewal failure or handler completion, and join before final resolution. |
 | delivery-dead-list | sdk/broker/dead_letters.blood:17 | Listing rejects limits above 1000 and returns only due dead-letter metadata for that subscription, newest death then highest ID first, without payload or context. |
 | delivery-replay-gate | sdk/broker/dead_letters.blood:43 | Only an existing terminal letter under the matching subscription, policy, wire, mode and current filter can be replayed once before another death. A discard does not count as a replay. |
-| delivery-replay-tail | sdk/broker/dead_letters.blood:85 | Replay joins the key's tail with fresh retention and attempts, clearing failure and lease state while preserving message identity, original time, bytes, key and context. |
+| delivery-replay-tail | sdk/broker/dead_letters.blood:86 | Replay joins the key's tail with fresh retention and attempts, clearing failure and lease state while preserving message identity, original time, bytes, key and context. |
 | delivery-job-name | sdk/jobs/cron.blood:31 | Job names must start with a lowercase ASCII letter and contain only lowercase letters, digits and hyphens. |
 | delivery-job-path | sdk/jobs/cron.blood:85 | Job paths must begin with a slash and contain no ASCII spaces, controls or DEL. |
 | delivery-job-interval | sdk/jobs/cron.blood:65 | Interval schedules accept only whole hours and minutes totaling a positive divisor of 1440 minutes, with a nearest legal divisor reported for invalid durations. |

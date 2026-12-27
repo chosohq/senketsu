@@ -1,0 +1,109 @@
+namespace senketsu
+
+priv fn operator_answer(result: pg.QueryResult) -> str fails { pg.Error } {
+    if result.rows.len() != 1 { fail .Config("unknown publication") }
+    broker_column(result.rows[0], 0)?
+}
+
+priv fn operator_read(mut db: pg.Conn, q: BrokerCommand, payloads: bool) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let size = if q.limit != 0 || q.action == "list" { q.limit } else if q.action == "queue" { 100 } else { 20 }
+    if q.action == "list" || q.action == "queue" {
+        let result = db.query(r"
+            WITH topics AS (
+                SELECT t->>'name' AS topic, (t->>'ordered')::boolean AS ordered, p.paused AS topic_paused,
+                    sub->>'name' AS subscription, sub->>'service' AS service
+                FROM senketsu_operator.scope c CROSS JOIN jsonb_array_elements(c.binding->'topics') t
+                JOIN senketsu_operator.topics p ON p.name=t->>'name'
+                LEFT JOIN jsonb_array_elements(t->'subscriptions') sub ON true
+                WHERE ($1='' OR t->>'name'=$1) AND ($2='' OR sub->>'name'=$2)
+            ), live AS MATERIALIZED (
+                SELECT d.*, CASE WHEN ordering_key<>'' AND state='waiting' THEN
+                    EXISTS (SELECT FROM senketsu_operator.live l WHERE l.topic=d.topic AND l.subscription=d.subscription
+                        AND l.ordering_key=d.ordering_key AND l.position<d.position AND l.state IN ('waiting','retrying','in-flight'))
+                    ELSE false END AS blocked
+                FROM senketsu_operator.live d WHERE state IN ('waiting','retrying','dead','in-flight')
+                    AND ($1='' OR topic=$1) AND ($2='' OR subscription=$2)
+            ), queues AS (
+                SELECT t.*, coalesce(s.paused,false) AS paused,
+                    (t.topic_paused OR coalesce(s.paused,false)) AS stopped,
+                    depths.*, coalesce(page.entries,'[]') AS entries
+                FROM topics t LEFT JOIN senketsu_subscriptions s ON s.topic=t.topic AND s.name=t.subscription
+                CROSS JOIN LATERAL (
+                    SELECT count(*) FILTER (WHERE state='waiting') AS waiting, count(*) FILTER (WHERE state='retrying') AS retrying,
+                        count(*) FILTER (WHERE state='in-flight') AS in_flight, count(*) FILTER (WHERE state='dead') AS dead,
+                        count(*) FILTER (WHERE $3::jsonb='[]' OR $3::jsonb ? state) AS total
+                    FROM live WHERE topic=t.topic AND subscription=t.subscription
+                ) depths
+                CROSS JOIN LATERAL (
+                    SELECT json_agg(e) AS entries FROM (
+                        SELECT d.message_id::text AS id,d.state,d.attempt,d.discarding,
+                            (extract(epoch FROM d.published_at)*1000)::bigint AS published_ms,
+                            coalesce(octet_length(d.raw_payload),octet_length(d.payload::text)) AS bytes,
+                            CASE WHEN $5::boolean THEN left(p.projection->>'body',120) END AS preview,
+                            CASE WHEN $5::boolean THEN p.projection->>'ordering_key' END AS ordering_key
+                        FROM live d LEFT JOIN senketsu_operator.payloads p
+                            ON $5::boolean AND p.message_id=d.message_id AND p.expires>statement_timestamp()
+                        WHERE d.topic=t.topic AND d.subscription=t.subscription AND ($3::jsonb='[]' OR $3::jsonb ? d.state)
+                        ORDER BY CASE state WHEN 'in-flight' THEN 0 WHEN 'waiting' THEN 1 WHEN 'retrying' THEN 2 ELSE 3 END,
+                            blocked, CASE WHEN state='retrying' THEN available_at END,
+                            CASE WHEN state='waiting' THEN position ELSE d.message_id END
+                        LIMIT $4
+                    ) e
+                ) page
+            )
+            SELECT CASE WHEN $6='queue' THEN (SELECT row_to_json(queues) FROM queues)
+                ELSE json_build_object('queues',coalesce(json_agg(queues ORDER BY topic,subscription),'[]')) END::text FROM queues",
+            [pg.Param.text(q.topic), pg.Param.text(q.subscription), pg.Param.text(std.json.encode(q.states)),
+                pg.Param.text("$size"), pg.Param.text("$payloads"), pg.Param.text(q.action)], 0, .None)?
+        return operator_answer(result)?
+    }
+    let id = if q.id.is_empty() { "0" } else { q.id.clone() }
+    let before = if q.before.is_empty() { "0" } else { q.before.clone() }
+    let result = db.query(r"
+        WITH retained AS (
+            SELECT m.* FROM senketsu_operator.messages m WHERE
+                EXISTS (SELECT FROM senketsu_operator.scope, jsonb_array_elements(binding->'topics') t WHERE t->>'name'=m.topic)
+                AND (last_change > statement_timestamp()-interval '7 days' OR
+                    EXISTS (SELECT FROM senketsu_deliveries d WHERE d.message_id=m.message_id))
+        ), selected AS MATERIALIZED (
+            SELECT * FROM retained m WHERE ($1='' OR m.topic=$1)
+                AND ($2='' OR EXISTS (SELECT FROM senketsu_deliveries WHERE message_id=m.message_id AND subscription=$2)
+                    OR EXISTS (SELECT FROM senketsu_operator.results WHERE message_id=m.message_id AND subscription=$2))
+                AND ($3::bigint=0 OR message_id=$3)
+                AND ($4::bigint=0 OR (message_id<$4 AND EXISTS (SELECT FROM retained WHERE message_id=$4)))
+            ORDER BY message_id DESC LIMIT $5
+        ), deliveries AS (
+            SELECT d.message_id,d.subscription,d.state,d.attempt,d.discarding,d.lease_until FROM senketsu_operator.live d
+                JOIN selected USING (message_id)
+            UNION ALL SELECT r.message_id,r.subscription,r.state,r.attempt,false,NULL FROM senketsu_operator.results r
+                JOIN selected USING (message_id)
+        ), messages AS (
+            SELECT m.message_id,m.message_id::text AS id,m.topic,m.bytes,
+                (extract(epoch FROM m.published_at)*1000)::bigint AS published_ms,
+                coalesce((
+                    SELECT jsonb_agg(jsonb_build_object('subscription',d.subscription,'state',d.state,'attempt',d.attempt,
+                        'discarding',d.discarding,'attempt_log',CASE WHEN $3::bigint<>0 THEN coalesce((
+                            SELECT jsonb_agg(jsonb_build_object('attempt',a.attempt,
+                                'started_ms',(extract(epoch FROM a.started)*1000)::bigint,
+                                'ended_ms',(extract(epoch FROM coalesce(a.ended,CASE WHEN d.lease_until<=statement_timestamp() THEN d.lease_until END))*1000)::bigint,
+                                'outcome',coalesce(a.outcome,CASE WHEN d.lease_until<=statement_timestamp() THEN 'timed-out' ELSE 'in-flight' END))
+                                ORDER BY token)
+                            FROM senketsu_operator.attempts a WHERE a.message_id=d.message_id AND a.subscription=d.subscription
+                        ),'[]') END) ORDER BY d.subscription)
+                    FROM deliveries d WHERE d.message_id=m.message_id AND EXISTS (
+                        SELECT FROM senketsu_subscriptions s WHERE s.topic=m.topic AND s.name=d.subscription
+                    )
+                ),'[]') AS deliveries,
+                CASE WHEN $3::bigint<>0 THEN p.projection ELSE NULL END AS payload,
+                CASE WHEN $3::bigint=0 THEN left(p.projection->>'body',120) END AS preview
+            FROM selected m LEFT JOIN senketsu_operator.payloads p ON $6::boolean
+                AND p.message_id=m.message_id AND p.expires>statement_timestamp()
+        )
+        SELECT CASE WHEN $3::bigint<>0 THEN (SELECT to_jsonb(messages)-'message_id' FROM messages)
+            ELSE jsonb_build_object('messages',coalesce(jsonb_agg(to_jsonb(messages)-'message_id' ORDER BY message_id DESC),'[]')) END::text
+        FROM messages",
+        [pg.Param.text(q.topic), pg.Param.text(q.subscription), pg.Param.text(id), pg.Param.text(before),
+            pg.Param.text("$size"), pg.Param.text("$payloads")], 0, .None)?
+    operator_answer(result)?
+}

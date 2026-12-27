@@ -1,0 +1,192 @@
+namespace senketsu
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BrokerCommand {
+    pub action: str,
+    pub topic: str = "",
+    pub subscription: str = "",
+    pub ids: Vec<str> = [],
+    pub states: Vec<str> = [],
+    pub all: bool = false,
+    pub confirm: bool = false,
+    pub limit: u64 = 0,
+    pub before: str = "",
+    pub id: str = "",
+    pub message: str = "",
+    pub attributes: Map<str, str> = Map.new(),
+    pub ordering_key: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BrokerProjection {
+    fields: Vec<str> = [],
+    attributes: Vec<str> = [],
+    ordering_key: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OperatorSubscription {
+    name: str,
+    service: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OperatorTopic {
+    name: str,
+    ordered: bool = false,
+    subscriptions: Vec<OperatorSubscription>,
+    capture: Option<BrokerProjection> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OperatorScope {
+    database: str,
+    workspace: str,
+    epoch: str,
+    topics: Vec<OperatorTopic>,
+}
+
+priv fn operator_local() -> bool needs { std.sys.Env } {
+    if external_security() || (try validate_security()).is_err() ||
+        std.sys.Env.var("SENKETSU_DEV") != .Some("1") || std.sys.Env.var("SENKETSU_PUBSUB") != .Some("1") ||
+        std.sys.Env.var_bytes("SENKETSU_RUNTIME").is_some() || std.sys.Env.var_bytes("SENKETSU_PREVIEW_HOST").is_some() {
+        return false
+    }
+    for name in ["SENKETSU_BIND_ALL", "SENKETSU_REDACT", "SENKETSU_SQL"] {
+        if std.sys.Env.var_bytes(name).is_some() && std.sys.Env.var(name) != .Some("0") { return false }
+    }
+    true
+}
+
+priv fn operator_field(name: str) -> bool {
+    if !valid_name(name, "field") || name.starts_with("senketsu-") { return false }
+    for term in ["password", "passwd", "secret", "token", "cookie", "authorization", "credential", "api-key", "apikey", "private-key"] {
+        if name.contains(term) { return false }
+    }
+    true
+}
+
+priv fn operator_scope(text: str) -> OperatorScope needs { std.sys.Env } fails { pg.Error } {
+    if !operator_local() || text.len() > 65536 { fail .Config("local operator disabled") }
+    let scope = std.json.decode<OperatorScope>(text) ?? fail pg.Error.Config("invalid operator scope")
+    if !valid_name(scope.database, "database") || scope.workspace.len() != 64 || scope.epoch.len() != 32 {
+        fail .Config("invalid namespace")
+    }
+    let names = Set.new<str>()
+    for t in scope.topics {
+        if !valid_name(t.name, "topic") || !names.insert(t.name.clone()) { fail .Config("invalid topic") }
+        let subs = Set.new<str>()
+        for sub in t.subscriptions {
+            if !valid_name(sub.name, "subscription") || !valid_name(sub.service, "service") || !subs.insert(sub.name.clone()) {
+                fail .Config("invalid subscription")
+            }
+        }
+        if t.capture is .Some(p) {
+            if p.fields.len() > 64 || p.attributes.len() > 64 ||
+                p.fields.any({ k => !operator_field(k) }) || p.attributes.any({ k => !operator_field(k) }) {
+                fail .Config("invalid projection")
+            }
+        }
+    }
+    scope
+}
+
+priv fn operator_id(text: str) -> bool {
+    let id = std.num.parse_i64(text) ?? return false
+    id > 0 && "$id" == text
+}
+
+priv fn BrokerCommand.writes(q: BrokerCommand) -> bool {
+    match q.action {
+        "pause" | "resume" | "publish" | "discard" | "release" | "purge" => true,
+        _ => false,
+    }
+}
+
+priv fn BrokerCommand.valid_selection(q: BrokerCommand) -> bool {
+    let pick = q.action == "discard" || q.action == "release"
+    if q.ids.len() > 1000 || q.states.len() > 1000 || (!pick && !q.ids.is_empty()) ||
+        (!pick && q.action != "queue" && !q.states.is_empty()) { return false }
+    if q.action == "discard" {
+        if q.all != (q.ids.is_empty() && q.states.is_empty()) { return false }
+    } else if q.all { return false }
+    for value in q.ids { if !operator_id(value) { return false } }
+    for state in q.states {
+        match state {
+            "retrying" | "dead" => (),
+            "in-flight" | "waiting" if q.action != "release" => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn operator_valid(q: BrokerCommand, scope: OperatorScope, payloads: bool) -> bool {
+    if q.writes() != q.confirm || !q.valid_selection() || q.limit > 200 { return false }
+    if q.action != "history" && !q.before.is_empty() || !q.before.is_empty() && !operator_id(q.before) { return false }
+    if q.action != "show" && !q.id.is_empty() || q.action != "publish" &&
+        (!q.message.is_empty() || !q.ordering_key.is_empty() || q.attributes.len() != 0) { return false }
+    let ordered = false
+    let known = q.topic.is_empty() && q.subscription.is_empty()
+    let captured = false
+    for t in scope.topics {
+        if t.capture.is_some() { captured = true }
+        if t.name != q.topic { continue }
+        ordered = t.ordered
+        known = q.subscription.is_empty() || t.subscriptions.any({ s => s.name == q.subscription })
+    }
+    if !known || payloads && (!captured || q.action != "show" && q.action != "queue" &&
+        q.action != "history" && q.action != "list") { return false }
+    if q.action != "list" && q.action != "history" && q.action != "queue" && q.limit != 0 { return false }
+    match q.action {
+        "show" => q.topic.is_empty() && operator_id(q.id),
+        "history" | "list" => true,
+        "queue" => !q.subscription.is_empty(),
+        "purge" => q.subscription.is_empty(),
+        "pause" | "resume" | "release" | "discard" => !q.topic.is_empty(),
+        "publish" => {
+            if q.topic.is_empty() || !q.subscription.is_empty() || !message_map_valid(q.attributes) ||
+                q.message.len() > BROKER_MAX_PAYLOAD || ordered == q.ordering_key.is_empty() ||
+                ordered && (try broker_check_key(q.ordering_key)).is_err() { return false }
+            let json = std.json.Cursor.new(q.message)
+            (try json.skip_value()).is_ok() && json.at_end()
+        }
+        _ => false,
+    }
+}
+
+pub fn broker_operator(mut db: pg.Conn, q: BrokerCommand, payloads: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env } fails { pg.Error } {
+    let scope = operator_scope(std.sys.Env.var("SENKETSU_OPERATOR_SCOPE") ?? "")?
+    if !operator_valid(q, scope, payloads) || db.tx_status() != .Idle ||
+        payloads && std.sys.Env.var("SENKETSU_OPERATOR_READ") != .Some("1") { fail .Config("invalid operator request") }
+    db.tx { mut tx =>
+        if !q.writes() { let _ = tx.simple_query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")? }
+        let _ = tx.simple_query("SET LOCAL search_path=public; SET LOCAL statement_timeout='10s'; SET LOCAL lock_timeout='2s'")?
+        if q.writes() && !q.topic.is_empty() {
+            let _ = tx.query("SELECT pg_advisory_xact_lock(1838572809, hashtext($1))", [pg.Param.text(q.topic)], 0, .None)?
+        }
+        let grant = tx.query(r"
+            SELECT 1 FROM senketsu_operator.scope
+            WHERE current_database()=$1 AND binding=$2::jsonb
+            AND EXISTS(SELECT FROM pg_trigger WHERE tgrelid='senketsu_deliveries'::regclass
+                AND tgname='senketsu_operator_delivery' AND tgenabled='O')
+            AND NOT EXISTS (
+                WITH declared AS (
+                    SELECT t->>'name' AS topic, s->>'name' AS name FROM jsonb_array_elements(binding->'topics') t
+                    CROSS JOIN jsonb_array_elements(t->'subscriptions') s
+                )
+                SELECT FROM declared d FULL JOIN senketsu_subscriptions b USING (topic,name)
+                WHERE d.name IS NULL OR b.name IS NULL OR b.policy IS NULL
+            )", [pg.Param.text(scope.database), pg.Param.text(std.json.encode(scope))], 0, .None)?
+        if grant.rows.len() != 1 { fail pg.Error.Config("stale operator binding") }
+        let response = if q.writes() { operator_write(mut tx, q)? } else { operator_read(mut tx, q, payloads)? }
+        if response.len() > 4194304 { fail pg.Error.Config("operator response exceeds 4 MiB") }
+        move response
+    }?
+}
