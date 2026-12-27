@@ -64,7 +64,7 @@ fn report(catalog: senketsu.Catalog) -> Vec<u8>
 | Declaration | Named reference | Operation and grant |
 | --- | --- | --- |
 | `Database { name: "books", migrations: "apps/books/migrations" }` | `Database.named("books")` (unchanged, no effect) | `read`/`read_primary` request a separate reader. `open`/`pool` request a writer. |
-| `ClickHouse { name: "books", port: 8123 }` | `ClickHouse.named("books")?` | `query<T>` is read-only (`readonly=2`); `prepare`, when present in the SDK, also grants read. `exec` writes. Only the declaration configures migrations and the loopback port. |
+| `ClickHouse { name: "books", port: 8123 }` | `ClickHouse.named("books")?` | Both `query<T>` and `prepare` are read-only (`readonly=2`); `exec` writes. Only the declaration configures migrations and the loopback port. |
 | `Bucket { name: "book-covers", versioned: true }` | `Bucket.named("book-covers")?` | Read, write, list and delete remain separate. Versioning, retention, storage class and an optional HTTPS public base URL come from the declaration. |
 | `Cache { name: "sessions" }` | `Cache.named("sessions")?` | `read` and `read_primary` return a linear `CacheRead`; close it after use. `connect` and `pool` grant both read and write. |
 | `Topic.new<Event>("books.added")` | `Topic.named<Event>("books.added")?` | Direct publication grants publish; creating a subscription is **not** a publish grant. |

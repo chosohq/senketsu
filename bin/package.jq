@@ -154,7 +154,7 @@ def workload($c; $t; $meta; $placement; $workers; $group):
         elif .kind == "cache" then "SENKETSU_CACHE_\(.name | env_key)"
         elif .kind == "bucket" and $target == "self-hosted" then "SENKETSU_STORAGE"
         else empty end] | unique)
-    } + (if $c.source != null then {resource_bindings:resource_bindings($c; $hosted),bucket_operations:$ops} else {} end);
+    } | if $c.source != null then .resource_bindings = resource_bindings($c; .service_grants) | .bucket_operations = $ops else . end;
 
 def plan:
   require(($catalog | length) == 1 and ($topology | length) == 1; "expected one catalog and one topology")

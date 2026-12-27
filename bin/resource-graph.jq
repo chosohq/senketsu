@@ -18,10 +18,10 @@ def valid_resource_options:
       and (.storage_class | IN("Standard","Infrequent","Cold","Auto"))
       and ((has("public_base_url") | not) or (.public_base_url | type == "string" and test("\\Ahttps://[a-zA-Z0-9_./:-]+\\z"))))));
 
-def resource_bindings($c; $services):
+def resource_bindings($c; $grants):
   ($c.resources | subscription_targets | INDEX(.[]; [.kind,.name] | @json)) as $targets
-  | reduce $services[] as $service ({};
-      .[$service] = ([$c.uses[] | select(.service == $service and (.kind | IN("database","clickhouse","cache","bucket","topic","subscription")))
+  | reduce ($grants | keys[]) as $service ({};
+      .[$service] = ([$grants[$service][] | select(.kind | IN("database","clickhouse","cache","bucket","topic","subscription"))
         | $targets[[.kind,.name] | @json]
         | if .kind == "subscription" then $targets[["topic",.detail] | @json] else . end
         | {kind,name,service} + (if .kind == "topic" then {detail} else {port,bucket} | with_entries(select(.value != null)) end)]

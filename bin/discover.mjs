@@ -7,7 +7,7 @@ import { select } from "./envset.mjs"
 const [compiler, directory, mode, compiled] = process.argv.slice(2)
 const types = {
   Database: { read: "read read_primary", write: "open pool" },
-  ClickHouse: { read: "query", write: "exec" },
+  ClickHouse: { read: "query prepare", write: "exec" },
   Cache: { read: "read read_primary", "read write": "connect pool" },
   Bucket: {
     read: "attrs attrs_version exists download download_if_etag download_range download_range_if_match download_range_if_etag download_version download_version_range",
@@ -305,9 +305,10 @@ function analyze() {
   if (root !== "." && !/^[a-zA-Z0-9_/-]+$/.test(root)) fail("ROOT", "expected a local application directory")
   const {packages, production} = workspace(root)
   const {app, services, owner, roots} = manifest(root, packages)
-  const prepare = "senketsu.ClickHouse.prepare"
-  if (blood("map", "--sig", "sdk/clickhouse").sigs.some(s => s.name === prepare && s.visibility === "pub")) {
-    actions.set(prepare, ["read"])
+  for (const method of blood("map", "--sig", "sdk/clickhouse").sigs) {
+    if (method.visibility === "pub" && ["senketsu.ClickHouse.prepare_exec", "senketsu.ClickHouse.insert"].includes(method.name)) {
+      actions.set(method.name, ["write"])
+    }
   }
   const callers = (names, kind) => symbols(names, "--callers", "--kind", kind)
     .flatMap(result => result.callers.filter(production).map(c => ({...c, target:result.target})))

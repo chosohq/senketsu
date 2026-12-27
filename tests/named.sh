@@ -64,29 +64,14 @@ docker exec "$container" clickhouse-client --query 'CREATE DATABASE books'
 declarations=examples/books/declarations.blood
 owner=$(<"$declarations")
 printf '%s\n' "${owner/port: 8123/port: ${address##*:}}" >"$declarations"
-if [[ -f sdk/clickhouse/prepare.blood ]]; then
-    cat >examples/reports/prepared.blood <<'BLOOD'
-namespace analytics
-
-fn prepared_id() -> u64 needs { senketsu.ResourceBindings, std.sys.Net, std.sys.Poll, std.sys.Clock }
-    fails { senketsu.InvalidPlan, senketsu.ClickHouseFetchError } {
-    support.events()?.prepare("SELECT id FROM markers").fetch_one<u64>()?
-}
-BLOOD
-    source=$(<examples/reports/reader.blood)
-    check='if (prepared_id() ?? 0) != 29 { fail pg.Error.Config("wrong prepared result") }'
-    printf '%s\n' "${source/let db = support.books/$check$'\n'    let db = support.books}" >examples/reports/reader.blood
-fi
 discover --locations >locations
-if [[ -f sdk/clickhouse/prepare.blood ]]; then
-    jq -e 'any(.sites[]; .at=="examples/reports/prepared.blood:5" and .operation=="prepare" and .action=="read" and .binding=="support.events")
-        and ([.uses[]|select(.service=="reports" and .kind=="clickhouse")]|length==1 and .[0].action=="read")' locations >/dev/null
-fi
 jq -e '
     .source.version == 1 and .source.root == "examples" and (.resources|length) == 8
     and ([.bindings[]|select(.named)]|length == 6 and all(.service == null))
     and ([.resources[]|select(.name=="books")|.kind]|sort == ["clickhouse","database"])
     and any(.sites[]; .service=="reports" and .binding=="support.events" and .operation=="query" and .action=="read")
+    and any(.sites[]; .at=="examples/reports/reader.blood:16" and .operation=="prepare" and .action=="read" and .binding=="support.events")
+    and ([.uses[]|select(.service=="reports" and .kind=="clickhouse")]|length==1 and .[0].action=="read")
     and any(.sites[]; .service=="reports" and .binding=="inventory.covers" and .operation=="attrs")
     and any(.sites[]; .binding=="support.covers" and .operation=="download_version")
     and ([.sites[]|select(.operation=="upload_if_absent")]|length==2)

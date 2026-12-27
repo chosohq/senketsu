@@ -123,32 +123,32 @@ network identities and broker connections must still be isolated externally.
 | declaration-source-services | bin/discover.mjs:130 | Both service forms require component names and distinct calls to other declared services, with only app-level entries specifying a root. |
 | declaration-source-components | bin/discover.mjs:149 | Member service files add only their own selected member root to the shared service namespace; duplicate names must identify both sites. |
 | declaration-source-roots | bin/discover.mjs:134 | Service roots must be real canonical directories within the app, containing or contained by a selected member, with no alias, overlap or nesting. |
-| declaration-source-attribution | bin/discover.mjs:383 | Tracked operations require an owning service subtree; importing a local library grants it neither ownership nor permissions. |
+| declaration-source-attribution | bin/discover.mjs:384 | Tracked operations require an owning service subtree; importing a local library grants it neither ownership nor permissions. |
 | declaration-source-tests | bin/discover.mjs:80 | Inline tests, tests.blood, *_tests.blood and *_spec.blood cannot add production resource uses. |
-| declaration-source-helpers | bin/discover.mjs:374 | A private operation helper is excluded only if it has direct callers and all are tests; exported, mixed-use and unused helpers remain analyzed. |
+| declaration-source-helpers | bin/discover.mjs:375 | A private operation helper is excluded only if it has direct callers and all are tests; exported, mixed-use and unused helpers remain analyzed. |
 | declaration-source-bindings | bin/discover.mjs:211 | Tracked resources require typed top-level zero-argument bindings with a single supported direct constructor and unique literal options. |
 | declaration-source-names | bin/discover.mjs:291 | Discovery validates literal names by resource kind, using slugs for cache, bucket, subscription and job. |
 | declaration-source-migrations | bin/discover.mjs:277 | A supplied migrations path must identify an existing canonical directory within the selected app root. |
 | declaration-source-private-secret | bin/discover.mjs:188 | A private secret binding must name its enclosing service. |
 | declaration-source-job | bin/discover.mjs:272 | A discovered job requires a slash-prefixed path and nonempty schedule preserved as its cron detail. |
 | declaration-source-topic | bin/discover.mjs:237 | Topic detail must distinguish JSON, raw and Protobuf encoding and standard versus confirmed delivery. |
-| declaration-source-subscription | bin/discover.mjs:365 | A subscription must resolve a topic binding and carry that topic's logical name. |
-| declaration-source-identity | bin/discover.mjs:337 | Distinct declarations across packages with the same normalized resource key must fail with both declaration sites, including underscore and hyphen aliases. |
-| declaration-source-queue-key | bin/discover.mjs:382 | Resolve a single topic edge before duplicate detection; references to the same topic collide regardless of spelling. Shared names produce distinct qualified consume edges and source sites. |
-| declaration-source-named | bin/discover.mjs:355 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
+| declaration-source-subscription | bin/discover.mjs:366 | A subscription must resolve a topic binding and carry that topic's logical name. |
+| declaration-source-identity | bin/discover.mjs:338 | Distinct declarations across packages with the same normalized resource key must fail with both declaration sites, including underscore and hyphen aliases. |
+| declaration-source-queue-key | bin/discover.mjs:383 | Resolve a single topic edge before duplicate detection; references to the same topic collide regardless of spelling. Shared names produce distinct qualified consume edges and source sites. |
+| declaration-source-named | bin/discover.mjs:356 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
 | declaration-source-shared-binding | bin/discover.mjs:229 | Unowned libraries may bind a named database, declare an app-wide secret or receive a restricted handle, but never declare a service-owned resource or acquire the handle themselves. |
 | declaration-source-rename | tests/discovery.sh:186 | File and migration moves must preserve resource identity while a logical rename must update all references and resulting grants together. |
-| declaration-source-symbols | bin/discover.mjs:388 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
-| declaration-source-direct-use | bin/discover.mjs:398 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
+| declaration-source-symbols | bin/discover.mjs:389 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
+| declaration-source-direct-use | bin/discover.mjs:399 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
 | declaration-source-operation | bin/discover.mjs:8 | A tracked method grants exactly its mapped actions at the caller, distinguishing database reader from writer, cache dual access and all four bucket operations. |
 | declaration-source-consumer | bin/discover.mjs:22 | Subscription filter registration, inspection, release, replay and pause are consume uses only in the owning service; other resource kinds do not inherit them. |
-| declaration-source-scoped-use | bin/discover.mjs:401 | Private secret, subscription and cron operations must remain in the owning service. |
-| declaration-source-sites | bin/discover.mjs:405 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |
-| declaration-source-calls | bin/discover.mjs:419 | Every service lookup in a function must be a literal resolve call with the enclosing caller and a declared target; indirect references fail. |
-| declaration-source-locations | bin/discover.mjs:472 | Location output must distinguish selected packages and service roots from dependencies and preserve binding service, resource owner and source line independently. |
+| declaration-source-scoped-use | bin/discover.mjs:402 | Private secret, subscription and cron operations must remain in the owning service. |
+| declaration-source-sites | bin/discover.mjs:406 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |
+| declaration-source-calls | bin/discover.mjs:420 | Every service lookup in a function must be a literal resolve call with the enclosing caller and a declared target; indirect references fail. |
+| declaration-source-locations | bin/discover.mjs:473 | Location output must distinguish selected packages and service roots from dependencies and preserve binding service, resource owner and source line independently. |
 | declaration-source-option-diagnostic | bin/discover.mjs:52 | Duplicate literal fields must fail discovery with the compiler location and first occurrence, without echoing source text. |
-| declaration-source-drift-diagnostic | bin/discover.mjs:447 | Catalog mismatches must fail at the affected service, declaration or use site, or the app manifest for app, shape or excess-row errors. |
-| declaration-source-agreement | bin/discover.mjs:440 | Source checks require order-independent equality of app, services, calls, resource keys and owners, topic, subscription and cron details, and uses. |
+| declaration-source-drift-diagnostic | bin/discover.mjs:448 | Catalog mismatches must fail at the affected service, declaration or use site, or the app manifest for app, shape or excess-row errors. |
+| declaration-source-agreement | bin/discover.mjs:441 | Source checks require order-independent equality of app, services, calls, resource keys and owners, topic, subscription and cron details, and uses. |
 | declaration-source-gate | bin/senketsu:304 | With source checking enabled, failure must block plan publication, infrastructure startup and adoption of a rebuilt plan. |
 | declaration-local-manifest | bin/resources.jq:11 | The runner accepts one plan with a valid app and resource array and extracts only valid managed database and cache names. |
 | declaration-local-keys | bin/resources.jq:15 | Managed keys must be unique after kind prefixing, uppercasing and hyphen-to-underscore conversion, independent of declaration order. |
@@ -208,9 +208,9 @@ network identities and broker connections must still be isolated externally.
 | declaration-image-inputs | bin/package-images:5 | Native builds remove all three deployment selectors, the scope and the independent pin without removing build inputs. |
 | declaration-image-compilation | bin/package-images:38 | Each distinct entry must compile successfully under the locked generic-CPU build before use and may be reused only for that same entry within one build. |
 | declaration-image-context | bin/package-images:45 | Every workload must receive its selected executable and its own runtime projection (exported in both modes), not another group's files, checkout contents or launch credentials. |
-| declaration-image-locks | bin/package-images:68 | Initial private data directories contain lock files in both namespaces for precisely the workload's granted buckets. |
-| declaration-image-index | bin/package-images:72 | Every workload maps to its entry and its own application and group specific local tag even when entries are shared. |
-| declaration-image-publish | bin/package-images:77 | Native image output can appear only after every image, index and Compose plan succeeds, and publication cannot replace a competing output path. |
+| declaration-image-locks | bin/package-images:69 | Initial private data directories contain lock files in both namespaces for precisely the workload's granted buckets. |
+| declaration-image-index | bin/package-images:73 | Every workload maps to its entry and its own application and group specific local tag even when entries are shared. |
+| declaration-image-publish | bin/package-images:78 | Native image output can appear only after every image, index and Compose plan succeeds, and publication cannot replace a competing output path. |
 | declaration-image-cleanup | bin/package-images:17 | A failed or interrupted native build must clean its private stage and request removal only of its recorded images. |
 | declaration-image-runtime | deploy/workloads/Blood.Dockerfile:14 | Default native images run as the nonroot user with a read-only packaged runtime file selected by SENKETSU_RUNTIME. |
 | declaration-image-mount-mode | bin/package:29 | Only explicit entry builds can opt into mounted bindings, with or without a supported provider pair. |
@@ -227,11 +227,11 @@ network identities and broker connections must still be isolated externally.
 | declaration-graph-edges | sdk/catalog.blood:52 | Only read and write apply to ClickHouse; an exact declared kind and name, known caller and nonrepeated action are required. |
 | declaration-graph-options | sdk/resource_bindings.blood:78 | Reject port zero, port on another kind, unrelated bucket options and invalid public URLs before binding. |
 | declaration-graph-owner | sdk/resource_bindings.blood:105 | A service with a use resolves that kind and exact name to the sole declaring owner even after a move. No lookup for a missing service, resource or grant, or a duplicate declaration. |
-| declaration-graph-bucket | sdk/resource_bindings.blood:173 | Named buckets retain the declaration's versioning, retention, storage class and public URL, with private unversioned defaults. |
-| declaration-graph-analytics | sdk/resource_bindings.blood:183 | Named ClickHouse access inherits only the declared loopback port or its SDK default, never a second migration owner. |
-| declaration-graph-topic | bin/discover.mjs:356 | A named topic must agree with its declaration's ordering, encoding and resolved payload type before granting publication or subscription. |
-| declaration-graph-subscription | sdk/resource_bindings.blood:116 | A consume edge resolves only its own topic binding, never another same-name queue or a new publish grant. |
+| declaration-graph-bucket | sdk/resource_bindings.blood:176 | Named buckets retain the declaration's versioning, retention, storage class and public URL, with private unversioned defaults. |
+| declaration-graph-analytics | sdk/resource_bindings.blood:186 | Named ClickHouse access inherits only the declared loopback port or its SDK default, never a second migration owner. |
+| declaration-graph-topic | bin/discover.mjs:357 | A named topic must agree with its declaration's ordering, encoding and resolved payload type before granting publication or subscription. |
+| declaration-graph-subscription | sdk/resource_bindings.blood:119 | A consume edge resolves only its own topic binding, never another same-name queue or a new publish grant. |
 | declaration-graph-operations | sdk/resource_bindings.blood:33 | Source operations must cover all and only the declared bucket, cache and checked PostgreSQL reader grants, rejecting duplicates, unsupported operations and wrong-service substitutions. |
-| declaration-graph-queries | bin/discover.mjs:10 | Tracked query and prepared query accessors are reads, exec is a write, cache readers grant no writes, and unsupported methods fail closed. |
+| declaration-graph-queries | bin/discover.mjs:10 | Direct queries and prepared queries are reads. Exec and available write builders (prepare_exec and insert) grant writes at the receiver, not at configuration or execution. Cache readers grant no writes, and unsupported methods fail closed. |
 | declaration-graph-recheck | bin/check-source:12 | Source-backed plans, policy, permission previews and packaging must recheck the canonical graph before projecting it, including owner options, operation evidence and uses. Explicit source selection also checks legacy input. |
 | declaration-graph-credentials | bin/package.jq:145 | A source-backed service gets only required PostgreSQL and Redis reader, primary or writer variable names; grouping retains the union. |
