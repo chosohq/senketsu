@@ -20,7 +20,7 @@ An app can supply `Lifecycle.Idle` and `Inspector.None` if it needs no backgroun
 
 An outgoing application call requires the target in the caller's `calls` list. `plan.resolve("checkout", "pricing")?` reads the operator-supplied `SENKETSU_SERVICE_PRICING` origin. Provide `http.Client` at the root. `client.call<Input, Output>(mut ctx, "POST", "/quote", input)?` uses JSON, a five-second total timeout and a 1 MiB response limit, and fails on non-2xx status or invalid output. `GET` and `HEAD` send no body. The helper does not follow redirects. Treat service URLs as trusted configuration, never as request parameters. Providing a literal origin via `plan.client` does not forward request fields.
 
-The public gateway does not accept caller-supplied identity or trace headers as internal context. For authenticated internal transports, set `RequestInfo.parent` to the peer's `traceparent` and explicitly import the fields you accept. For example:
+The [public gateway](../sdk/routing/README.md) does not accept caller-supplied identity or trace headers as internal context. For [authenticated internal calls](../sdk/peers/README.md), use a separate peer listener. Its router sets `RequestInfo.parent` to the peer's `traceparent`; explicitly import the fields you accept. For example:
 
 ```blood
 let tenant: senketsu.RequestField<str> = senketsu.RequestField { name: "tenant", pubsub: true }
@@ -28,7 +28,7 @@ tenant.set(mut ctx, "north")?
 let current = tenant.get(ctx)?
 ```
 
-Resolved clients attach `x-senketsu-meta-ctx-<name>` as unpadded base64url JSON. `tenant.from_peer(mut ctx, req)?` decodes a known header on a **trusted** inbound request. The library does not authenticate peers. Do not use this setter on an internet-facing handler. There are at most 64 fields, 4 KiB per encoded value (1 KiB for `pubsub`), and 8 KiB total encoded values. `ctx.message_fields()` returns only opted-in attributes; explicitly include that map in your message schema and decode it on receipt. These values are not included in a `Trace`.
+Resolved clients attach `x-senketsu-meta-ctx-<name>` as unpadded base64url JSON. `tenant.from_peer(mut ctx, req)?` decodes a known header on a **trusted** inbound request. Do not use this setter on an internet-facing handler. There are at most 64 fields, 4 KiB per encoded value (1 KiB for `pubsub`), and 8 KiB total encoded values. `ctx.message()` captures the current trace parent and only opted-in fields. Pass it to the broker and use `tenant.from_message(mut ctx, msg.meta)?` to accept a field. These values are not included in a `Trace`.
 
 ## Instrumentation
 
@@ -36,9 +36,11 @@ The gateway records method, service, status and route **pattern** and returns `X
 
 `Telemetry.Local` keeps an in-process journal of at most 200 traces and 2 MiB of serialized records, with at most 128 spans per trace. Completed records larger than 256 KiB are counted but not retained. `GET /dev/metrics` reports request/error counters, accumulated durations and retained bytes; completion counts include background work. [OTLP](../sdk/export/README.md) is an opt-in layer. Flush before tearing down the provided client and layers.
 
+Each journal entry is one completed segment. The Nuxt dashboard joins segments sharing an ID, uses the publisher span as the consumer's parent, and keeps the original HTTP response time distinct from end-to-end duration. Segment offsets use millisecond wall time; a late or evicted segment can leave a partial trace. Refresh the detail view after delivery. `Telemetry.Structural`, used by the external storefront and worker, writes sampled JSON to stdout with trace and span IDs, timing, kind, service, method and status. It omits names, routes, SQL, logs and fields. Use a collector to join processes; there is no remote dashboard or durable log archive in that layer.
+
 ## Storefront invariants
 
 - The input is a shopper name, total in integer minor units and a currency in the [checkout policy](../examples/storefront/checkout.json). The API is a demonstration, not a payments service. Orders are immutable through the API. A repeated create is **another order**.
-- The insert and publication share one PostgreSQL transaction. The receipt consumer claims work in bounded batches, writes by order ID with a create-only precondition and then acknowledges. A retry can see an existing receipt. An upload failure schedules another attempt. A read can return 404 before delivery.
+- The insert and publication share one PostgreSQL transaction. The receipt consumer claims work in bounded batches, writes by order ID with a create-only precondition and then acknowledges. A retry accepts an existing receipt only when its contents match. An upload failure schedules another attempt. A read can return 404 before delivery.
 - A single-order read uses a 60-second Redis cache. Cache failures fall back to Postgres. Direct SQL edits can make a cached order stale. The list returns up to 100 orders newest first.
-- `daily-summary` counts by currency. It is manual locally, scheduled at midnight UTC in the non-development example. A unique execution ID prevents retried executions from duplicating report rows. This scheduler does not elect a leader or persist missed ticks.
+- `daily-summary` counts by currency. It is manual locally and uses a [durable UTC cursor](../sdk/jobs/DURABILITY.md) at midnight on non-development deployments. PostgreSQL fences competing claims; a unique execution ID prevents retried effects from duplicating report rows.

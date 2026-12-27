@@ -79,6 +79,8 @@ See [service tests](events_tests.blood).
 
 ## System tests
 
+Provide `SystemTestPeer(move plan, active)` instead of `Gateway` on an isolated test listener. The public gateway rejects internal context headers by design. This fixture router accepts only a test ID from the active scopes and joins the peer's trace. It does not authenticate workloads. Never run it on public traffic; use [authenticated peers](../peers/README.md) for actual services.
+
 1. Start a loopback test peer. `plan.system_peer(caller, target, port)?`
    resolves it with the SDK client. Call `data.attach(mut ctx)?` and wrap the
    call in `data.track() { peer.call<str, str>(mut ctx, "POST", "/cart", item)? }?`.

@@ -1,0 +1,100 @@
+namespace senketsu
+
+pub struct ClickHouse {
+    pub name: str,
+    pub port: u16 = 8123,
+    pub migrations: str = "",
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum ClickHouseError {
+    Configuration,
+    InvalidParameter,
+    InvalidQuery,
+    TooLarge,
+    Unavailable,
+    Rejected(u16),
+    InvalidResponse,
+    MigrationIo,
+    InvalidMigration,
+    Digest,
+    Duplicate(u64),
+    Drift(u64),
+    InvalidHistory,
+    Dirty(u64),
+    Statement { version: u64, statement: u64 },
+    RecoveryMismatch,
+}
+
+priv const CLICKHOUSE_SQL_LIMIT: u64 = 262144
+priv const CLICKHOUSE_RESPONSE_LIMIT: u64 = 1048576
+priv const CLICKHOUSE_ROW_LIMIT: u64 = 4096
+
+@derive(std.Json)
+priv struct ClickHouseResult<T: std.Json> {
+    data: Vec<T>,
+    rows: u64,
+    exception: Option<str>,
+}
+
+priv fn clickhouse_parameter(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if letter(c) || (c >= 65 && c <= 90) || c == 95 || (i > 0 && c >= 48 && c <= 57) { continue }
+        return false
+    }
+    true
+}
+
+priv fn clickhouse_request(db: ClickHouse, sql: str, params: Vec<(str, str)>, read: bool)
+    -> http.ClientResponse needs { http.Client } fails { ClickHouseError } {
+    if db.port == 0 || db.name.len() > 63 || !valid_name(db.name.replace("-", "_"), "database")
+        || db.name.starts_with("encore_") || db.name.starts_with("encore-") {
+        fail .Configuration
+    }
+    if sql.len() > CLICKHOUSE_SQL_LIMIT || params.len() > 32 { fail .TooLarge }
+    if sql.trim().is_empty() || sql.contains("\0") { fail .InvalidQuery }
+    let url = "http://127.0.0.1:${db.port}/?database=${db.name}&wait_end_of_query=1&max_execution_time=10"
+    url.push("&default_format=JSON&output_format_json_quote_64bit_integers=0&result_overflow_mode=throw")
+    url.push("&max_result_rows=$CLICKHOUSE_ROW_LIMIT&max_result_bytes=$CLICKHOUSE_RESPONSE_LIMIT")
+    url.push(if read { "&readonly=2" } else { "&async_insert=0&mutations_sync=1&alter_sync=1" })
+    let names: Set<str> = Set.new()
+    for (name, value) in params {
+        if value.len() > 8192 { fail .TooLarge }
+        if !clickhouse_parameter(name) || !names.insert(name.clone()) || value.contains("\0") {
+            fail .InvalidParameter
+        }
+        url.push("&param_$name=")
+        let escaped = value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+        std.url.encode_component(mut url, escaped)
+        if url.len() > 8192 { fail .TooLarge }
+    }
+    let response = http.Client.post(url, .Text { data: sql.clone() }, http.RequestOptions {
+        timeout: .Some(http.ClientTimeout { connect_ms: 1000, headers_ms: 15000, idle_ms: 5000, total_ms: 15000 }),
+        max_response_bytes: .Some(CLICKHOUSE_RESPONSE_LIMIT),
+    }) catch {
+        http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } => fail .TooLarge,
+        _ => fail .Unavailable,
+    }
+    if response.status != 200 || response.header("x-clickhouse-exception-code").is_some() {
+        fail .Rejected(response.status)
+    }
+    if (response.header("x-clickhouse-query-id") ?? "").is_empty() { fail .InvalidResponse }
+    response
+}
+
+pub fn ClickHouse.query<T: std.Json>(db: ClickHouse, sql: str, params: Vec<(str, str)> = [])
+    -> Vec<T> needs { http.Client } fails { ClickHouseError } {
+    let response = clickhouse_request(db, sql, params, true)?
+    let result = response.json<ClickHouseResult<T>>() ?? fail .InvalidResponse
+    if result.exception.is_some() || result.rows != result.data.len() { fail .InvalidResponse }
+    if result.rows > CLICKHOUSE_ROW_LIMIT { fail .TooLarge }
+    move result.data
+}
+
+pub fn ClickHouse.exec(db: ClickHouse, sql: str, params: Vec<(str, str)> = [])
+    needs { http.Client } fails { ClickHouseError } {
+    let response = clickhouse_request(db, sql, params, false)?
+    if !response.body.is_empty() { fail .InvalidResponse }
+}

@@ -1,0 +1,109 @@
+namespace senketsu
+
+test "bucket ETag guards survive metadata replacement but not a content change" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-etag")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        for versioned in [false, true] {
+            let bucket = Bucket { name: if versioned { "history" } else { "current" }, versioned }
+            let key = "reports/today"
+            let original: Map<str, str> = Map.new()
+            original.insert("old", "discarded")
+            let first = bucket.upload_with(key, b"abcdef", metadata: original, content_type: "text/plain")?
+            let tags: Map<str, str> = Map.new()
+            tags.insert("owner", "alice")
+            let updated = bucket.replace_metadata_if_etag(key, tags, first.etag)?
+            assert updated.etag == first.etag && updated.revision != first.revision
+            assert !updated.metadata.contains("old") && updated.metadata.get("owner")? == "alice"
+            assert updated.content_type == "text/plain"
+            assert (try bucket.upload_if_match(key, b"no", first.revision)) is .Err(.PreconditionFailed)
+            assert (try bucket.upload_if_match(key, b"no", first.etag)) is .Err(.PreconditionFailed)
+            assert (try bucket.delete_if_etag(key, updated.revision)) is .Err(.PreconditionFailed)
+            assert bucket.download_range_if_etag(key, 1, 3, first.etag)? == std.bytes.of_str("bcd")
+            assert bucket.download_if_etag(key, first.etag)? == std.bytes.of_str("abcdef")
+            let next = bucket.upload_if_etag(key, b"xyz", first.etag)?
+            assert next.etag != first.etag && next.revision != updated.revision
+            assert bucket.attrs(key)?.metadata.is_empty()
+            assert next.content_type == "application/octet-stream"
+            assert (try bucket.upload_if_etag(key, b"no", first.etag)) is .Err(.PreconditionFailed)
+            assert (try bucket.replace_metadata_if_etag(key, tags, first.etag)) is .Err(.PreconditionFailed)
+            assert (try bucket.delete_if_etag(key, first.etag)) is .Err(.PreconditionFailed)
+            assert (try bucket.download_if_etag(key, first.etag)) is .Err(.PreconditionFailed)
+            assert (try bucket.download_range_if_etag(key, 0, 0, first.etag)) is .Err(.PreconditionFailed)
+            assert bucket.attrs(key)?.revision == next.revision
+            assert bucket.download(key)? == std.bytes.of_str("xyz")
+            let same = bucket.upload_with(key, b"xyz", condition: .MatchEtag { etag: next.etag.clone() }, metadata: tags.clone())?
+            assert same.etag == next.etag && same.revision != next.revision
+            assert bucket.attrs(key)?.metadata.get("owner")? == "alice"
+            assert (try bucket.delete_if_match(key, next.revision)) is .Err(.PreconditionFailed)
+            if versioned {
+                assert bucket.attrs_version(key, first.revision)?.metadata.get("old")? == "discarded"
+                assert bucket.attrs_version(key, updated.revision)?.metadata.get("owner")? == "alice"
+                assert bucket.download_version_range(key, first.revision, 1, 3)? == std.bytes.of_str("bcd")
+                assert bucket.download_version_range(key, same.revision, 2, 100)? == std.bytes.of_str("z")
+                assert (try bucket.download_version_range(key, same.revision, 3, 1)) is .Err(.InvalidRange)
+                assert (try bucket.attrs_version(key, "../bad")) is .Err(.InvalidRevision)
+            } else {
+                assert (try bucket.attrs_version(key, first.revision)) is .Err(.InvalidRevision)
+                assert (try bucket.download_version_range(key, same.revision, 0, 1)) is .Err(.InvalidRevision)
+            }
+            bucket.delete_if_etag(key, next.etag)?
+            assert !bucket.exists(key)?
+            assert (try bucket.upload_if_etag(key, b"no", next.etag)) is .Err(.PreconditionFailed)
+            assert (try bucket.replace_metadata_if_etag(key, tags, next.etag)) is .Err(.PreconditionFailed)
+            assert (try bucket.delete_if_etag(key, next.etag)) is .Err(.PreconditionFailed)
+            if versioned {
+                assert bucket.attrs_version(key, same.revision)?.metadata.contains("owner")
+                assert bucket.download_version_range(key, updated.revision, 1, 3)? == std.bytes.of_str("bcd")
+            }
+        }
+    }
+}
+
+test "bucket rejects unknown versions and stale ETags without reading an unrelated body" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-version-reads")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "history", versioned: true }
+        let bytes = Vec.filled<u8>(131072, 42)
+        let first = bucket.upload("key", bytes)?
+        let current = bucket.upload("key", bytes)?
+        provide { BucketBoundedFs(1024) } {
+            assert bucket.attrs_version("key", first.revision)?.size == bytes.len()
+            assert bucket.attrs_version("key", current.revision)?.size == bytes.len()
+            assert bucket.download_version_range("key", first.revision, 9000, 2)? == [42, 42]
+            assert (try bucket.download_version("key", bucket_digest("missing"))) is .Err(.NotFound)
+            assert (try bucket.download_if_etag("key", first.revision)) is .Err(.PreconditionFailed)
+            assert (try bucket.download_if_etag("key", first.etag)) is .Err(.Io { .. })
+        }
+    }
+}
+
+test "profiled bucket uses the active digest for content and archived conditions" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-sha-etag")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = (Bucket { name: "history", versioned: true }).profiled()
+        let local = bucket.upload("key", b"abcdef")?
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        let first = bucket.upload("key", b"abcdef")?
+        assert first.etag == secure_digest(b"abcdef")?
+        assert (try bucket.delete_if_etag("key", local.etag)) is .Err(.PreconditionFailed)
+        let tags: Map<str, str> = Map.new()
+        tags.insert("tag", "replacement")
+        let updated = bucket.replace_metadata_if_etag("key", tags, first.etag)?
+        assert bucket.download_if_etag("key", first.etag)? == std.bytes.of_str("abcdef")
+        assert bucket.download_range_if_etag("key", 1, 3, first.etag)? == std.bytes.of_str("bcd")
+        let next = bucket.upload_if_etag("key", b"other", first.etag)?
+        assert (try bucket.replace_metadata_if_etag("key", tags, first.etag)) is .Err(.PreconditionFailed)
+        assert (try bucket.upload_if_etag("key", b"no", first.etag)) is .Err(.PreconditionFailed)
+        bucket.delete_if_etag("key", next.etag)?
+        assert bucket.attrs_version("key", updated.revision)?.metadata.get("tag")? == "replacement"
+        assert bucket.download_version_range("key", first.revision, 1, 3)? == std.bytes.of_str("bcd")
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "local")
+        assert bucket.attrs("key")?.revision == local.revision
+    }
+}

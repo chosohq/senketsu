@@ -1,0 +1,134 @@
+namespace hello
+
+priv layer Books(gateway: bool): senketsu.Application {
+    fn handle(service: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {
+        let tenant = req.header("x-senketsu-meta-ctx-tenant")
+        if service != "book-store" || tenant.is_some() == gateway || req.header("traceparent").is_none() {
+            return http.Response.status(403)
+        }
+        let path = std.bytes.to_str(req.path()) ?? return http.Response.status(400)
+        let query = std.bytes.to_str(req.query()) ?? return http.Response.status(400)
+        let body = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+        if req.method() == .Get && path == "/shelves/a%20%3F%23%25%C3%A9/books/42" && body.is_empty() {
+            let expected = if gateway { "details=true" } else { "details=false&tag=x%26y%3D%2B%20%23%2F" }
+            if query == expected {
+                return http.Response.json(200, hello.books.Book {
+                    authors: [hello.books.Author { name: "Ada" }], title: "Notes",
+                })
+            }
+        }
+        if req.method() == .Post && path == "/books" && body == r#"[{"authors":[{"name":"Ada"}],"title":"Notes"}]"# {
+            let ids: Vec<i64> = [42]
+            return http.Response.json(201, ids)
+        }
+        if req.method() == .Patch && path == "/shelves/a/books/42" && body == r#"{"count":7}"# {
+            return http.Response.json(200, true)
+        }
+        http.Response.status(422)
+    }
+}
+
+priv layer InternalBooks(move plan: senketsu.Catalog): http.App
+    needs { senketsu.Application, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        plan.mount(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return reply }
+        let ctx = senketsu.Context.start(senketsu.RequestInfo {
+            method: http.method_name(req.method()), service: "book-store",
+            pattern: req.pattern.clone(), parent: req.header("traceparent") ?? "",
+        }) ?? return http.Response.status(503)
+        senketsu.Application.handle("book-store", req, mut ctx)
+    }
+}
+
+priv fn serve(move plan: senketsu.Catalog, gateway: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, http.RouteConflict } {
+    if !gateway {
+        for route in mut plan.services[2].routes { route.public = true }
+    }
+    let listener = http.listen_on(http.LOOPBACK, 0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("$port\n")?
+    provide { Books(gateway), senketsu.Telemetry.Local } {
+        if gateway {
+            provide { senketsu.Gateway(move plan) } { http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })? }
+        } else {
+            provide { InternalBooks(move plan) } { http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })? }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig {
+        allow_http: true, allow_private_ips: true,
+    }) } {
+        let doc = std.sys.Fs.read_text("plan.json") ?? return 1
+        let plan = std.json.decode<senketsu.Catalog>(doc) ?? return 2
+        plan.validate() ?? return 3
+        if std.sys.Env.arg(0) is .Some(mode) {
+            serve(move plan, mode == "gateway") ?? return 4
+            return 0
+        }
+        let internal = hello.books.Client.resolve(plan, "shop") ?? return 5
+        let gateway = hello.public_books.Client.resolve(plan, "shop") ?? return 6
+        let ctx = senketsu.Context.start(senketsu.RequestInfo {
+            service: "shop", method: "GET", pattern: "/order",
+        }) ?? return 7
+        let field: senketsu.RequestField<str> = senketsu.RequestField { name: "tenant" }
+        field.set(mut ctx, "sample") ?? return 8
+        let query = hello.books.Query_get_book { details: false, tag: .Some("x&y=+ #/") }
+        let book = internal.get_book(mut ctx, "a ?#%é", 42, query) ?? return 9
+        if book.title != "Notes" || book.rating.is_some() || book.authors[0].name != "Ada" { return 10 }
+        let ids = internal.add_books(mut ctx, [move book]) ?? return 11
+        if ids.len() != 1 || ids[0] != 42 { return 12 }
+        let inventory = hello.books.Inventory { count: 7 }
+        if !(internal.restock(mut ctx, "a", 42, inventory) ?? false) { return 13 }
+        let public_query = hello.public_books.Query_get_book { details: true }
+        let item = gateway.get_book(mut ctx, "a ?#%é", 42, public_query) ?? return 14
+        let public_ids = gateway.add_books(mut ctx, [move item]) ?? return 15
+        if public_ids.len() != 1 || public_ids[0] != 42 { return 16 }
+        0
+    }
+}
+
+test "generated bindings reject missing grants, arbitrary origins, unsafe paths and invalid responses" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, http.Client.Stub(.empty()) } {
+        let plan = senketsu.Catalog { app: "library", services: [
+            senketsu.Service { name: "shop", calls: ["book-store"] }, senketsu.Service { name: "book-store" },
+        ] }
+        std.sys.Env.Test.set("SENKETSU_SERVICE_BOOK_STORE", "http://books")
+        assert (try hello.public_books.Client.resolve(plan, "shop")) is .Err(.Configuration)
+        std.sys.Env.Test.set("SENKETSU_GATEWAY", "http://gateway@bad")
+        assert (try hello.public_books.Client.resolve(plan, "shop")) is .Err(.Configuration)
+        std.sys.Env.Test.set("SENKETSU_GATEWAY", "http://gateway")
+        assert (try hello.books.Client.resolve(plan, "other")) is .Err(.Forbidden)
+        assert (try hello.public_books.Client.resolve(plan, "other")) is .Err(.Forbidden)
+        let client = hello.books.Client.resolve(plan, "shop")?
+        let ctx = senketsu.Context.start(senketsu.RequestInfo {
+            service: "shop", method: "GET", pattern: "/order",
+        })?
+        let query = hello.books.Query_get_book { details: false }
+        for invalid in ["", ".", "..", "a/b", "../other", "a\\b", "a\r\n"] {
+            assert (try client.get_book(mut ctx, invalid, 42, query)) is .Err(.Configuration)
+        }
+        let large = ""
+        for _ in 0..8193 { large.push("x") }
+        assert (try client.get_book(mut ctx, large, 42, query)) is .Err(.Configuration)
+        query.tag = .Some(large)
+        assert (try client.get_book(mut ctx, "a", 42, query)) is .Err(.Configuration)
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_post("/books", 302, "[]")
+        assert (try client.add_books(mut ctx, [])) is .Err(.Status(302))
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/books", 201, r#"["not an integer"]"#)
+        assert (try client.add_books(mut ctx, [])) is .Err(.InvalidResponse)
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        assert (try hello.public_books.Client.resolve(plan, "shop")) is .Err(.Configuration)
+    }
+}

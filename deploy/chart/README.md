@@ -13,7 +13,7 @@ helm template shop "$chart" -f "$chart/values-$target.yaml" --kube-version 1.33.
 bash tests/chart.sh
 ```
 
-The test needs Linux amd64, Bash, curl, tar, sha256sum, jq, OpenSSL 3 and Docker. It downloads checksum-pinned Helm, yq and kubeconform, uses revision-pinned Kubernetes and cert-manager schemas, checks nine renders and both issuer examples, and runs the rendered HAProxy command locally with disposable certificates. It simulates kubelet restarting the edge after rotation. It does **not** contact a cluster, ACME, DNS providers or cloud APIs, or test controller behavior.
+The test needs Linux amd64, Bash, curl, tar, sha256sum, jq, OpenSSL 3 and Docker. It downloads checksum-pinned Helm, yq and kubeconform, uses revision-pinned Kubernetes and cert-manager schemas, checks eleven renders and both issuer examples, and runs the rendered HAProxy command locally with disposable certificates. It simulates kubelet restarting the edge after rotation. It does **not** contact a cluster, ACME, DNS providers or cloud APIs, or test controller behavior.
 
 ## Target prerequisites
 
@@ -35,7 +35,8 @@ Put environment-specific overrides in a separate file, e.g. `site.yaml` outside 
 
 - `postgres.host` and `redis.host` must resolve in the pod and match the respective server certificate SANs. Set `postgres.cidr` and `redis.cidr` to narrow, reachable external IPv4 ranges. The policy permits TCP 5432 and 6379 respectively and cluster DNS; set `dnsCIDR` for a node-local or custom DNS resolver. Verify CNI behavior after NAT. Cloud runtimes additionally allow outbound HTTPS and, on GKE, metadata. Limit HTTPS to the required provider endpoints using a separate egress firewall. NetworkPolicies are additive.
 - Follow the [secure profile](../secure/README.md) for a clean PostgreSQL `orders` database (`hostssl cert`, role = client CN), and a dedicated TLS-only, client-certificate-required Redis with restricted ACLs. PgBouncer verifies the PostgreSQL server name and chain; HAProxy verifies the Redis name and chain and sends SNI. These are **not** drop-in RDS, Cloud SQL, ElastiCache or Memorystore authentication adapters.
-- **Self-hosted only:** `receipts.claimName` must reference a dedicated private PVC writable by UID/GID 65532. Prefer encrypted `ReadWriteOncePod` storage with backups. Only the storefront mounts `/data`. The claim is not deleted by Helm. Cloud targets use the bound bucket, without a PVC. All targets have one replica and `Recreate` updates; this is not HA.
+- **Self-hosted only:** `receipts.claimName` must reference a dedicated private PVC writable by UID/GID 65532. Prefer encrypted `ReadWriteOncePod` storage with backups. Only the storefront mounts `/data`. The claim is not deleted by Helm. This mode requires one replica and `Recreate` updates.
+- **Cloud only:** use `replicas` (1–16, default 1) for shared database, queue and bucket deployments. Each pod runs an API, scheduler and worker. Rolling updates have one surge pod and zero planned unavailable replicas. Above one replica, the chart adds a disruption budget and a soft node spread preference. Size database pools for surge capacity. Run migrations first and ensure overlapping versions use compatible payloads, grants and schedules. These controls do not guarantee HA.
 - Pre-create distinct namespace Secrets from a trusted PKI via a secret manager. Use separate trust domains for callers, PostgreSQL and Redis clients. Keep all CA signing keys elsewhere.
 
 | Value | Required PEM keys | Mounted by |
@@ -66,4 +67,4 @@ helm install shop-migrate "$chart" -n shop "${values[@]}" --set migration.enable
 helm uninstall shop-migrate -n shop
 ```
 
-The Job has a separate pod, unannotated ServiceAccount and owner-only PgBouncer; its native sidecar stops when `migrate` exits. Inspect and remove a failed Job before retrying. As the database owner, apply [grants.sql](../secure/grants.sql) in `orders` after migrations. Then run `helm upgrade --install shop "$chart" -n shop "${values[@]}" --wait`. Verify `/readyz` via HTTPS using the correct server trust and a valid caller certificate, and verify that anonymous calls fail. Back up the database and receipts together. Do not run overlapping migrations or runtime replicas.
+The Job has a separate pod, unannotated ServiceAccount and owner-only PgBouncer; its native sidecar stops when `migrate` exits. Inspect and remove a failed Job before retrying. As the database owner, apply [grants.sql](../secure/grants.sql) in `orders` after migrations. Then run `helm upgrade --install shop "$chart" -n shop "${values[@]}" --wait`. Verify `/readyz` via HTTPS using the correct server trust and a valid caller certificate, and verify that anonymous calls fail. Back up the database and receipts together. Do not run overlapping migrations.

@@ -55,7 +55,7 @@ docker compose --profile migrate run --no-deps --rm migrate
 docker compose --profile migrate rm -sf migration-provider
 ```
 
-4. As the database owner, run [grants.sql](grants.sql) **in `orders`**. The application needs no DDL, migration history or subscription-registration rights. Start the runtime with `docker compose up -d --wait storefront`. Check `/readyz` through HTTPS using the gateway name and a valid client certificate. `docker compose down` stops the stack without removing its receipt volume. Back up and restore the volume together with the database.
+4. As the database owner, run [grants.sql](grants.sql) **in `orders`**, including after an upgrade that introduces the durable scheduler. The application needs no DDL, migration history or subscription-registration rights. It can advance the cron cursor, but cannot register or rename jobs. Start the runtime with `docker compose up -d --wait storefront`. Check `/readyz` through HTTPS using the gateway name and a valid client certificate. `docker compose down` stops the stack without removing its receipt volume. Back up and restore the volume together with the database.
 
 ## SDK contract
 

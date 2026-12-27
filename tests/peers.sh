@@ -114,8 +114,9 @@ wait_for "$public/reports/7"
 [[ $(code "$public$private" "${spoof[@]}") == 404 ]]
 [[ $(code --unix-socket "$SENKETSU_PEER_SOCKET" "http://localhost$private" -H "$tenant" -H 'X-Senketsu-Caller: reports') == 401 ]]
 for id in 7 42 123; do
-    request -f -D headers "$public/reports/$id" "${spoof[@]}" \
-        -H 'X-Senketsu-Meta-Ctx-Tenant: ImZvcmdlZCI' \
+    [[ $(code "$public/reports/$id" "${spoof[@]}" -H 'X-Senketsu-Meta-Ctx-Tenant: ImZvcmdlZCI') == 403 ]]
+    request -f -D headers "$public/reports/$id" -H 'X-Senketsu-Caller: indexer' \
+        -H "X-Senketsu-Peer-SHA256: $(pin indexer)" \
         -H 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00' >answer
     trace=$(grep -i '^x-trace-id: ' headers | tr -d '\r' | cut -d' ' -f2)
     [[ $trace =~ ^[0-9a-f]{32}$ && $trace != 4bf92f3577b34da6a3ce929d0e0e4736 ]]

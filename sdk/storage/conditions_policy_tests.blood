@@ -1,0 +1,104 @@
+namespace senketsu
+
+test "bucket public URLs require a deliberate HTTPS base and escape object keys" {
+    let bucket = Bucket { name: "media" }
+    assert (try bucket.public_url("key")) is .Err(.PrivateBucket)
+    assert (try bucket.profiled().public_url("key")) is .Err(.PrivateBucket)
+    for base in ["http://media.example", "https://user@media.example", "https://media.example/?k=v",
+        "https://media.example/#fragment", "file:///tmp", "https://media.example\\other"] {
+        bucket.public_base_url = .Some(base.clone())
+        assert (try bucket.public_url("key")) is .Err(.InvalidPublicUrl)
+    }
+    bucket.public_base_url = .Some("https://media.example/files")
+    assert (try bucket.public_url("../key")) is .Err(.InvalidKey)
+    assert bucket.public_url("docs/a b?%#")? == "https://media.example/files/docs/a%20b%3F%25%23"
+    bucket.public_base_url = .Some("https://media.example/files/")
+    assert bucket.profiled().public_url("a/b")? == "https://media.example/files/a/b"
+}
+
+test "bucket holds survive metadata and reopen, reject shortening, and require clock-checked release" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-retain")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "archive", versioned: true, object_retention: true }
+        let plain = Bucket { name: "archive" }
+        let key = "invoice"
+        assert (try plain.upload_with(key, b"no", retain_until: .Some(10))) is .Err(.InvalidRetention)
+        assert (try bucket.upload_with(key, b"no", retain_until: .Some(0))) is .Err(.InvalidRetention)
+        assert (try bucket.upload_with(key, b"no", retain_until: .Some(std.i64.MAX))) is .Err(.InvalidRetention)
+        assert (try bucket.extend_retention(key, 20)) is .Err(.NotFound)
+        let saved = bucket.upload_with(key, b"important", retain_until: .Some(10))?
+        let extended = bucket.extend_retention(key, 20)?
+        assert extended.retain_until == .Some(20) && extended.etag == saved.etag
+        assert (try bucket.extend_retention(key, 19)) is .Err(.Retained)
+        assert (try bucket.delete_if_match(key, saved.revision)) is .Err(.PreconditionFailed)
+        assert (try bucket.delete_if_etag(key, saved.etag)) is .Err(.Retained)
+        assert (try bucket.upload_if_etag(key, b"no", saved.etag)) is .Err(.Retained)
+        assert (try bucket.upload_stream(key, 0, .{}) { .None }) is .Err(.Retained)
+        assert (try plain.delete(key)) is .Err(.Retained)
+        assert (try plain.upload(key, b"no")) is .Err(.Retained)
+        let tags: Map<str, str> = Map.new()
+        tags.insert("name", "invoice")
+        let current = bucket.replace_metadata_if_etag(key, tags, saved.etag)?
+        assert current.retain_until == .Some(20)
+        assert plain.attrs(key)?.retain_until == .Some(20)
+        assert bucket.attrs_version(key, saved.revision)?.retain_until == .Some(10)
+        std.sys.Clock.Test.advance(std.time.seconds(19))
+        assert (try bucket.release_expired_retention(key, current.revision)) is .Err(.Retained)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert (try bucket.release_expired_retention(key, extended.revision)) is .Err(.PreconditionFailed)
+        let released = bucket.release_expired_retention(key, current.revision)?
+        assert released.retain_until.is_none() && released.etag == saved.etag
+        assert bucket.attrs(key)?.metadata.get("name")? == "invoice"
+        bucket.delete_if_etag(key, saved.etag)?
+        assert bucket.download_version(key, current.revision)? == std.bytes.of_str("important")
+    }
+}
+
+test "profiled bucket enforces holds on streamed and legacy content" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-sha-retain")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        let bucket = (Bucket { name: "docs", object_retention: true }).profiled()
+        let options = UploadOptions { retain_until: .Some(5) }
+        let saved = bucket.upload_stream("file", 0, options) { .None }?
+        let extended = bucket.extend_retention("file", 10)?
+        assert (try bucket.extend_retention("file", 8)) is .Err(.Retained)
+        assert (try bucket.delete("file")) is .Err(.Retained)
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let _ = bucket.release_expired_retention("file", extended.revision)?
+        let plain = bucket.upload_if_etag("file", b"clear", saved.etag)?
+        assert !std.json.encode(plain).contains("retain_until")
+        assert bucket.attrs("file")?.retain_until.is_none()
+    }
+}
+
+test "bucket lifecycle parsing enforces boundaries, transition order, versions and retention" {
+    let bucket = Bucket { name: "docs" }
+    let good = r#"[{"prefix":"tmp/","move_to_infrequent_after_days":30,"move_to_cold_after_days":60,"delete_after_days":61}]"#
+    let valid = bucket.parse_lifecycle(good, retention_days: .Some(61))?
+    assert valid[0].prefix == "tmp/"
+    assert (try bucket.parse_lifecycle(good, retention_days: .Some(62))) is .Err(.InvalidLifecycle)
+    assert (try bucket.parse_lifecycle(good, automatic_tiering: true)) is .Err(.InvalidLifecycle)
+    assert (try bucket.parse_lifecycle(good, retention_days: .Some(0))) is .Err(.InvalidRetention)
+    for bad in [
+        r#"[{}]"#, r#"[{"prefix":"only"}]"#, r#"[{"move_to_infrequent_after_days":29}]"#,
+        r#"[{"move_to_infrequent_after_days":30,"move_to_cold_after_days":59}]"#,
+        r#"[{"move_to_cold_after_days":50,"delete_after_days":50}]"#,
+        r#"[{"delete_after_days":0}]"#, r#"[{"delete_after_days":36501}]"#, r#"[{"delete_after_days":1.5}]"#,
+        r#"[{"delete_after_days":30,"misspelled":40}]"#,
+        r#"[{"delete_noncurrent_after_days":2}]"#, r#"[{"keep_noncurrent_versions":3}]"#,
+    ] {
+        assert (try bucket.parse_lifecycle(bad)) is .Err(.InvalidLifecycle)
+    }
+    bucket.versioned = true
+    let _ = bucket.parse_lifecycle(r#"[{"delete_noncurrent_after_days":1,"keep_noncurrent_versions":36500}]"#)?
+    let rule = LifecycleRule { delete_after_days: .Some(1) }
+    let rules = Vec.filled<LifecycleRule>(100, rule.clone())
+    bucket.validate_lifecycle(rules)?
+    rules.push(move rule)
+    assert (try bucket.validate_lifecycle(rules)) is .Err(.InvalidLifecycle)
+}

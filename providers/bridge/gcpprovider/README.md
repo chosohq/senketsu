@@ -6,7 +6,7 @@ Use the `bindings` output from [`deploy/gcp`](../../../deploy/gcp/outputs.tf), n
 
 | Binding value | Role | Permissions used |
 | --- | --- | --- |
-| Bucket name | [`roles/storage.objectUser`](https://cloud.google.com/storage/docs/access-control/iam-json) | `storage.objects.get`, `storage.objects.list`, `storage.objects.create`, `storage.objects.delete` (also needed to overwrite) |
+| Bucket name | [Custom role with only the emitted permissions](https://cloud.google.com/storage/docs/access-control/iam-json) | `storage.objects.get`, `storage.objects.list`, `storage.objects.create`, `storage.objects.delete` (also needed to overwrite) as declared. `role = null` in the plan denotes a custom role. |
 | `projects/PROJECT/topics/TOPIC` | [`roles/pubsub.publisher`](https://cloud.google.com/pubsub/docs/access-control) | `pubsub.topics.publish` |
 | `projects/PROJECT/subscriptions/SUBSCRIPTION` | [`roles/pubsub.subscriber`](https://cloud.google.com/pubsub/docs/access-control) | `pubsub.subscriptions.consume` |
 | `projects/PROJECT/secrets/SECRET` | [`roles/secretmanager.secretAccessor`](https://cloud.google.com/secret-manager/docs/access-control) | `secretmanager.versions.access` |
