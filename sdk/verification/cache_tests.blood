@@ -129,7 +129,7 @@ priv fn redis_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoEr
 
 @derive(Copy, Eq, Hash)
 priv enum RedisOp {
-    Json, Variadic, Finite, Shape, Miss, Expiry, Bytes, Scores, Bounds, Range, StreamFields, Geo, Closed,
+    Json, Variadic, Finite, Shape, Miss, Expiry, Bytes, Scores, Bounds, Range, StreamFields, Geo, Closed, PipelineTransport,
     Conditional, Deadline, ReadChange, Counter, MultiWrite, Transfer, Hash, List, Move, Set, Store, Sort, Bit, Hll, Stream,
 }
 
@@ -189,6 +189,21 @@ priv fn redis_exchange(op: RedisOp, i: u64, mut conn: CacheConnection, peer: std
                 else { (try conn.command(["SET", "k", "v"])).err() }
             if occupied || present { answer == .Some(.Closed) && redis_received(peer)?.is_empty() }
             else { redis_check(peer, ["SET", key.clone(), "v"], answer.is_none())? }
+        },
+        .PipelineTransport => {
+            let commands: Vec<Vec<str>> = [["INCR", "k"], ["LLEN", "k"], ["INCR", "k"]]
+            let incr = redis_frame(["INCR", key.clone()])
+            let wire = "$incr${redis_frame(["LLEN", key.clone()])}$incr"
+            let replies = [":1", "-WRONGTYPE data", ":2"]
+            for j in 0..i { redis_reply(peer, replies[j])? }
+            if i < replies.len() { std.sys.Net.shutdown_write(peer)? }
+            let result = try conn.pipeline_exec(commands)
+            if redis_received(peer)? != wire { return false }
+            if i == replies.len() {
+                return result.err() == .Some(.Server([(1, .WrongType)])) && !conn.is_closed()
+            }
+            result is .Err(.Transport(.Connection)) && conn.is_closed()
+                && (try conn.pipeline_exec(commands)) is .Err(.Transport(.Closed)) && redis_received(peer)?.is_empty()
         },
         .Variadic => {
             let items: Vec<str> = if present { ["v"] } else { [] }
@@ -646,7 +661,7 @@ test "proof cache-stream-fields" {
 @derive(Copy, Eq, Hash)
 priv enum RedisSlot { Write, Local, Queue, Unexpected, Runtime }
 @derive(Copy, Eq, Hash)
-priv enum RedisBatchRule { Pipeline, Validation, Queue, Execution }
+priv enum RedisBatchRule { Pipeline, Preflight, Aggregate, Validation, Queue, Execution }
 @derive(Eq, Hash)
 priv struct RedisBatch {
     slots: Vec<RedisSlot> = [],
@@ -656,7 +671,7 @@ priv struct RedisBatch {
 @derive(Copy)
 priv struct RedisBatchModel { rule: RedisBatchRule }
 
-priv fn check_redis_batch(s: RedisBatch, pipeline: bool, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+priv fn check_redis_batch(s: RedisBatch, rule: RedisBatchRule, mut conn: CacheConnection, peer: std.os.Fd) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
     let commands: Vec<Vec<str>> = []
     let expected: Vec<Result<redis.Value, CacheError>> = []
@@ -691,9 +706,31 @@ priv fn check_redis_batch(s: RedisBatch, pipeline: bool, mut conn: CacheConnecti
             }
         }
     }
-    if pipeline {
+    if rule is .Pipeline {
         if !response.is_empty() { std.sys.Net.send(peer, response)? }
         return conn.pipeline(commands)? == expected && redis_received(peer)? == wire
+    }
+    if rule is .Preflight | .Aggregate {
+        if (try conn.pipeline_exec([])) != .Ok([]) || !redis_received(peer)?.is_empty() { return false }
+        let values: Vec<redis.Value> = []
+        let errors: Vec<(u64, CacheError)> = []
+        for i in 0..expected.len() {
+            match expected[i] {
+                .Err(.InvalidCommand) => {
+                    let result = try conn.pipeline_exec(commands)
+                    return result.err() == .Some(.Rejected { index: i, error: .InvalidCommand })
+                        && redis_received(peer)?.is_empty() && !conn.is_closed()
+                },
+                .Err(e) => errors.push((i, e)),
+                .Ok(value) => values.push(value.clone()),
+            }
+        }
+        std.sys.Net.send(peer, response)?
+        let result = try conn.pipeline_exec(commands)
+        let ok = if errors.is_empty() { result == .Ok(values) } else { result == .Err(.Server(errors)) }
+        if !ok || redis_received(peer)? != wire { return false }
+        redis_reply(peer, "+PONG")?
+        return redis_check(peer, ["PING"], conn.command(["PING"])? == .SimpleString("PONG"))?
     }
     if s.slots.contains(.Local) {
         return (try conn.transaction(commands)) is .Err(.InvalidCommand) && redis_received(peer)?.is_empty()
@@ -721,10 +758,10 @@ impl SafetyRule<RedisBatch, RedisSlot> for RedisBatchModel {
             return
         }
         out.push(.Write)
-        if m.rule is .Pipeline | .Validation { out.push(.Local) }
-        if m.rule is .Pipeline | .Queue { out.push(.Queue) }
+        if m.rule is .Pipeline | .Preflight | .Validation { out.push(.Local) }
+        if m.rule is .Pipeline | .Preflight | .Aggregate | .Queue { out.push(.Queue) }
         if m.rule is .Queue { out.push(.Unexpected) }
-        if m.rule is .Pipeline | .Execution { out.push(.Runtime) }
+        if m.rule is .Pipeline | .Preflight | .Aggregate | .Execution { out.push(.Runtime) }
     }
     fn step(_m: Self, s: RedisBatch, a: RedisSlot) -> Option<RedisBatch> {
         let n = s.clone()
@@ -744,18 +781,25 @@ impl SafetyRule<RedisBatch, RedisSlot> for RedisBatchModel {
             defer std.sys.Net.close_quiet(move peer)
             let adverse = match m.rule {
                 .Pipeline => s.slots.contains(.Local) && s.slots.contains(.Runtime) && s.slots.contains(.Write),
+                .Preflight => s.slots.contains(.Local),
+                .Aggregate => s.slots.contains(.Runtime) || s.slots.contains(.Queue),
                 .Validation => s.slots[0] is .Write && s.slots[2] is .Local,
                 .Queue => s.slots[0] is .Write && !(s.slots[2] is .Write),
                 .Execution => s.slots[1] is .Runtime && s.slots[2] is .Write && !s.aborted,
             }
-            observe(check_redis_batch(s, m.rule is .Pipeline, mut conn, peer) ?? false, adverse)
+            observe(check_redis_batch(s, m.rule, mut conn, peer) ?? false, adverse)
         }
     }
 }
 
+priv fn redis_pipeline_transport(i: u64) -> Observation { observe(redis_io(.PipelineTransport, i), i < 3) }
+
 test "proof cache-pipeline" {
     provide { std.sys.SystemStdio } {
         assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-pipeline", RedisBatchModel { rule: .Pipeline })
+        assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-pipeline-preflight", RedisBatchModel { rule: .Preflight })
+        assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-pipeline-exec", RedisBatchModel { rule: .Aggregate })
+        assert_inputs("cache-pipeline-transport", 4, redis_pipeline_transport)
         assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-transaction-validation", RedisBatchModel { rule: .Validation })
         assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-transaction-queue", RedisBatchModel { rule: .Queue })
         assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-transaction-exec", RedisBatchModel { rule: .Execution })
@@ -1558,6 +1602,8 @@ priv struct FixtureWork {
     stop_at: u64 = 0,
     timeout: u64 = 0,
     elapsed: u64 = 0,
+    quiet_since_ns: Option<u64> = .None,
+    quiet_ms: u64 = 0,
     polled: bool = false,
     status: FixturePoll = .Busy,
     requests: u64 = 0,
@@ -1568,10 +1614,12 @@ priv struct FixtureWorkModel { rule: FixtureWorkRule }
 
 impl SafetyRule<FixtureWork, FixtureWorkStep> for FixtureWorkModel {
     fn init(m: Self, mut out: Vec<FixtureWork>) {
-        out.push(FixtureWork {})
+        out.push(FixtureWork { timeout: if m.rule is .Settlement { 60 } else { 0 } })
         if m.rule is .Deadline {
             out.push(FixtureWork { timeout: 7 })
-            out.push(FixtureWork { timeout: 30000 })
+            out.push(FixtureWork { timeout: 40 })
+            out.push(FixtureWork { timeout: 60 })
+            out.push(FixtureWork { timeout: SETTLE_TIMEOUT_MS })
         }
     }
     fn actions(m: Self, s: FixtureWork, mut out: Vec<FixtureWorkStep>) {
@@ -1615,21 +1663,34 @@ impl SafetyRule<FixtureWork, FixtureWorkStep> for FixtureWorkModel {
             .BadSnapshot => n.status = .Error,
             .Advance => {
                 n.elapsed = if s.timeout > 10 && s.elapsed == 0 { s.timeout - 1 } else { s.timeout }
+                n.quiet_ms = if s.requests == 0 && s.deliveries == 0 { s.quiet_ms + (n.elapsed - s.elapsed) } else { 0 }
+                n.polled = false
                 n.status = .Busy
             },
             .Poll => {
                 n.polled = true
                 n.requests = (s.rows & 1) + (s.rows >> 1)
                 n.deliveries = if s.stored && !s.terminal { 1 } else { 0 }
-                n.status = if n.requests + n.deliveries == 0 { .Quiet }
-                    else if n.elapsed >= s.timeout { .Timeout } else { .Waiting }
+                let window = SettleWindow { start_ns: 0, timeout_ms: s.timeout, quiet_since_ns: s.quiet_since_ns }
+                let result = try settlement_sample(mut window, s.elapsed * 1_000_000, n.requests.to_i64(), n.deliveries.to_i64())
+                n.quiet_since_ns = window.quiet_since_ns
+                n.status = match result {
+                    .Ok(true) => .Quiet,
+                    .Ok(false) => .Waiting,
+                    .Err(.Timeout { requests, deliveries }) => {
+                        n.requests = requests.to_u64()
+                        n.deliveries = deliveries.to_u64()
+                        .Timeout
+                    },
+                    _ => .Error,
+                }
             },
         }
         .Some(move n)
     }
     fn audit(m: Self, s: FixtureWork) -> Observation {
         let pending = s.job is .Queued | .Leased | .Retry
-        let quiet = s.callers == 0 && !pending
+        let quiet = s.callers == 0 && !pending && s.quiet_ms >= 60
         let requests: u64 = match s.callers { 0 => 0, 3 => 2, _ => 1 }
         let counts = s.requests == requests && s.deliveries == (if pending { 1 } else { 0 })
         match m.rule {
@@ -1647,6 +1708,7 @@ impl SafetyRule<FixtureWork, FixtureWorkStep> for FixtureWorkModel {
                 observe(counts && (s.status is .Quiet) == quiet, pending && s.foreign)
             },
             .Deadline => {
+                if SETTLE_TIMEOUT_MS != 30_000 { return .Violation }
                 if s.status is .Busy { return .Pending }
                 let expected: FixturePoll = if quiet { .Quiet } else if s.elapsed < s.timeout { .Waiting } else { .Timeout }
                 observe(counts && s.status == expected, s.status is .Timeout && s.callers != 0 && pending)
@@ -1661,6 +1723,188 @@ test "proof cache-fixture-tracking" {
         assert_rule<FixtureWorkModel, FixtureWork, FixtureWorkStep>("cache-fixture-worker", FixtureWorkModel { rule: .Worker })
         assert_rule<FixtureWorkModel, FixtureWork, FixtureWorkStep>("cache-fixture-settlement", FixtureWorkModel { rule: .Settlement })
         assert_rule<FixtureWorkModel, FixtureWork, FixtureWorkStep>("cache-fixture-deadline", FixtureWorkModel { rule: .Deadline })
+    }
+}
+
+priv fn fixture_quiet(i: u64) -> Observation {
+    if i >= 36 {
+        let window = SettleWindow { start_ns: 10, timeout_ms: 100, quiet_since_ns: .Some(20) }
+        let result = try settlement_sample(mut window, if i == 36 { 9 } else { 19 }, 0, 0)
+        return observe(if i == 36 { result is .Err(.Timeout { requests: 0, deliveries: 0 }) } else { result is .Ok(false) }, true)
+    }
+    let delays: Vec<u64> = [0, 999_999, 10_000_000]
+    let intervals: Vec<u64> = [0, 59_000_000, 59_999_999, 60_000_000, 60_000_001, 70_000_000]
+    let start = if i < 18 { 0 } else { std.u64.MAX - 100_000_000 }
+    let first = start + delays[i / 6 % 3]
+    let window = SettleWindow { start_ns: start, timeout_ms: std.u64.MAX }
+    if settlement_sample(mut window, first, 0, 0) ?? true { return .Violation }
+    let result = try settlement_sample(mut window, first + intervals[i % 6], 0, 0)
+    let early = i % 6 < 3
+    observe(result is .Ok(done) && done != early, early)
+}
+
+priv fn fixture_quiet_reset(i: u64) -> Observation {
+    provide { std.sys.Clock.Test } {
+        let arrival = i % 7 * 10
+        let requests = (i / 7 % 2).to_i64()
+        let deliveries = (i / 14 % 2).to_i64()
+        let interrupted = requests != 0 || deliveries != 0
+        let finish = if interrupted { arrival + 70 } else { 60 }
+        let expire = i >= 28
+        let expected = if expire { finish - 10 } else { finish }
+        let window = SettleWindow { start_ns: 0, timeout_ms: expected }
+        let result = try wait_for_settlement(mut window) {
+            if std.sys.Clock.Test.reading() == arrival * 1_000_000 { (requests, deliveries) } else { (0, 0) }
+        }
+        let valid = if expire { result is .Err(.Timeout { requests: 0, deliveries: 0 }) } else { result.is_ok() }
+        observe(valid && std.sys.Clock.Test.reading() == expected * 1_000_000, interrupted)
+    }
+}
+
+priv fn fixture_sampling(i: u64) -> Observation {
+    fixture_poll_history(i) ?? .Violation
+}
+
+priv fn fixture_poll_history(i: u64) -> Observation fails { TestError, pg.Error } {
+    provide { std.sys.Clock.Test } {
+        let timeouts: Vec<u64> = [0, 7, 40, 59, 60, 61, 100]
+        let timeout_ms = timeouts[i % 7]
+        let slow = i / 7 % 2 == 1
+        let failure = i / 14
+        let window = SettleWindow { start_ns: 0, timeout_ms }
+        let calls: u64 = 0
+        let regular = true
+        let result: FixturePoll = try {
+            wait_for_settlement(mut window) {
+                let offset: u64 = if slow && calls > 0 { 10 } else { 0 }
+                if std.sys.Clock.Test.reading() != (calls * 10 + offset) * 1_000_000 { regular = false }
+                calls += 1
+                if failure == calls { fail pg.Error.Codec("broken snapshot") }
+                if slow && calls == 1 { std.sys.Clock.Test.advance(std.time.millis(10)) }
+                (0, 0)
+            }?
+            .Quiet
+        } catch {
+            pg.Error.Codec(_) => .Error,
+            TestError.Timeout { requests: 0, deliveries: 0 } => .Timeout,
+            _ => ?,
+        }
+        let first: u64 = if slow { 10 } else { 0 }
+        let deadline = (timeout_ms + 9) / 10 * 10
+        let finish = std.num.clamp(deadline, first, first + 60)
+        let samples = (finish - first) / 10 + 1
+        if failure > 0 && failure <= samples {
+            let at = if failure == 1 { 0 } else { first + (failure - 1) * 10 }
+            return observe(regular && calls == failure && std.sys.Clock.Test.reading() == at * 1_000_000 &&
+                result is .Error, true)
+        }
+        let valid = if finish == first + 60 { result is .Quiet } else { result is .Timeout }
+        observe(regular && valid && calls == samples && std.sys.Clock.Test.reading() == finish * 1_000_000, false)
+    }
+}
+
+test "proof cache-fixture-quiet" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-fixture-quiet", 38, fixture_quiet)
+        assert_inputs("cache-fixture-quiet-reset", 56, fixture_quiet_reset)
+        assert_inputs("cache-fixture-sampling", 112, fixture_sampling)
+    }
+}
+
+priv fn fixture_count_reply(columns: [Option<str>], rows: u64) -> Vec<u8> {
+    let reply: Vec<u8> = []
+    sql_frame(mut reply, '1', [])
+    sql_frame(mut reply, '2', [])
+    let desc: Vec<u8> = [0, columns.len().to_u8()]
+    let row: Vec<u8> = [0, columns.len().to_u8()]
+    for value in columns {
+        desc.push_str("count\0")
+        desc.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 8, 255, 255, 255, 255, 0, 0])
+        if value is .Some(text) {
+            row.push_u32_be(text.len().to_u32())
+            row.push_str(text)
+        } else { row.push_u32_be(0xffffffff) }
+    }
+    sql_frame(mut reply, 'T', desc)
+    for _ in 0..rows { sql_frame(mut reply, 'D', row) }
+    sql_done(mut reply, "SELECT $rows", 'I')
+    reply
+}
+
+priv fn fixture_count_query(reply: Vec<u8>) -> Option<(Option<(i64, i64)>, str)> {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (conn, server) = sql_connect(reply) ?? return .None
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let counts: Option<(i64, i64)> = try test_work_counts(mut conn)
+        let wire = sql_sent(server) ?? return .None
+        .Some((counts, wire))
+    }
+}
+
+priv fn fixture_snapshot(i: u64) -> Observation {
+    let first: Option<str> = .Some("2")
+    let second: Option<str> = .Some("3")
+    let rows: u64 = 1
+    match i {
+        0 => { first = .Some("0"); second = .Some("0") },
+        2 => rows = 0,
+        3 => rows = 2,
+        4 => first = .None,
+        5 => second = .None,
+        6 => first = .Some("no"),
+        7 => second = .Some("-1"),
+        8 => first = .Some("-1"),
+        9 => second = .Some("9223372036854775808"),
+        _ => (),
+    }
+    let reply: Vec<u8> = []
+    if i == 10 { sql_fail(mut reply, "22012", 'I') }
+    else if i == 11 { reply = fixture_count_reply([first], rows) }
+    else { reply = fixture_count_reply([first, second], rows) }
+    let .Some((counts, wire)) = fixture_count_query(reply) else { return .Violation }
+    let expected: Option<(i64, i64)> = match i { 0 => .Some((0, 0)), 1 => .Some((2, 3)), _ => .None }
+    observe(counts == expected && wire.contains("SELECT (SELECT count(*) FROM senketsu_test_requests),") &&
+        wire.contains("(SELECT count(*) FROM senketsu_deliveries d"), i >= 2)
+}
+
+priv fn fixture_pending_delivery(selected: bool, expected: bool, predicate: str) -> Observation {
+    let count = if selected { "1" } else { "0" }
+    let reply = fixture_count_reply([.Some("0"), .Some(count)], 1)
+    let .Some((.Some((requests, deliveries)), wire)) = fixture_count_query(reply) else { return .Violation }
+    let window = SettleWindow { start_ns: 0, timeout_ms: 60, quiet_since_ns: .Some(0) }
+    let result = try settlement_sample(mut window, 60_000_000, requests, deliveries)
+    let valid = if expected { result is .Err(.Timeout { requests: 0, deliveries: 1 }) } else { result is .Ok(true) }
+    observe(wire.contains(predicate) && valid, expected)
+}
+
+priv fn fixture_paused(i: u64) -> Observation {
+    let topic = i % 2 == 0
+    let subscription = i / 2 % 2 == 0
+    let paused = i >= 4
+    fixture_pending_delivery(topic && subscription && !paused, i == 0,
+        "JOIN senketsu_subscriptions s ON s.topic = d.topic AND s.name = d.subscription\n                WHERE NOT s.paused")
+}
+
+priv fn fixture_retention(i: u64) -> Observation {
+    let instants: Vec<Option<i64>> = [.None, .Some(-1), .Some(0), .Some(1)]
+    let dead = instants[i % 4]
+    let expires = instants[i / 4 % 4]
+    let lease = instants[i / 16]
+    let live = (dead ?? 1) > 0 && ((expires ?? 1) > 0 || (lease ?? 0) > 0)
+    let terminal = i % 4 == 1 || i % 4 == 2
+    let expired = i / 4 % 4 == 1 || i / 4 % 4 == 2
+    let active = i / 16 == 3
+    fixture_pending_delivery(live, !terminal && (active || !expired), r"AND (d.dead_at IS NULL OR d.dead_at > statement_timestamp())
+                  AND (d.expires_at IS NULL OR d.expires_at > statement_timestamp()
+                       OR d.lease_until > statement_timestamp())")
+}
+
+test "proof cache-fixture-snapshot" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-fixture-snapshot", 12, fixture_snapshot)
+        assert_inputs("cache-fixture-paused", 8, fixture_paused)
+        assert_inputs("cache-fixture-retention", 64, fixture_retention)
     }
 }
 

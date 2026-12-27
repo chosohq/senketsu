@@ -1,0 +1,257 @@
+namespace senketsu
+
+test "postgres per-file names require digits and a separator, with unique versions per direction" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        for name in ["+1_bad.up.sql", "2x_bad.up.sql", "3.up.sql", "4_x.sql", "0_base.up.sql",
+            "10_last.up.sql", "002_first.up.sql", "2_first.down.sql", "9223372036854775807_top.up.sql"] {
+            std.sys.write_text("/db/$name", "")?
+        }
+        let files = list_migrations("/db", true)?
+        assert files.len() == 4 && files[0].version == 0 && files[1].version == 2
+        assert files[2].version == 10 && files[3].version == std.i64.MAX.to_u64()
+        for name in ["2_other.up.sql", "02_again.down.sql", "9223372036854775808_big.up.sql", "18446744073709551616_big.up.sql"] {
+            std.sys.write_text("/db/$name", "")?
+            assert (try list_migrations("/db", true)).is_err()
+            std.sys.Fs.remove("/db/$name")?
+        }
+    }
+}
+
+priv fn migration_values(mut conn: pg.Conn, table: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let result = conn.query("SELECT string_agg(id::text, ',' ORDER BY id) FROM public.$table", [], 0, .None)?
+    let .Some(bytes) = result.rows[0][0] else { return "" }
+    std.bytes.to_str(bytes) ?? fail pg.Error.Codec("Invalid fixture rows")
+}
+
+priv fn migration_test_url() -> Option<str> needs { std.sys.Env, std.r#test.Asserts } fails { pg.Error } {
+    if std.sys.Env.var("SENKETSU_DB_SDK_TEST") is .Some(url) {
+        let config = pg.Config.from_url(url)?
+        if config.host == "127.0.0.1" && config.database == "_sdk_test" { return .Some(url) }
+    }
+    std.r#test.skip("run bash tests/postgres-migrations.sh for a disposable local database")
+    .None
+}
+
+test "postgres per-file restart requires a reviewed repair of exactly the dirty attempt" {
+    provide { std.sys.Host } {
+        let url = migration_test_url()? ?? return
+        let phase = std.sys.Env.var("SENKETSU_PG_MIGRATION_PHASE") ?? "both"
+        let dir = std.r#test.TempDir.with_prefix("senketsu-files")?
+        defer dir.close_quiet()
+        let db = Database { name: "pg_files", migrations: dir.path() }
+        let first = dir.join("002_create.up.sql")?
+        let second = dir.join("10_insert.up.sql")?
+        let table = "senketsu_per_file"
+        let create = "CREATE TABLE public.$table (id int PRIMARY KEY); INSERT INTO public.$table VALUES (2)"
+        let broken = "INSERT INTO public.$table VALUES (10); INSERT INTO public.$table VALUES (2)"
+        std.sys.write_text(first, create)?
+        std.sys.write_text(second, broken)?
+        std.sys.write_text(dir.join("11_more.up.sql")?, "INSERT INTO public.$table VALUES (11)")?
+        std.sys.write_text(dir.join("002_drop.down.sql")?, "DROP TABLE public.$table")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(db.env_key()?, url)
+            let conn = db.open()?
+            defer conn.close()
+            if phase != "recover" {
+                assert db.dirty_migration()?.is_none()
+                assert (try db.migrate_per_file()) is .Err(.Server(e)) && e.is_unique()
+                assert migration_values(mut conn, table)? == "2"
+                if phase == "install" { return }
+            }
+            defer {
+                let _ = conn.simple_query("""
+                    DROP TABLE public.$table;
+                    DELETE FROM senketsu_internal.migrations WHERE resource = 'pg_files';
+                    DELETE FROM senketsu_internal.dirty_migrations WHERE resource = 'pg_files'
+                """)?
+            }
+            let .Some(dirty) = db.dirty_migration()? else { assert false; return }
+            assert dirty.version == 10 && dirty.filename == "10_insert.up.sql" && dirty.resource == db.name
+            assert dirty.checksum == sql_checksum(mut conn, broken)?
+            assert migration_values(mut conn, table)? == "2"
+            assert (try db.migrate_per_file()) is .Err(.Config(message)) && message.contains("10 is dirty")
+            std.sys.write_text(second, "INSERT INTO public.$table VALUES (10)")?
+            assert (try db.migrate_per_file()).is_err()
+            assert (try db.migrate()).is_err()
+            assert (try db.repair_migration(DirtyMigration { version: 2, ..dirty.clone() })).is_err()
+            assert (try db.repair_migration(DirtyMigration { checksum: "stale", ..dirty.clone() })).is_err()
+            std.sys.write_text(first, "$create;")?
+            assert (try db.repair_migration(dirty)).is_err()
+            std.sys.write_text(first, create)?
+            std.sys.Fs.remove(second)?
+            assert (try db.repair_migration(dirty)).is_err()
+            assert db.dirty_migration()? == .Some(dirty.clone())
+            std.sys.write_text(second, broken)?
+            db.repair_migration(dirty)?
+            assert db.dirty_migration()?.is_none()
+            assert (try db.repair_migration(dirty)).is_err()
+            assert (try db.migrate_per_file()) is .Err(.Server(e)) && e.is_unique()
+            let .Some(retry) = db.dirty_migration()? else { assert false; return }
+            assert retry.attempt != dirty.attempt && retry.checksum == dirty.checksum
+            assert (try db.repair_migration(dirty)).is_err()
+            std.sys.write_text(second, "INSERT INTO public.$table VALUES (10)")?
+            db.repair_migration(retry)?
+            assert migration_values(mut conn, table)? == "2"
+            assert db.migrate_per_file()? == 2
+            assert db.dirty_migration()?.is_none() && db.migrate_per_file()? == 0 && db.migrate()? == 0
+            assert migration_values(mut conn, table)? == "2,10,11"
+            std.sys.write_text(first, "$create;")?
+            assert (try db.migrate_per_file()).is_err()
+            std.sys.write_text(first, create)?
+            std.sys.write_text(dir.join("3_backfill.up.sql")?, "SELECT 1")?
+            assert (try db.migrate_per_file()).is_err()
+            assert db.dirty_migration()?.is_none()
+        }
+    }
+}
+
+test "postgres per-file batches observe explicit commits and reject unfinished or rolled-back transactions" {
+    provide { std.sys.Host } {
+        let url = migration_test_url()? ?? return
+        let dir = std.r#test.TempDir.with_prefix("senketsu-batches")?
+        defer dir.close_quiet()
+        let db = Database { name: "pg_batches", migrations: dir.path() }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(db.env_key()?, url)
+            let conn = db.open()?
+            defer conn.close()
+            let table = "senketsu_batches_${conn.backend_pid()}"
+            std.sys.write_text(dir.join("0_zero.up.sql")?, "CREATE TABLE public.$table (id int)")?
+            std.sys.write_text(dir.join("2_only.down.sql")?, "DROP TABLE public.$table")?
+            assert (try db.migrate_per_file()) is .Err(.Config(message)) && message.contains("Missing up")
+            assert db.dirty_migration()?.is_none()
+            defer {
+                let _ = conn.simple_query("""
+                    DROP TABLE public.$table;
+                    DELETE FROM senketsu_internal.migrations WHERE resource = 'pg_batches';
+                    DELETE FROM senketsu_internal.dirty_migrations WHERE resource = 'pg_batches'
+                """)?
+            }
+            let file = dir.join("2_data.up.sql")?
+            std.sys.write_text(file, "BEGIN; INSERT INTO public.$table VALUES (1); COMMIT; SELECT 1/0")?
+            assert (try db.migrate_per_file()) is .Err(.Server(e)) && e.code == "22012"
+            assert migration_values(mut conn, table)? == "1"
+            let .Some(committed) = db.dirty_migration()? else { assert false; return }
+            let _ = conn.simple_query("DELETE FROM public.$table")?
+            db.repair_migration(committed)?
+            for script in ["BEGIN; INSERT INTO public.$table VALUES (2)", "BEGIN; INSERT INTO public.$table VALUES (2); ROLLBACK",
+                "INSERT INTO public.$table VALUES (2); CREATE INDEX CONCURRENTLY ON public.$table(id)"] {
+                std.sys.write_text(file, script)?
+                assert (try db.migrate_per_file()).is_err()
+                let .Some(failed) = db.dirty_migration()? else { assert false; return }
+                assert failed.version == 2 && migration_values(mut conn, table)? == ""
+                db.repair_migration(failed)?
+            }
+            std.sys.write_text(file, "CREATE INDEX CONCURRENTLY ON public.$table(id)")?
+            assert (try db.migrate()) is .Err(.Server(e)) && e.code == "25001"
+            assert db.dirty_migration()?.is_none()
+            std.sys.write_text(dir.join("9223372036854775807_end.up.sql")?, "INSERT INTO public.$table VALUES (3)")?
+            assert db.migrate_per_file()? == 2 && db.migrate_per_file()? == 0
+            assert migration_values(mut conn, table)? == "3"
+        }
+    }
+}
+
+test "postgres per-file publication failure leaves the committed batch dirty without automatic replay" {
+    provide { std.sys.Host } {
+        let url = migration_test_url()? ?? return
+        let dir = std.r#test.TempDir.with_prefix("senketsu-publish")?
+        defer dir.close_quiet()
+        let db = Database { name: "pg_publish", migrations: dir.path() }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(db.env_key()?, url)
+            let conn = db.open()?
+            defer conn.close()
+            let table = "senketsu_publish_${conn.backend_pid()}"
+            std.sys.write_text(dir.join("1_create.up.sql")?, "CREATE TABLE public.$table (id int)")?
+            assert db.migrate()? == 1
+            defer {
+                let _ = conn.simple_query("""
+                    DROP TABLE public.$table;
+                    DELETE FROM senketsu_internal.migrations WHERE resource = 'pg_publish';
+                    DELETE FROM senketsu_internal.dirty_migrations WHERE resource = 'pg_publish'
+                """)?
+            }
+            let file = dir.join("2_add.up.sql")?
+            let insert = "INSERT INTO public.$table VALUES (2)"
+            std.sys.write_text(file, "$insert; SET default_transaction_read_only = on")?
+            assert (try db.migrate_per_file()) is .Err(.Server(e)) && e.code == "25006"
+            let .Some(pending) = db.dirty_migration()? else { assert false; return }
+            assert pending.version == 2
+            std.sys.write_text(file, insert)?
+            assert (try db.migrate_per_file()).is_err() && (try db.migrate()).is_err()
+            assert migration_values(mut conn, table)? == "2"
+            let _ = conn.simple_query("DELETE FROM public.$table")?
+            db.repair_migration(pending)?
+            assert db.migrate_per_file()? == 1 && db.migrate()? == 0
+            assert migration_values(mut conn, table)? == "2"
+        }
+    }
+}
+
+priv fn observe_migration_lock(mut observer: pg.Conn, db: Database, url: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.r#test.Asserts }
+    fails { pg.Error } {
+    let id = observer.backend_pid()
+    let _ = observer.simple_query("""
+        SET LOCAL statement_timeout = '15s';
+        DO 'BEGIN
+            WHILE NOT EXISTS (
+                SELECT 1 FROM pg_locks
+                WHERE locktype = ''advisory'' AND classid = 729 AND objid = $id AND NOT granted
+            ) LOOP
+                PERFORM pg_sleep(0.01);
+            END LOOP;
+        END'
+    """)?
+    let .Some(dirty) = db.dirty_migration()? else { assert false; return }
+    assert dirty.version == 10
+    let joiner = if url.contains("?") { "&" } else { "?" }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set(db.env_key()?, "$url${joiner}options=-c%20lock_timeout%3D100")
+        assert (try db.migrate_per_file()) is .Err(.Server(e)) && e.code == "55P03"
+        assert (try db.migrate()) is .Err(.Server(e)) && e.code == "55P03"
+        assert (try db.repair_migration(dirty)) is .Err(.Server(e)) && e.code == "55P03"
+    }
+}
+
+test "postgres per-file runner holds the shared lock through the dirty window" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let url = migration_test_url()? ?? return
+        let dir = std.r#test.TempDir.with_prefix("senketsu-contend")?
+        defer dir.close_quiet()
+        let db = Database { name: "pg_contend", migrations: dir.path() }
+        let observer = Database.named("sdk_test").open()?
+        defer observer.close()
+        let id = observer.backend_pid()
+        let table = "senketsu_race_$id"
+        let _ = observer.simple_query("SELECT pg_advisory_lock(729, $id)")?
+        std.sys.write_text(dir.join("2_create.up.sql")?, "CREATE TABLE public.$table (id int PRIMARY KEY)")?
+        std.sys.write_text(dir.join("10_add.up.sql")?, "SET LOCAL lock_timeout = '5s'; SELECT pg_advisory_xact_lock(729, $id); INSERT INTO public.$table VALUES (10)")?
+        let env = std.sys.EnvMap.from([(db.env_key()?, url.clone())])?
+        provide { std.sys.Env.Fixed(env) } {
+            let applied = scope {
+                let winner = fork { try db.migrate_per_file() }
+                let observed = try observe_migration_lock(mut observer, db, url)
+                let unlocked = try observer.simple_query("SELECT pg_advisory_unlock(729, $id)")
+                let result = winner.join_ok()
+                if observed is .Err(.Server(e)) { std.sys.Stdio.eprintln("Lock observer SQLSTATE ${e.code}") }
+                if result is .Err(.Server(e)) { std.sys.Stdio.eprintln("Migration runner SQLSTATE ${e.code}") }
+                let _ = unlocked?
+                let count = result?
+                observed?
+                count
+            }
+            defer {
+                let _ = observer.simple_query("""
+                    DROP TABLE public.$table;
+                    DELETE FROM senketsu_internal.migrations WHERE resource = 'pg_contend'
+                """)?
+            }
+            assert applied == 2 && db.migrate_per_file()? == 0 && db.migrate()? == 0
+            assert migration_values(mut observer, table)? == "10"
+        }
+    }
+}

@@ -7,6 +7,15 @@ Assume trusted deployment files and a private worker marker on one monotonic
 clock. These checks enforce consistency with declared uses, not arbitrary code
 isolation or automatic authorization of every SDK operation.
 
+The mount checks exercise the launcher's SDK gate on real encoded bytes under
+MemFs and use the build's trusted projection of hosted services, calls and
+uses. Equal bytes model equal checksums; actual SHA-256 through OpenSSL is
+exercised in tests/images.sh, not modeled. The pin is independently supplied by the
+operator; assume an immutable, read-only deployment file for the process
+lifetime. It is a freshness check, not authentication. Launcher execution
+and argument forwarding are modeled, not a proof of POSIX exec or Docker.
+The application still owns its compiled catalog, settings and provider checks.
+
 Storefront depends on the SDK, not vice versa. Its entry points, split catalog,
 PostgreSQL privilege queries, signal waits, poll effects and marker writes are
 therefore modeled as transitions, not calls into the example. SQL privileges
@@ -20,20 +29,27 @@ IAM or cloud-provider enforcement. See docs/release.md:17 and deploy/isolated/RE
 | Rule | Source | Safety contract |
 | --- | --- | --- |
 | workloads-catalog | sdk/workloads/bindings.blood:52 | Reject an invalid compiled catalog even when its bindings appear internally consistent. |
-| workloads-identity | sdk/workloads/bindings.blood:53 | Workload metadata must identify the same application and carry a valid service-style workload name. |
-| workloads-membership | sdk/workloads/bindings.blood:62 | Hosted services must be a nonempty duplicate-free subset of the catalog. |
-| workloads-grant-owners | sdk/workloads/bindings.blood:65 | Every hosted service has its own grant list, including empty lists, and no unhosted grant owner is accepted. |
+| workloads-identity | sdk/workloads/bindings.blood:57 | Workload metadata must identify the same application and carry a valid service-style workload name. |
+| workloads-membership | sdk/workloads/bindings.blood:66 | Hosted services must be a nonempty duplicate-free subset of the catalog. |
+| workloads-grant-owners | sdk/workloads/bindings.blood:69 | Every hosted service has its own grant list, including empty lists, and no unhosted grant owner is accepted. |
 | workloads-grant-lookup | sdk/workloads/bindings.blood:46 | An operation is allowed only for a hosted service with an exact kind, resource name and action match in its own grants. |
-| workloads-grant-coverage | sdk/workloads/bindings.blood:70 | Each declared use of each hosted service must be covered even when a different hosted service has that grant. |
-| workloads-grant-surplus | sdk/workloads/bindings.blood:75 | Undeclared and duplicate grants are rejected even for the owner of a resource. |
-| workloads-colocation | sdk/workloads/bindings.blood:80 | Colocated entries are exactly the distinct local targets of calls from hosted services, without duplicates. |
-| workloads-discovery | sdk/workloads/bindings.blood:83 | Remote discovery contains exactly the nonhosted call targets of hosted services, never unrelated or colocated peers. |
-| workloads-peer-address | sdk/workloads/bindings.blood:85 | Every discovered peer uses its normalized SENKETSU_SERVICE_ key and an origin accepted for the declared client edge. |
-| workloads-worker-placement | sdk/workloads/bindings.blood:98 | Workers are distinct service.worker pairs with a hosted service and a valid service-style worker name. |
-| workloads-load | sdk/workloads/bindings.blood:105 | Missing, unreadable, malformed or inconsistent bindings fail loading rather than yielding a partial or permissive workload. |
-| workloads-target | sdk/workloads/bindings.blood:108 | The binding must match the resolved deployment target including the self-hosted default; an invalid target fails closed. |
+| workloads-grant-coverage | sdk/workloads/bindings.blood:74 | Each declared use of each hosted service must be covered even when a different hosted service has that grant. |
+| workloads-grant-surplus | sdk/workloads/bindings.blood:79 | Undeclared and duplicate grants are rejected even for the owner of a resource. |
+| workloads-colocation | sdk/workloads/bindings.blood:84 | Colocated entries are exactly the distinct local targets of calls from hosted services, without duplicates. |
+| workloads-discovery | sdk/workloads/bindings.blood:87 | Remote discovery contains exactly the nonhosted call targets of hosted services, never unrelated or colocated peers. |
+| workloads-peer-address | sdk/workloads/bindings.blood:89 | Every discovered peer uses its normalized SENKETSU_SERVICE_ key and an origin accepted for the declared client edge. |
+| workloads-worker-placement | sdk/workloads/bindings.blood:102 | Workers are distinct service.worker pairs with a hosted service and a valid service-style worker name. |
+| workloads-load | sdk/workloads/bindings.blood:109 | Missing, unreadable, malformed or inconsistent bindings fail loading rather than yielding a partial or permissive workload. |
+| workloads-target | sdk/workloads/bindings.blood:117 | The binding must match the resolved deployment target including the self-hosted default; an invalid target fails closed. |
 | workloads-listen-gate | sdk/server.blood:78 | A configured runtime must decode its path and validate the selected binding before exposing the catalog or listening; absent configuration preserves the full plan. |
-| workloads-route-projection | sdk/workloads/bindings.blood:119 | Restriction removes only unhosted services' routes, preserving hosted routes, service identities, resources and call edges. |
+| workloads-route-projection | sdk/workloads/bindings.blood:127 | Restriction removes only unhosted services' routes, preserving hosted routes, service identities, resources and call edges. |
+| workloads-mount-file | sdk/workloads/mount.blood:29 | Launcher inputs must be readable regular files at the fixed paths, not final symlinks, invalid UTF-8, malformed documents or files over 16 MiB. |
+| workloads-mount-pin | sdk/workloads/mount.blood:45 | Only the exact independently pinned bytes can start, including fields outside the SDK projection; a missing or stale digest fails. |
+| workloads-mount-target | sdk/workloads/mount.blood:49 | Mounted startup requires a valid security profile, the fixed runtime path and the binding's matching deployment target. |
+| workloads-mount-environment | sdk/workloads/mount.blood:20 | Mounted environment pairs are exactly development with the development name or ephemeral with a different valid placement slug. |
+| workloads-mount-placement | sdk/workloads/mount.blood:14 | Mounted application, workload, full hosted service membership and ordered gateway and worker lists must match the image, even for shared program entries. |
+| workloads-mount-edges | sdk/workloads/mount.blood:18 | Launch checks grants and local and remote calls against the image's hosted projection even for a custom program. |
+| workloads-mount-exec | deploy/workloads/launcher/main.blood:11 | The launcher may replace itself only after successful validation, selecting the fixed application binary and preserving its arguments and environment; validation and exec errors fail closed. |
 | workloads-split-catalog | examples/storefront/isolation.blood:9 | Fulfillment takes subscription ownership, consumption, topic publication and bucket writes, gaining bucket read and database read and write without cache, secret or cron privileges. |
 | workloads-split-profile | examples/storefront/isolation.blood:25 | Both split processes require valid external security and a validated split catalog binding at exactly /app/runtime.json before normal startup. |
 | workloads-api-placement | examples/storefront/isolation.blood:33 | The api workload hosts exactly the four non-fulfillment services, only the edge gateway and no worker. |

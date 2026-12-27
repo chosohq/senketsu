@@ -21,11 +21,45 @@ docker compose -f .senketsu/hello/compose.json down
 
 `--entries` maps each workload name to exactly one qualified entry from the locked workspace. Use a dedicated `namespace` and `pub fn main()` when an entry provides `std.sys.Host`. A group can host multiple services; multiple groups can share a program if it respects its bindings. The packager compiles each distinct entry once per build with `BLOOD_CPU=generic`. It does not automatically rewrite a monolith into independent programs. See the [split storefront](../isolated/README.md) for a working API and separate consumer.
 
-Outputs: `images.json` maps groups to entries and unique local tags. Each distroless nonroot image contains only the program, `runtime.json` and an initially empty data directory with the declared bucket lock files. Keep secrets out of source code and manifests. Bind public assets, secrets, migrations and persistent storage separately at launch. The output directory must be new. A failed build removes the staged images.
+Outputs: `images.json` maps groups to entries and unique local tags. By default each distroless nonroot image contains the program, `runtime.json` and an initially empty data directory with the declared bucket lock files. Keep secrets out of source code and manifests. Bind public assets, secrets, migrations and persistent storage separately at launch. The output directory must be new. A failed build removes the staged images.
 
 `SENKETSU_RUNTIME=/app/runtime.json` selects the baked deployment file. The SDK's `Runtime` checks it against the compiled catalog and suppresses HTTP routes of unhosted services before listening. Workers can use `senketsu.Workload.load(plan, "/app/runtime.json")` to check their job names and grants before opening resources. This checks consistency, not authorization. Enforce privileges at the resource and network boundary; arbitrary application code can ignore the runtime.
 
 The generated `compose.json` is a **local HTTP wiring example**, not a production deployment. It exposes only declared gateway workloads, on random loopback ports. Direct service pairs share internal networks. Supply your own infrastructure and security overlays. Passing `aws BINDINGS` or `gcp BINDINGS` after `--entries FILE` filters provider identifiers and pins the target. Use the matching external profile, not the local HTTP example, for those images.
+
+## Promote one image
+
+Use `--entries FILE --mount-runtime [aws|gcp BINDINGS]` to export bindings **outside** the image. The selected environment and optional provider affect the output files, not the Docker context. The image contains the same generic-CPU host-built program and data layout, plus a Blood launcher and a placement descriptor: app, workload, hosted service names, calls, declared uses, worker and gateway names. It has no fallback `runtime.json`. The local Compose example mounts each exported file read-only and passes the corresponding `runtime_sha256` from `images.json`.
+
+Starting with the `hello` inputs above, in Bash:
+
+```sh
+set -euo pipefail
+out=.senketsu/release
+jq '.preview={name:"pr-42",origins:{edge:["http://preview.localhost"]}}' \
+    .senketsu/placement.json >.senketsu/topology.json
+package=(.senketsu/hello.json .senketsu/topology.json)
+bin/senketsu package build "${package[@]}" development "$out" --entries .senketsu/entries.json --mount-runtime
+image=$(docker image inspect -f '{{.Id}}' "$(jq -er .web.image "$out/images.json")")
+docker compose -f "$out/compose.json" up -d --no-build
+docker compose -f "$out/compose.json" down
+
+bin/senketsu package plan "${package[@]}" preview | jq -eS .workloads.web >"$out/preview.json"
+chmod 0444 "$out/preview.json"
+pin=$(sha256sum <"$out/preview.json" | cut -d' ' -f1)
+docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -e SENKETSU_BIND_ALL=1 -e "SENKETSU_RUNTIME_SHA256=$pin" \
+    --mount "type=bind,src=$PWD/$out/preview.json,dst=/app/runtime.json,readonly" \
+    -p 127.0.0.1:9400:9400 "$image"
+```
+
+For a release, pin the image by digest. Run `package plan` with the reviewed catalog and placement for each destination. Export `.workloads.<group>` for each workload; approve and store the **exact bytes** and lowercase SHA-256 separately in trusted deployment configuration. Don't calculate the expected checksum from an untrusted mount at boot. Protect the parent directory (the builder uses mode 0700); the non-secret file must be readable by UID 65532. Mount a regular file, at most 16 MiB, read-only at `/app/runtime.json`. Keep it unchanged for the process lifetime. Set `SENKETSU_RUNTIME_SHA256` from the approved release and retain the image's `SENKETSU_RUNTIME` path. Update the file and checksum together and recreate the container to change environments.
+
+The launcher checks those inputs, the security profile and target, development/ephemeral metadata, placement, exact service grants and declared peers before replacing itself with `/app/app` and forwarding arguments. A missing file, stale checksum or different workload fails before the app starts. The pin detects drift, not a malicious operator controlling both inputs. Use `Runtime` or `Workload.load` for compiled-catalog checks. The application and operator remain responsible for settings, provider mappings, database roles and the actual peer environment. For AWS or GCP supply matching `SENKETSU_TARGET` and [external security](../secure/README.md); the loopback HTTP example is not that deployment. Changing the service grouping, workers, gateway list or grants requires rebuilding. The default baked mode, standalone library demo and existing deployment templates do not opt in automatically.
+
+This is Senketsu's JSON handoff, not an Encore config parser, supervisor or in-container compiler. Compare the [Encore build](https://encore.dev/docs/self-host/build), [CI/CD](https://encore.dev/docs/self-host/ci-cd) and [infrastructure](https://encore.dev/docs/self-host/configure-infra) guides with v2.0.6's [per-image generation](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_cli/src/infra.rs#L812-L877), [worker placement test](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_cli/src/infra.rs#L1609-L1633) and [startup check](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_supervisor/src/supervise.rs#L147-L155). Neither mode can remove values embedded in application code.
+
+`bash tests/images.sh` also runs the [promotion test](../../tests/promotion.sh) with Python 3 and Docker. It checks image layers and history, startup failures, two disposable PostgreSQL environments using one grouped image, and split peer and worker execution. It uses synthetic provider IDs only.
 
 ## Run it
 

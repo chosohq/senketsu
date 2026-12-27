@@ -61,7 +61,7 @@ pub layer SystemTestPeer(move plan: Catalog, active: Vec<TestData>): http.App
         let ctx = Context.start(RequestInfo {
             service: owner.name.clone(), method: http.method_name(req.method()), pattern: req.pattern.clone(),
             parent: req.header("traceparent") ?? "",
-        }) ?? return http.Response.status(503)
+        }, owner.recording) ?? return http.Response.status(503)
         let response = Application.handle(owner.name, req, mut ctx)
         let answer = response.with_header("X-Trace-Id", ctx.id())
         Telemetry.record(ctx.finish(answer.status))
@@ -102,29 +102,68 @@ pub fn TestData.track<R>(data: TestData, request: () -> R from { request } fails
     request()?
 }
 
+priv const SETTLE_TIMEOUT_MS: u64 = 30_000
+
 pub fn TestData.settled(data: TestData)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { pg.Error, TestError } {
-    data.settled_with(30_000)?
+    data.settled_with(SETTLE_TIMEOUT_MS)?
 }
 
 pub fn TestData.settled_with(data: TestData, timeout_ms: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { pg.Error, TestError } {
-    let start = std.sys.Clock.now()
+    let window = SettleWindow { start_ns: std.sys.Clock.now(), timeout_ms }
     let db = data.open()?
     defer db.close()
+    wait_for_settlement(mut window) { test_work_counts(mut db)? }?
+}
+
+priv fn test_work_counts(mut db: pg.Conn) -> (i64, i64)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let counts = db.query(r"
+        SELECT (SELECT count(*) FROM senketsu_test_requests),
+               (SELECT count(*) FROM senketsu_deliveries d
+                JOIN senketsu_subscriptions s ON s.topic = d.topic AND s.name = d.subscription
+                WHERE NOT s.paused
+                  AND (d.dead_at IS NULL OR d.dead_at > statement_timestamp())
+                  AND (d.expires_at IS NULL OR d.expires_at > statement_timestamp()
+                       OR d.lease_until > statement_timestamp()))", [], 0, .None)?
+    if counts.rows.len() != 1 || counts.rows[0].len() != 2 { fail .Codec("missing test work counts") }
+    let requests = pg.decode_i64(broker_column(counts.rows[0], 0)?)?
+    let deliveries = pg.decode_i64(broker_column(counts.rows[0], 1)?)?
+    if requests < 0 || deliveries < 0 { fail .Codec("negative test work counts") }
+    (requests, deliveries)
+}
+
+@derive(Copy)
+priv struct SettleWindow {
+    start_ns: u64,
+    timeout_ms: u64,
+    quiet_since_ns: Option<u64> = .None,
+}
+
+priv fn settlement_sample(mut window: SettleWindow, now_ns: u64, requests: i64, deliveries: i64)
+    -> bool fails { TestError } {
+    if requests != 0 || deliveries != 0 {
+        window.quiet_since_ns = .None
+    } else if window.quiet_since_ns is .Some(since) {
+        if now_ns.saturating_sub(since) >= 60_000_000 { return true }
+    } else {
+        window.quiet_since_ns = .Some(now_ns)
+    }
+    if now_ns < window.start_ns || (now_ns - window.start_ns) / 1_000_000 >= window.timeout_ms {
+        fail .Timeout { requests, deliveries }
+    }
+    false
+}
+
+@inline
+priv fn wait_for_settlement(mut window: SettleWindow, snapshot: () -> (i64, i64) from { snapshot } fails E)
+    needs { std.sys.Clock } fails { TestError, E } {
     loop {
-        let counts = db.query(r"
-            SELECT (SELECT count(*) FROM senketsu_test_requests),
-                   (SELECT count(*) FROM senketsu_deliveries
-                    WHERE dead_at IS NULL OR dead_at > statement_timestamp())", [], 0, .None)?
-        if counts.rows.len() != 1 { fail pg.Error.Codec("missing test work counts") }
-        let requests = pg.decode_i64(broker_column(counts.rows[0], 0)?)?
-        let deliveries = pg.decode_i64(broker_column(counts.rows[0], 1)?)?
-        if requests == 0 && deliveries == 0 { return }
-        let elapsed = (std.sys.Clock.now() - start) / 1_000_000
-        if elapsed >= timeout_ms { fail .Timeout { requests, deliveries } }
-        std.sys.Clock.sleep(std.time.millis(std.num.min(timeout_ms - elapsed, 10).to_i64()))
+        let (requests, deliveries) = snapshot()?
+        if settlement_sample(mut window, std.sys.Clock.now(), requests, deliveries)? { return }
+        std.sys.Clock.sleep(std.time.millis(10))
     }
 }

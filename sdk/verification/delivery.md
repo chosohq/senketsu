@@ -57,7 +57,7 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | delivery-trace-parent | sdk/broker/context.blood:28 | A message trace parent must be empty or a parseable 55-byte W3C parent. |
 | delivery-map-entries | sdk/broker/context.blood:18 | Filters, fields and attributes reject invalid or reserved senketsu- names and values containing NUL or exceeding 1024 bytes. |
 | delivery-map-budgets | sdk/broker/context.blood:15 | Each metadata or filter map independently admits at most 64 entries and 8192 aggregate value bytes. |
-| delivery-publish-binding | sdk/broker/topic.blood:171 | A publish requires a registered subscriber and fails without enqueueing if any subscription lacks policy or disagrees on wire or acknowledgement mode. |
+| delivery-publish-binding | sdk/broker/topic.blood:163 | A publish requires a registered subscriber and fails without enqueueing if any subscription lacks policy or disagrees on wire or acknowledgement mode. |
 | delivery-publish-transaction | sdk/broker/README.md:53 | A publication and application write in one transaction become visible together on commit and neither survives rollback. |
 | delivery-publish-independence | sdk/broker/ack_tests.blood:127 | A separate failed publish cannot undo an already committed application write. |
 | delivery-publish-id | sdk/broker/README.md:138 | Independent successful publishes receive distinct IDs even for identical confirmed events, without waiting for handler success. |
@@ -74,7 +74,7 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | delivery-message-envelope | sdk/broker/delivery.blood:119 | A claimed delivery exposes the stored ID, bytes, decoded value, publication milliseconds, attempt, key and metadata, with empty context for legacy nulls. |
 | delivery-context-rejection | sdk/broker/delivery.blood:98 | Malformed or invalid stored context causes a codec failure and a retry with invalid-context rather than invoking a handler. |
 | delivery-codec-rejection | sdk/broker/delivery.blood:109 | Inconsistent wire columns or invalid typed payloads retry as invalid-payload only on the affected subscription and never reach its handler. |
-| delivery-retention-start | sdk/broker/topic.blood:178 | Each new delivery expires relative to publication using the receiving subscription's retention policy. |
+| delivery-retention-start | sdk/broker/topic.blood:170 | Each new delivery expires relative to publication using the receiving subscription's retention policy. |
 | delivery-retention-cleanup | sdk/broker/delivery.blood:35 | Claim cleanup removes at most 64 expired unlocked waiting rows in expiry order, never live leases or dead letters. |
 | delivery-backoff | sdk/broker/delivery.blood:64 | Retry delay doubles from the configured base per attempt up to the cap and starts at lease expiry on abandonment or release on explicit retry. |
 | delivery-retry-fence | sdk/broker/delivery.blood:209 | Only a current live matching receipt can release its lease for retry, invalidating the token immediately. |
@@ -91,8 +91,8 @@ schedulers, developer HTTP endpoints and deployment grants are separate scopes.
 | delivery-heartbeat-connections | sdk/broker/heartbeat.blood:30 | Automatic renewal refuses to claim unless the worker and dedicated heartbeat connections are open and idle. |
 | delivery-heartbeat-lifetime | sdk/broker/heartbeat.blood:18 | Heartbeats renew short leases at intervals of at least 1 ms near a third of the lease, stop on renewal failure or handler completion, and join before final resolution. |
 | delivery-dead-list | sdk/broker/dead_letters.blood:17 | Listing rejects limits above 1000 and returns only due dead-letter metadata for that subscription, newest death then highest ID first, without payload or context. |
-| delivery-replay-gate | sdk/broker/dead_letters.blood:49 | Only an existing terminal letter under the matching subscription, policy, wire and mode can be replayed once before another death. |
-| delivery-replay-tail | sdk/broker/dead_letters.blood:57 | Replay joins the key's tail with fresh retention and attempts, clearing failure and lease state while preserving message identity, original time, bytes, key and context. |
+| delivery-replay-gate | sdk/broker/dead_letters.blood:43 | Only an existing terminal letter under the matching subscription, policy, wire, mode and current filter can be replayed once before another death. A discard does not count as a replay. |
+| delivery-replay-tail | sdk/broker/dead_letters.blood:85 | Replay joins the key's tail with fresh retention and attempts, clearing failure and lease state while preserving message identity, original time, bytes, key and context. |
 | delivery-job-name | sdk/jobs/cron.blood:31 | Job names must start with a lowercase ASCII letter and contain only lowercase letters, digits and hyphens. |
 | delivery-job-path | sdk/jobs/cron.blood:85 | Job paths must begin with a slash and contain no ASCII spaces, controls or DEL. |
 | delivery-job-interval | sdk/jobs/cron.blood:65 | Interval schedules accept only whole hours and minutes totaling a positive divisor of 1440 minutes, with a nearest legal divisor reported for invalid durations. |

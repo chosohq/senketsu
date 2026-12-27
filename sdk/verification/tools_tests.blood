@@ -1177,20 +1177,20 @@ priv fn tool_queue_input(i: u64) -> Observation {
 
 priv fn tool_queue_projection(i: u64) -> Observation {
     let state = ["waiting", "delayed", "active", "expired", "failed", "published", "claimed",
-        "acknowledged", "released", "retried", "unknown"][i % 11]
-    let subscription = if i / 11 % 2 == 0 { "jobs" } else { "wrong" }
-    let id = if i / 22 % 2 == 0 { "9223372036854775807" } else { "9007199254740993" }
+        "acknowledged", "released", "retried", "discarded", "unknown"][i % 12]
+    let subscription = if i / 12 % 2 == 0 { "jobs" } else { "wrong" }
+    let id = if i / 24 % 2 == 0 { "9223372036854775807" } else { "9007199254740993" }
     let entry = "{\"id\":\"$id\",\"state\":\"$state\",\"attempt\":2,\"at_ms\":1,\"bytes\":3,\"trace_id\":\"\",\"payload\":\"private\"}"
-    let entries = if i >= 44 { "$entry,$entry" } else { entry.clone() }
+    let entries = if i >= 48 { "$entry,$entry" } else { entry.clone() }
     let raw = "{\"topic\":\"work\",\"subscription\":\"$subscription\",\"paused\":false,\"can_control\":true,\"waiting\":0,\"active\":0,\"failed\":1,\"entries\":[$entries],\"reason\":\"private\"}"
     let snapshot = std.json.decode<QueueSnapshot>(raw) ?? return .Violation
     let valid = snapshot.subscription == "jobs" && snapshot.entries.len() <= 1 && snapshot.entries.all({ e =>
         match e.state {
             "waiting" | "active" | "delayed" | "expired" | "failed" | "published" | "claimed" |
-            "acknowledged" | "released" | "retried" => true, _ => false,
+            "acknowledged" | "released" | "retried" | "discarded" => true, _ => false,
         }
     })
-    let expected = i < 10 || (i >= 22 && i < 32)
+    let expected = i < 11 || (i >= 24 && i < 35)
     if !valid { return tool_gate(false, expected) }
     let safe = std.json.encode(snapshot)
     observe(expected && safe.contains("\"id\":\"$id\"") && !safe.contains("private") && !safe.contains("payload"), false)
@@ -1221,19 +1221,37 @@ priv fn tool_queue_mutation(i: u64) -> Observation {
     let confirmed = ["", "1", "2"][i / 4 % 3]
     let view = ["failed", "queue", "history"][i / 12 % 3]
     let message = if tool_bit(i / 36, 1) { "1" } else { "" }
-    let state = if tool_bit(i / 36, 2) { "claimed" } else { "failed" }
-    let action = ["release", "pause", "resume"][i / 144]
+    let state = ["failed", "claimed", "delayed", "waiting", "active", "discarded"][i / 72 % 6]
+    let attempt = i / 432 % 2
+    let action = ["release", "pause", "resume"][i / 864]
+    let selected = (view == "failed" && state == "failed") || (view == "queue" && state == "delayed" && attempt > 0)
     let allowed = control && !busy && (action != "release" ||
-        (confirmed == "1" && view == "failed" && message.is_empty() && state == "failed"))
-    tool_gate(allowed, i == 5 || (i >= 144 && i % 4 == 1))
+        (confirmed == "1" && message.is_empty() && selected))
+    tool_gate(allowed, i == 5 || i == 437 || i == 593 || (i >= 864 && i % 4 == 1))
+}
+
+priv fn tool_queue_release(i: u64) -> Observation {
+    let action = ["release", "queue", "pause", "resume", "show", "history", "failed"][i / 6]
+    let outcome = ["", "woken", "requeued", "discarded", "private", "released"][i % 6]
+    let valid = if action == "release" {
+        outcome == "woken" || outcome == "requeued" || outcome == "discarded"
+    } else { outcome.is_empty() }
+    let expected = (i >= 1 && i <= 3) || (i >= 6 && i % 6 == 0)
+    if !valid { return tool_gate(false, expected) }
+    let snapshot = QueueSnapshot { topic: "orders", subscription: "jobs", paused: true, can_control: true,
+        waiting: 0, active: 0, failed: 0, entries: [], release: outcome.clone() }
+    let body = std.json.encode(snapshot)
+    let decoded = std.json.decode<QueueSnapshot>(body) ?? return .Violation
+    observe(expected && decoded.release == outcome && body.contains("\"release\"") == (i < 6), i == 3)
 }
 
 test "proof tools-queue-input" {
     provide { std.sys.SystemStdio } {
         assert_inputs("tools-queue-input", 720, tool_queue_input)
-        assert_inputs("tools-queue-projection", 88, tool_queue_projection)
+        assert_inputs("tools-queue-projection", 96, tool_queue_projection)
         assert_inputs("tools-queue-selection", 72, tool_queue_selection)
-        assert_inputs("tools-queue-mutation", 432, tool_queue_mutation)
+        assert_inputs("tools-queue-mutation", 2592, tool_queue_mutation)
+        assert_inputs("tools-queue-release", 42, tool_queue_release)
     }
 }
 
@@ -1549,6 +1567,87 @@ priv fn tool_openapi_response(i: u64) -> Observation {
             _ => false,
         }
         observe(valid && http.ClientStubCtrl.request_count() == 1, i >= 3)
+    }
+}
+
+priv fn tool_annotations(i: u64) -> Observation {
+    let marks = [r#"{"sensitive":true}"#, r#"{"sensitive":false}"#, r#"{"sensitive":1}"#,
+        r#"{"sensitive":"true"}"#, r#"{"sensitive":true,"expose":false}"#, "true", "null", "{}"]
+    let locations = ["document", "path", "operation", "schema", "parameter", "header", "info", "requestBody"]
+    let site = locations[(i / 8) % 8]
+    let mark = std.json.Doc.parse(marks[i % 8]) ?? return .Violation
+    let supported = match site {
+        "document" | "path" | "operation" | "schema" | "parameter" | "header" => true
+        _ => false
+    }
+    let node = mark.root()
+    let marked = node.is_object() && node.len() == 1 && node.get("sensitive") is .Some(flag) && flag.is_bool()
+    let empty = node.is_object() && node.len() == 0
+    tool_gate(supported && (marked || empty), (i % 8 < 2 || i % 8 == 7) && i / 8 < 6)
+}
+
+priv fn tool_sensitivity(i: u64) -> Observation {
+    let choices: Vec<Option<bool>> = [.None, .Some(false), .Some(true)]
+    let document = choices[i % 3]
+    let path = choices[(i / 3) % 3]
+    let operation = choices[i / 9]
+    let effective = false
+    for mark in [document, path, operation] {
+        if mark is .Some(value) { effective = value }
+    }
+    let nearest = operation ?? (path ?? (document ?? false))
+    observe(effective == nearest, nearest)
+}
+
+priv fn tool_projection(i: u64) -> Observation {
+    let whole = tool_bit(i, 1)
+    let parent = tool_bit(i, 2)
+    let field = tool_bit(i, 4)
+    let conflict = tool_bit(i, 8)
+    let format = if tool_bit(i, 16) { "password" } else { "plain" }
+    let write_only = tool_bit(i, 32)
+    let schema = std.json.Doc.parse("{\"type\":\"string\",\"format\":\"$format\",\"writeOnly\":$write_only,\"x-encore\":{\"sensitive\":$field}}") ?? return .Violation
+    let annotation = schema.root().get("x-encore") ?? return .Violation
+    let marked = (annotation.get("sensitive") ?? return .Violation).as_bool() ?? return .Violation
+    let output: Vec<RecordingField> = []
+    let statuses = ["Book", if conflict { "Error" } else { "Book" }]
+    if !whole && statuses[0] == statuses[1] {
+        output.push(RecordingField { path: "", kind: "object" })
+        for role in ["author", "reviewer"] {
+            output.push(RecordingField { path: "/$role", kind: "array" })
+            output.push(RecordingField { path: "/$role/*", kind: if parent { "mask" } else { "object" } })
+            if !parent {
+                let kind = if marked { "mask" } else { "string" }
+                output.push(RecordingField { path: "/$role/*/name", kind })
+            }
+        }
+    }
+    if whole || conflict { return observe(output.is_empty(), true) }
+    if !valid_projection(output) { return .Violation }
+    let expected = if parent || field { "mask" } else { "string" }
+    let suffix = if parent { "" } else { "/name" }
+    let left = if parent { 2u64 } else { 3u64 }
+    observe(output.len() == 1 + left * 2 && output[left].path == "/author/*$suffix"
+        && output[2 * left].path == "/reviewer/*$suffix"
+        && output[left].kind == expected && output[2 * left].kind == expected, parent || field)
+}
+
+priv fn tool_policy_bounds(i: u64) -> Observation {
+    let endpoints = 128 + (i & 1)
+    let bytes = 131072 + ((i >> 1) & 1)
+    let fields = 256 + ((i >> 2) & 1)
+    let depth = 16 + ((i >> 3) & 1)
+    let length = 256 + ((i >> 4) & 1)
+    let emitted = endpoints <= 128 && bytes <= 128 * 1024 && fields <= 256 && depth <= 16 && length <= 256
+    tool_gate(emitted, i == 0)
+}
+
+test "proof tools-openapi-annotations" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-openapi-annotations", 64, tool_annotations)
+        assert_inputs("tools-openapi-sensitivity", 27, tool_sensitivity)
+        assert_inputs("tools-openapi-projection", 64, tool_projection)
+        assert_inputs("tools-openapi-policy-bounds", 32, tool_policy_bounds)
     }
 }
 

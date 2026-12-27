@@ -7,6 +7,7 @@ type Entry = { id: string, state: string, attempt: number, at_ms: number, bytes:
 type Snapshot = {
   paused: boolean, can_control: boolean, waiting: number, active: number, failed: number,
   topic: string, entries: Entry[],
+  release?: 'woken' | 'requeued' | 'discarded',
 }
 
 const { name } = defineProps<{ name: string }>()
@@ -27,6 +28,17 @@ const { data, pending, error, run } = useTask(async (signal, tab: View, id: stri
 const mutation = useTask((signal, action: Change, id: string) => dev<Snapshot>(path, signal, { action, id }))
 const changing = mutation.pending
 const rows = computed(() => data.value?.tab === view.value && data.value.id === message.value ? data.value.entries : [])
+function releasable(row: Entry) {
+  return !message.value && data.value?.can_control && (
+    (view.value === 'failed' && row.state === 'failed')
+    || (view.value === 'queue' && row.state === 'delayed' && row.attempt > 0)
+  )
+}
+const showActions = computed(() => rows.value.some(releasable))
+const selected = computed(() => rows.value.find(row => row.id === confirm.value && releasable(row)))
+const releaseSummary = computed(() => selected.value?.state === 'delayed'
+  ? 'End the retry delay without changing queue position or retention. Attempts will reset.'
+  : 'Return this dead letter to the back of its key with fresh attempts and retention.')
 const empty = computed(() => ({
   history: 'No events recorded yet.', queue: 'No outstanding deliveries.', failed: 'No failed deliveries to release.',
 })[view.value])
@@ -36,17 +48,28 @@ async function refresh() {
 }
 async function change(action: Change, id = '') {
   if (changing.value || !data.value?.can_control) return
-  if (action === 'release' && (!id || confirm.value !== id || view.value !== 'failed' || message.value
-    || !rows.value.some(row => row.id === id && row.state === 'failed'))) return
+  if (action === 'release' && (!id || selected.value?.id !== id)) return
   const updated = await mutation.run(action, id)
   confirm.value = ''
   if (updated) {
-    const title = action === 'release' ? `Message ${id} requeued` : updated.paused ? 'Delivery paused' : 'Delivery resumed'
-    toast.add({ title, icon: 'i-lucide-check' })
+    if (action === 'release') {
+      const titles = {
+        woken: `Message ${id} ready to retry`,
+        requeued: `Message ${id} requeued`,
+        discarded: `Message ${id} discarded by the current filter`,
+      }
+      toast.add({
+        title: updated.release ? titles[updated.release] : 'Refresh to check the release outcome',
+        color: updated.release === 'discarded' ? 'warning' : 'neutral',
+      })
+    } else {
+      toast.add({ title: updated.paused ? 'Delivery paused' : 'Delivery resumed', icon: 'i-lucide-check' })
+    }
   }
   await refresh()
 }
 watch([view, message], refresh, { immediate: true })
+watch(selected, row => { if (!row) confirm.value = '' })
 useIntervalFn(() => {
   if (!pending.value && !changing.value && !confirm.value && visibility.value === 'visible') refresh()
 }, 4000)
@@ -90,7 +113,7 @@ useIntervalFn(() => {
           <thead><tr>
             <th>Message</th><th>State</th><th>Attempt</th><th>Size</th>
             <th>{{ message ? 'Observed' : view === 'history' ? 'Recorded' : 'Published' }}</th><th>Trace</th>
-            <th v-if="view === 'failed' && !message && data.can_control">Action</th>
+            <th v-if="showActions">Action</th>
           </tr></thead>
           <tbody>
             <tr v-for="(row, index) in rows" :key="`${row.id}:${row.at_ms}:${index}`">
@@ -110,8 +133,8 @@ useIntervalFn(() => {
                 </a>
                 <span v-else class="muted">—</span>
               </td>
-              <td v-if="view === 'failed' && !message && data.can_control">
-                <UButton color="neutral" variant="outline" icon="i-lucide-rotate-ccw" label="Release"
+              <td v-if="showActions">
+                <UButton v-if="releasable(row)" color="neutral" variant="outline" icon="i-lucide-rotate-ccw" label="Release"
                   :disabled="changing" @click="confirm = row.id" />
               </td>
             </tr>
@@ -119,8 +142,8 @@ useIntervalFn(() => {
         </table>
       </div>
     </div>
-    <LazyUModal v-if="confirm" open :title="`Release message ${confirm}?`"
-      description="The message will return to the end of its ordering key with its original ID and a fresh retry budget."
+    <LazyUModal v-if="selected" open :title="`Release message ${confirm}?`"
+      :description="`${releaseSummary} If the current filter excludes this message, it will be discarded instead.`"
       @update:open="confirm = ''">
       <template #footer>
         <UButton label="Cancel" color="neutral" variant="outline" @click="confirm = ''" />
@@ -140,7 +163,7 @@ dd { font-size: 21px; font-weight: 570; font-variant-numeric: tabular-nums; }
 .state-badge { text-transform: capitalize; }
 .published, .claimed, .waiting { --dot: var(--muted); }
 .released, .active { --dot: #5481db; }
-.expired { --dot: var(--red); }
+.expired, .discarded { --dot: var(--red); }
 button.link:hover { text-decoration: underline; }
 .link .iconify { font-size: 13px; }
 </style>

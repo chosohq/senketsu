@@ -13,7 +13,12 @@ examples. It assumes PostgreSQL's JSON path semantics, not arbitrary CEL.
 Row models assume trusted registrations, READ COMMITTED statement snapshots,
 atomic commit, distinct sequence values and the database clock as in delivery.
 They cover a filter change racing a publish to two subscriptions, competing
-claims around pause commit, and two release callers for one dead letter.
+claims around pause commit, and two release callers for one delayed retry or
+dead letter. The decision holds one registration and delivery through commit
+or rollback; one competing filter change can commit before or after it.
+Restart reads durable positions with one same-key successor. Attribute cases
+use a missing, empty, matching or differing value, malformed shapes and
+indeterminate evaluations. The check applies at release, not on later claim.
 Times stand for either side of a deadline or equality. Journal pruning uses
 representative IDs around two cutoffs, including gaps and locked rows. Pages
 use a mixed queue and retained events, not every possible history. These are
@@ -33,24 +38,30 @@ cleanup, exactly-once effects or the dashboard transport.
 | broker-filter-budgets | sdk/broker/filters.blood:10 | Admit at most 4,096 source bytes, 16 levels of unary or group nesting, 64 predicates and 64 bound values across lists and comparisons. |
 | broker-filter-predicates | sdk/broker/filters.blood:105 | Both operand orders, presence, nonempty lists and literal prefixes test attributes only, case-sensitively; missing differs from present empty for presence and matches inequality. |
 | broker-filter-precedence | sdk/broker/filters.blood:155 | Negation binds before conjunction before disjunction; grouping overrides this order and variables follow source order. Reject negation of a bare string or attribute value rather than treating it as a negated comparison. |
-| broker-filter-format | sdk/broker/topic.blood:158 | Only equality objects and well-formed attrs-v1 arrays with a definite result permit publication; a bad or incompatible subscriber blocks all recipients. |
-| broker-filter-change | sdk/broker/topic.blood:84 | Plain, map and expression re-registration replace the previous filter only at commit; rollback and later changes do not refilter existing deliveries. |
-| broker-filter-fanout | sdk/broker/topic.blood:179 | One statement snapshot gives each matching subscription a copy with the same ID; no matches still returns an ID. |
+| broker-filter-format | sdk/broker/filters.blood:187 | Only string equality maps and well-formed attrs-v1 arrays with string variables and a definite result permit publication; a bad or incompatible subscriber blocks all recipients. |
+| broker-filter-change | sdk/broker/topic.blood:84 | Plain, map and expression re-registration replace the previous filter only at commit; registration itself never rewrites existing deliveries. |
+| broker-filter-fanout | sdk/broker/topic.blood:171 | One statement snapshot gives each matching subscription a copy with the same ID; no matches still returns an ID. |
 | broker-publish-atomic | sdk/broker/README.md:53 | The application write, filtered copies and their publication events are invisible until commit and all disappear on rollback. |
-| broker-pause-binding | sdk/broker/inspection.blood:92 | Pause and resume update only the named matching wire, mode and policy and require exactly one affected registration. |
+| broker-pause-binding | sdk/broker/inspection.blood:98 | Pause and resume update only the named matching wire, mode and policy and require exactly one affected registration. |
 | broker-pause-durable | sdk/broker/schema.blood:13 | Registrations start unpaused; only a committed control changes the durable flag, preserved across restart and re-registration. |
 | broker-pause-claims | sdk/broker/delivery.blood:47 | A committed pause blocks new claims, not an earlier reservation or another subscription; resume restores eligibility. |
 | broker-pause-leases | sdk/broker/README.md:146 | A live lease can still finish or retry during pause; neither expiration nor stale completion is undone. |
 | broker-pause-retention | sdk/broker/delivery.blood:35 | Paused subscriptions still accept publishes and expire waiting work without consuming a claim. |
 | broker-journal-local | sdk/broker/inspection.blood:4 | Journal installation and inspection require the local security profile; reject external and invalid profiles before SQL. Development route mounting is checked separately by ingress. |
-| broker-journal-events | sdk/broker/inspection.blood:25 | Structural changes distinguish publish, claim, retry, failure, release, acknowledgement and expiry; mere clock advances and lease renewals add no event. |
-| broker-journal-metadata | sdk/broker/inspection.blood:39 | History and live entries expose only decimal string ID, state, attempt, time, encoded byte count and a trace ID from a matching parent, never body, fields, keys or reasons. |
-| broker-journal-pruning | sdk/broker/inspection.blood:44 | Prune globally by the last 1,000 event IDs, allowing gaps on rollback and deferring locked rows to a later write. |
-| broker-queue-request | sdk/broker/inspection.blood:152 | Reject unknown fields, malformed requests and unknown actions before SQL; page size defaults to 50 and must be 1–200. |
-| broker-queue-id | sdk/broker/inspection.blood:154 | Show and release require a canonical positive signed-bigint decimal string; other operations reject nonempty IDs. |
-| broker-queue-controls | sdk/broker/inspection.blood:162 | Reads work without control; pause, resume and release require control and return a fresh scoped snapshot on success. |
-| broker-queue-errors | sdk/broker/inspection.blood:166 | Report failed updates or snapshot errors as 503, ineligible release as 409, and a show with no current or retained row as 404. |
-| broker-queue-counts | sdk/broker/inspection.blood:105 | Live counts distinguish due failures, live leases, expiry and delay; delayed rows count as waiting and expired rows do not count. |
-| broker-queue-pages | sdk/broker/inspection.blood:115 | Limit within topic and subscription: outstanding rows in position order, failures newest first, history newest event first, and show with the matching current row before its retained events. |
-| broker-release-atomic | sdk/broker/dead_letters.blood:45 | Competing releases can commit only once per death; rollback leaves both the failed row and journal unchanged and permits retry. |
-| broker-release-paused | docs/inspect.md:43 | Release preserves pause and identity, appends behind existing work and resets attempts and retention without reapplying the publication filter. |
+| broker-journal-events | sdk/broker/inspection.blood:25 | Structural changes distinguish publish, claim, retry, failure, release, filter discard, acknowledgement and expiry; mere clock advances and lease renewals add no event. |
+| broker-journal-metadata | sdk/broker/inspection.blood:43 | History and live entries expose only decimal string ID, state, attempt, time, encoded byte count and a trace ID from a matching parent, never body, fields, keys or reasons. |
+| broker-journal-pruning | sdk/broker/inspection.blood:48 | Prune globally by the last 1,000 event IDs, allowing gaps on rollback and deferring locked rows to a later write. |
+| broker-queue-request | sdk/broker/inspection.blood:158 | Reject unknown fields, malformed requests and unknown actions before SQL; page size defaults to 50 and must be 1–200. |
+| broker-queue-id | sdk/broker/inspection.blood:160 | Show and release require a canonical positive signed-bigint decimal string; other operations reject nonempty IDs. |
+| broker-queue-controls | sdk/broker/inspection.blood:169 | Reads work without control; pause, resume and release require control and return a fresh scoped snapshot on success. |
+| broker-queue-errors | sdk/broker/inspection.blood:173 | Report failed updates or snapshot errors as 503, ineligible release as 409, and a show with no current or retained row as 404. |
+| broker-queue-counts | sdk/broker/inspection.blood:111 | Live counts distinguish due failures, live leases, expiry and delay; delayed rows count as waiting and expired rows do not count. |
+| broker-queue-pages | sdk/broker/inspection.blood:121 | Limit within topic and subscription: outstanding rows in position order, failures newest first, history newest event first, and show with the matching current row before its retained events. |
+| broker-release-atomic | sdk/broker/dead_letters.blood:72 | Competing releases can commit only once per hold; rollback leaves both the held row and journal unchanged and permits retry. |
+| broker-release-paused | docs/inspect.md:44 | Release never changes pause; a matching dead letter keeps its identity and gets a fresh attempt budget and retention at the tail. |
+| broker-release-eligibility | sdk/broker/dead_letters.blood:68 | Only a due dead letter or attempted, unexpired retry still in backoff without a live lease is eligible; replay cannot wake a retry. |
+| broker-release-filter | sdk/broker/dead_letters.blood:61 | Release uses the locked registration, not publication-time admission. A definite exclusion removes exactly the selected delivery without returning it to the queue. |
+| broker-release-uncertain | sdk/broker/dead_letters.blood:98 | Evaluate only stored attributes using map or expression semantics; malformed shapes and indeterminate results cannot authorize requeue or deletion. |
+| broker-release-retry-order | sdk/broker/dead_letters.blood:85 | A released retry keeps its position ahead of later same-key work even across restart. A released dead letter rejoins behind that work. |
+| broker-release-retry-reset | sdk/broker/dead_letters.blood:88 | A woken retry is available immediately with no stale lease or failure, zero attempts and the original retention deadline, identity and publication time. |
+| broker-release-outcome | sdk/broker/inspection.blood:177 | Only a confirmed change yields a release disposition in the snapshot: woken, requeued or discarded. Unknown outcomes fail closed. |
