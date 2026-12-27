@@ -1,6 +1,6 @@
 # Isolated storefront API and worker
 
-`SENKETSU_LAYOUT=split` opts Compose into two independently compiled Blood entry points. The default `shared` layout is unchanged. This recipe needs Docker Compose 2.24.4+, a dedicated project, PostgreSQL certificate authentication and the [external security profile](../secure/README.md). It does not enable managed password mode, change the Helm layout, configure a cloud account or issue a certificate.
+`SENKETSU_LAYOUT=split` opts Compose into two independently compiled Blood entry points. The default `shared` layout is unchanged. This recipe needs Docker Compose 2.24.4+, a dedicated project, PostgreSQL certificate authentication and the [external security profile](../secure/README.md). It does not enable managed password mode, configure a cloud account or issue a certificate. For Kubernetes, configure the [split Helm layout](../chart/README.md) separately.
 
 | | [API](../../examples/storefront/api/main.blood) | [Worker](../../examples/storefront/worker/main.blood) |
 | --- | --- | --- |
