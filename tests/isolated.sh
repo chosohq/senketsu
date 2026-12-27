@@ -93,6 +93,8 @@ for sql in 'SELECT * FROM senketsu_deliveries' 'DELETE FROM senketsu_deliveries 
 done
 api_id=$("${compose[@]}" ps -q storefront)
 worker_id=$("${compose[@]}" ps -q worker)
+docker exec "$worker_id" /app/app health
+reject docker run --rm --network none --read-only -e SENKETSU_WORKER_CHECK=1 "$SENKETSU_WORKER_IMAGE" health
 [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$api_id") != "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$worker_id")" ]]
 docker inspect "$worker_id" | jq -e '.[0] | all(.Config.Env[]; test("^(SENKETSU_CACHE_|SENKETSU_SECRET_)") | not)
     and any(.Mounts[]; .Destination=="/data" and .RW)' >/dev/null

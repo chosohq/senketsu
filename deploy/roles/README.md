@@ -36,6 +36,24 @@ Each entry is `role → kind → logical name → array of actions`. Only `api` 
 
 `create` authorizes the existing `put` endpoint **only** with `if_absent: true`. `put` also authorizes replacement; do not combine it with `create` for the same name. Signing still requires a matching [signing binding](../../sdk/cloud/README.md#signed-links). Editing the map changes the role's access; neither a binding nor a role name alone grants an operation in scoped mode. A denied operation returns HTTP 403 without calling the provider.
 
+## Preview provider permissions
+
+`package permissions` combines the split catalog and topology with a provider binding file and an explicit bridge allowlist. It runs locally and makes no IAM changes.
+
+```sh
+mkdir -p .senketsu
+SENKETSU_ENTRY=storefront.api.main bin/senketsu plan > .senketsu/split.json
+bin/senketsu package permissions .senketsu/split.json deploy/isolated/topology.json development aws \
+  /secure/identifiers.json deploy/roles/grants.json
+```
+
+Use `gcp` instead of `aws` with the matching provider identifiers. Each role must correspond to a workload with provider bindings. Each operation must be supported by the workload's declared uses. Missing roles, unknown groups, conflicting grants and physical aliases are errors. Signed delegation is outside this preview and is rejected. Use `policy check` with workload scope to review inherited access within a role.
+
+- AWS previews are commercial-partition identity policy statements. `create` requires an [If-None-Match condition](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html). The SDK sends `*`. `s3:ListBucket` is included for a reader **only when the catalog explicitly grants list**, so a missing object can produce [404 rather than 403](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html). This is a provider permission, not a bridge list operation. Keep the role's other policies equally narrow.
+- GCP previews list exact permissions by resource for custom role review. A replacing `put` requires both [create and delete](https://cloud.google.com/storage/docs/access-control/iam-permissions). Subscriber pull, ack and retry share the same provider permission, even though they are separate bridge grants.
+
+These previews do not simulate effective access. They exclude KMS key policies, trust relationships, service agents, organization rules, ACLs, SQL and Redis users. Never attach policies automatically or share one identity across the two workloads.
+
 ## Local verification
 
 Run `bash tests/roles.sh` from the repository root with Go 1.26+, Bash, jq and Linux Docker. It builds the real bridge and the separate test emulator, runs containers with networking disabled, and tests the restrictive map against deliberately broad synthetic bindings. Only denied operations are submitted to the real bridge. The two emulators share a disposable local directory via `FIXTURE_OBJECTS`, read-only for the API and writable for the worker. Use a fresh directory supporting hard links, run both processes as the same UID and mount `/fixture/key` only on the API fixture. Queue state stays in the worker fixture. The real bridge has no emulator or file-storage switch. No cloud IAM, live resource or deployment behavior is verified.
