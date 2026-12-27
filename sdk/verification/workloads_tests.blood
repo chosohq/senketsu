@@ -1072,3 +1072,596 @@ test "proof workloads-mount-file" {
         assert_inputs("workloads-mount-exec", 8, mount_exec)
     }
 }
+
+priv fn release_priority(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let mask = i % 8
+        if mask >= 4 { std.sys.Env.Test.set(RUNTIME_PATH, "/binary") }
+        if mask % 4 >= 2 { std.sys.Env.Test.set(RUNTIME_VALUE, "inline") }
+        if mask % 2 == 1 { std.sys.Env.Test.set(INFRA_PATH, "/infra") }
+        let expected = ["", INFRA_PATH, RUNTIME_VALUE, INFRA_PATH, RUNTIME_PATH, INFRA_PATH, RUNTIME_VALUE, INFRA_PATH][mask]
+        if expected.is_empty() { return observe(runtime_source().is_none(), true) }
+        std.sys.write_text("/binary", "file") ?? return .Violation
+        std.sys.write_text("/infra", "infra") ?? return .Violation
+        if i / 8 == 1 { std.sys.Env.Test.set(expected, "") }
+        if i / 8 == 2 { std.sys.Env.Test.set_bytes(expected, b"\xff") ?? return .Violation }
+        if i / 8 == 3 && expected != RUNTIME_VALUE { std.sys.Env.Test.set(expected, "/missing") }
+        let key = runtime_source() ?? return .Violation
+        if key != expected { return .Violation }
+        let answer = try runtime_bytes(key)
+        let ok = i < 8 || (i / 8 == 3 && expected == RUNTIME_VALUE)
+        let value = if mask % 2 == 1 { "infra" } else if mask == 4 { "file" } else { "inline" }
+        observe(if ok { answer is .Ok(v) && v == std.bytes.of_str(value) } else { answer.is_err() }, !ok)
+    }
+}
+
+priv fn release_files(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let key = if i % 2 == 0 { INFRA_PATH } else { RUNTIME_PATH }
+        let n = i / 2
+        std.sys.Fs.make_dir_all("/app") ?? return .Violation
+        std.sys.write_text("/app/data", "config") ?? return .Violation
+        let path = ["/app/data", "/app/runtime.json", "/app/link", "/app", "relative", "/app/data", "/app/big"][n]
+        std.sys.Env.Test.set(key, path)
+        if n == 1 || n == 5 { std.sys.write_text("/app/runtime.json", "config") ?? return .Violation }
+        if n == 2 { std.sys.Fs.symlink("/app/data", "/app/link") ?? return .Violation }
+        if n == 6 { std.sys.Fs.write(path, Vec.filled<u8>(16777217, 0)) ?? return .Violation }
+        let outcome = try runtime_bytes(key)
+        observe(if n < 2 { outcome is .Ok(v) && v == std.bytes.of_str("config") } else { outcome.is_err() }, n >= 2)
+    }
+}
+
+priv fn release_inline(i: u64) -> Observation {
+    let data = b"\x0a\x05\x0a\x03abc"
+    let zipped = std.compress.gzip.compress(data)
+    let gzip = std.enc.base64_str(zipped, .Standard)
+    let values = [
+        "CgUKA2FiYw==", "  CgUK\nA2Fi\tYw==\r\n", "CgUKA2FiYw", "gzip:$gzip",
+        "gzip:${std.enc.base64_str(zipped, .UrlNoPad)}", " \n{\"environment\":{\"app_id\":\"abc\"}}",
+        "gzip:CgUKA2FiYw==", gzip, "bad!", "gzip:xxx", "CgUKA2FiYw=", "e30=", "CgUKA2FiYx==",
+    ]
+    let result = try decode_runtime(RUNTIME_VALUE, values[i])
+    observe(if i < 6 { result is .Ok(c) && c.environment.app_id == "abc" } else { result.is_err() }, i >= 6)
+}
+
+priv fn release_binary(i: u64) -> Observation {
+    let id = "a".repeat(if i % 2 == 0 { 5 } else { 121 })
+    let raw = proto.Writer.new()
+    let nested = raw.begin_message(1)
+    raw.string(1, id)
+    raw.end_message(1, nested)
+    let json = "\n {\"environment\":{\"app_id\":\"$id\"}}"
+    let data = match i / 2 {
+        0 => std.bytes.of_str(json)
+        1 => raw.finish()
+        2 => std.compress.gzip.compress(raw.view_of())
+        3 => std.bytes.of_str(std.enc.base64_str(raw.view_of(), .Standard))
+        4 => std.compress.gzip.compress(json)
+        5 => std.bytes.of_str("\n{\"environment\":42}")
+        _ => std.bytes.of_str("{")
+    }
+    let result = try decode_runtime(RUNTIME_PATH, data)
+    observe(if i < 6 { result is .Ok(c) && c.environment.app_id == id } else { result.is_err() }, i >= 6)
+}
+
+priv fn release_gzip(i: u64) -> Observation {
+    let size: u64 = if i == 4 || i == 5 { 16777216 + i - 4 } else { 32 }
+    let data = std.compress.gzip.compress_level(Vec.filled<u8>(size, 42), 1)
+    if i == 1 { data[0] = 32 }
+    if i == 2 { data[data.len() - 8] ^= 1 }
+    if i == 3 { data.truncate(data.len() - 1) }
+    if i == 6 {
+        let empty = std.compress.gzip.compress(b"")
+        for b in data { empty.push(b) }
+        data = move empty
+    }
+    let result = try config_gzip(data)
+    let ok = i == 0 || i == 4
+    observe(if ok { result is .Ok(v) && v.len() == size && v[size - 1] == 42 } else { result.is_err() }, !ok)
+}
+
+priv fn release_json(i: u64) -> Observation {
+    let docs = [
+        r#"{"environment":{"app_id":"shop"}}"#,
+        r#"{"environment":{"app_id":"shop"},"deployment":{"hosted_services":[{"name":"web"}]}}"#,
+        r#"{"metadata":{"app_id":"shop"}}"#,
+        r#"{"environment":{"app_idd":"shop"}}"#,
+        r#"{"environment":{"app_id":"shop","app\u005fid":"other"}}"#,
+        r#"{"deployment":{"service_discovery":{"services":{"a":{},"a":{}}}}}"#,
+        r#"{"environment":{"app_id":"\uD800"}}"#,
+        r#"{"deployment":{"hosted_services":["web"]}}"#,
+        r#"{"environment":{"app_id":"shop"}}{}"#,
+        r#"{"deployment":{"auth_methods":[{"auth_method":{"encore_auth":{}}}]}}"#,
+    ]
+    let data: Vec<u8> = if i < docs.len() { std.bytes.of_str(docs[i]) } else { [123, 255, 125] }
+    let result = try config_json<RuntimeConfig>(data)
+    observe(if i < 2 { result is .Ok(c) && c.environment.app_id == "shop" } else { result.is_err() }, i >= 2)
+}
+
+priv fn release_proto(i: u64) -> Observation {
+    let raw = std.enc.base64_decode_vec(
+        "ChYSB2xpYnJhcnkiB3N0YWdpbmcoAjADEqcBCnYKJAoBMBIEZWRnZToWaHR0cDovL3N0YWdlLmxvY2FsaG9zdDoBKhIyCgEzEhMKATQSDGJvb2tzLWE6NTQzMhgBGhgKATISBWJvb2tzGgVib29rcyIFEgExIGRKGgoBNRIIUGFnZVNpemUaB2NhdGFsb2cqAjIwEi0SKwoBMRIPbGlicmFyeV9ydW50aW1lGhUSE0xJQlJBUllfREJfUEFTU1dPUkQaLiIBMCoJCgdjYXRhbG9nKggKBnJlYWRlcjICUgA6AIIBDWNhdGFsb2cuaW5kZXg=",
+        .Standard) ?? return .Violation
+    if i == 1 { raw[0] = 8 }
+    if i == 2 { raw[4] = 255 }
+    if i == 3 { raw[1] = 255 }
+    if i == 4 { raw.push(0) }
+    if i == 5 { raw.truncate(raw.len() - 1) }
+    let result = try decode_runtime(RUNTIME_PATH, raw)
+    if i > 0 { return observe(result.is_err(), true) }
+    let .Ok(config) = result else { return .Violation }
+    let meta = app_meta(config) ?? return .Violation
+    let infra = config.infra
+    let db = infra.resources.sql_clusters.get(0) ?? return .Violation
+    let role = infra.credentials.sql_roles.get(0) ?? return .Violation
+    let setting = infra.resources.app_configs.get(0) ?? return .Violation
+    let gateway = infra.resources.gateways.get(0) ?? return .Violation
+    observe(meta.app_slug == "library" && meta.environment.type == "production" && meta.environment.cloud == "aws" &&
+        config.deployment.hosted_workers == ["catalog.index"] && config.deployment.hosted_gateways == ["0"] &&
+        gateway.encore_name == "edge" && db.servers.len() == 1 && db.servers[0].host == "books-a:5432" &&
+        role.password.source.env == .Some("LIBRARY_DB_PASSWORD") && setting.value == "MjA=", false)
+}
+
+test "proof workloads-runtime-priority" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("workloads-runtime-priority", 32, release_priority)
+        assert_inputs("workloads-runtime-file", 14, release_files)
+        assert_inputs("workloads-runtime-inline", 13, release_inline)
+        assert_inputs("workloads-runtime-binary", 14, release_binary)
+        assert_inputs("workloads-runtime-gzip", 7, release_gzip)
+        assert_inputs("workloads-runtime-json", 11, release_json)
+        assert_inputs("workloads-runtime-proto", 6, release_proto)
+    }
+}
+
+priv fn release_infra(i: u64) -> Observation {
+    let types = ["production", "development", "ephemeral", "test", "", "preview", "local"]
+    let t = types[i % 7]
+    let clouds = ["aws", "azure", "unknown"]
+    let name = if i % 2 == 0 { "preview" } else { "prod" }
+    let kind = if t == "" { "" } else { ",\"env_type\":\"$t\"" }
+    let cloud = clouds[i / 7]
+    let raw = "{\"metadata\":{\"app_id\":\"shop\",\"env_name\":\"$name\",\"cloud\":\"$cloud\"$kind},\"hosted_services\":[\"web\"]}"
+    let result = try map_infra(raw)
+    if i % 7 > 4 { return observe(result.is_err(), true) }
+    let .Ok(config) = result else { return .Violation }
+    let meta = app_meta(config) ?? return .Violation
+    observe(meta.app_id == "" && meta.app_slug == "shop" && meta.environment.name == name &&
+        meta.environment.type == (if t == "" { "development" } else { t }) &&
+        meta.environment.cloud == (if cloud == "unknown" { "local" } else { cloud }), false)
+}
+
+priv fn release_meta(i: u64) -> Observation {
+    let types = ["unspecified", "development", "production", "ephemeral", "test", "preview"]
+    let clouds = ["unspecified", "local", "encore", "aws", "gcp", "azure", "invalid"]
+    let t = i % 6
+    let c = i / 6 % 7
+    let numeric = i >= 42
+    let name = if t % 2 == 0 { "test" } else { "preview" }
+    let config = RuntimeConfig {
+        environment: RuntimeIdentity { app_id: "opaque", app_slug: "shop", env_name: name.clone(),
+            env_type: if numeric { std.json.Value.from_u64(t) } else { .Str { value: types[t].clone() } },
+            cloud: if numeric { std.json.Value.from_u64(c) } else { .Str { value: clouds[c].clone() } } },
+    }
+    let result = try app_meta(config)
+    if t == 5 || c == 6 { return observe(result.is_err(), true) }
+    let .Ok(meta) = result else { return .Violation }
+    observe(meta.app_id == "opaque" && meta.app_slug == "shop" && meta.environment.name == name &&
+        meta.environment.type == (if t == 0 { "development" } else { types[t] }) &&
+        meta.environment.cloud == (if c == 0 { "local" } else { clouds[c] }), false)
+}
+
+priv fn release_fixture(grouped: bool) -> RuntimeConfig {
+    let config = RuntimeConfig {
+        environment: RuntimeIdentity { app_id: "opaque", app_slug: "shop", env_name: "preview",
+            env_type: .Str { value: "test" }, cloud: .Str { value: "azure" } },
+        deployment: RuntimeDeployment {
+            deploy_id: "a-1", revision: "rev", deployed_at: .Some("2025-01-01T01:00:00+01:00"),
+            hosted_services: [RuntimeService { name: "web" }], hosted_workers: ["web.index"], hosted_gateways: ["g"],
+        },
+    }
+    config.infra.resources.gateways.push(RuntimeGateway { rid: "g", encore_name: "edge", origins: ["https://shop.test", "*"] })
+    if grouped { config.deployment.hosted_services.push(RuntimeService { name: "data-hub" }) }
+    else { config.deployment.service_discovery.services.insert("data-hub", RuntimeLocation { base_url: "http://private:9400" }) }
+    move config
+}
+
+priv fn release_deploy(i: u64) -> Observation {
+    let grouped = i % 2 == 1
+    let config = release_fixture(grouped)
+    if i / 2 == 1 { config.deployment.hosted_services[0].worker = .Some("index") }
+    if i / 2 == 2 { config.deployment.hosted_services[0].worker = .Some("other") }
+    if i / 2 == 3 { config.deployment.deployed_at = .Some("2025-02-29") }
+    let result = try app_meta(config)
+    if i > 2 { return observe(result.is_err(), true) }
+    let .Ok(meta) = result else { return .Violation }
+    let d = meta.deploy
+    observe(meta.build.revision == "rev" && d.id == "a-1" && d.deploy_time == "2025-01-01T00:00:00Z" &&
+        d.hosted_services.len() == 1 + i % 2 && d.hosted_services[0].name == "web" &&
+        d.worker == (if i == 2 { .Some("index") } else { .None }), false)
+}
+
+priv fn release_scope(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let grouped = i % 2 == 1
+        let config = release_fixture(grouped)
+        match i / 2 {
+            1 => config.environment.app_slug = "foreign"
+            2 => config.environment.env_name = ""
+            3 => config.deployment.hosted_workers = []
+            4 => config.deployment.hosted_gateways = ["other"]
+            5 => config.deployment.hosted_services[0].name = "other"
+            6 => config.deployment.hosted_services.push(RuntimeService { name: "web" })
+            7 => config.deployment.service_discovery.services.insert("other", RuntimeLocation { base_url: "http://unknown" })
+            8 => config.deployment.service_discovery.services.insert("data-hub", RuntimeLocation { base_url: "file:///bad" })
+            _ => ()
+        }
+        let meta = app_meta(config) ?? return .Violation
+        let result = try deployed_workload(config, meta, mount_placement(grouped))
+        if i >= 2 { return observe(result.is_err(), true) }
+        let .Ok(w) = result else { return .Violation }
+        observe((try w.check(workload_catalog())).is_ok() && w.allows(workload_catalog().uses[0]) &&
+            w.hosts("data-hub") == grouped && w.colocated.contains("data-hub") == grouped &&
+            w.service_discovery.contains("data-hub") != grouped && w.metadata.environment.type == "test", false)
+    }
+}
+
+priv fn runtime_subscription_check(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let grouped = i % 2 == 1
+        let image = mount_placement(grouped)
+        let config = release_fixture(grouped)
+        let meta = app_meta(config) ?? return .Violation
+        let plan = workload_catalog()
+        for owner in ["web", "data-hub"] {
+            let topic = if owner == "web" { "books.created" } else { "books.updated" }
+            plan.resources.push(Resource { kind: "topic", name: topic.clone(), service: "web" })
+            plan.resources.push(Resource { kind: "subscription", name: "notify", service: owner.clone(), detail: topic.clone() })
+            let grant = ResourceUse { service: owner.clone(), kind: "subscription", action: "consume", name: "$topic.notify" }
+            if grouped || owner == "web" { image.uses.push(grant.clone()) }
+            plan.uses.push(move grant)
+        }
+        if (try plan.validate()).is_err() { return .Violation }
+        if i / 2 == 1 { image.uses[1].name = "notify" }
+        if i / 2 == 2 { image.uses[1].name = "books.updated.notify" }
+        if i / 2 == 3 { image.uses[1].name = "books.created" }
+        let w = deployed_workload(config, meta, image) ?? return .Violation
+        let child = deployment_env(RUNTIME_VALUE, w, Map.new()) ?? return .Violation
+        let scope = child.get("SENKETSU_RUNTIME_SCOPE") ?? return .Violation
+        std.sys.Fs.make_dir_all("/app") ?? return .Violation
+        std.sys.write_text("/app/placement.json", std.json.encode(image)) ?? return .Violation
+        std.sys.Env.Test.set(RUNTIME_VALUE, "selected")
+        std.sys.Env.Test.set("SENKETSU_RUNTIME_SCOPE", scope)
+        let actual = try Workload.load(plan, "/app/runtime.json")
+        if i >= 2 { return observe(actual.is_err(), true) }
+        let .Ok(checked) = actual else { return .Violation }
+        let other = ResourceUse { service: "web", kind: "subscription", action: "consume", name: "books.updated.notify" }
+        observe(checked.allows(plan.uses[1]) && checked.allows(plan.uses[2]) == grouped && !checked.allows(other) &&
+            !checked.allows(ResourceUse { name: "notify", ..other }), false)
+    }
+}
+
+priv fn runtime_target_check(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let target = ["self-hosted", "aws", "gcp", "azure"][i % 4]
+        let cloud = ["local", "aws", "gcp", "azure"][i / 4 % 4]
+        let config = release_fixture(true)
+        config.environment.cloud = .Str { value: cloud.clone() }
+        let meta = app_meta(config) ?? return .Violation
+        std.sys.Env.Test.set("SENKETSU_TARGET", target)
+        if i >= 16 { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+        let valid = (try validate_security()).is_ok() && (try deployed_workload(config, meta, mount_placement(true))).is_ok()
+        let expected = target == "self-hosted" || (i >= 16 && target != "azure" && target == cloud)
+        observe(valid == expected, !expected)
+    }
+}
+
+priv fn release_gateways(i: u64) -> Observation {
+    let config = release_fixture(true)
+    let other = RuntimeGateway { rid: "g2", encore_name: "second", origins: ["https://second.test"] }
+    match i {
+        1 => other.origins.push("https://*.test")
+        2 => other.rid = "g"
+        3 => other.encore_name = "edge"
+        4 => other.origins = []
+        5 => other.origins = ["*"]
+        6 => other.origins = ["https://*.test"]
+        7 => other.origins = ["http://SHOP.test:8123"]
+        8 => other.origins.push("*")
+        9 => other.origins = ["https://second.test/path"]
+        10 => other.origins = ["http://SHOP.test.:9000"]
+        11 => {
+            other.origins = []
+            other.hostnames = ["*.second.test", "second.test"]
+            other.base_url = "https://shop.test/elsewhere"
+        }
+        12 => {
+            other.origins = []
+            other.hostnames = ["*.second.test"]
+            other.base_url = "https://api.second.test/elsewhere"
+        }
+        _ => ()
+    }
+    config.infra.resources.gateways.push(move other)
+    let result = try deployed_settings(config, mount_placement(true))
+    if i >= 2 && i <= 10 { return observe(result.is_err(), true) }
+    let .Ok(values) = result else { return .Violation }
+    let edge = values.gateways.get("edge") ?? return .Violation
+    let second = values.gateways.get("second") ?? return .Violation
+    let expected = if i == 12 { "https://api.second.test" } else { "https://second.test" }
+    observe(edge.canonical == "https://shop.test" && edge.origins == ["https://shop.test", "*"] && second.canonical == expected, false)
+}
+
+priv fn release_settings(i: u64) -> Observation {
+    let image = mount_placement(true)
+    image.uses.push(ResourceUse { service: "web", name: "Size", kind: "config", action: "read" })
+    let config = release_fixture(true)
+    let setting = RuntimeSetting { encore_name: "Size", value: "NDI=" }
+    match i {
+        1 => setting.services = ["*"]
+        2 => setting.services = ["web"]
+        3 => setting.services = ["data-hub"]
+        4 => setting.services = ["web", "web"]
+        5 => setting.encore_name = "Other"
+        6 => setting.value = "!"
+        7 => setting.value = "ew=="
+        8 => config.infra.resources.app_configs.push(setting.clone())
+        _ => ()
+    }
+    config.infra.resources.app_configs.push(move setting)
+    let result = try deployed_settings(config, image)
+    if i >= 3 { return observe(result.is_err(), true) }
+    let .Ok(values) = result else { return .Violation }
+    let web = values.app_configs.get("web") ?? return .Violation
+    let size = web.get("Size") ?? return .Violation
+    observe(size.as_u64() == .Some(42) && values.app_configs.len() == 1, false)
+}
+
+test "proof workloads-runtime-infra" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("workloads-runtime-infra", 21, release_infra)
+        assert_inputs("workloads-runtime-meta", 84, release_meta)
+        assert_inputs("workloads-runtime-deploy", 8, release_deploy)
+        assert_inputs("workloads-runtime-scope", 18, release_scope)
+        assert_inputs("workloads-runtime-subscriptions", 8, runtime_subscription_check)
+        assert_inputs("workloads-runtime-target", 32, runtime_target_check)
+        assert_inputs("workloads-runtime-gateways", 13, release_gateways)
+        assert_inputs("workloads-runtime-settings", 9, release_settings)
+    }
+}
+
+priv fn runtime_password_check(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let secret = RuntimePassword { source: RuntimeSource { env: .Some("DB_VALUE") } }
+        let text = r#"{"role.primary":"synthetic"}"#
+        if i > 0 { secret.sub_path = .Some(RuntimeKey { json_key: "role.primary" }) }
+        let input = match i {
+            0 => "synthetic"
+            2 => { secret.encoding = std.json.Value.from_u64(1); std.enc.base64_str(text, .Standard) }
+            3 => {
+                secret.encoding = .Str { value: "gzip" }
+                std.enc.base64_str(std.compress.gzip.compress(text), .Standard)
+            }
+            4 => r#"{"role.primary":{"bytes":"c3ludGhldGlj"}}"#
+            5 => r#"{"role.primary":{"string":"synthetic"}}"#
+            6 => { secret.source = RuntimeSource { embedded: .Some(std.enc.base64_str(text, .Standard)) }; "" }
+            7 => { secret.source.embedded = .Some("QQ=="); text.clone() }
+            8 => { secret.source.env = .None; text.clone() }
+            9 => { secret.encoding = .Str { value: "gzip" }; "e30=" }
+            10 => { secret.encoding = std.json.Value.from_u64(10); text.clone() }
+            11 => r#"{"role":{"primary":"synthetic"}}"#
+            12 => r#"{"role.primary":{"bytes":"!"}}"#
+            13 => r#"{"role.primary":5}"#
+            _ => text.clone()
+        }
+        if i != 14 { std.sys.Env.Test.set("DB_VALUE", input) }
+        let value = try config_password(secret)
+        observe(if i < 7 { value is .Ok(v) && v == "synthetic" } else { value.is_err() }, i >= 7)
+    }
+}
+
+priv fn release_url(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let external = i >= 8
+        let server = RuntimeSqlServer { host: "127.0.0.1:6432", kind: std.json.Value.from_u64(1) }
+        let role = RuntimeRole { username: "user", password: RuntimePassword { source: RuntimeSource { env: .Some("PASSWORD") } } }
+        let db = RuntimeDatabase { encore_name: "books", cloud_name: "books" }
+        let password = if i % 8 == 1 { "p:@/?%#" } else { "" }
+        std.sys.Env.Test.set("PASSWORD", password)
+        if external { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+        match i % 8 {
+            2 => db.cloud_name = "physical"
+            3 => server.tls_config = .Some(RuntimeSqlTls { require_tls: true })
+            4 => server.host = "db:5432"
+            5 => server.host = "db?options=invalid"
+            6 => server.kind = std.json.Value.from_u64(3)
+            7 => role.auth_method = .Str { value: "gcp_iam" }
+            _ => ()
+        }
+        let result = try config_database_url(server, role, db, "SENKETSU_DB_BOOKS")
+        if i >= 5 && i != 8 { return observe(result.is_err(), true) }
+        let .Ok(url) = result else { return .Violation }
+        let cfg = pg.Config.from_url(url) ?? return .Violation
+        observe(cfg.password == password && cfg.user == "user" && cfg.database == db.cloud_name &&
+            (cfg.sslmode is .Disable) == (i != 3), false)
+    }
+}
+
+priv fn release_sql(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let image = mount_placement(true)
+        let writer = i % 3 != 0
+        let reader = i % 3 != 1
+        if writer { image.uses.push(ResourceUse { kind: "database", service: "web", name: "books", action: "write" }) }
+        if reader { image.uses.push(ResourceUse { kind: "database", service: "data-hub", name: "books", action: "read" }) }
+        let infra = RuntimeInfrastructure {}
+        let db = RuntimeDatabase { encore_name: "books", cloud_name: "books" }
+        for login in ["reader", "writer"] {
+            if login == "reader" && !reader || login == "writer" && !writer { continue }
+            infra.credentials.sql_roles.push(RuntimeRole { rid: login.clone(), username: login.clone(),
+                password: RuntimePassword { source: RuntimeSource { embedded: .Some("") } } })
+            db.conn_pools.push(RuntimePool { role_rid: login.clone(), is_readonly: login == "reader" && writer })
+        }
+        let cluster = RuntimeCluster { servers: [RuntimeSqlServer { host: "db", kind: .Str { value: "primary" } }] }
+        match i / 3 {
+            1 => db.encore_name = "other"
+            2 => db.conn_pools[0].role_rid = "absent"
+            3 => db.conn_pools.push(db.conn_pools[0].clone())
+            4 => cluster.databases.push(db.clone())
+            5 => infra.credentials.sql_roles.push(infra.credentials.sql_roles[0].clone())
+            6 => infra.credentials.sql_roles.push(RuntimeRole { rid: "unused" })
+            7 => db.conn_pools[0].min_connections = -1
+            8 if writer && reader => infra.credentials.sql_roles[1].username = "reader"
+            _ => ()
+        }
+        cluster.databases.push(move db)
+        infra.resources.sql_clusters.push(move cluster)
+        let result = try sql_bindings(infra, image)
+        if i >= 3 && !(i >= 24 && !(reader && writer)) { return observe(result.is_err(), true) }
+        let .Ok(urls) = result else { return .Violation }
+        observe(urls.contains("SENKETSU_DB_BOOKS") == writer && urls.contains("SENKETSU_DB__READ_BOOKS") == reader &&
+            !urls.contains("SENKETSU_DB__PRIMARY_BOOKS"), false)
+    }
+}
+
+priv fn release_child(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let keys = [INFRA_PATH, RUNTIME_VALUE, RUNTIME_PATH]
+        for key in keys { std.sys.Env.Test.set(key, "value") }
+        std.sys.Env.Test.set("PORT", "4321")
+        let databases = Map.new<str, str>()
+        databases.insert("SENKETSU_DB_SHOP", "synthetic")
+        if i / 3 == 1 { std.sys.Env.Test.set("SENKETSU_DB_OTHER", "ambient") }
+        if i / 3 == 2 { std.sys.Env.Test.set("SENKETSU_SERVICE_DATA_HUB", "ambient") }
+        if i / 3 == 3 { std.sys.Env.Test.set_bytes("SENKETSU_DB_SHOP", b"\xff") ?? return .Violation }
+        let w = mount_binding(false)
+        let result = try deployment_env(keys[i % 3], w, databases)
+        if i >= 3 { return observe(result.is_err(), true) }
+        let .Ok(env) = result else { return .Violation }
+        for j in 0..3 {
+            if env.get(keys[j]).is_some() != (j == i) { return .Violation }
+        }
+        observe(env.get("SENKETSU_SERVICE_DATA_HUB") == .Some("http://private:9400") &&
+            env.get("SENKETSU_DB_SHOP") == .Some("synthetic") && env.get("PORT") == .Some("4321") &&
+            env.get("SENKETSU_RUNTIME_SCOPE") == .Some(std.json.encode(w)), false)
+    }
+}
+
+priv fn runtime_cache_identity(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let source = [INFRA_PATH, RUNTIME_VALUE, RUNTIME_PATH][i % 3]
+        let cache = Cache { name: "events" }
+        let db = i / 9
+        let app = i / 3 % 3
+        std.sys.Env.Test.set(cache.env_key(), "redis://127.0.0.1:6379/$db")
+        if app == 0 { std.sys.Env.Test.set("SENKETSU_REDIS_APP", "shop") }
+        if app == 1 { std.sys.Env.Test.set("SENKETSU_REDIS_APP", "bad:scope") }
+        std.sys.Env.Test.set(source, "selected")
+        let config = release_fixture(true)
+        let meta = app_meta(config) ?? return .Violation
+        let w = deployed_workload(config, meta, mount_placement(true)) ?? return .Violation
+        let child = deployment_env(source, w, Map.new()) ?? return .Violation
+        let group = provide { std.sys.Env.Fixed(child) } { try cache.pubsub() }
+        if app == 1 { return observe(group is .Err(.InvalidConfig), true) }
+        if app == 2 { return observe(group is .Err(.MissingConfig), true) }
+        let .Ok(live) = group else { return .Violation }
+        let prefix: Result<str, CacheError> = .Ok("senketsu:channel:shop:$db:senketsu:events:")
+        observe(live.read_primary().prefix == prefix && live.read().prefix == prefix, false)
+    }
+}
+
+priv fn release_sdk(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let grouped = i % 2 == 1
+        let w = mount_binding(grouped)
+        let plan = workload_catalog()
+        mount_stage(w, i / 2 == 2 != grouped) ?? return .Violation
+        std.sys.Fs.remove("/app/runtime.json") ?? return .Violation
+        std.sys.Env.Test.set(RUNTIME_VALUE, "selected")
+        if i / 2 == 3 { plan.app = "foreign" }
+        if i / 2 == 4 { w.metadata.target = "aws" }
+        if i / 2 == 5 { w.service_grants.insert("web", []) }
+        if i / 2 != 1 { std.sys.Env.Test.set("SENKETSU_RUNTIME_SCOPE", std.json.encode(w)) }
+        let result = try Workload.load(plan, "/app/runtime.json")
+        observe(if i < 2 { result is .Ok(value) && value.hosts("data-hub") == grouped } else { result.is_err() }, i >= 2)
+    }
+}
+
+test "proof workloads-runtime-password" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("workloads-runtime-password", 15, runtime_password_check)
+        assert_inputs("workloads-runtime-url", 16, release_url)
+        assert_inputs("workloads-runtime-sql", 27, release_sql)
+        assert_inputs("workloads-runtime-child", 12, release_child)
+        assert_inputs("workloads-runtime-cache-identity", 18, runtime_cache_identity)
+        assert_inputs("workloads-runtime-sdk", 12, release_sdk)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ReleaseAttempt {
+    sequence: u64,
+    step: u64 = 0,
+}
+
+priv struct ReleaseRecovery { outcomes: Vec<Observation> }
+
+impl SafetyRule<ReleaseAttempt, u64> for ReleaseRecovery {
+    fn init(_m: Self, mut out: Vec<ReleaseAttempt>) {
+        for i in 0..6 { out.push(ReleaseAttempt { sequence: i }) }
+    }
+    fn actions(_m: Self, s: ReleaseAttempt, mut out: Vec<u64>) {
+        if s.step < 3 { out.push(s.step + 1) }
+    }
+    fn step(_m: Self, s: ReleaseAttempt, next: u64) -> Option<ReleaseAttempt> {
+        .Some(ReleaseAttempt { sequence: s.sequence, step: next })
+    }
+    fn audit(m: Self, s: ReleaseAttempt) -> Observation {
+        if s.step == 0 { return .Pending }
+        m.outcomes.get(s.sequence * 3 + s.step - 1) ?? .Violation
+    }
+}
+
+priv fn release_attempts(i: u64, mut results: Vec<Observation>)
+    needs { OpenSsl, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock }
+    fails { std.sys.IoError, SecurityError } {
+    let source = [INFRA_PATH, RUNTIME_VALUE, RUNTIME_PATH][i % 3]
+    let w = mount_binding(true)
+    mount_stage(w, true)?
+    std.sys.Fs.remove("/app/runtime.json")?
+    let original = if i % 3 == 0 {
+        r#"{"metadata":{"app_id":"shop","env_name":"preview","env_type":"test","cloud":"azure"},"hosted_services":["web","data-hub"],"hosted_workers":["web.index"],"hosted_gateways":["edge"],"gateways":{"edge":{"origins":["https://shop.test"]}}}"#
+    } else { std.json.encode(release_fixture(true)) }
+    let corrected = original.replace("preview", "staging")
+    let invalid = if i >= 3 { original.replace("shop", "foreign") } else { corrected.clone() }
+    let inputs = [original, invalid, corrected]
+    let prior = ""
+    for step in 0..3 {
+        let text = inputs[step]
+        let pin = secure_digest(inputs[if step == 1 && i < 3 { 0 } else { step }])?
+        if source == RUNTIME_VALUE { std.sys.Env.Test.set(source, text) }
+        else {
+            std.sys.write_text("/app/selected", text)?
+            std.sys.Env.Test.set(source, "/app/selected")
+        }
+        std.sys.Env.Test.set("SENKETSU_RUNTIME_SHA256", pin)
+        let child = try mounted_environment()
+        let selected = try Deployment.load(workload_catalog())
+        if step == 1 { results.push(observe(child.is_err() && selected.is_err(), true)); continue }
+        let .Ok(deployment) = selected else { results.push(.Violation); continue }
+        let actual = deployment.meta.environment.name
+        if step == 0 { prior = actual.clone() }
+        results.push(observe(child.is_ok() && prior == "preview" && actual == (if step == 0 { "preview" } else { "staging" }) &&
+            deployment.meta.environment.type == "test" && !deployment.meta.deploy.deploy_time.is_empty(), false))
+    }
+}
+
+test "proof workloads-runtime-recovery" {
+    provide { std.sys.SystemStdio, OpenSsl, std.sys.Clock.Live } {
+        let outcomes = Vec.new<Observation>()
+        for i in 0..6 {
+            provide { std.sys.MemFs, std.sys.Env.Test } { release_attempts(i, mut outcomes)? }
+        }
+        assert_rule<ReleaseRecovery, ReleaseAttempt, u64>("workloads-runtime-recovery", ReleaseRecovery { outcomes })
+    }
+}

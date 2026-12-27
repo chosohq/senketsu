@@ -1,0 +1,77 @@
+namespace senketsu
+
+priv const RUNTIME_LIMIT: u64 = 16777216
+priv const INFRA_PATH: str = "ENCORE_INFRA_CONFIG_PATH"
+priv const RUNTIME_VALUE: str = "ENCORE_RUNTIME_CONFIG"
+priv const RUNTIME_PATH: str = "ENCORE_RUNTIME_CONFIG_PATH"
+
+priv fn runtime_source() -> Option<str> needs { std.sys.Env } {
+    for key in [INFRA_PATH, RUNTIME_VALUE, RUNTIME_PATH] {
+        if std.sys.Env.var_bytes(key).is_some() { return .Some(key.clone()) }
+    }
+    .None
+}
+
+priv fn runtime_bytes(key: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { InvalidPlan } {
+    let value = std.sys.Env.var(key) ?? fail InvalidPlan { reason: "Invalid $key encoding" }
+    if value.is_empty() { fail InvalidPlan { reason: "Empty $key" } }
+    if key == RUNTIME_VALUE || value != "/app/runtime.json" {
+        if std.sys.Fs.exists("/app/runtime.json") ?? true {
+            fail InvalidPlan { reason: "Conflicting native workload file" }
+        }
+    }
+    if key == RUNTIME_VALUE {
+        if value.len() > RUNTIME_LIMIT { fail InvalidPlan { reason: "Oversized runtime value" } }
+        return std.bytes.of_str(value)
+    }
+    if !value.starts_with("/") { fail InvalidPlan { reason: "Expected absolute runtime file path" } }
+    mounted_bytes(value) ?? fail InvalidPlan { reason: "Cannot read $key" }
+}
+
+priv fn config_gzip(data: [u8]) -> Vec<u8> fails { InvalidPlan } {
+    let decoder = std.compress.gzip.Decoder.with_options(max_out: RUNTIME_LIMIT)
+    let bytes = Vec.new<u8>()
+    let _ = decoder.push_bounded(data, 0, mut bytes) ?? fail InvalidPlan { reason: "Invalid or oversized runtime gzip" }
+    let _ = decoder.finish(mut bytes) ?? fail InvalidPlan { reason: "Invalid or oversized runtime gzip" }
+    if decoder.members() != 1 { fail InvalidPlan { reason: "Expected one gzip member" } }
+    move bytes
+}
+
+priv fn inline_config(data: [u8]) -> RuntimeConfig fails { InvalidPlan } {
+    let raw = std.text.from_utf8_slice(data) ?? fail InvalidPlan { reason: "Invalid inline configuration encoding" }
+    let text = std.text.trim_start(raw)
+    if text.starts_with("{") { return config_json<RuntimeConfig>(text)? }
+    let gzip = text.starts_with("gzip:")
+    let encoded = Vec.new<u8>()
+    let start: u64 = if gzip { 5 } else { 0 }
+    for i in start..text.len() {
+        let b = text.byte(i)
+        if !std.text.is_ascii_space(b) { encoded.push(b) }
+    }
+    let bytes = std.enc.base64_decode_vec(encoded, .Standard) ?? std.enc.base64_decode_vec(encoded, .UrlNoPad) ??
+        fail InvalidPlan { reason: "Invalid runtime base64" }
+    if gzip { bytes = config_gzip(bytes)? }
+    config_proto(bytes) ?? fail InvalidPlan { reason: "Invalid or unsupported inline runtime protobuf" }
+}
+
+priv fn decode_runtime(source: str, data: [u8]) -> RuntimeConfig fails { InvalidPlan } {
+    if data.len == 0 || data.len > RUNTIME_LIMIT { fail InvalidPlan { reason: "Invalid runtime input size" } }
+    if source == INFRA_PATH { return map_infra(data)? }
+    if source == RUNTIME_VALUE { return inline_config(data)? }
+    if data.len >= 2 && data[0] == 31 && data[1] == 139 {
+        let bytes = config_gzip(data)?
+        return config_proto(bytes) ?? fail InvalidPlan { reason: "Invalid or unsupported compressed runtime protobuf" }
+    }
+    let i: u64 = 0
+    while i < data.len && std.text.is_ascii_space(data[i]) { i += 1 }
+    if i < data.len && data[i] == 123 {
+        match try config_json<RuntimeConfig>(data[i..]) {
+            .Ok(config) => return config
+            .Err(e) => {
+                if i == 0 { fail e }
+                return config_proto(data) ?? fail e
+            }
+        }
+    }
+    config_proto(data) ?? fail InvalidPlan { reason: "Invalid or unsupported runtime protobuf" }
+}

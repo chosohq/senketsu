@@ -10,42 +10,94 @@ priv struct ImagePlacement {
     hosted_gateways: Vec<str>,
 }
 
-priv fn check_placement(image: ImagePlacement, w: Workload) fails { InvalidPlan } {
+priv fn check_image_scope(image: ImagePlacement, w: Workload) fails { InvalidPlan } {
     if w.metadata.workload != image.workload || w.hosted_services.len() != image.services.len() ||
         w.hosted_workers != image.hosted_workers || w.hosted_gateways != image.hosted_gateways {
         fail InvalidPlan { reason: "Workload placement does not match this image" }
     }
     check_workload_projection(w, Catalog { app: image.app.clone(), services: image.services.clone(), uses: image.uses.clone() })?
+}
+
+priv fn check_placement(image: ImagePlacement, w: Workload) fails { InvalidPlan } {
+    check_image_scope(image, w)?
     let env = w.metadata.environment
     if !valid_name(env.name, "service") || env.type != (if env.name == "development" { "development" } else { "ephemeral" }) {
         fail InvalidPlan { reason: "Invalid workload environment" }
     }
 }
 
-priv fn mounted_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn mounted_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd)?
-    if !(stat.kind is .File) || stat.len > 16777216 { fail std.sys.io(.Invalid, "invalid workload file") }
-    std.text.from_utf8(std.sys.Fs.read_exact_at(fd, 0, stat.len)?)?
+    if !(stat.kind is .File) || stat.len > RUNTIME_LIMIT { fail std.sys.io(.Invalid, "invalid workload file") }
+    std.sys.Fs.read_exact_at(fd, 0, stat.len)?
+}
+
+priv fn mounted_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.text.from_utf8(mounted_bytes(path)?)?
 }
 
 pub fn validate_mounted_workload() needs { std.sys.Env, std.sys.Fs, OpenSsl } fails { InvalidPlan } {
+    let _ = mounted_environment()?
+}
+
+pub fn mounted_environment() -> std.sys.EnvMap needs { std.sys.Env, std.sys.Fs, OpenSsl } fails { InvalidPlan } {
+    if std.sys.Env.var_bytes("SENKETSU_RUNTIME_SCOPE").is_some() {
+        fail InvalidPlan { reason: "Reserved workload scope" }
+    }
+    if runtime_source() is .Some(source) {
+        let (deployment, databases) = checked_deployment(source)?
+        return deployment_env(source, deployment.workload, databases)?
+    }
     let text = mounted_file("/app/runtime.json") ?? fail InvalidPlan { reason: "Cannot read mounted bindings" }
     let digest = secure_digest(text) ?? fail InvalidPlan { reason: "Cannot checksum mounted bindings" }
     check_mounted_workload(text, digest)?
+    std.sys.Env.snapshot()
 }
 
-priv fn check_mounted_workload(text: str, digest: str) needs { std.sys.Env, std.sys.Fs } fails { InvalidPlan } {
+priv fn deployment_env(source: str, w: Workload, databases: Map<str, str>) -> std.sys.EnvMap
+    needs { std.sys.Env } fails { InvalidPlan } {
+    let env = std.sys.Env.snapshot()
+    for key in [INFRA_PATH, RUNTIME_VALUE, RUNTIME_PATH] {
+        if key != source { env = env.unset(key) }
+    }
+    for entry in env.entries_bytes() {
+        if std.bytes.starts_with(entry.key, "SENKETSU_DB_") || std.bytes.starts_with(entry.key, "SENKETSU_SERVICE_") {
+            fail InvalidPlan { reason: "Conflicting deployment bindings" }
+        }
+    }
+    for key in databases.keys_view() {
+        let url = databases.get(key) ?? fail sql_input_error()
+        env = env.set(key, url) ?? fail sql_input_error()
+    }
+    for name in w.service_discovery.keys_view() {
+        let peer = w.service_discovery.get(name) ?? fail InvalidPlan { reason: "Missing service discovery" }
+        env = env.set(peer.env, peer.base_url) ?? fail InvalidPlan { reason: "Invalid service discovery" }
+    }
+    let scope = std.json.encode(w)
+    if scope.len() > 126976 { fail InvalidPlan { reason: "Workload scope exceeds process environment limit" } }
+    env.set("SENKETSU_RUNTIME_SCOPE", scope) ?? fail InvalidPlan { reason: "Cannot prepare workload scope" }
+}
+
+priv fn check_mount_pin(digest: str) needs { std.sys.Env } fails { InvalidPlan } {
     validate_security()?
     if std.sys.Env.var("SENKETSU_RUNTIME") != .Some("/app/runtime.json") {
         fail InvalidPlan { reason: "Expected /app/runtime.json" }
     }
     let pin = std.sys.Env.var("SENKETSU_RUNTIME_SHA256") ?? fail InvalidPlan { reason: "Missing workload checksum" }
     if digest != pin { fail InvalidPlan { reason: "Mounted bindings do not match the deployment" } }
-    let w = std.json.decode<Workload>(text) ?? fail InvalidPlan { reason: "Malformed mounted bindings" }
+}
+
+priv fn load_placement() -> ImagePlacement needs { std.sys.Fs } fails { InvalidPlan } {
     let spec = mounted_file("/app/placement.json") ?? fail InvalidPlan { reason: "Cannot read image placement" }
-    let image = std.json.decode<ImagePlacement>(spec) ?? fail InvalidPlan { reason: "Malformed image placement" }
+    std.json.decode<ImagePlacement>(spec) ?? fail InvalidPlan { reason: "Malformed image placement" }
+}
+
+priv fn check_mounted_workload(text: str, digest: str) needs { std.sys.Env, std.sys.Fs } fails { InvalidPlan } {
+    check_mount_pin(digest)?
+    let w = std.json.decode<Workload>(text) ?? fail InvalidPlan { reason: "Malformed mounted bindings" }
+    let image = load_placement()?
     check_workload_target(w)?
     check_placement(image, w)?
 }

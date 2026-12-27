@@ -1,0 +1,257 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct EnvironmentMeta {
+    pub name: str,
+    pub type: str,
+    pub cloud: str,
+}
+
+@derive(std.Json)
+pub struct HostedService {
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct DeployMeta {
+    pub id: str = "",
+    pub deploy_time: str = "",
+    pub hosted_services: Vec<HostedService> = [],
+    pub worker: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct BuildMeta {
+    pub revision: str = "",
+}
+
+@derive(std.Json)
+pub struct AppMeta {
+    pub app_id: str,
+    pub app_slug: str,
+    pub environment: EnvironmentMeta,
+    pub build: BuildMeta = BuildMeta {},
+    pub deploy: DeployMeta = DeployMeta {},
+}
+
+@derive(std.Json)
+pub struct WorkloadGateway {
+    pub origins: Vec<str>,
+    pub canonical: str,
+}
+
+@derive(std.Json)
+priv struct WorkloadSettings {
+    gateways: Map<str, WorkloadGateway> = Map.new(),
+    app_configs: Map<str, Map<str, std.json.Value>> = Map.new(),
+}
+
+pub struct Deployment {
+    pub workload: Workload,
+    pub meta: AppMeta,
+    pub gateways: Map<str, WorkloadGateway>,
+    pub app_configs: Map<str, Map<str, std.json.Value>>,
+}
+
+priv fn app_meta(config: RuntimeConfig) -> AppMeta fails { InvalidPlan } {
+    let identity = config.environment
+    let env_type = config_enum(identity.env_type, ["unspecified", "development", "production", "ephemeral", "test"])?
+    let cloud = config_enum(identity.cloud, ["unspecified", "local", "encore", "aws", "gcp", "azure"])?
+    let deploy = config.deployment
+    let meta = AppMeta {
+        app_id: identity.app_id.clone(), app_slug: identity.app_slug.clone(),
+        environment: EnvironmentMeta {
+            name: identity.env_name.clone(), type: if env_type == "unspecified" { "development" } else { env_type },
+            cloud: if cloud == "unspecified" { "local" } else { cloud },
+        },
+        build: BuildMeta { revision: deploy.revision.clone() }, deploy: DeployMeta { id: deploy.deploy_id.clone() },
+    }
+    if deploy.deployed_at is .Some(timestamp) {
+        let time = std.time.parse_rfc3339(timestamp) ?? fail InvalidPlan { reason: "Invalid runtime timestamp" }
+        meta.deploy.deploy_time = std.time.format_rfc3339(time)
+    }
+    for service in deploy.hosted_services {
+        meta.deploy.hosted_services.push(HostedService { name: service.name.clone() })
+        if service.worker is .Some(worker) && !worker.is_empty() {
+            if deploy.hosted_services.len() != 1 || !deploy.hosted_workers.contains("${service.name}.$worker") {
+                fail InvalidPlan { reason: "Invalid worker process" }
+            }
+            meta.deploy.worker = .Some(worker.clone())
+        }
+    }
+    move meta
+}
+
+priv fn deployed_workload(config: RuntimeConfig, meta: AppMeta, image: ImagePlacement) -> Workload
+    needs { std.sys.Env } fails { InvalidPlan } {
+    let app = if meta.app_slug.is_empty() { meta.app_id.clone() } else { meta.app_slug.clone() }
+    let env = meta.environment
+    if !valid_name(env.name, "service") { fail InvalidPlan { reason: "Invalid workload environment" } }
+    let target = match deployment_target()? {
+        .SelfHosted => "self-hosted"
+        .Aws | .Gcp => env.cloud.clone()
+    }
+    let w = Workload {
+        metadata: WorkloadMetadata {
+            app, target, workload: image.workload.clone(),
+            environment: WorkloadEnvironment { name: env.name.clone(), type: env.type.clone() },
+        },
+        hosted_services: [], hosted_workers: config.deployment.hosted_workers.clone(), hosted_gateways: [],
+        service_grants: Map.new(), service_discovery: Map.new(), colocated: [],
+    }
+    for service in meta.deploy.hosted_services { w.hosted_services.push(service.name.clone()) }
+    for rid in config.deployment.hosted_gateways {
+        let gateway = config.infra.resources.gateways.find({ g => g.rid == rid }) ??
+            fail InvalidPlan { reason: "Unknown hosted gateway" }
+        w.hosted_gateways.push(gateway.encore_name.clone())
+    }
+    for service in image.services {
+        let grants = Vec.new<WorkloadGrant>()
+        for use in image.uses {
+            if use.service == service.name {
+                grants.push(WorkloadGrant { kind: use.kind.clone(), name: use.name.clone(), action: use.action.clone() })
+            }
+        }
+        w.service_grants.insert(service.name.clone(), move grants)
+        for name in service.calls {
+            if w.hosts(name) && !w.colocated.contains(name) { w.colocated.push(name.clone()) }
+        }
+    }
+    let peers = config.deployment.service_discovery.services
+    for name in peers.keys_view() {
+        let peer = peers.get(name) ?? fail InvalidPlan { reason: "Missing peer" }
+        if external_security() && !provider_origin(peer.base_url) { fail InvalidPlan { reason: "Expected loopback provider" } }
+        let key = std.text.ascii_upper_str(name).replace("-", "_")
+        w.service_discovery.insert(name.clone(), WorkloadPeer { env: "SENKETSU_SERVICE_$key", base_url: peer.base_url.clone() })
+    }
+    check_workload_target(w)?
+    check_image_scope(image, w)?
+    move w
+}
+
+priv fn deployed_settings(config: RuntimeConfig, image: ImagePlacement) -> WorkloadSettings fails { InvalidPlan } {
+    let settings = WorkloadSettings {}
+    let ids = Set.new<str>()
+    let hosts = Map.new<str, str>()
+    for gateway in config.infra.resources.gateways {
+        let name = gateway.encore_name
+        if gateway.rid.is_empty() || !ids.insert(gateway.rid.clone()) || !valid_name(name, "service") || settings.gateways.contains(name) {
+            fail InvalidPlan { reason: "Invalid runtime gateway" }
+        }
+        let origins = if gateway.origins.is_empty() { legacy_origins(gateway) } else { gateway.origins.clone() }
+        if origins.is_empty() { fail InvalidPlan { reason: "Missing gateway origin" } }
+        for i in 0..origins.len() {
+            let origin = origins[i]
+            let key = "*"
+            if origin != "*" || i == 0 {
+                let pattern = i > 0 && (origin.starts_with("http://*.") || origin.starts_with("https://*."))
+                let value = if pattern { origin.replace("://*.", "://") } else { origin.clone() }
+                if !valid_origin(value) || value.contains("@") { fail InvalidPlan { reason: "Invalid gateway origin" } }
+                let url = http.parse_url(value) ?? fail InvalidPlan { reason: "Invalid gateway origin" }
+                key = gateway_host(url.host)
+                if key.is_empty() || key.starts_with(".") || key.contains("..") {
+                    fail InvalidPlan { reason: "Invalid gateway host" }
+                }
+                if pattern { key = "*.$key" }
+            }
+            if hosts.lookup(key) is .Some(owner) && owner != name {
+                fail InvalidPlan { reason: "Conflicting gateway origin" }
+            }
+            hosts.insert(move key, name.clone())
+        }
+        settings.gateways.insert(name.clone(), WorkloadGateway { canonical: origins[0].clone(), origins })
+    }
+    for item in config.infra.resources.app_configs {
+        let raw = std.enc.base64_decode_vec(item.value, .Standard) ?? fail InvalidPlan { reason: "Invalid config value" }
+        let value = config_json<std.json.Value>(raw)?
+        let common = item.services.is_empty() || item.services == ["*"]
+        let found: u64 = 0
+        for use in image.uses {
+            if use.kind != "config" || use.name != item.encore_name || (!common && !item.services.contains(use.service)) { continue }
+            let service = settings.app_configs.remove(use.service) ?? Map.new()
+            if service.contains(use.name) { fail InvalidPlan { reason: "Duplicate config value" } }
+            service.insert(use.name.clone(), value.clone())
+            settings.app_configs.insert(use.service.clone(), move service)
+            found += 1
+        }
+        if found == 0 || (!common && found != item.services.len()) { fail InvalidPlan { reason: "Unexpected config value" } }
+    }
+    move settings
+}
+
+priv fn checked_deployment(source: str) -> (Deployment, Map<str, str>)
+    needs { std.sys.Fs, std.sys.Env, OpenSsl } fails { InvalidPlan } {
+    let bytes = runtime_bytes(source)?
+    let digest = secure_digest(bytes) ?? fail InvalidPlan { reason: "Cannot checksum mounted bindings" }
+    check_mount_pin(digest)?
+    let config = decode_runtime(source, bytes)?
+    let image = load_placement()?
+    let meta = app_meta(config)?
+    let workload = deployed_workload(config, meta, image)?
+    let WorkloadSettings { gateways, app_configs } = deployed_settings(config, image)?
+    let databases = sql_bindings(config.infra, image)?
+    (Deployment { workload, meta, gateways, app_configs }, move databases)
+}
+
+pub fn Deployment.load(plan: Catalog, path: str = "/app/runtime.json") -> Deployment
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, OpenSsl } fails { InvalidPlan } {
+    let deployment = if path == "/app/runtime.json" && runtime_source() is .Some(source) {
+        let (selected, _) = checked_deployment(source)?
+        selected.workload.check(plan)?
+        move selected
+    } else {
+        let raw = std.sys.Fs.read_text(path) ?? fail InvalidPlan { reason: "Cannot read workload bindings" }
+        let workload = checked_workload(plan, raw)?
+        let WorkloadSettings { gateways, app_configs } = std.json.decode<WorkloadSettings>(raw) ??
+            fail InvalidPlan { reason: "Invalid workload settings" }
+        let env = workload.metadata.environment
+        let meta = AppMeta {
+            app_id: workload.metadata.app.clone(), app_slug: workload.metadata.app.clone(),
+            environment: EnvironmentMeta { name: env.name.clone(), type: env.type.clone(),
+                cloud: if workload.metadata.target == "self-hosted" { "local" } else { workload.metadata.target.clone() } },
+        }
+        for name in workload.hosted_services { meta.deploy.hosted_services.push(HostedService { name: name.clone() }) }
+        Deployment { workload, meta, gateways, app_configs }
+    }
+    if deployment.meta.deploy.deploy_time.is_empty() {
+        deployment.meta.deploy.deploy_time = std.time.format_rfc3339(std.sys.Clock.wall())
+    }
+    move deployment
+}
+
+priv fn gateway_host(host: str) -> str {
+    let end = host.len()
+    while end > 0 && host.byte(end - 1) == '.' { end -= 1 }
+    std.text.ascii_lower_str(host[..end].clone())
+}
+
+priv fn legacy_origins(gateway: RuntimeGateway) -> Vec<str> {
+    let names = Vec.new<str>()
+    for name in gateway.hostnames {
+        let host = name.trim()
+        if !host.is_empty() { names.push(move host) }
+    }
+    let origins = Vec.new<str>()
+    let base = gateway.base_url.trim()
+    if (try base.find("://")) is .Ok(start) {
+        let end = start + 3
+        while end < base.len() && base.byte(end) != '/' && base.byte(end) != '?' && base.byte(end) != '#' { end += 1 }
+        let origin = base[..end].clone()
+        if (try http.parse_url(origin)) is .Ok(url) {
+            let host = gateway_host(url.host)
+            if names.is_empty() || names.any({ name =>
+                let pattern = gateway_host(name)
+                if pattern.starts_with("*.") { host.len() > pattern.len() - 1 && host.ends_with(pattern[1..]) }
+                else { host == pattern }
+            }) { origins.push(origin.clone()) }
+        }
+    }
+    for pattern in [false, true] {
+        for name in names {
+            let origin = "https://$name"
+            if pattern == name.starts_with("*.") && !origins.contains(origin) { origins.push(move origin) }
+        }
+    }
+    if names.is_empty() && !origins.is_empty() { origins.push("*") }
+    move origins
+}
