@@ -1,5 +1,6 @@
 include "subscriptions";
 include "secret-scopes";
+include "config-scopes";
 
 def require(test; message):
   if test then . else error("senketsu policy: " + message) end;
@@ -16,12 +17,13 @@ def only($fields): type == "object" and (keys - $fields == []);
 def distinct_by(key): length == (unique_by(key) | length);
 def valid_label: type == "string" and test("\\A[a-z]([a-z0-9-]{0,61}[a-z0-9])?\\z");
 def scoped: .kind == "secret" or .kind == "config";
+def owner: if .kind == "config" then config_owner else secret_owner end;
 def resource_id:
-  if scoped then "\(.kind):\(secret_owner):\(.name)" else "\(.kind):\(.name)" end;
+  if scoped then "\(.kind):\(owner):\(.name)" else "\(.kind):\(.name)" end;
 
 def owner_id($owners):
-  if .kind == "secret" and $owners["secret:shared:\(.name)"] then "secret:shared:\(.name)"
-  elif .kind == "secret" and $owners["secret:all:\(.name)"] then "secret:all:\(.name)"
+  if scoped and $owners["\(.kind):shared:\(.name)"] then "\(.kind):shared:\(.name)"
+  elif scoped and $owners["\(.kind):all:\(.name)"] then "\(.kind):all:\(.name)"
   else resource_id end;
 
 def valid_name:
@@ -72,7 +74,7 @@ def rules($services; $resources):
 
 def permissions($workloads; $owners):
   INDEX($workloads[] | .name as $w | .services[] | {service: ., workload: $w}; .service) as $placement
-  | map({workload: $placement[.service].workload, owner: ($owners[owner_id($owners)] | secret_owner), kind, name, action})
+  | map({workload: $placement[.service].workload, owner: ($owners[owner_id($owners)] | owner), kind, name, action})
   | unique_by(.workload, .kind, .name, .owner, .action);
 
 def selector: [.kind, .action, .name] | @json;
@@ -84,7 +86,7 @@ def findings($rules; $owners; $workloads; $grants):
       | matching($use)
       | select(.scope == null)
       | select(.members | has($use.service) | not)
-      | $use + {rule: .id, effect, allow, owner: ($owners[$use | owner_id($owners)] | secret_owner)}]
+      | $use + {rule: .id, effect, allow, owner: ($owners[$use | owner_id($owners)] | owner)}]
     + [$grants[] as $grant
       | matching($grant)
       | select(.scope == "workload")
@@ -107,10 +109,12 @@ def model($catalog; $policy):
   | ($services | INDEX(.name)) as $names
   | (.resources
       | require(secret_scopes_valid; "invalid or conflicting app secret scope")
-      | map(require(type == "object" and valid_kind and valid_name and (app_secret or (.service | known($names)));
+      | require(config_scopes_valid; "invalid or conflicting config declaration")
+      | map(require(type == "object" and valid_kind and valid_name and (app_secret or app_config or (.service | known($names)));
             "invalid resource kind, name or owner")
           | if .kind == "subscription" then {kind, name, service, detail}
-            elif app_secret then {kind, name, service, secret_scope} else {kind, name, service} end)
+            elif app_secret then {kind, name, service, secret_scope}
+            elif app_config then {kind, name, service, config_scope} else {kind, name, service} end)
       | sort_by(resource_id, .detail)) as $resources
   | ($resources | subscription_targets | require(distinct_by(resource_id); "duplicate resource")) as $targets
   | ($targets | INDEX(resource_id)) as $owners
@@ -121,6 +125,7 @@ def model($catalog; $policy):
           | require(only(["service","kind","name","action"]) and valid_action
               and (if .kind == "subscription" then (.name | type == "string") else valid_name end)
               and (.service | known($names)) and (owner_id($owners) | known($owners))
+              and (.kind != "config" or $owners[owner_id($owners)].config_scope != "global")
               and (.kind != "subscription" or $owners[resource_id].service == .service);
               "uses[\($i)]: invalid service, resource or action")
           | {service, kind, name, action})
@@ -129,9 +134,10 @@ def model($catalog; $policy):
       | sort_by(.service, .kind, .name, .action)) as $uses
   | ($policy | groups($services)) as $workloads
   | ($policy | rules($names; $targets)) as $rules
-  | ($uses | permissions($workloads; $owners)) as $permissions
+  | ($uses + global_config_reads($resources; [$services[].name])) as $effective
+  | ($effective | permissions($workloads; $owners)) as $permissions
   | {app, services: $services, resources: $resources, uses: $uses, workloads: $workloads,
-     rules: $rules, permissions: $permissions, findings: ($uses | findings($rules; $owners; $workloads; $permissions))};
+     rules: $rules, permissions: $permissions, findings: ($effective | findings($rules; $owners; $workloads; $permissions))};
 
 def allowed: all(.findings[]; .effect == "warn");
 def format_id: "senketsu.policy.v1";

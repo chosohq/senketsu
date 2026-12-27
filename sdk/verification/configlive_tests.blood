@@ -1,0 +1,484 @@
+namespace senketsu
+
+priv fn live_declaration(i: u64) -> Observation {
+    let names = ["_ok", "Ab2", "2bad", "bad-name", "", "n".repeat(64)]
+    let plan = runtime_plan()
+    let key = runtime_key()
+    key.name = names[i % 6].clone()
+    if i >= 6 { key.service = "" }
+    plan.resources = [key.resource()]
+    plan.uses = []
+    let valid = i < 2
+    observe((try plan.validate()).is_ok() == valid, !valid)
+}
+
+priv fn live_schema_source(i: u64) -> Observation {
+    let key = runtime_key()
+    key.tags = match i {
+        0 => [],
+        1 => ["team:orders"],
+        2 => ["encore:orders"],
+        3 => ["team:orders", "team:support"],
+        _ => ["copy:INVALID"],
+    }
+    let plan = runtime_plan()
+    let r = key.resource()
+    let exact = r.config_schema == config_schema<RuntimeLimit>() && r.config_tags == key.tags &&
+        r.config_schema.contains("minimum") && !r.config_schema.contains("synthetic")
+    plan.resources = [r]
+    observe(exact && (try plan.validate()).is_ok() == (i < 2), i >= 2)
+}
+
+priv fn live_key(i: u64) -> TypedConfig<RuntimeLimit> {
+    let key = runtime_key()
+    if i == 1 { key.service = "ops" }
+    if i >= 2 {
+        key.service = ""
+        key.scope = if i == 2 { .Shared } else { .Global }
+    }
+    key
+}
+
+priv fn live_identity(i: u64) -> Observation {
+    let plan = runtime_plan()
+    plan.uses = []
+    plan.resources = [live_key(i / 4).resource(), live_key(i % 4).resource()]
+    let valid = i == 1 || i == 4
+    observe((try plan.validate()).is_ok() == valid, !valid)
+}
+
+priv fn live_uses(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sys.MemFs } { live_uses_case(i) }
+}
+
+priv fn live_uses_case(i: u64) -> Observation needs { std.sys.Fs, std.sys.Env } {
+    provide { SecretSource.Environment } {
+        let kind = i / 4
+        let key = live_key(kind)
+        let plan = runtime_plan()
+        plan.resources = [key.resource()]
+        if i % 2 == 0 { plan.uses = [] }
+        let sales = i % 4 < 2
+        let grant = i % 2 == 1
+        if grant && (kind == 1 || kind == 3) { return observe((try plan.validate()).is_err(), true) }
+        let store = plan.test_secrets() ?? return .Violation
+        defer store.close()
+        let reader = store.service(if sales { "sales" } else { "ops" }) ?? return .Violation
+        let valid = kind == 3 || (sales && grant)
+        match try key.open(plan, reader) {
+            .Ok(cell) => { cell.close(); observe(valid, false) },
+            .Err(_) => observe(!valid, true),
+        }
+    }
+}
+
+@derive(std.Json, ConfigType)
+priv struct LiveTokens {
+    @ConfigType(secret: "Token")
+    required: ConfigSecret,
+    @ConfigType(secret: "Other")
+    maybe: ConfigOptionalSecret,
+    @ConfigType(secret: "Other")
+    present: Option<ConfigSecret>,
+}
+
+priv fn live_tokens(scope: SecretScope) -> TypedConfig<LiveTokens> {
+    TypedConfig { name: "keys", service: if scope is .Private { "sales" } else { "" }, scope }
+}
+
+priv fn live_token_plan(scope: SecretScope) -> Catalog {
+    let key = live_tokens(scope)
+    let plan = runtime_plan()
+    plan.resources = [
+        key.resource(),
+        (Secret { name: "Token", service: key.service.clone(), scope }).resource(),
+        (OptionalSecret { name: "Other", service: key.service.clone(), scope }).resource(),
+    ]
+    plan.uses = []
+    if !(scope is .Global) {
+        for name in ["keys", "Token", "Other"] {
+            plan.uses.push(ResourceUse { service: "sales", name: name.clone(), action: "read",
+                kind: if name == "keys" { "config" } else { "secret" } })
+        }
+    }
+    move plan
+}
+
+priv fn live_secret_binding(i: u64) -> Observation {
+    let scope = [SecretScope.Private, .Shared, .Global][i / 5]
+    let plan = live_token_plan(scope)
+    match i % 5 {
+        1 => { let _ = plan.resources.pop() ?? return .Violation },
+        2 => {
+            plan.resources[1].service = ""
+            plan.resources[1].secret_scope = if scope is .Global { "shared" } else { "global" }
+        },
+        3 => plan.resources[1].required_in = .Some("none"),
+        4 => {
+            if scope is .Global { plan.resources[2].name = "Missing" }
+            else { let _ = plan.uses.pop() ?? return .Violation }
+        },
+        _ => (),
+    }
+    observe((try plan.validate()).is_ok() == (i % 5 == 0), i % 5 != 0)
+}
+
+priv fn live_secret_case(i: u64, audit: bool) -> Observation {
+    provide { std.sys.Env.Test, std.sys.MemFs } { live_secret_scope(i, audit) }
+}
+
+priv fn live_secret_scope(i: u64, audit: bool) -> Observation needs { std.sys.Fs, std.sys.Env } {
+    provide { SecretSource.Environment } {
+        let scope = [SecretScope.Private, .Shared, .Global][i / 3]
+        let key = live_tokens(scope)
+        let plan = live_token_plan(scope)
+        let store = plan.test_secrets() ?? return .Violation
+        defer store.close()
+        let reader = store.service("sales") ?? return .Violation
+        let token = Secret { name: "Token", service: key.service.clone(), scope }
+        let other = OptionalSecret { name: "Other", service: key.service.clone(), scope }
+        let fixture = "synthetic-value"
+        reader.set_secret(token, fixture) ?? return .Violation
+        if i % 3 != 0 { reader.set_secret(other, if i % 3 == 1 { "" } else { fixture.clone() }) ?? return .Violation }
+        let cell = key.open(plan, reader) ?? return .Violation
+        defer cell.close()
+        let value = cell.reader().read({ v => v.clone() })
+        let first = value.required.value(reader) ?? return .Violation
+        let maybe = value.maybe.value(reader) ?? return .Violation
+        let valid = first.eq_str(fixture) && value.present.is_some() == (i % 3 != 0)
+        if audit {
+            let invalid = cell.reader()
+            let .Err(e) = try invalid.set_json(r#"{"required":"synthetic-value"}"#) else { return .Violation }
+            let report = "$e ${std.json.encode(plan)} ${std.json.encode(value)} $first"
+            return observe(valid && !report.contains(fixture), i % 3 != 0)
+        }
+        let optional = match maybe {
+            .Some(secret) => i % 3 != 0 && secret.eq_str(if i % 3 == 1 { "" } else { fixture.clone() }),
+            .None => i % 3 == 0,
+        }
+        observe(valid && optional, i % 3 == 0)
+    }
+}
+
+priv fn live_secret_read(i: u64) -> Observation { live_secret_case(i, false) }
+priv fn live_secret_redaction(i: u64) -> Observation { live_secret_case(i, true) }
+
+priv fn live_access(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sys.MemFs } { live_access_case(i) }
+}
+
+priv fn live_access_case(i: u64) -> Observation needs { std.sys.Fs, std.sys.Env } {
+    provide { SecretSource.Environment } {
+        let key = live_key(2)
+        let plan = runtime_plan()
+        plan.resources = [key.resource()]
+        if i != 1 { plan.uses.push(ResourceUse { service: "ops", name: "limits", kind: "config", action: "read" }) }
+        let store = plan.test_secrets() ?? return .Violation
+        defer store.close()
+        let a = store.service("sales") ?? return .Violation
+        let b = store.service("ops") ?? return .Violation
+        let cell = key.open(plan, a) ?? return .Violation
+        defer cell.close()
+        cell.reader().set_json(r#"{"count":33}"#) ?? return .Violation
+        if i == 2 { key.name = "unregistered" }
+        let shared = try key.access(plan, b, cell)
+        if i != 0 { return observe(shared.is_err(), true) }
+        let .Ok(viewer) = shared else { return .Violation }
+        observe(viewer.read({ v => v.count }) == 33, false)
+    }
+}
+
+priv fn live_sources(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_CONFIG_DIRS", r#"{"sales":"/sales"}"#)
+        std.sys.Env.Test.set("SENKETSU_DEV", "1")
+        std.sys.Env.Test.set("SENKETSU_ENV_TYPE", ["local", "test", "production", "development", "preview"][i % 5])
+        if i >= 5 { std.sys.Env.Test.set("SENKETSU_BIND_ALL", "1") }
+        let files = try config_files(runtime_key().resource())
+        let loaded = files is .Ok(.Some(l)) && l.directory == "/sales"
+        observe(loaded == (i < 2), i >= 2)
+    }
+}
+
+test "proof configlive-declaration" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("configlive-declaration", 12, live_declaration)
+        assert_inputs("configlive-schema-source", 5, live_schema_source)
+        assert_inputs("configlive-identity", 16, live_identity)
+        assert_inputs("configlive-uses", 16, live_uses)
+        assert_inputs("configlive-secret-binding", 15, live_secret_binding)
+        assert_inputs("configlive-secret-read", 9, live_secret_read)
+        assert_inputs("configlive-secret-redaction", 9, live_secret_redaction)
+        assert_inputs("configlive-access", 3, live_access)
+        assert_inputs("configlive-sources", 10, live_sources)
+    }
+}
+
+priv fn live_order_case(i: u64) -> Observation fails { std.sys.IoError, ConfigError, std.json.Bad } {
+    provide { std.sys.MemFs } {
+        let target = settings_env(i)
+        let kind = ["local", "test", "development", "preview", "production"][i % 5]
+        let named = i / 5 % 2 == 1
+        let override = i >= 10
+        let layers = ConfigLayers { directory: "/app", name: "limits", environment: target,
+            environment_name: if named { "west" } else { "" } }
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/limits.config.toml", "count = 1")?
+        std.sys.write_text("/app/limits.$kind.config.json", r#"{"count":2}"#)?
+        std.sys.write_text("/app/limits.@west.config.toml", "count = 3")?
+        std.sys.write_text("/app/limits.user.config.json", r#"{"count":4}"#)?
+        if override { layers.deployed_override = .Some(r#"{"count":5}"#) }
+        let result = try layers.resolve_json(config_schema<RuntimeLimit>())
+        if override && i % 5 < 2 { return observe(result.is_err(), true) }
+        let .Ok(json) = result else { return .Violation }
+        let count = std.json.decode<RuntimeLimit>(json)?.count
+        let expected: u32 = if override { 5 } else if i % 5 == 0 { 4 } else if named { 3 } else { 2 }
+        observe(count == expected, false)
+    }
+}
+
+priv fn live_order(i: u64) -> Observation { live_order_case(i) ?? .Violation }
+
+priv fn live_format_case(i: u64) -> Observation fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        let prefix = "/app/limits"
+        let toml = "$prefix.config.toml"
+        let json = "$prefix.config.json"
+        match i {
+            0 => (),
+            1 => std.sys.write_text(toml, "count = 41")?,
+            2 => std.sys.write_text(json, r#"{"count":41}"#)?,
+            3 => { std.sys.write_text(toml, "count = 41")?; std.sys.write_text(json, "{}")? },
+            4 => std.sys.write_text(toml, "count = 1\ncount = 2")?,
+            5 => std.sys.write_text(json, r#"{"count":0,"cou\u006et":41}"#)?,
+            6 => std.sys.write_text(json, " ".repeat(262145))?,
+            7 => std.sys.Fs.make_dir_all(toml)?,
+            8 => std.sys.Fs.write(json, [255])?,
+            _ => std.sys.write_text(json, r#"{"bad":[{"a":1,"a":2}]}"#)?,
+        }
+        let result = try config_layer(prefix, config_schema<RuntimeLimit>())
+        if i == 0 { return observe(result is .Ok(.None), false) }
+        if i < 3 { return observe(result is .Ok(.Some(text)) && text.contains("41"), false) }
+        observe(result.is_err(), true)
+    }
+}
+
+priv fn live_formats(i: u64) -> Observation { live_format_case(i) ?? .Violation }
+
+priv fn live_editor(i: u64) -> Observation {
+    let text = [r#"{"$schema":"file:///flags","count":8}"#, r#"{"count":8}"#,
+        r#"{"$schema":false}"#, r#"{"$schema":"x","$schema":"y"}"#][i]
+    let result = try config_json_text("limits.config.json", text)
+    if i < 2 { return observe(result is .Ok(wire) && wire == r#"{"count":8}"#, false) }
+    observe(result.is_err(), true)
+}
+
+priv fn live_partial_case(i: u64) -> Observation fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        let raw = ["count = 1", "count = 500", "count = 501", "count = false", "stray = 99", "count = 2"][i]
+        std.sys.write_text("/app/limits.config.toml", raw)?
+        let full = if i == 5 { r#"{"count":null}"# } else { r#"{"count":50}"# }
+        std.sys.write_text("/app/limits.test.config.json", full)?
+        let layers = ConfigLayers { directory: "/app", name: "limits", environment: .Test }
+        let schema = r#"{"type":"object","properties":{"count":{"type":"integer","maximum":500}},"required":["count"]}"#
+        let result = try layers.resolve_json(schema)
+        if i < 2 { return observe(result is .Ok(wire) && wire.contains("50"), false) }
+        let .Err(e) = result else { return .Violation }
+        observe("$e".contains(if i == 5 { "<merged>" } else { "limits.config.toml" }), true)
+    }
+}
+
+priv fn live_partial(i: u64) -> Observation { live_partial_case(i) ?? .Violation }
+
+priv fn live_defaults(i: u64) -> Observation {
+    let input = ConfigInput { schema: config_schema<RuntimeLimit>(), owner: "", label: "limits", absent: [], unit: false }
+    let text = ["{}", r#"{"count":8}"#, r#"{"count":null}"#, r#"{"count":0}"#, r#"{"count":false}"#][i]
+    let merged = config_patch("{}", text) ?? return .Violation
+    let result = try ConfigInput.decode<RuntimeLimit>(input, merged)
+    if i >= 3 { return observe(result.is_err(), true) }
+    let expected: u32 = if i == 1 { 8 } else { 7 }
+    observe(result is .Ok(value) && value.count == expected && value.enabled, false)
+}
+
+priv fn live_merge(i: u64) -> Observation {
+    let base = r#"{"nested":{"a":1,"b":2},"list":[1,2]}"#
+    let text = [r#"{"nested":{"a":2}}"#, r#"{"nested":{"b":null},"list":[7]}"#, r#"{"nested":null}"#,
+        r#"{"nested":false}"#, r#"{"nested":true,"nested":1}"#, "{"][i]
+    let result = try config_patch(base, text)
+    if i >= 4 { return observe(result.is_err(), true) }
+    let expected = [r#"{"nested":{"a":2,"b":2},"list":[1,2]}"#, r#"{"nested":{"a":1},"list":[7]}"#,
+        r#"{"list":[1,2]}"#, r#"{"nested":false,"list":[1,2]}"#][i]
+    observe(result is .Ok(out) && out == expected, false)
+}
+
+test "proof configlive-order" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("configlive-order", 20, live_order)
+        assert_inputs("configlive-formats", 10, live_formats)
+        assert_inputs("configlive-editor", 4, live_editor)
+        assert_inputs("configlive-partial", 6, live_partial)
+        assert_inputs("configlive-defaults", 5, live_defaults)
+        assert_inputs("configlive-merge", 6, live_merge)
+    }
+}
+
+priv fn live_cell(unit: bool) -> ConfigCell<RuntimeLimit> fails { ConfigError } {
+    let input = ConfigInput { schema: config_schema<RuntimeLimit>(), owner: "", label: "limits", absent: [], unit }
+    config_start<RuntimeLimit>(move input, r#"{"count":10,"enabled":false}"#)?
+}
+
+priv fn live_unit(i: u64) -> Observation {
+    let cell = live_cell(i < 4) ?? return .Violation
+    defer cell.close()
+    let reader = cell.reader()
+    let result = match i % 4 {
+        0 => try reader.set_config(RuntimeLimit { count: 5 }),
+        1 => try reader.set_json(r#"{"count":5}"#),
+        2 => try reader.set_json(r#"{"count":5000}"#),
+        _ => try reader.set_config(RuntimeLimit { count: 0 }),
+    }
+    let allowed = i < 2
+    let correct = reader.read({ v => if allowed { v.count == 5 && v.enabled } else { v.count == 10 && !v.enabled } })
+    observe(correct && result.is_ok() == allowed, !allowed)
+}
+
+priv fn live_isolation(i: u64) -> Observation {
+    let first = live_cell(true) ?? return .Violation
+    defer first.close()
+    let second = live_cell(true) ?? return .Violation
+    defer second.close()
+    let a = first.reader()
+    let b = second.reader()
+    if i % 2 == 1 { a.set_json(r#"{"count":11}"#) ?? return .Violation }
+    if i >= 2 { b.set_config(RuntimeLimit { count: 12 }) ?? return .Violation }
+    let fresh = live_cell(true) ?? return .Violation
+    defer fresh.close()
+    let x: u32 = if i % 2 == 1 { 11 } else { 10 }
+    let y: u32 = if i >= 2 { 12 } else { 10 }
+    observe(a.read({ v => v.count }) == x && b.read({ v => v.count }) == y &&
+        fresh.reader().read({ v => v.count }) == 10, i == 3)
+}
+
+priv fn live_snapshot(i: u64) -> Observation {
+    let cell = live_cell(true) ?? return .Violation
+    let reader = cell.reader()
+    let a = reader.get()
+    let b = a.share()
+    let count = a.data.strong_count()
+    a.close()
+    let attempt = try reader.set_config(RuntimeLimit { count: if i == 0 { 11 } else { 0 } })
+    cell.close()
+    defer b.close()
+    observe(count == 3 && b.data.strong_count() == 1 && b.version() == 0 &&
+        b.read({ v => v.count == 10 && !v.enabled }) && attempt.is_ok() == (i == 0), i != 0)
+}
+
+priv fn live_publication(i: u64) -> Observation {
+    let cell = live_cell(true) ?? return .Violation
+    defer cell.close()
+    let reader = cell.reader()
+    let candidates = [r#"{"count":11}"#, r#"{"enabled":false,"count":10}"#, r#"{"count":0}"#, "{", r#"{"count":true}"#]
+    let attempt = try reader.set_json(candidates[i])
+    let held = reader.get()
+    defer held.close()
+    reader.set_json(r#"{"count":12}"#) ?? return .Violation
+    let recovered = reader.get()
+    defer recovered.close()
+    let changes: u64 = if i == 0 { 1 } else { 0 }
+    let correct = held.read({ v => if i == 0 { v.count == 11 && v.enabled } else { v.count == 10 && !v.enabled } })
+    observe(correct && attempt.is_ok() == (i < 2) && held.version() == changes && recovered.version() == changes + 1 &&
+        recovered.read({ v => v.count == 12 && v.enabled }), i >= 2)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ConfigStream {
+    active: bool = true,
+    latest: u64 = 0,
+    held: Option<u64> = .None,
+    subscribed: bool = false,
+    waiting: bool = false,
+    verdict: Observation = .Pending,
+}
+
+@derive(Copy)
+priv struct ConfigStreamRule { subscription: bool }
+
+impl SafetyRule<ConfigStream, u64> for ConfigStreamRule {
+    fn init(_m: Self, mut out: Vec<ConfigStream>) { out.push(ConfigStream {}) }
+    fn actions(_m: Self, s: ConfigStream, mut out: Vec<u64>) {
+        if s.active { for a in 0..8 { out.push(a) } } else { out.push(6) }
+    }
+    fn step(m: Self, s: ConfigStream, a: u64) -> Option<ConfigStream> {
+        let next = s
+        let sent: Option<u64> = .None
+        if a <= 1 && a != s.latest {
+            next.latest = a
+            next.waiting = s.subscribed
+        }
+        if a == 3 { next.held = .Some(s.latest) }
+        if a == 4 { next.held = .None }
+        if a == 5 && !s.subscribed { next.subscribed = true }
+        if a == 6 && s.active && s.waiting {
+            sent = .Some(s.latest)
+            next.waiting = false
+        }
+        if a == 7 { next.active = false; next.waiting = false }
+        let expected = s.active && a == 6 && s.waiting && s.subscribed
+        let valid = if m.subscription {
+            sent.is_some() == expected && (!expected || sent == .Some(s.latest)) &&
+                (!next.waiting || (next.active && next.subscribed)) &&
+                (a != 2 || next.waiting == s.waiting)
+        } else {
+            let held: Option<u64> = match a { 3 => .Some(s.latest), 4 => .None, _ => s.held }
+            next.held == held && next.latest == (if a <= 1 { a } else { s.latest })
+        }
+        next.verdict = if m.subscription {
+            if !valid { .Violation } else if expected { .Normal } else if a == 6 { .Adverse } else { .Pending }
+        } else { observe(valid, next.held.is_some() && next.held != .Some(next.latest)) }
+        .Some(next)
+    }
+    fn audit(_m: Self, s: ConfigStream) -> Observation { s.verdict }
+}
+
+priv fn live_stamps(i: u64) -> Observation {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app") ?? return .Violation
+        let layers = ConfigLayers { directory: "/app", name: "flags", environment: .Local, environment_name: "local" }
+        let before = layers.stamps() ?? return .Violation
+        let names = ["flags", "flags.local", "flags.@local", "flags.user", "flags.preview"]
+        let ext = if i % 2 == 0 { "toml" } else { "json" }
+        std.sys.write_text("/app/${names[i / 2]}.config.$ext", "invalid") ?? return .Violation
+        let after = layers.stamps() ?? return .Violation
+        observe((before == after) == (i >= 8), i < 8)
+    }
+}
+
+priv fn live_restart(i: u64) -> Observation {
+    let opt_in = i < 4
+    let file = ["limits.config.json", "main.blood", "config.json", "secrets.user.toml"][i % 4]
+    let restart = file.ends_with(".blood") || file == "secrets.user.toml" ||
+        (file.ends_with(".json") && !(opt_in && file.ends_with(".config.json")))
+    observe(restart == (i != 0), !restart)
+}
+
+priv fn live_ignore(i: u64) -> Observation {
+    let files = ["limits.user.config.toml", "limits.user.config.json", "limits.test.config.json", "flags.config.toml"]
+    let ignored = files[i % 4].contains(".user.config.")
+    observe(ignored == (i % 4 < 2), !ignored)
+}
+
+test "proof configlive-unit" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("configlive-unit", 8, live_unit)
+        assert_inputs("configlive-isolation", 4, live_isolation)
+        assert_inputs("configlive-snapshot", 2, live_snapshot)
+        assert_inputs("configlive-publication", 5, live_publication)
+        assert_rule<ConfigStreamRule, ConfigStream, u64>("configlive-observation", ConfigStreamRule { subscription: true })
+        assert_rule<ConfigStreamRule, ConfigStream, u64>("configlive-retention", ConfigStreamRule { subscription: false })
+        assert_inputs("configlive-stamps", 10, live_stamps)
+        assert_inputs("configlive-restart", 8, live_restart)
+        assert_inputs("configlive-ignore", 4, live_ignore)
+    }
+}

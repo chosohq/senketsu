@@ -1,0 +1,246 @@
+namespace senketsu
+
+priv fn cli_config_path(path: str) -> Vec<str> fails { ConfigError } {
+    let parts: Vec<str> = []
+    if path.starts_with("/") {
+        for part in path[1..].clone().split("/") {
+            if part.replace("~0", "").replace("~1", "").contains("~") { fail config_input("", "invalid pointer") }
+            parts.push(part.replace("~1", "/").replace("~0", "~"))
+        }
+    } else {
+        let segments = toml.parse_segments(path) ?? fail config_input("", "invalid field path")
+        for part in segments {
+            match part {
+                .Key(key) => parts.push(key.clone()),
+                .Index(index) if index >= 0 => parts.push("$index"),
+                _ => fail config_input("", "expected a non-negative array index"),
+            }
+        }
+    }
+    if parts.is_empty() || parts.len() > 64 || parts[0] == r#"$schema"# {
+        fail config_input("", "expected a value path, not schema metadata")
+    }
+    parts
+}
+
+priv fn cli_splice(text: str, start: u64, end: u64, replacement: str) -> str {
+    "${text[0..start]}$replacement${text[end..]}"
+}
+
+priv fn cli_edit_json(text: str, node: std.json.DocNode, at: u64, path: [str], value: Option<str>)
+    -> str fails { ConfigError } {
+    if !node.is_array() && !node.is_object() { fail config_input("", "expected a container") }
+    let parts = cli_json_parts(text, node, at)?
+    let key = path[0]
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.key != key { continue }
+        if path.len() > 1 { return cli_edit_json(text, part.node, part.value, path[1..], value)? }
+        if value is .Some(v) { return cli_splice(text, part.value, part.end, v) }
+        if i > 0 { return cli_splice(text, parts[i - 1].end, part.end, "") }
+        return cli_splice(text, part.start, if parts.len() > 1 { parts[1].start } else { part.end }, "")
+    }
+    let .Some(v) = value else { return text.clone() }
+    let item = v.clone()
+    if node.is_array() {
+        if key != "${parts.len()}" || path.len() > 1 { fail config_input("", "array index out of bounds") }
+    } else {
+        for i in 1..path.len() { item = "{${std.json.encode(path[path.len() - i])}: $item}" }
+        item = "${std.json.encode(key)}: $item"
+    }
+    if parts.is_empty() { return cli_splice(text, at + 1, at + 1, item) }
+    let start = parts[0].start
+    let indent = text[at + 1..start]
+    let gap = if indent.contains("\n") { indent.clone() } else { " " }
+    if key == r#"$schema"# { return cli_splice(text, start, start, "$item,$gap") }
+    let end = parts[parts.len() - 1].end
+    cli_splice(text, end, end, ",$gap$item")
+}
+
+priv fn cli_toml_value(node: std.json.DocNode, mut out: std.bytes.Bytes) fails { ConfigError } {
+    if node.is_null() { fail config_input("", "TOML does not support null; use unset") }
+    if node.as_str() is .Some(s) { toml.write_toml_basic_str(mut out, s); return }
+    if !node.is_array() && !node.is_object() { out.push_bytes(node.raw_bytes()); return }
+    if node.is_array() {
+        out.push_byte('[')
+        let elems = node.elems()
+        let start = out.len()
+        while elems.next(node) is .Some(item) {
+            if out.len() > start { out.push_str(", ") }
+            cli_toml_value(item, mut out)?
+        }
+        out.push_byte(']')
+    } else {
+        out.push_byte('{')
+        let fields = node.fields()
+        let start = out.len()
+        while fields.next(node) is .Some(f) {
+            if out.len() > start { out.push_str(", ") }
+            toml.write_toml_key_seg(mut out, f.key_str())
+            out.push_str(" = ")
+            cli_toml_value(f.value, mut out)?
+        }
+        out.push_byte('}')
+    }
+}
+
+priv fn cli_array_end(value: toml.CstValue, ptr: str, target: str) -> Option<u64> {
+    if value is .Array(arr) {
+        if "$ptr/${arr.items.len()}" == target {
+            if arr.items.is_empty() { return .Some(arr.span.start + 1) }
+            return .Some(arr.items[arr.items.len() - 1].value_span.end)
+        }
+        for i in 0..arr.items.len() {
+            if target.starts_with("$ptr/$i/") { return cli_array_end(arr.items[i].value, "$ptr/$i", target) }
+        }
+    } else if value is .InlineTable(table) {
+        for field in table.entries {
+            let child = ptr.clone()
+            for key in field.keys { child = cli_pointer(child, key.name) }
+            if target.starts_with("$child/") { return cli_array_end(field.value, child, target) }
+        }
+    }
+    .None
+}
+
+priv fn cli_toml_rows(node: std.json.DocNode, eol: str) -> str fails { ConfigError } {
+    if !node.is_object() { fail config_input("", "array of tables requires a table") }
+    let body = std.bytes.Bytes.new()
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        toml.write_toml_key_seg(mut body, f.key_str())
+        body.push_str(" = ")
+        cli_toml_value(f.value, mut body)?
+        body.push_str(eol)
+    }
+    body.to_str() ?? fail config_input("", "invalid TOML value")
+}
+
+priv fn cli_toml_insert(text: str, path: str, parts: [str], raw: str, node: std.json.DocNode) -> str fails { ConfigError } {
+    let error = config_input("", "cannot set TOML field")
+    let target = ""
+    for part in parts { target = cli_pointer(target, part) }
+    let doc = toml.parse_cst_bytes_with(text, .V1_1) ?? fail error
+    let eol = if doc.crlf { "\r\n" } else { "\n" }
+    let previous = ""
+    let insert = ""
+    let offset: u64 = 0
+    let replacement = ""
+    let copied: u64 = 0
+    for section in doc.sections {
+        let parent = ""
+        let append = false
+        for part in section.addr {
+            parent = cli_pointer(parent, part.key)
+            append = false
+            if part.aot_index is .Some(i) {
+                append = "$parent/${i + 1}" == target
+                parent.push("/$i")
+            }
+        }
+        if append {
+            previous = parent.clone()
+            let keys: Vec<str> = []
+            for key in section.header_keys { keys.push(key.name.clone()) }
+            let header = std.bytes.Bytes.new()
+            toml.write_toml_key_path(mut header, keys)
+            insert = "[[${header.to_str() ?? fail error}]]$eol"
+        }
+        if !previous.is_empty() && (parent == previous || parent.starts_with("$previous/")) {
+            offset = section.end_offset
+        }
+        if parent == target && section.addr[section.addr.len() - 1].aot_index.is_some() {
+            let end = section.header_line_span.end
+            replacement.push(text[copied..end])
+            if !replacement.ends_with("\n") { replacement.push(eol) }
+            replacement.push(cli_toml_rows(node, eol)?)
+            copied = section.end_offset
+        } else if copied != 0 && parent.starts_with("$target/") {
+            replacement.push(text[copied..section.start_offset])
+            copied = section.end_offset
+        }
+        for item in section.items {
+            let .Entry(entry) = item else { continue }
+            let ptr = parent.clone()
+            for key in entry.keys { ptr = cli_pointer(ptr, key.name) }
+            if !target.starts_with("$ptr/") { continue }
+            if cli_array_end(entry.value, ptr, target) is .Some(at) {
+                return cli_splice(text, at, at, if target.ends_with("/0") { raw.clone() } else { ", $raw" })
+            }
+        }
+    }
+    if copied != 0 { replacement.push(text[copied..]); return replacement }
+    if !insert.is_empty() {
+        let gap = if text[0..offset].ends_with("\n") { "" } else { eol.clone() }
+        return cli_splice(text, offset, offset, "$gap$insert${cli_toml_rows(node, eol)?}")
+    }
+    let existing = toml.select_bytes(text, parts) ?? fail error
+    if existing is .Some(.Table { .. }) || existing is .Some(.Array { .. }) {
+        let removed = toml.delete_path(text, path) ?? fail error
+        return toml.set_value(removed, path, raw) ?? fail error
+    }
+    fail error
+}
+
+priv fn cli_edit_toml(text: str, parts: [str], value: Option<str>) -> str fails { ConfigError } {
+    let key = std.bytes.Bytes.new()
+    toml.write_toml_key_path(mut key, parts)
+    let path = key.to_str() ?? fail config_input("", "invalid path")
+    let .Some(v) = value else {
+        return toml.delete_path_with(text, path, true, .V1_1) ?? fail config_input("", "cannot remove TOML field")
+    }
+    let doc = config_document("", v)?
+    let literal = std.bytes.Bytes.new()
+    cli_toml_value(doc.root(), mut literal)?
+    let raw = literal.to_str() ?? fail config_input("", "invalid TOML value")
+    toml.set_value(text, path, raw) ?? cli_toml_insert(text, path, parts, raw, doc.root())?
+}
+
+priv fn cli_config_link(file: CliConfigFile, url: str) -> str fails { ConfigError } {
+    if file.path.ends_with(".json") {
+        let doc = config_document(file.path, file.text)?
+        if !doc.root().is_object() { fail config_input("", "schema links require a JSON object") }
+        return cli_edit_json(file.text, doc.root(), cli_json_space(file.text, 0), [r#"$schema"#], .Some(std.json.encode(url)))?
+    }
+    let directive = "#:schema $url"
+    let eol = if file.text.contains("\r\n") { "\r\n" } else { "\n" }
+    let offset: u64 = 0
+    for line in file.text.split("\n") {
+        let s = line.trim()
+        if s.starts_with("#:schema ") {
+            let end = offset + line.len()
+            return cli_splice(file.text, offset, if line.ends_with("\r") { end - 1 } else { end }, directive)
+        }
+        if !s.is_empty() && !s.starts_with("#") { break }
+        offset += line.len() + 1
+    }
+    "$directive$eol${file.text}"
+}
+
+priv fn cli_config_edit(req: CliConfigRequest, file: CliConfigFile) -> str fails { ConfigError } {
+    let next = file.clone()
+    if req.action == "link" {
+        next.text = cli_config_link(file, req.url)?
+        let _ = config_json_text(file.path, next.text)?
+        return move next.text
+    }
+    let path = cli_config_path(req.key)?
+    let value: Option<str> = .None
+    if req.action == "set" {
+        if req.literal || (try std.json.Doc.parse(req.input)).is_err() {
+            value = .Some(std.json.encode(req.input))
+        } else {
+            let _ = config_document("", req.input)?
+            value = .Some(req.input.trim())
+        }
+    }
+    if file.path.ends_with(".toml") {
+        next.text = cli_edit_toml(file.text, path, value)?
+    } else {
+        let doc = config_document(file.path, file.text)?
+        next.text = cli_edit_json(file.text, doc.root(), cli_json_space(file.text, 0), path, value)?
+    }
+    if !req.url.is_empty() { next.text = cli_config_link(next, req.url)? }
+    let _ = cli_config_validate(req.schema, next, true)?
+    move next.text
+}

@@ -159,16 +159,19 @@ using `http://<workload>:9400` and the corresponding `SENKETSU_SERVICE_*` key.
 `gateways` maps each gateway to a hosting `service` and an ordered `origins`
 array. Use lowercase HTTP(S) origins with no path, userinfo or query. The first
 is canonical; `*` may occur only once globally and never first. There is no
-implicit gateway. `config` maps service → config name → nonnegative 32-bit
-signed integer. The optional `preview` overlay has a distinct `name`, optional
+implicit gateway. `config` maps audience → config name → value. Legacy
+service settings use nonnegative 32-bit signed integers. [Typed settings](../../docs/config-deploy.md)
+use schema-checked JSON, including `shared` and `all` audiences.
+The optional `preview` overlay has a distinct `name`, optional
 replacement origin lists by gateway and optional config overrides by service.
 Selecting preview requires that overlay and emits environment type `ephemeral`.
 It doesn't create or destroy a hosted preview.
 
 Optional top-level `uses` in the catalog is an array of
 `{"service":"reader","kind":"bucket","name":"covers","action":"read"}` entries.
-**No use, no grant**, including for owners. Secret and config names resolve
-within the using service. Subscriptions and cron jobs require their owner.
+**No use, no grant** for private and shared settings, including for owners.
+Private secret and config names resolve within the using service; global
+settings are projected to every service without an edge. Subscriptions and cron jobs require their owner.
 The emitted `service_grants` preserve service intent, `workload_grants` are
 their union and `runtime_env` lists variable names, not values.
 

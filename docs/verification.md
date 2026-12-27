@@ -25,6 +25,11 @@ they do not share a verdict.
 | [Provider objects](../sdk/verification/objects.md) | [Blood](../sdk/verification/objects_tests.blood) | Ranges, revisions, metadata, optional action scopes and provider conditions |
 | [Lifecycle](../sdk/verification/lifecycle.md) | [Blood](../sdk/verification/lifecycle_tests.blood) | Local object lifecycle preview, execution, archival and failures |
 | [Settings](../sdk/verification/settings.md) | [Blood](../sdk/verification/settings_tests.blood) | Secret resolution, layers, validation and reload |
+| [Config schema](../sdk/verification/configschema.md) | [Blood](../sdk/verification/configschema_tests.blood) | Type lowering, constraints, wire conversion and secret placeholders |
+| [Config duration](../sdk/verification/configduration.md) | [Blood](../sdk/verification/configduration_tests.blood) | Duration grammar, ranges, conversions and serialization |
+| [Live config](../sdk/verification/configlive.md) | [Blood](../sdk/verification/configlive_tests.blood) | Scoped declarations, resolution, immutable revisions, subscribers and isolated tests |
+| [Config commands](../sdk/verification/configcli.md) | [Blood](../sdk/verification/configcli_tests.blood) | Local inspection, files, edits and links |
+| [Config deployment](../sdk/verification/configdeploy.md) | [Blood](../sdk/verification/configdeploy_tests.blood) | Scoped release and mounted runtime admission |
 | [Local environment](../sdk/verification/environment.md) | [Blood](../sdk/verification/environment_tests.blood) | Local settings scope, file handling, stdin, secret replacement and watch sessions |
 | [Cache](../sdk/verification/cache.md) | [Blood](../sdk/verification/cache_tests.blood) | Redis protocol and transactions, test fixtures and isolation |
 | [Named fixtures](../sdk/verification/fixtures.md) | [Blood](../sdk/verification/fixtures_tests.blood) | Module selection, named snapshots, concurrent reuse, invalidation, recovery and teardown |

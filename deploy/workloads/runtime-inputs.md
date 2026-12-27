@@ -160,8 +160,9 @@ policies, resources or unsupported fields. In particular, signed discovery,
 nonempty observability, per-service process environments, route programs,
 remote secret providers, SQL certificate/IAM or replica provisioning, worker-only
 slicing and general configuration generation are separate contracts. Use
-native Senketsu bindings for other resource integrations. The app must validate
-its config values; this path does not generate or enforce JSON schemas.
+native Senketsu bindings for other resource integrations. [Typed config](../../docs/config-deploy.md)
+uses the schema compiled into the image, not an input-supplied schema.
+Applications still validate legacy settings themselves.
 
 ## Wire reference and reproduction
 

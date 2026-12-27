@@ -1,0 +1,131 @@
+namespace senketsu
+
+priv struct ConfigAudience {
+    owner: str,
+    name: str,
+    schema: str,
+    readers: Vec<str>,
+}
+
+priv fn bad_config_binding() -> InvalidPlan {
+    InvalidPlan { reason: "Invalid, missing or unauthorized application config" }
+}
+
+priv fn config_audiences(resources: Vec<Resource>, uses: Vec<ResourceUse>, hosts: Vec<str>)
+    -> Vec<ConfigAudience> fails { InvalidPlan } {
+    let targets = Vec.new<ConfigAudience>()
+    let remaining: u64 = 65536
+    for r in resources {
+        if r.kind != "config" { continue }
+        let readers = Vec.new<str>()
+        let owner = match r.config_scope {
+            "global" => "all"
+            "shared" => "shared"
+            _ => r.service.clone()
+        }
+        if owner == "all" {
+            if hosts.len() > remaining { fail bad_config_binding() }
+            readers = hosts.clone()
+        } else {
+            for use in uses {
+                if use.kind == "config" && use.action == "read" && use.name == r.name &&
+                    (owner == "shared" || owner == use.service) && hosts.contains(use.service) {
+                    readers.push(use.service.clone())
+                }
+            }
+        }
+        if !readers.is_empty() {
+            if readers.len() > remaining { fail bad_config_binding() }
+            remaining -= readers.len()
+            targets.push(ConfigAudience { owner, name: r.name.clone(), schema: r.config_schema.clone(), readers })
+        }
+    }
+    move targets
+}
+
+priv fn image_audiences(image: ImagePlacement) -> Vec<ConfigAudience> fails { InvalidPlan } {
+    let hosts = image.services.map { s => s.name.clone() }
+    if !image.configs.is_empty() { return config_audiences(image.configs, image.uses, hosts)? }
+    let legacy = Vec.new<Resource>()
+    for use in image.uses {
+        if use.kind == "config" {
+            legacy.push(Resource { kind: "config", name: use.name.clone(), service: use.service.clone() })
+        }
+    }
+    config_audiences(legacy, image.uses, hosts)?
+}
+
+priv fn config_validate_value(target: ConfigAudience, value: Option<std.json.Value>, partial: bool) fails { InvalidPlan } {
+    if target.schema.is_empty() { return }
+    let text = if value is .Some(item) { item.encode() } else { "{}" }
+    let _ = config_transform(target.schema, text, partial) ?? fail bad_config_binding()
+}
+
+priv fn check_app_configs(targets: Vec<ConfigAudience>, values: Map<str, Map<str, std.json.Value>>) fails { InvalidPlan } {
+    let remaining: u64 = 0
+    for service in values.keys_view() {
+        let settings = values.get_view(service) ?? fail bad_config_binding()
+        if settings.is_empty() { fail bad_config_binding() }
+        remaining += settings.len()
+    }
+    for target in targets {
+        let first: Option<std.json.Value> = .None
+        let given: u64 = 0
+        for service in target.readers {
+            let .Some(settings) = values.get_view(service) else { continue }
+            let .Some(value) = settings.get_view(target.name) else { continue }
+            if first is .Some(prior) && prior != value && !config_unchanged(prior.encode(), value.encode()) {
+                fail bad_config_binding()
+            }
+            if first.is_none() { first = .Some(value.to_owned()) }
+            given += 1
+        }
+        if given > remaining || (given > 0 && given != target.readers.len()) { fail bad_config_binding() }
+        remaining -= given
+        config_validate_value(target, first, false)?
+    }
+    if remaining != 0 { fail bad_config_binding() }
+}
+
+priv fn deliver_config(target: ConfigAudience, value: std.json.Value, mut settings: WorkloadSettings, mut budget: u64)
+    fails { InvalidPlan } {
+    let cost = value.encode().len() + target.name.len() + 4
+    for service in target.readers {
+        if cost > budget { fail bad_config_binding() }
+        budget -= cost
+        let entries = settings.app_configs.remove(service) ?? Map.new()
+        if entries.contains(target.name) { fail bad_config_binding() }
+        entries.insert(target.name.clone(), value.clone())
+        settings.app_configs.insert(service.clone(), move entries)
+    }
+}
+
+priv fn select_config(targets: Vec<ConfigAudience>, item: RuntimeSetting) -> ConfigAudience fails { InvalidPlan } {
+    let selected: Option<ConfigAudience> = .None
+    for target in targets {
+        if target.name != item.encore_name { continue }
+        if item.services == ["*"] && !target.schema.is_empty() && target.owner != "shared" && target.owner != "all" {
+            continue
+        }
+        if !item.services.is_empty() && item.services != ["*"] {
+            if item.services.len() != target.readers.len() || !target.readers.all({ s => item.services.contains(s) }) {
+                continue
+            }
+        }
+        if selected.is_some() { fail bad_config_binding() }
+        selected = .Some(target.clone())
+    }
+    selected ?? fail bad_config_binding()
+}
+
+priv fn runtime_configs(items: Vec<RuntimeSetting>, targets: Vec<ConfigAudience>, mut settings: WorkloadSettings)
+    fails { InvalidPlan } {
+    let budget = RUNTIME_LIMIT
+    for item in items {
+        let target = select_config(targets, item)?
+        let raw = std.enc.base64_decode_vec(item.value, .Standard) ?? fail bad_config_binding()
+        let value = config_json<std.json.Value>(raw)?
+        deliver_config(target, value, mut settings, mut budget)?
+    }
+    check_app_configs(targets, settings.app_configs)?
+}

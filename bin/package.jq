@@ -1,6 +1,7 @@
 include "object-scopes";
 include "subscriptions";
 include "secret-scopes";
+include "config-scopes";
 
 def require(ok; message): if ok then . else error("package: " + message) end;
 def only($fields): type == "object" and (keys - $fields == []);
@@ -32,8 +33,8 @@ def validate_catalog:
   | require($names | all(component) and distinct; "invalid or duplicate service")
   | require(all(.services[]; .name as $caller | ({calls: []} + .).calls |
       type == "array" and distinct and index($caller) == null and (. - $names == [])); "invalid service call")
-  | require((.resources | secret_scopes_valid) and all(.resources[]; . as $r | resource_name and (actions | has($r.kind))
-      and (app_secret or ((.service | component) and ($names | index($r.service) != null)))); "invalid resource")
+  | require((.resources | secret_scopes_valid and config_scopes_valid) and all(.resources[]; . as $r | resource_name and (actions | has($r.kind))
+      and (app_secret or app_config or ((.service | component) and ($names | index($r.service) != null)))); "invalid resource")
   | (.resources | subscription_targets) as $targets
   | require([$targets[] | resource_key] | distinct; "duplicate resource")
   | INDEX($targets[]; resource_key) as $resources
@@ -43,7 +44,8 @@ def validate_catalog:
       and (if .kind == "subscription" then (.name | type == "string") else resource_name end)
       and (.service | component) and (.action | type == "string")
       and ($names | index($u.service) != null) and (actions[.kind] | index($u.action) != null)
-      and ($resources[resource_key] != null or (.kind == "secret" and $resources["secret:\(.name):"] != null))
+      and ($resources[resource_key] != null or (.kind == "secret" and $resources["secret:\(.name):"] != null)
+        or (.kind == "config" and $resources["config:\(.name):"].config_scope == "shared"))
       and ((.kind != "cron" and .kind != "subscription") or $resources[resource_key].service == .service));
       "invalid use, action, owner or resource reference")
   | require(.uses | distinct; "duplicate resource use")
@@ -61,11 +63,12 @@ def validate_origins:
     "invalid, ambiguous or missing gateway origin");
 
 def validate_config($uses):
-  require(type == "object" and all(to_entries[];
+  if $native_configs then {}
+  else require(type == "object" and all(to_entries[];
     .key as $service | .value | type == "object" and length > 0 and all(to_entries[];
       .key as $name | (.value | type == "number" and floor == . and . >= 0 and . <= 2147483647)
       and any($uses[]; .kind == "config" and .service == $service and .name == $name)));
-    "expected unsigned integer settings with explicit config access");
+    "expected unsigned integer settings with explicit config access") end;
 
 def validate_topology($c):
   [.groups | to_entries[] | .value[]] as $assigned
@@ -83,7 +86,8 @@ def validate_topology($c):
       and ($names | index($service) != null and (index($gateway) == null or $gateway == $service)));
       "invalid gateway name or host service")
   | (.gateways | map_values(.origins) | validate_origins) as $base
-  | (.config | validate_config($c.uses)) as $config
+  | .config |= validate_config($c.uses)
+  | .config as $config
   | if has("preview") then
       .preview |= ({config: {}, origins: {}} + .)
       | require(.preview | only(["name","config","origins"]) and (.name | slug and . != "development")
@@ -124,8 +128,10 @@ def workload($c; $t; $meta; $placement; $workers; $group):
   | [$c.uses[] | select($placement[.service] == $group)] as $uses
   | INDEX($uses[] | select(.kind == "database" and .action == "write"); [.service, .name] | @json) as $writers
   | INDEX($c.resources[] | select(app_secret); .name) as $app_keys
-  | ($uses + global_reads($c.resources; [$hosted[0]])) as $effective
+  | INDEX($c.resources[] | select(app_config); .name) as $app_configs
+  | ($uses + global_reads($c.resources; [$hosted[0]]) + global_config_reads($c.resources; [$hosted[0]])) as $effective
   | ($effective | map(if .kind == "secret" and $app_keys[.name] then .scope = ($app_keys[.name] | secret_owner)
+      elif .kind == "config" and $app_configs[.name] then .scope = ($app_configs[.name] | config_owner)
       elif scoped then .scope = .service else . end | del(.service)) | unique) as $grants
   | {
       metadata: ($meta + {workload: $group}),

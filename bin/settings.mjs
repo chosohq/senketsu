@@ -271,6 +271,7 @@ function load() {
     for (const file of ["secrets.test.toml", "secrets.test.user.toml"]) secrets(read(join(root, file), file), all, file)
   } else if (action !== undefined) fail("action", "unknown operation")
   const app = action === "test" ? new Map() : layers(root, new Map())
+  const typed = plan.resources.some(r => r.kind === "config" && r.config_schema)
   const output = []
   const directories = new Map([["", root]])
   let total = 0
@@ -285,7 +286,7 @@ function load() {
   for (const service of all.values()) {
     const {name, folder, values} = service
     for (const [key, value] of values) add(service.secrets.get(key).key, value)
-    if (name === "shared") continue
+    if (name === "shared" || (action === "test" && !typed)) continue
     const dir = join(root, folder ?? name)
     const info = lstatSync(dir, {throwIfNoEntry:false})
     if (info ? !info.isDirectory() || realpathSync(dir) !== dir : folder) fail(name, "invalid service directory")
@@ -294,7 +295,7 @@ function load() {
     const scoped = info ? layers(dir, new Map(app), service) : app
     for (const [key, value] of scoped) add(`SENKETSU_ENV_SERVICE_${tag(name)}__${key}`, process.env[key] ?? value)
   }
-  if (plan.resources.some(r => r.kind === "config" && r.config_schema)) {
+  if (typed) {
     add("SENKETSU_CONFIG_DIRS", JSON.stringify(Object.fromEntries(directories)))
   }
   writeFileSync(3, output.join(""))

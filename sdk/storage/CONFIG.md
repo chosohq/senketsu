@@ -1,5 +1,115 @@
 # Typed configuration and scoped secrets
 
+## Declared config
+
+Use [the configured app](../../examples/configured/main.blood) to run two
+independent services. A module-level binding is a zero-argument function
+returning an explicitly typed handle, just as for secret declarations:
+
+```blood
+@derive(std.Json, senketsu.ConfigType)
+struct Limits {
+    @senketsu.ConfigType(min: 1, max: 500)
+    maximum: u32 = 100,
+    timeout: senketsu.ConfigDuration,
+    @senketsu.ConfigType(secret: "Token")
+    token: senketsu.ConfigSecret,
+}
+
+fn limits() -> senketsu.TypedConfig<Limits> {
+    senketsu.TypedConfig { name: "limits", service: "sales" }
+}
+```
+
+The binding reads nothing. The declaration's `.resource()` adds its schema
+and metadata, never a value, to the catalog. Use `limits().open(plan, reader)?`
+in the declaring service. `reader` is the service's `SecretReader`, including
+when there are no secret fields. List the config and its corresponding
+secret read uses in the compiled plan. [Discovery](../../codegen/discovery/README.md)
+extracts the same edges, including secret fields, from direct calls.
+Use a literal name matching `[A-Za-z_][A-Za-z0-9_]{0,62}`. A name belongs to
+one scope; private configs in different services may reuse a name with
+different types. A private config requires a service. App-wide declarations
+use `scope: .Shared` or `.Global` instead of `service`. Shared values require
+a read edge for each consumer; globals are available without one. Share
+one live cell across consumers with `flags().access(plan, other_reader, cell)?`.
+
+The [schema guide](SCHEMA.md) covers wire types, annotations and constraints.
+Use [ConfigDuration](DURATION.md) for `1m30s` and similar intervals. Never
+write credentials in a config. A `ConfigSecret` field resolves the named,
+same-scope secret through `.value(reader)?`, returning `std.Redacted<str>`.
+Use `ConfigOptionalSecret` for an optional lookup, or `Option<ConfigSecret>`
+to capture presence at initial binding. Required fields cannot reference
+optional declarations. The field is neither a stored value nor a permitted
+input. Typed JSON serialization emits `null` in its place. See [secrets](#secrets).
+
+### Files and lifecycle
+
+`run --settings ROOT` and `test --settings ROOT` select the application and
+service directories using the [same manifest policy](../../docs/settings.md).
+Given `limits`, place the following files beside the service manifest, or at
+the settings root for app-wide values. Mix JSON and TOML across layers but
+never supply both formats at one position.
+
+1. `limits.config.toml`: base across environments.
+2. `limits.local.config.json`: substitute `local`, `test`, `development`,
+   `preview` or `production` for the type.
+3. `limits.@local.config.toml`: the named target, for example `@west`.
+4. `limits.user.config.toml`: personal overrides for local development only.
+   Scaffolds ignore `*.user.config.*`. Never commit these files.
+
+Each file must pass partial validation even when a later layer would hide its
+error. JSON Merge Patch merges objects, replaces arrays or scalars and
+deletes properties set to `null`. Required fields and constraints are checked
+on the result. Omitted fields take their Blood defaults, including `Option`
+absence. With no settings root the only input is `{}`; a nondefaultable
+config prevents startup. To resolve a specific offline target use
+`ConfigLayers.resolve_json(schema)`; `deployed_override` is accepted only
+for deployed targets. For packaged settings use
+`key.deployed(plan, reader, deployment)?`, not local files. See
+[deployment admission](../../docs/config-deploy.md) and [CLI validation](../../docs/config-cli.md).
+
+```blood
+let cell = limits().open(plan, reader)?
+defer cell.close()
+let current = cell.reader()
+let held = current.get()
+defer held.close()
+let before = held.read({ value => value.maximum })
+```
+
+`get()` is infallible after admission. `.share()` retains the same immutable
+revision using Blood's atomic reference counting; close each retained
+handle. `current.read({ value => ... })` is the short form for one read.
+It releases the snapshot after the callback. A held snapshot can outlive
+the cell. Don't borrow a field beyond the callback.
+
+Under `provide { std.sys.Host, std.tasks.PoolTasks, ... }`, enclose the
+service lifetime in `current.watch() { ... }`. Nest an optional
+`current.on_change({ snapshot => ... }) { ... }` for each subscriber.
+The [runnable example](../../examples/configured/main.blood) wires both.
+`watch` runs automatically during that scope on an opted-in local run; no
+handler refreshes files. Each subscriber runs on a worker, not under the
+publication lock. Only subsequent revisions are delivered, in order;
+intermediate changes can coalesce while the callback is busy. Keep
+callbacks short. Scope exit stops and joins the workers. Polling checks
+file identities and timestamps every 200 ms and rejects an edit observed
+mid-read. Publish by atomic rename under trusted directory ancestors.
+The 256 KiB limit applies to each regular, nonlinked input. An invalid
+revision cannot replace a good one. The unit of publication is one config,
+not a transaction across independent configs, services or filesystems.
+
+For isolated tests use a fresh `plan.test_secrets()` store and open fresh
+cells for each test. The test overlay is shared input only. `.set_config(value)`
+or `.set_json(text)` replaces a cell's value, checking it immediately; it
+does not patch the previous revision. Null object members and serialized
+secret handles are omitted. Use `set_secret` for the actual secret. Share
+the test reader with the code under test and close the cell when done.
+Normal and system-test cells reject both override operations. No global
+mutable override table is used.
+
+## File-only JSON APIs
+
 Use `Config<T>.get()` or `.get_validated(...)` for a required single JSON file. For layered settings, open a `ConfigLayers` source **before serving requests**. Propagate startup errors instead of falling back to unvalidated settings.
 
 ```blood

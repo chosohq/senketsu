@@ -87,7 +87,8 @@ priv fn config_input_for(plan: Catalog, key: Resource, reader: SecretReader) -> 
             if !exists { absent.push(reference.name.clone()) }
         }
     }
-    ConfigInput { schema: key.config_schema.clone(), owner: "${key.service}:", label: key.name.clone(),
+    let label = if key.service.is_empty() { key.name.clone() } else { "${key.service}.${key.name}" }
+    ConfigInput { schema: key.config_schema.clone(), owner: "${key.service}:", label,
         absent, unit: reader.unit }
 }
 
@@ -102,7 +103,7 @@ pub fn TypedConfig.access<T: ConfigType + std.Json>(
     source.reader()
 }
 
-priv fn ConfigInput.decode<T: std.Json>(input: ConfigInput, wire: str) -> T fails { ConfigError } {
+fn ConfigInput.decode<T: std.Json>(input: ConfigInput, wire: str) -> T fails { ConfigError } {
     let text = config_transform_missing(input.schema, wire, input.absent, input.owner) catch {
         ConfigError.Invalid { field, .. } => fail config_input(input.label, field),
         _ => fail config_input(input.label, "<schema>"),
@@ -117,24 +118,40 @@ priv fn config_start<T: std.Json + std.Portable + std.Shareable>(move input: Con
     ConfigCell { input, current: std.sync.Mutex.new(move revision) }
 }
 
-pub fn TypedConfig.open<T: ConfigType + std.Json + std.Portable + std.Shareable>(
-    key: TypedConfig<T>, plan: Catalog, reader: SecretReader,
-) -> ConfigCell<T> needs { SecretSource, std.sys.Env, std.sys.Fs } fails { ConfigError } {
-    let input = config_input_for(plan, key.resource(), reader)?
-    if std.sys.Env.var_bytes("SENKETSU_CONFIG_DIRS").is_none() {
-        return config_start<T>(move input, "{}")?
-    }
+priv fn config_files(key: Resource) -> Option<ConfigLayers> needs { std.sys.Env } fails { ConfigError } {
+    if std.sys.Env.var_bytes("SENKETSU_CONFIG_DIRS").is_none() { return .None }
     let target = SecretTarget.current() ?? fail config_input(key.name, "<environment>")
-    if !(target.environment is .Local | .Test) || target.environment != reader.environment {
+    if !(target.environment is .Local | .Test) {
         fail config_input(key.name, "<environment>")
     }
     let raw = std.sys.Env.var("SENKETSU_CONFIG_DIRS") ?? fail config_input(key.name, "<directories>")
     let dirs = std.json.decode<Map<str, str>>(raw) ?? fail config_input(key.name, "<directories>")
     let directory = dirs.lookup(key.service) ?? fail config_input(key.name, "<directory>")
-    let layers = ConfigLayers { directory, name: key.name.clone(), environment: target.environment, environment_name: target.name.clone() }
+    .Some(ConfigLayers { directory, name: key.name.clone(), environment: target.environment, environment_name: target.name.clone() })
+}
+
+priv fn config_startup(plan: Catalog) needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    for item in plan.resources {
+        if item.config_schema.is_empty() { continue }
+        if config_files(item)? is .Some(layers) {
+            let _ = layers.resolve_json(item.config_schema)?
+        } else {
+            config_check_at(item.config_schema, "{}", false, item.name)?
+        }
+    }
+}
+
+pub fn TypedConfig.open<T: ConfigType + std.Json + std.Portable + std.Shareable>(
+    key: TypedConfig<T>, plan: Catalog, reader: SecretReader,
+) -> ConfigCell<T> needs { SecretSource, std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let r = key.resource()
+    let input = config_input_for(plan, r, reader)?
+    if std.sys.Env.var_bytes("SENKETSU_RUNTIME").is_some() { fail config_input(key.name, "<use deployed>") }
+    let .Some(layers) = config_files(r)? else { return config_start<T>(move input, "{}")? }
+    if layers.environment != reader.environment { fail config_input(key.name, "<environment>") }
     let wire = layers.resolve_json(input.schema)?
+    input.watch = layers.environment is .Local && std.sys.Env.var("SENKETSU_CONFIG_WATCH") == .Some("1")
     input.layers = .Some(move layers)
-    input.watch = target.environment is .Local && std.sys.Env.var("SENKETSU_CONFIG_WATCH") == .Some("1")
     config_start<T>(move input, move wire)?
 }
 
@@ -201,8 +218,8 @@ pub fn ConfigReader.set_json<T: std.Json + std.Portable + std.Shareable>(cell: C
     fails { ConfigError } {
     if !cell.input.unit { fail config_input(cell.input.label, "<not unit test>") }
     let wire = config_json_text("test.json", text)?
-    config_check_at(cell.input.schema, wire, true, "test.json")?
-    let _ = cell.publish(config_patch("{}", wire)?)?
+    let value = std.json.Value.parse(wire) ?? fail config_input(cell.input.label, "<json>")
+    let _ = cell.publish(cs_free_wire(value).encode())?
 }
 
 pub fn ConfigReader.set_config<T: std.Json + std.Portable + std.Shareable>(cell: ConfigReader<T>, value: T)

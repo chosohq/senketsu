@@ -26,22 +26,22 @@ The native HTTP, parallel and CLI scenarios exercise those boundaries separately
 | settings-env-syntax | sdk/storage/envset.blood:172 | Reject invalid selectors, malformed quoting, empty arguments, excess nesting or length and trailing input. |
 | settings-secret-declaration | sdk/storage/secrets.blood:49 | Reject ambiguous app identities in either order, private owners on app declarations and malformed or misplaced selectors. |
 | settings-secret-tags | sdk/storage/secrets.blood:40 | Tags have unique, bounded and nonreserved keys, restricted values and a count limit. |
-| settings-secret-reader | sdk/storage/secrets.blood:241 | A registered reader needs a matching private owner and grant, a shared grant or a global declaration; handle requirements cannot drift. |
-| settings-secret-admission | sdk/storage/secrets.blood:144 | Only selected deployed optional secrets must be present before use; empty and malformed bytes are present. |
-| settings-secret-target | sdk/storage/secrets.blood:186 | The implicit target is production; local and test targets require explicit local loopback development. |
+| settings-secret-reader | sdk/storage/secrets.blood:245 | A registered reader needs a matching private owner and grant, a shared grant or a global declaration; handle requirements cannot drift. |
+| settings-secret-admission | sdk/storage/secrets.blood:148 | Only selected deployed optional secrets must be present before use; empty and malformed bytes are present. |
+| settings-secret-target | sdk/storage/secrets.blood:190 | The implicit target is production; local and test targets require explicit local loopback development. |
 | settings-secret-startup | sdk/server.blood:42 | A matching missing optional secret rejects ordinary serving without printing a value, but not catalog inspection or a repaired launch. |
-| settings-secret-workload | sdk/storage/secrets.blood:222 | Workload targets accept deployed types only, map ephemeral to preview and limit private and shared requirements to hosted readers. |
-| settings-secret-snapshot | sdk/storage/secrets.blood:260 | Cache a successful lookup, including optional absence and explicit local defaults, across reads but not across restarts; retry strict failures. |
-| settings-secret-source | sdk/storage/secrets.blood:110 | Missing, unreadable and invalid UTF-8 are distinct; failed file reads do not poison recovery. |
-| settings-secret-override | sdk/storage/secrets.blood:252 | Both handle types accept test overrides only from an authorized unit store; system and normal stores reject mutations. |
-| settings-secret-isolation | sdk/storage/secrets.blood:262 | A test override shadows a held base value, never a sibling test, and invalid bytes fail at read until replaced. |
-| settings-secret-diagnostics | sdk/storage/secrets.blood:285 | Neither formatting a value or error nor encoding declarations exports loaded bytes. |
-| settings-secret-literals | bin/discover.mjs:154 | Source bindings require literal options and known constants; only optional bindings accept selectors and only app scopes may cross service boundaries. |
-| settings-secret-layers | bin/settings.mjs:265 | Test user files override committed placeholders, then local user files; empty values win, malformed inputs fail closed and ordinary runs exclude test files. |
-| settings-secret-projection | bin/package.jq:128 | Only granted workloads receive shared keys, all workloads receive global keys, and private names retain the service prefix. |
+| settings-secret-workload | sdk/storage/secrets.blood:226 | Workload targets accept deployed types only, map ephemeral to preview and limit private and shared requirements to hosted readers. |
+| settings-secret-snapshot | sdk/storage/secrets.blood:264 | Cache a successful lookup, including optional absence and explicit local defaults, across reads but not across restarts; retry strict failures. |
+| settings-secret-source | sdk/storage/secrets.blood:114 | Missing, unreadable and invalid UTF-8 are distinct; failed file reads do not poison recovery. |
+| settings-secret-override | sdk/storage/secrets.blood:256 | Both handle types accept test overrides only from an authorized unit store; system and normal stores reject mutations. |
+| settings-secret-isolation | sdk/storage/secrets.blood:266 | A test override shadows a held base value, never a sibling test, and invalid bytes fail at read until replaced. |
+| settings-secret-diagnostics | sdk/storage/secrets.blood:289 | Neither formatting a value or error nor encoding declarations exports loaded bytes. |
+| settings-secret-literals | bin/discover.mjs:155 | Source bindings require literal options and known constants; only optional bindings accept selectors and only app scopes may cross service boundaries. |
+| settings-secret-layers | bin/settings.mjs:271 | Test user files override committed placeholders, then local user files; empty values win, malformed inputs fail closed and ordinary runs exclude test files. |
+| settings-secret-projection | bin/package.jq:133 | Only granted workloads receive shared keys, all workloads receive global keys, and private names retain the service prefix. |
 | settings-secret-filter | bin/settings.mjs:124 | Missing-only reports include absent required and matching optional declarations only, never a present empty value. |
 | settings-secret-run | bin/settings:9 | Local and test file loading must reject explicit target names or types belonging to a different environment; run never replaces an explicit selection. |
-| settings-secret-transport | sdk/workloads/deployment.blood:201 | Alternate runtime metadata must select identical requirements through Deployment.load and Workload.load, including recovery when an absent value becomes present. |
+| settings-secret-transport | sdk/workloads/deployment.blood:187 | Alternate runtime metadata must select identical requirements through Deployment.load and Workload.load, including recovery when an absent value becomes present. |
 | settings-file | sdk/storage/settings.blood:118 | Required typed files must read, decode and pass validation; invalid snapshots are not returned. |
 | settings-layer-path | sdk/storage/config.blood:25 | Layer names and environment selection cannot escape their configured directory. |
 | settings-overrides | sdk/storage/config.blood:32 | User overrides are local only; deployed overrides are refused in local and test modes. |
