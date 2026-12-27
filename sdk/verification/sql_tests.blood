@@ -1,0 +1,1422 @@
+namespace senketsu
+
+priv fn sql_pg_key(i: u64) -> Observation {
+    let first = ["a", "1", "_", "Z"]
+    let body = ["", "b_2", "_", "é", "-", "a".repeat(61), "a".repeat(62)]
+    let last = ["b", "9", "_"]
+    let name = "${first[i % 4]}${body[i / 4 % 7]}${last[i / 28]}"
+    let part = i / 4 % 7
+    let valid = i % 4 == 0 && i / 28 < 2 && (part < 3 || part == 5)
+    let found = try Database.named(name).env_key()
+    observe(if valid { found is .Ok(k) && k == "SENKETSU_DB_${std.text.ascii_upper_str(name)}" } else { found.is_err() }, !valid)
+}
+
+priv fn sql_pg_binding(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let db = Database.named("db")
+        let profiles = ["local", "external", "invalid"]
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", profiles[i % 3])
+        let urls = ["", "not a URL", "postgres://app@host/db", "postgres://app@127.0.0.1:6432/db?sslmode=disable"]
+        if i / 3 > 0 { std.sys.Env.Test.set("SENKETSU_DB_DB", urls[i / 3]) }
+        let valid = i == 6 || i == 9 || i == 10
+        observe((try database_config(db)).is_ok() == valid, !valid)
+    }
+}
+
+priv fn sql_provider_url(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        let logins = ["app", "app:pass", ""]
+        let hosts = ["127.0.0.1:1024", "127.0.0.1:65535", "127.0.0.1:1023", "db:6432"]
+        let suffixes = ["db?sslmode=disable", "other?sslmode=disable", "db", "db?sslmode=require", "db?sslmode=disable&application_name=x"]
+        let url = "postgres://${logins[i % 3]}@${hosts[i / 3 % 4]}/${suffixes[i / 12]}"
+        let valid = i == 0 || i == 3
+        observe((try parse_database_url(Database.named("db"), "key", url)).is_ok() == valid, !valid)
+    }
+}
+
+priv fn sql_reader_binding(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let primary = i % 2 == 1
+        let db = Database.named("books")
+        let reader = if primary { db.read_primary() } else { db.read() }
+        let key = if primary { "SENKETSU_DB__PRIMARY_BOOKS" } else { "SENKETSU_DB__READ_BOOKS" }
+        if (reader.env_key() ?? "") != key { return .Violation }
+        let keys = ["SENKETSU_DB__READ_BOOKS", "SENKETSU_DB__PRIMARY_BOOKS", "SENKETSU_DB_BOOKS"]
+        let login = ["read", "primary", "writer"]
+        for n in 0..3 {
+            if (i & (2u64 << n)) == 0 { continue }
+            let opts = if i >= 16 && n < 2 { "?options=-c%20statement_timeout%3D10" } else { "" }
+            std.sys.Env.Test.set(keys[n], "postgres://${login[n]}@localhost/books$opts")
+        }
+        let wanted: u64 = if primary { 1 } else { 0 }
+        let valid = i < 16 && i & (2u64 << wanted) != 0
+        let (cfg, _) = reader_binding(reader) ?? return observe(!valid, true)
+        observe(valid && cfg.user == login[wanted], false)
+    }
+}
+
+priv fn sql_reader_separation(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let writers = ["", "invalid", "reader@other/books", "owner@host/books", "owner@host/other"]
+        let users = ["owner", "reader"]
+        let names = ["books", "other"]
+        let w = i / 4
+        if w > 0 { std.sys.Env.Test.set("SENKETSU_DB_BOOKS", "postgres://${writers[w]}") }
+        std.sys.Env.Test.set("SENKETSU_DB__READ_BOOKS", "postgres://${users[i % 2]}@host/${names[i / 2 % 2]}")
+        let valid = w == 0 || i == 8 || i == 13 || i == 19
+        observe((try reader_binding(Database.named("books").read())).is_ok() == valid, !valid)
+    }
+}
+
+test "proof sql-pg-key" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-pg-key", 84, sql_pg_key)
+        assert_inputs("sql-pg-binding", 12, sql_pg_binding)
+        assert_inputs("sql-pg-provider-url", 60, sql_provider_url)
+        assert_inputs("sql-reader-binding", 32, sql_reader_binding)
+        assert_inputs("sql-reader-separation", 20, sql_reader_separation)
+    }
+}
+
+priv fn sql_frame(mut bytes: Vec<u8>, tag: u8, body: [u8]) {
+    bytes.push_byte(tag)
+    bytes.push_u32_be((body.len() + 4).to_u32())
+    bytes.push_bytes(body)
+}
+
+priv fn sql_done(mut bytes: Vec<u8>, tag: str, status: u8) {
+    sql_frame(mut bytes, 'C', "$tag\0")
+    sql_frame(mut bytes, 'Z', [status])
+}
+
+priv fn sql_fail(mut bytes: Vec<u8>, code: str, status: u8) {
+    sql_frame(mut bytes, 'E', "VERROR\0C$code\0Mfailed\0\0")
+    sql_frame(mut bytes, 'Z', [status])
+}
+
+priv fn sql_rows(mut bytes: Vec<u8>, column: str, oid: u32, value: Option<str>, count: u64, status: u8) {
+    sql_frame(mut bytes, '1', [])
+    sql_frame(mut bytes, '2', [])
+    let desc: Vec<u8> = [0, 1]
+    desc.push_str("$column\0")
+    desc.push_u32_be(0)
+    desc.push_u16_be(1)
+    desc.push_u32_be(oid)
+    desc.push_u16_be(4)
+    desc.push_u32_be(0xffffffff)
+    desc.push_u16_be(0)
+    sql_frame(mut bytes, 'T', desc)
+    let row: Vec<u8> = [0, 1]
+    if value is .Some(text) {
+        row.push_u32_be(text.len().to_u32())
+        row.push_str(text)
+    } else { row.push_u32_be(0xffffffff) }
+    for _ in 0..count { sql_frame(mut bytes, 'D', row) }
+    sql_done(mut bytes, "SELECT $count", status)
+}
+
+priv fn sql_connect(reply: Vec<u8>) -> (pg.Conn, std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, pg.Error } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let server = std.sys.Net.accept(listener) catch {
+        e => { std.sys.Net.close_quiet(move client); fail e }
+    }
+    errdefer std.sys.Net.close_quiet(move server)
+    let response: Vec<u8> = []
+    sql_frame(mut response, 'R', [0, 0, 0, 0])
+    sql_frame(mut response, 'Z', ['I'])
+    response.push_bytes(reply)
+    std.sys.Net.send(server, response) catch {
+        e => { std.sys.Net.close_quiet(move client); fail e }
+    }
+    let config = pg.Config { host: "127.0.0.1", user: "test", database: "db", sslmode: .Disable, max_cached_stmts: 0 }
+    let conn = pg.connect_with_stream(config, move pg.TcpTransport.new(move client))?
+    (move conn, move server)
+}
+
+priv fn sql_sent(server: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    while std.sys.Net.readable(server)? > 0 {
+        if std.sys.Net.recv_upto(server, mut buffer, 4096)? == 0 { break }
+    }
+    let bytes = buffer.into_vec()
+    for i in 0..bytes.len() { if bytes[i] > 127 { bytes[i] = 0 } }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+@derive(Copy, sql.Row)
+priv struct SqlNumber { n: Option<i64> }
+
+@derive(Copy)
+priv enum SqlReadCheck { Bound, Count, Decode, Server }
+
+priv fn sql_read(i: u64, rule: SqlReadCheck) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let optional = i % 2 == 1
+        let count = i / 2 % 3
+        let case = i / 6
+        let reply: Vec<u8> = []
+        let code = if count == 0 { "23505" } else { "22012" }
+        if case == 5 { sql_fail(mut reply, code, 'I') } else {
+            let name = if case == 3 { "other" } else { "n" }
+            let value: Option<str> = match case { 1 => .None, 2 => .Some("no"), _ => .Some("7") }
+            sql_rows(mut reply, name, if case == 4 { pg.TEXT } else { pg.INT4 }, value, count, 'I')
+        }
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let statement = r"SELECT $1::int AS n"
+        let params = [pg.Param.text("bind-only")]
+        let result: Result<Option<SqlNumber>, QueryError> = if optional {
+            try query_opt<SqlNumber>(mut conn, statement, params)
+        } else {
+            try { .Ok(.Some(query_one<SqlNumber>(mut conn, statement, params)?)) } catch { e => .Err(e) }
+        }
+        let wire = sql_sent(server) ?? return .Violation
+        match rule {
+            .Bound => observe(wire.contains("SELECT * FROM (\n$statement\n) AS senketsu_rows LIMIT 2\0") && wire.contains("bind-only"), count == 2),
+            .Count => {
+                let valid = match count {
+                    0 => if optional { result is .Ok(.None) } else { result is .Err(.NoRows) },
+                    1 => if case < 2 { result is .Ok(.Some(_)) } else { result is .Err(.Decode) },
+                    _ => result is .Err(.TooManyRows),
+                }
+                observe(valid, count != 1)
+            },
+            .Decode => {
+                let valid = match case {
+                    0 => result is .Ok(.Some(row)) && row.n == .Some(7),
+                    1 => result is .Ok(.Some(row)) && row.n.is_none(),
+                    _ => result is .Err(.Decode),
+                }
+                observe(valid, case >= 2)
+            },
+            .Server => observe(if case == 5 {
+                result is .Err(.Postgres(.Server(e))) && e.code == code && e.message == "failed"
+            } else { result is .Ok(.Some(_)) }, case == 5),
+        }
+    }
+}
+
+priv fn sql_query_bound(i: u64) -> Observation { sql_read(i, .Bound) }
+priv fn sql_query_count(i: u64) -> Observation { sql_read(i, .Count) }
+priv fn sql_query_decode(i: u64) -> Observation { sql_read(i / 2 * 6 + i % 2 + 2, .Decode) }
+priv fn sql_query_server(i: u64) -> Observation { sql_read(if i < 2 { 2 + i } else { 28 + i }, .Server) }
+
+test "proof sql-query-bound" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-query-bound", 6, sql_query_bound)
+        assert_inputs("sql-query-cardinality", 30, sql_query_count)
+        assert_inputs("sql-query-decoding", 10, sql_query_decode)
+        assert_inputs("sql-query-server-error", 8, sql_query_server)
+    }
+}
+
+priv fn sql_proof_session(rows: u64, primary: bool, provider: bool, predicate: str) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let reply: Vec<u8> = []
+        sql_rows(mut reply, "verified", pg.INT4, .Some("1"), rows, 'I')
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let accepted = if provider {
+            std.sys.Env.Test.set("SENKETSU_DATA_MODE", if primary { "managed" } else { "mtls" })
+            (try verify_database_provider(mut conn)).is_ok()
+        } else {
+            (try verify_reader(mut conn, ReaderIdentity { user: "books_reader", database: "books", primary })).is_ok()
+        }
+        let wire = sql_sent(server) ?? return .Violation
+        let scoped = if provider {
+            wire.contains("pid = pg_backend_pid() AND ssl AND")
+        } else {
+            wire.contains("books_reader") && wire.contains("books") && wire.contains("CURRENT_USER = SESSION_USER")
+        }
+        observe(scoped && wire.contains(predicate) && accepted == (rows == 1), rows != 1)
+    }
+}
+
+priv fn sql_provider_session(i: u64) -> Observation {
+    let managed = i % 2 == 1
+    let evidence = if managed { "system_user = 'scram-sha-256:' || current_user" } else { "client_dn IS NOT NULL" }
+    sql_proof_session(i / 2, managed, true, evidence)
+}
+
+priv fn sql_reader_identity(i: u64) -> Observation {
+    let checks = [r"r.rolname::text = $1", r"d.datname = pg_catalog.current_database() AND d.datname::text = $2",
+        r"NOT $3::boolean OR NOT pg_catalog.pg_is_in_recovery()"]
+    sql_proof_session(i / 6, i % 2 == 1, false, checks[i / 2 % 3])
+}
+
+priv fn sql_reader_role(i: u64) -> Observation {
+    let checks = ["r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)",
+        "pg_catalog.pg_auth_members WHERE member = r.oid", "d.datdba <> r.oid AND NOT pg_catalog.has_database_privilege(d.oid, 'CREATE')",
+        "n.nspowner = r.oid OR pg_catalog.has_schema_privilege(n.oid, 'CREATE')"]
+    sql_proof_session(i / 4, false, false, checks[i % 4])
+}
+
+priv fn sql_reader_grants(i: u64) -> Observation {
+    let checks = ["c.relpersistence <> 't' AND c.oid <> 'pg_catalog.pg_settings'", "c.relowner = r.oid",
+        "has_sequence_privilege(c.oid, 'USAGE,UPDATE')", "INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER",
+        "current_setting('server_version_num')::integer >= 170000", "THEN ',MAINTAIN'",
+        "a.attacl IS NOT NULL AND NOT a.attisdropped", "has_column_privilege(a.attrelid, a.attnum, 'INSERT,UPDATE,REFERENCES')"]
+    sql_proof_session(i / 8, false, false, checks[i % 8])
+}
+
+test "proof sql-pg-provider-session" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-pg-provider-session", 6, sql_provider_session)
+        assert_inputs("sql-reader-identity", 18, sql_reader_identity)
+        assert_inputs("sql-reader-role", 12, sql_reader_role)
+        assert_inputs("sql-reader-grants", 24, sql_reader_grants)
+    }
+}
+
+priv layer SqlStartup: std.sys.Net needs { std.sys.Net, std.sys.Env.TestControl } {
+    fn send(_fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Env.Test.set("STARTUP", std.enc.hex_str(bytes))
+        fail std.sys.io(.Denied, "stop after startup packet")
+    }
+    fn send_vectored2(_fd: std.os.Fd, first: [u8], second: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Env.Test.set("STARTUP", "${std.enc.hex_str(first)}${std.enc.hex_str(second)}")
+        fail std.sys.io(.Denied, "stop after startup packet")
+    }
+    ..
+}
+
+priv fn sql_pool_options(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.sys.Dns.Memory } {
+        sql_startup_options(i)
+    }
+}
+
+priv fn sql_startup_options(i: u64) -> Observation
+    needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Env.TestControl, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { SqlStartup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(6432), std.sys.ListenOptions { backlog: 1 }) ?? return .Violation
+        defer std.sys.Net.close_quiet(move listener)
+        let pooled = i % 2 == 0
+        let reader = i % 4 >= 2
+        let external = i / 4 == 1
+        let explicit = i >= 8
+        let key = if reader { "SENKETSU_DB__READ_DB" } else { "SENKETSU_DB_DB" }
+        let opts = if explicit { "&options=-c%20statement_timeout%3D90" } else { "" }
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", if external { "external" } else { "local" })
+        std.sys.Env.Test.set(key, "postgres://app@127.0.0.1:6432/db?sslmode=disable$opts")
+        let db = Database.named("db")
+        if pooled && reader {
+            let p = db.read().pool(1) ?? return .Violation
+            defer p.close()
+            let checked: Option<sql.pg.Lease> = try p.acquire()
+            if move checked is .Some(lease) { p.discard(move lease) }
+        } else if pooled {
+            let p = db.pool(1) ?? return .Violation
+            defer p.close()
+            let checked: Option<sql.pg.Lease> = try p.acquire()
+            if move checked is .Some(lease) { p.discard(move lease) }
+        } else if reader {
+            match move (try db.read().open()) { .Ok(conn) => conn.close(), .Err(_) => {} }
+        } else {
+            match move (try db.open()) { .Ok(conn) => conn.close(), .Err(_) => {} }
+        }
+        let packet = std.sys.Env.var("STARTUP") ?? return .Violation
+        let defaults = packet.contains(std.enc.hex_str("-c statement_timeout=15000 -c lock_timeout=5000"))
+        observe(defaults == (i == 0 || i == 2) && packet.contains(std.enc.hex_str("statement_timeout=90")) == explicit, external || explicit)
+    }
+}
+
+test "proof sql-pg-pool-timeouts" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-pg-pool-timeouts", 10, sql_pool_options)
+    }
+}
+
+@derive(Copy)
+priv enum SqlReaderRule { Recheck, Probe, Mode }
+@derive(Copy)
+priv struct SqlReaderModel { rule: SqlReaderRule }
+
+@derive(Copy, Eq, Hash)
+priv enum SqlReaderStep { Configure, Connect, Verify, HandedOff, Closed, Denied }
+
+@derive(Copy, Eq, Hash)
+priv struct SqlReaderState {
+    phase: SqlReaderStep = .Configure,
+    pool: bool = false, probe: bool = false,
+    changed: bool = false, defaults: bool = true, readonly: bool = true,
+    grants: bool = false, reused: bool = false, live: bool = false, exported: bool = false,
+    write: u64 = 0,
+}
+
+@derive(Copy)
+priv enum SqlReaderEvent { Next, Drift, Grant, Setting, Transaction, Write, Return, Fail }
+
+impl SafetyRule<SqlReaderState, SqlReaderEvent> for SqlReaderModel {
+    fn init(m: Self, mut out: Vec<SqlReaderState>) {
+        out.push(SqlReaderState { pool: !(m.rule is .Probe), probe: m.rule is .Probe })
+    }
+    fn actions(_m: Self, s: SqlReaderState, mut out: Vec<SqlReaderEvent>) {
+        match s.phase {
+            .Configure => out.push(.Next),
+            .Connect => {
+                out.push(.Next)
+                if s.pool && !s.changed { out.push(.Drift) }
+                if !s.grants { out.push(.Grant) }
+            },
+            .Verify => {
+                out.push(.Next); out.push(.Fail)
+                if s.defaults { out.push(.Setting) }
+                if s.readonly { out.push(.Transaction) }
+            },
+            .HandedOff => { out.push(.Write); if !s.reused && s.pool { out.push(.Return) } },
+            .Closed | .Denied => {},
+        }
+    }
+    fn step(_m: Self, s: SqlReaderState, a: SqlReaderEvent) -> Option<SqlReaderState> {
+        let n = s
+        match a {
+            .Drift => n.changed = true,
+            .Grant => n.grants = true,
+            .Setting => n.defaults = false,
+            .Transaction => n.readonly = false,
+            .Write => n.write = if s.readonly { 25006 } else if !s.grants { 42501 } else { 1 },
+            .Return => { n.reused = true; n.phase = .Connect; n.write = 0 },
+            .Next | .Fail => match s.phase {
+                .Configure => n.phase = .Connect,
+                .Connect => {
+                    if s.changed { n.phase = .Denied } else { n.live = true; n.phase = .Verify }
+                },
+                .Verify => {
+                    if a is .Fail || s.grants || !s.defaults || !s.readonly {
+                        n.phase = .Denied; n.live = false
+                    } else if s.probe {
+                        n.live = false
+                        n.exported = true
+                        n.phase = .Closed
+                    } else { n.phase = .HandedOff }
+                },
+                _ => return .None,
+            },
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: SqlReaderState) -> Observation {
+        let safe = s.readonly && s.defaults && !s.grants && !s.changed
+        match m.rule {
+            .Probe => {
+                if s.exported && (s.live || !safe) { return .Violation }
+                if !(s.phase is .Closed | .Denied) { return .Pending }
+                let url = std.Redacted.new("postgres://reader:fixture@localhost/db")
+                observe(!s.live && s.exported == (s.phase is .Closed) && !"$url".contains("fixture"), !s.exported)
+            },
+            .Recheck => {
+                if s.phase is .HandedOff && (!safe || !s.live) { return .Violation }
+                if s.phase is .Denied && !s.changed && s.live { return .Violation }
+                if !s.reused || !(s.phase is .Denied | .HandedOff) { return .Pending }
+                observe(safe || s.phase is .Denied, !safe)
+            },
+            .Mode => {
+                if s.phase is .HandedOff && (!s.defaults || !s.readonly) { return .Violation }
+                if s.write != 0 { return observe(s.write == 25006, false) }
+                if s.phase is .Denied && (!s.defaults || !s.readonly) {
+                    let setting = if s.defaults { "transaction_read_only" } else { "default_transaction_read_only" }
+                    return sql_proof_session(0, false, false, "current_setting('$setting') = 'on'")
+                }
+                .Pending
+            },
+        }
+    }
+}
+
+test "proof sql-reader-recheck" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SqlReaderModel, SqlReaderState, SqlReaderEvent>("sql-reader-recheck", SqlReaderModel { rule: .Recheck })
+        assert_rule<SqlReaderModel, SqlReaderState, SqlReaderEvent>("sql-reader-probe", SqlReaderModel { rule: .Probe })
+        assert_rule<SqlReaderModel, SqlReaderState, SqlReaderEvent>("sql-reader-mode", SqlReaderModel { rule: .Mode })
+    }
+}
+
+@derive(Copy)
+priv enum SqlLeaseRule { Capacity, Return, Commit, Unknown }
+@derive(Copy)
+priv struct SqlLeaseModel { rule: SqlLeaseRule }
+
+@derive(Copy, Eq, Hash)
+priv enum SqlTxPhase { Idle, Active, Failed, Sent, Durable, Unknown, Aborted, Committed }
+
+@derive(Copy, Eq, Hash)
+priv struct SqlLeaseState {
+    owner: u8 = 0, held: u8 = 0, permit: bool = true, waiting: bool = false, available: bool = false,
+    closed: bool = false, discarded: bool = false, returned: bool = false, second: bool = false,
+    reused: bool = false, phase: SqlTxPhase = .Idle, staged: u8 = 0, visible: u8 = 0, attempts: u8 = 0,
+}
+
+@derive(Copy)
+priv enum SqlLeaseEvent { Take(u8), Begin, Stage, Error, Submit, Commit, Ack, Lost, Release, Discard, Close }
+
+impl SafetyRule<SqlLeaseState, SqlLeaseEvent> for SqlLeaseModel {
+    fn init(_m: Self, mut out: Vec<SqlLeaseState>) { out.push(SqlLeaseState {}) }
+    fn actions(_m: Self, s: SqlLeaseState, mut out: Vec<SqlLeaseEvent>) {
+        if s.second { return }
+        for id: u8 in 1..3 { if s.owner != id { out.push(.Take(id)) } }
+        if s.owner == 0 { return }
+        out.push(.Close)
+        if !(s.phase is .Sent | .Durable) { out.push(.Release); out.push(.Discard) }
+        match s.phase {
+            .Idle => out.push(.Begin),
+            .Active => {
+                if s.staged < 2 { out.push(.Stage) } else { out.push(.Submit) }
+                out.push(.Error)
+            },
+            .Failed => out.push(.Ack),
+            .Sent => { out.push(.Commit); out.push(.Lost); out.push(.Error) },
+            .Durable => { out.push(.Ack); out.push(.Lost) },
+            .Unknown | .Aborted | .Committed => {},
+        }
+    }
+    fn step(_m: Self, s: SqlLeaseState, a: SqlLeaseEvent) -> Option<SqlLeaseState> {
+        let n = s
+        match a {
+            .Take(id) => {
+                if !s.permit { n.waiting = true } else {
+                    n.owner = id; n.held += 1; n.permit = false; n.second = s.returned
+                    n.reused = s.available; n.available = false
+                }
+            },
+            .Begin => n.phase = .Active,
+            .Stage => n.staged += 1,
+            .Error => n.phase = .Failed,
+            .Submit => { n.phase = .Sent; n.attempts += 1 },
+            .Commit => { n.visible += s.staged; n.staged = 0; n.phase = .Durable },
+            .Ack => {
+                n.phase = if s.phase is .Failed { .Aborted } else { .Committed }
+                n.staged = 0
+            },
+            .Lost => { n.closed = true; n.phase = .Unknown; n.staged = 0 },
+            .Release | .Discard | .Close => {
+                n.closed = s.closed || a is .Close
+                n.discarded = a is .Discard
+                n.available = !n.closed && !n.discarded && s.phase is .Idle | .Committed | .Aborted
+                n.staged = 0; n.held -= 1; n.permit = true; n.returned = true; n.owner = 0
+            },
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: SqlLeaseState) -> Observation {
+        match m.rule {
+            .Capacity => {
+                if s.owner == 0 && !s.returned {
+                    if (try pool.Config { max_size: 0 }.validate()).is_ok() { return .Violation }
+                    return .Pending
+                }
+                observe(s.held == (if s.permit { 0 } else { 1 }) && s.permit == (s.owner == 0) &&
+                    (!s.available || s.owner == 0) && (!s.second || s.returned), s.waiting)
+            },
+            .Return => {
+                if !s.returned { return .Pending }
+                let dirty = s.closed || s.discarded || s.phase is .Active | .Failed | .Sent | .Durable | .Unknown
+                observe(s.staged == 0 && (if s.second { s.reused != dirty } else { s.permit && s.available != dirty }), dirty)
+            },
+            .Commit => {
+                if s.phase is .Unknown { return .Pending }
+                let committed = s.phase is .Committed | .Durable
+                observe(s.visible == (if committed { 2 } else { 0 }), s.returned && !committed)
+            },
+            .Unknown => {
+                if !(s.phase is .Unknown | .Committed) { return .Pending }
+                let ambiguous = s.phase is .Unknown
+                observe(s.attempts == 1 && (if ambiguous { s.closed && !s.reused && (s.visible == 0 || s.visible == 2) } else { s.visible == 2 }), ambiguous)
+            },
+        }
+    }
+}
+
+test "proof sql-pool-capacity" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SqlLeaseModel, SqlLeaseState, SqlLeaseEvent>("sql-pool-capacity", SqlLeaseModel { rule: .Capacity })
+        assert_rule<SqlLeaseModel, SqlLeaseState, SqlLeaseEvent>("sql-pool-return", SqlLeaseModel { rule: .Return })
+        assert_rule<SqlLeaseModel, SqlLeaseState, SqlLeaseEvent>("sql-transaction-atomicity", SqlLeaseModel { rule: .Commit })
+        assert_rule<SqlLeaseModel, SqlLeaseState, SqlLeaseEvent>("sql-transaction-uncertainty", SqlLeaseModel { rule: .Unknown })
+    }
+}
+
+priv fn sql_pg_files(i: u64) -> Observation {
+    if i == 64 {
+        provide { std.sys.Env.Test, std.sys.MemFs, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+            std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, std.sys.Dns.Memory } {
+            return observe((try Database.named("db").migrate()) is .Ok(0), false)
+        }
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db") ?? return .Violation
+        let entries = ["10_last.up.sql", "002_first.up.sql", "2_down.down.sql", "2_repeat.up.sql", "9223372036854775808_bad.up.sql", "x.up.sql"]
+        for j in 0..6 {
+            if i & (1u64 << j) != 0 { std.sys.write_text("/db/${entries[j]}", "") ?? return .Violation }
+        }
+        let invalid = i >= 16 || i & 10 == 10
+        let files = migration_files("/db") ?? return observe(invalid, true)
+        let versions: Vec<u64> = []
+        if i & 10 != 0 { versions.push(2) }
+        if i & 1 != 0 { versions.push(10) }
+        if files.len() != versions.len() { return .Violation }
+        for j in 0..files.len() { if files[j].version != versions[j] { return .Violation } }
+        observe(!invalid, false)
+    }
+}
+
+test "proof sql-pg-migration-files" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-pg-migration-files", 65, sql_pg_files)
+    }
+}
+
+@derive(Copy)
+priv enum SqlPgRunRule { Lock, Drift, Once, Atomic, Status }
+@derive(Copy)
+priv struct SqlPgRuns { rule: SqlPgRunRule }
+
+@derive(Copy, Eq, Hash)
+priv enum SqlRunStep { Start, Inspect, Apply, Record, Finish, Done, Rejected }
+
+@derive(Copy, Eq, Hash)
+priv struct SqlPgRun {
+    left: SqlRunStep = .Start, right: SqlRunStep = .Start, holder: u8 = 0, contention: bool = false,
+    initial: u8 = 0, history: u8 = 0, visible: u8 = 0, staged: u8 = 0, records: u8 = 0,
+    files: u8 = 2, renamed: bool = false, changed: bool = false, unreadable: bool = false,
+    ended: bool = false, applied: u8 = 0, rolled_back: bool = false,
+}
+
+@derive(Copy)
+priv struct SqlRunAction { id: u8, fail: bool = false, end: bool = false }
+
+impl SafetyRule<SqlPgRun, SqlRunAction> for SqlPgRuns {
+    fn init(_m: Self, mut out: Vec<SqlPgRun>) {
+        for i: u8 in 0..3 { out.push(SqlPgRun { initial: i, history: i, visible: i }) }
+        let recorded = SqlPgRun { initial: 1, history: 1, visible: 1 }
+        out.push(SqlPgRun { renamed: true, ..recorded })
+        out.push(SqlPgRun { changed: true, ..recorded })
+        out.push(SqlPgRun { files: 0, ..recorded })
+        out.push(SqlPgRun { unreadable: true, ..recorded })
+    }
+    fn actions(_m: Self, s: SqlPgRun, mut out: Vec<SqlRunAction>) {
+        for id: u8 in 1..3 {
+            let phase = if id == 1 { s.left } else { s.right }
+            if phase is .Done | .Rejected { continue }
+            out.push(SqlRunAction { id })
+            if phase is .Apply | .Record | .Finish { out.push(SqlRunAction { id, fail: true }) }
+            if phase is .Apply { out.push(SqlRunAction { id, end: true }) }
+        }
+    }
+    fn step(_m: Self, s: SqlPgRun, a: SqlRunAction) -> Option<SqlPgRun> {
+        let n = s
+        let phase = if a.id == 1 { s.left } else { s.right }
+        let next: SqlRunStep = match phase {
+            .Start => {
+                if s.holder != 0 { n.contention = true; return .Some(n) }
+                n.holder = a.id
+                .Inspect
+            },
+            .Inspect => {
+                if s.history > s.files || s.unreadable || (s.history > 0 && (s.renamed || s.changed)) { .Rejected }
+                else if s.history == s.files { .Finish } else { .Apply }
+            },
+            .Apply => {
+                if a.end { n.ended = true; .Rejected }
+                else if a.fail { .Rejected } else { n.staged += 1; .Record }
+            },
+            .Record => {
+                if a.fail { .Rejected } else {
+                    n.records += 1
+                    if s.history + n.records == s.files { .Finish } else { .Apply }
+                }
+            },
+            .Finish => {
+                if a.fail { .Rejected } else {
+                    n.visible += s.staged
+                    n.history += s.records
+                    n.applied += s.files - s.history
+                    .Done
+                }
+            },
+            .Done | .Rejected => return .None,
+        }
+        if next is .Done | .Rejected {
+            if next is .Rejected && s.staged > 0 { n.rolled_back = true }
+            n.staged = 0; n.records = 0; n.holder = 0
+        }
+        if a.id == 1 { n.left = next } else { n.right = next }
+        .Some(n)
+    }
+    fn audit(m: Self, s: SqlPgRun) -> Observation {
+        let success = s.left is .Done || s.right is .Done
+        let left = s.left is .Inspect | .Apply | .Record | .Finish
+        let right = s.right is .Inspect | .Apply | .Record | .Finish
+        let drift = s.changed || s.renamed || s.unreadable || s.files < s.initial
+        match m.rule {
+            .Lock => observe((s.holder == 1) == left && (s.holder == 2) == right && !(left && right), s.contention),
+            .Drift => {
+                if drift && (s.staged > 0 || s.history != s.initial || success) { return .Violation }
+                if !success && !(s.left is .Rejected || s.right is .Rejected) { return .Pending }
+                observe(!drift || s.visible == s.initial, drift)
+            },
+            .Once => {
+                if s.visible > 2 || s.applied + s.initial != s.visible { return .Violation }
+                if !success { return .Pending }
+                observe(s.history == 2 && s.visible == 2, s.left is .Done && s.right is .Done)
+            },
+            .Atomic => observe(s.visible == s.history && s.history == (if success { 2 } else { s.initial }), s.rolled_back),
+            .Status => {
+                if s.ended && !(s.left is .Rejected || s.right is .Rejected) { return .Violation }
+                observe(s.records <= s.staged && (s.holder != 0 || s.records == 0) && s.history == s.initial + s.applied, s.ended)
+            },
+        }
+    }
+}
+
+test "proof sql-pg-migration-lock" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SqlPgRuns, SqlPgRun, SqlRunAction>("sql-pg-migration-lock", SqlPgRuns { rule: .Lock })
+        assert_rule<SqlPgRuns, SqlPgRun, SqlRunAction>("sql-pg-migration-drift", SqlPgRuns { rule: .Drift })
+        assert_rule<SqlPgRuns, SqlPgRun, SqlRunAction>("sql-pg-migration-replay", SqlPgRuns { rule: .Once })
+        assert_rule<SqlPgRuns, SqlPgRun, SqlRunAction>("sql-pg-migration-atomicity", SqlPgRuns { rule: .Atomic })
+        assert_rule<SqlPgRuns, SqlPgRun, SqlRunAction>("sql-pg-migration-status", SqlPgRuns { rule: .Status })
+    }
+}
+
+priv fn sql_identifiers(i: u64) -> Observation {
+    let starts = ["", "a", "a".repeat(62), "a".repeat(63)]
+    let ends = ["", "b", "\"", ";", "é", "\n", "\0", "\u{7f}"]
+    let name = "${starts[i % 4]}${ends[i / 4]}"
+    let valid = name.len() > 0 && name.len() <= 63 && i / 4 < 5
+    let escaped = explorer_identifier(name) ?? return observe(!valid, true)
+    observe(valid && escaped == "\"${name.replace("\"", "\"\"")}\"", false)
+}
+
+priv fn sql_explorer_result(i: u64) -> Observation {
+    let field = pg.FieldDesc { name: "col", table_oid: 0, col_attr: 0, type_oid: pg.TEXT, type_size: 0, type_mod: 0, format: 0 }
+    let result = pg.QueryResult { fields: [field], rows: [], rows_affected: 0, command_tag: "" }
+    let wanted: Vec<Vec<Option<str>>> = []
+    let invalid = false
+    for k in [1u64, 4] {
+        match i / k % 4 {
+            0 => { result.rows.push([.None]); wanted.push([.None]) },
+            1 => { result.rows.push([.Some([])]); wanted.push([.Some("")]) },
+            2 => { result.rows.push([.Some(std.bytes.of_str("猫"))]); wanted.push([.Some("猫")]) },
+            _ => { result.rows.push([.Some([255])]); invalid = true },
+        }
+    }
+    let decoded = explorer_result(result) ?? return observe(invalid, true)
+    observe(!invalid && decoded.columns == ["col"] && decoded.total == 2 && decoded.rows == wanted, false)
+}
+
+priv fn sql_exec_reply(mut bytes: Vec<u8>, tag: str) {
+    sql_frame(mut bytes, '1', [])
+    sql_frame(mut bytes, '2', [])
+    sql_done(mut bytes, tag, 'T')
+}
+
+priv struct SqlExchange { result: DbExploreResult, wire: str, idle: bool }
+
+priv fn sql_explore(body: str, allowed: bool, reply: Vec<u8>) -> Option<SqlExchange> {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (conn, server) = sql_connect(reply) ?? return .None
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.shutdown_write(server) ?? return .None
+        let result = std.json.decode<DbExploreResult>(explore(mut conn, body, allowed)) ?? return .None
+        .Some(SqlExchange { result, wire: sql_sent(server) ?? return .None, idle: conn.tx_status() is .Idle })
+    }
+}
+
+priv fn sql_browse_begin() -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    sql_done(mut bytes, "BEGIN", 'T')
+    sql_done(mut bytes, "SET", 'T')
+    bytes
+}
+
+priv fn sql_browse_input(i: u64) -> Observation {
+    let body = if i % 2 == 0 { r#"{"action":"tables","database":"db"}"# } else { "{" }
+    let lengths = [64u64, 1048576, 1048577]
+    let padded = "$body${" ".repeat(lengths[i / 2] - body.len())}"
+    let r = sql_explore(padded, false, []) ?? return .Violation
+    let valid = i == 0 || i == 2
+    observe(r.wire.contains("BEGIN") == valid && !r.result.error.is_empty() && r.result.rows.is_empty(), !valid)
+}
+
+priv fn sql_browse_actions(i: u64) -> Observation {
+    let names = ["tables", "structure", "rows", "query", "insert", "other"]
+    let allow = i % 2 == 1
+    let action = names[i / 2]
+    let req = DbExploreRequest { database: "db", action: action.clone(), table: "books", sql: "SELECT 1" }
+    let reply = sql_browse_begin()
+    if action == "query" { sql_done(mut reply, "SAVEPOINT", 'T') }
+    let r = sql_explore(std.json.encode(req), allow, reply) ?? return .Violation
+    let expected = ["pg_catalog.pg_tables", "pg_catalog.pg_class", "DECLARE", "FOR SELECT 1", "INSERT INTO", "Unknown"]
+    let allowed = i < 6 || i == 7 || i == 9
+    let reached = r.wire.contains(expected[i / 2])
+    let denied = if i >= 10 { r.result.error.contains("Unknown") } else { !r.wire.contains("BEGIN") }
+    observe(if allowed { reached } else { !reached && denied }, !allowed)
+}
+
+priv fn sql_browse_public(i: u64) -> Observation {
+    let actions = ["tables", "structure", "rows"]
+    let names = ["books", "private.a", "a\"b"]
+    let table = names[i / 3]
+    let req = DbExploreRequest { database: "db", action: actions[i % 3].clone(), table: table.clone() }
+    let r = sql_explore(std.json.encode(req), false, sql_browse_begin()) ?? return .Violation
+    let quoted = explorer_identifier(table) ?? return .Violation
+    let safe = match i % 3 {
+        0 => r.wire.contains("schemaname = 'public' ORDER BY tablename LIMIT 1000"),
+        1 => r.wire.contains(r"n.nspname = 'public' AND t.relname::text = $1 AND t.relkind IN ('r', 'p')") &&
+            r.wire.contains("a.attnum > 0 AND NOT a.attisdropped") && r.wire.contains(table),
+        _ => r.wire.contains("FROM public.$quoted ORDER BY tableoid, ctid"),
+    }
+    observe(safe, i >= 3)
+}
+
+priv fn sql_browse_insert(i: u64) -> Observation {
+    let sizes = [0u64, 1, 2, 1600, 1601]
+    let count = sizes[i / 2]
+    let req = DbExploreRequest { database: "db", action: "insert", table: "a\"b" }
+    for j in 0..count {
+        req.columns.push("c$j")
+        req.values.push(if j == 0 { .Some("bound'only") } else { .None })
+    }
+    if i % 2 == 1 { req.values.push(.None) }
+    let reply = sql_browse_begin()
+    let allowed = i % 2 == 0 && count <= 1600
+    if allowed {
+        sql_rows(mut reply, "n", pg.INT4, .Some("1"), 1, 'T')
+        sql_done(mut reply, "COMMIT", 'I')
+    } else { sql_done(mut reply, "ROLLBACK", 'I') }
+    let r = sql_explore(std.json.encode(req), true, reply) ?? return .Violation
+    let insert = r.wire.contains("INSERT INTO public.\"a\"\"b\"")
+    if !allowed { return observe(!insert && !r.result.error.is_empty(), true) }
+    let binds = if count == 0 { r.wire.contains("DEFAULT VALUES RETURNING *") } else {
+        r.wire.contains("$$$count) RETURNING *\0") && r.wire.contains("bound'only") &&
+            (r.wire.find("bound'only") ?? 0) > (r.wire.find("RETURNING *") ?? std.u64.MAX)
+    }
+    observe(insert && binds && r.result.total == 1 && r.result.error.is_empty(), false)
+}
+
+priv fn sql_browse_page(i: u64) -> Observation {
+    let limits = [0u64, 1, 200, 201]
+    let sizes = [50u64, 1, 200, 200]
+    let offsets = [0u64, 1, 1000000, 1000001]
+    let totals = [0u64, 1, 50, 202]
+    let size = sizes[i % 4]
+    let offset = offsets[i / 4 % 4]
+    let total = totals[i / 16]
+    let req = DbExploreRequest { database: "db", action: "rows", table: "books", limit: limits[i % 4], offset }
+    let reply = sql_browse_begin()
+    if offset <= 1000000 {
+        sql_exec_reply(mut reply, "DECLARE CURSOR")
+        let skipped = std.num.min<u64>(offset, total)
+        if offset > 0 { sql_exec_reply(mut reply, "MOVE $skipped") }
+        let count = std.num.min<u64>(size, total - skipped)
+        sql_rows(mut reply, "n", pg.INT4, .Some("1"), count, 'T')
+        if count == size { sql_exec_reply(mut reply, "MOVE ${total - skipped - count}") }
+        sql_done(mut reply, "COMMIT", 'I')
+    } else { sql_done(mut reply, "ROLLBACK", 'I') }
+    let r = sql_explore(std.json.encode(req), false, reply) ?? return .Violation
+    if offset > 1000000 { return observe(!r.wire.contains("DECLARE") && !r.result.error.is_empty(), true) }
+    let wanted = if total <= offset { 0 } else if total < offset + size { total - offset } else { size }
+    observe(r.result.error.is_empty() && r.result.total == total && r.result.rows.len() == wanted &&
+        r.wire.contains("FETCH FORWARD $size FROM") && (offset == 0 || r.wire.contains("MOVE FORWARD $offset FROM")), offset > total)
+}
+
+priv fn sql_browse_errors(i: u64) -> Observation {
+    let body = std.json.encode(DbExploreRequest { database: "db", action: "tables" })
+    let reply: Vec<u8> = []
+    if i >= 3 { reply = sql_browse_begin() }
+    match i % 3 {
+        0 => sql_fail(mut reply, "23505", 'I'),
+        1 => reply.push_bytes(['Z', 0, 0, 0, 2]),
+        _ => {},
+    }
+    let r = sql_explore(body, false, reply) ?? return .Violation
+    let expected = ["23505: failed", "PostgreSQL protocol error", "PostgreSQL connection error"]
+    observe(r.result.error == expected[i % 3] && r.result.rows.is_empty(), i % 3 != 0)
+}
+
+test "proof sql-explorer-identifiers" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-explorer-identifiers", 32, sql_identifiers)
+        assert_inputs("sql-explorer-result", 16, sql_explorer_result)
+        assert_inputs("sql-explorer-input", 6, sql_browse_input)
+        assert_inputs("sql-explorer-actions", 12, sql_browse_actions)
+        assert_inputs("sql-explorer-public", 9, sql_browse_public)
+        assert_inputs("sql-explorer-insert", 10, sql_browse_insert)
+        assert_inputs("sql-explorer-page", 64, sql_browse_page)
+        assert_inputs("sql-explorer-errors", 6, sql_browse_errors)
+    }
+}
+
+@derive(Copy)
+priv struct SqlTour { cursor: bool }
+
+@derive(Eq, Hash)
+priv struct SqlTourState {
+    insert: bool, stage: u8 = 0, aborted: bool = false, reply: Vec<u8> = [],
+}
+
+impl SafetyRule<SqlTourState, bool> for SqlTour {
+    fn init(m: Self, mut out: Vec<SqlTourState>) {
+        out.push(SqlTourState { insert: false })
+        if !m.cursor { out.push(SqlTourState { insert: true }) }
+    }
+    fn actions(_m: Self, s: SqlTourState, mut out: Vec<bool>) {
+        if s.stage < 7 { out.push(false); if s.stage != 0 { out.push(true) } }
+    }
+    fn step(_m: Self, s: SqlTourState, fault: bool) -> Option<SqlTourState> {
+        let n = s.clone()
+        if fault {
+            sql_fail(mut n.reply, "22012", 'E')
+            sql_done(mut n.reply, "ROLLBACK", 'I')
+            n.aborted = true
+            n.stage = 7
+            return .Some(move n)
+        }
+        match s.stage {
+            0 => sql_done(mut n.reply, "BEGIN", 'T'),
+            1 => sql_done(mut n.reply, "SET", 'T'),
+            2 => sql_done(mut n.reply, "SAVEPOINT", 'T'),
+            3 => sql_exec_reply(mut n.reply, "DECLARE CURSOR"),
+            4 => sql_rows(mut n.reply, "id", pg.INT4, .Some("1"), 1, 'T'),
+            5 => sql_done(mut n.reply, "ROLLBACK", 'T'),
+            6 => sql_done(mut n.reply, "COMMIT", 'I'),
+            _ => return .None,
+        }
+        n.stage += 1
+        if s.insert && n.stage == 2 { n.stage = 4 }
+        if s.insert && n.stage == 5 { n.stage = 6 }
+        .Some(move n)
+    }
+    fn audit(m: Self, s: SqlTourState) -> Observation {
+        if s.stage < 7 { return .Pending }
+        let req = DbExploreRequest { database: "db", table: "log", action: if s.insert { "insert" } else { "query" }, sql: "SELECT 1" }
+        let r = sql_explore(std.json.encode(req), true, s.reply) ?? return .Violation
+        let completed = r.idle && r.result.error.is_empty() != s.aborted &&
+            (if s.aborted { r.wire.contains("ROLLBACK\0") && r.result.rows.is_empty() } else { r.wire.contains("COMMIT\0") && r.result.total == 1 })
+        if !m.cursor {
+            return observe(completed && r.wire.contains("BEGIN ISOLATION LEVEL") && r.wire.contains(" READ ONLY") != s.insert &&
+                r.wire.contains("SET LOCAL statement_timeout = '5s'"), s.aborted)
+        }
+        let saved = r.wire.find("SAVEPOINT senketsu_query") ?? std.u64.MAX
+        let declared = r.wire.find("DECLARE senketsu_page NO SCROLL CURSOR FOR SELECT 1") ?? std.u64.MAX
+        let fetched = r.wire.find("FETCH FORWARD") ?? std.u64.MAX
+        let restored = r.wire.find("ROLLBACK TO SAVEPOINT") ?? std.u64.MAX
+        let committed = r.wire.find("COMMIT\0") ?? std.u64.MAX
+        observe(completed && saved <= declared && declared <= fetched && fetched <= restored && restored <= committed && (s.aborted || restored < committed), s.aborted)
+    }
+}
+
+test "proof sql-explorer-transaction" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SqlTour, SqlTourState, bool>("sql-explorer-transaction", SqlTour { cursor: false })
+        assert_rule<SqlTour, SqlTourState, bool>("sql-explorer-cursor", SqlTour { cursor: true })
+    }
+}
+
+priv struct SqlHttp {
+    db: ClickHouse = ClickHouse { name: "db" },
+    read: bool = false, sql: str = "INSERT", params: Vec<(str, str)> = [],
+    status: u16 = 200, id: str = "query", exception: bool = false, lost: bool = false,
+    body: str = "",
+}
+
+priv struct SqlHttpResult {
+    requests: Vec<http.ClientRequest>, rows: Vec<u64>, error: Option<ClickHouseError>,
+}
+
+priv fn sql_http(req: SqlHttp) -> Option<SqlHttpResult> {
+    provide { http.Client.Stub(.empty()) } {
+        if req.lost {
+            http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header })
+        } else {
+            let headers = http.ClientHeaders.new()
+            if !req.id.is_empty() { headers.set("X-ClickHouse-Query-Id", req.id) ?? return .None }
+            if req.exception { headers.set("X-ClickHouse-Exception-Code", "9") ?? return .None }
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, req.status, move headers, std.bytes.of_str(req.body)))
+        }
+        let result = SqlHttpResult { requests: [], rows: [], error: .None }
+        if req.read {
+            result.rows = req.db.query<u64>(req.sql, req.params) catch { e => { result.error = .Some(e); [] } }
+        } else {
+            req.db.exec(req.sql, req.params) catch { e => result.error = .Some(e) }
+        }
+        result.requests = http.ClientStubCtrl.requests()
+        if http.ClientStubCtrl.open_body_count() != 0 { return .None }
+        .Some(move result)
+    }
+}
+
+priv fn sql_ch_endpoint(i: u64) -> Observation {
+    let names = ["a", "a-b_1", "x".repeat(63), "", "1a", "é", "a&b", "a-", "senketsu-int", "encore_tmp", "x".repeat(64)]
+    let ports = [0u16, 1, 8123, 65535]
+    let db = ClickHouse { name: names[i / 4].clone(), port: ports[i % 4] }
+    let r = sql_http(SqlHttp { db: db.clone() }) ?? return .Violation
+    if i >= 12 || db.port == 0 { return observe(r.requests.is_empty() && r.error == .Some(.Configuration), true) }
+    observe(r.error.is_none() && r.requests.len() == 1 && r.requests[0].url.starts_with("http://127.0.0.1:${db.port}/?database=${db.name}&"), false)
+}
+
+priv fn sql_ch_bounds(i: u64) -> Observation {
+    let scripts = [" ", "a\0b", "a".repeat(262144), "a".repeat(262145)]
+    let lengths = [0u64, 1, 32, 33]
+    let values = ["one", "&".repeat(2731), "x".repeat(8193)]
+    let req = SqlHttp { sql: scripts[i % 4].clone() }
+    let n = lengths[i / 4 % 4]
+    for j in 0..n { req.params.push(("p$j", if j == 0 { values[i / 16].clone() } else { "x" })) }
+    let valid = i % 4 == 2 && n <= 32 && (n == 0 || i < 16)
+    let r = sql_http(req) ?? return .Violation
+    observe(r.error.is_none() == valid && r.requests.len() == (if valid { 1 } else { 0 }), !valid)
+}
+
+priv fn sql_ch_params(i: u64) -> Observation {
+    let names = ["_A2", "x".repeat(64), "id", "a&b", "x".repeat(65), "1bad", ""]
+    let values = ["x&readonly=0#%", "a\\b\tc\nd\r", "x\0"]
+    let encoded = ["x%26readonly%3D0%23%25", "a%5C%5Cb%5Ctc%5Cnd%5Cr"]
+    let req = SqlHttp { params: [("id", "1"), (names[i / 3].clone(), values[i % 3].clone())] }
+    let r = sql_http(req) ?? return .Violation
+    if i / 3 >= 2 || i % 3 == 2 { return observe(r.error == .Some(.InvalidParameter) && r.requests.is_empty(), true) }
+    let .Some(post) = r.requests.get_view(0) else { return .Violation }
+    observe(r.error.is_none() && post.url.ends_with("&param_id=1&param_${names[i / 3]}=${encoded[i % 3]}") &&
+        post.body is .Text { data } && data == req.sql, false)
+}
+
+priv fn sql_ch_mode(i: u64) -> Observation {
+    let read = i % 2 == 0
+    let req = SqlHttp { read, sql: if i < 2 { "SELECT 1" } else { "INSERT" }, body: if read { r#"{"rows":0,"data":[]}"# } else { "" } }
+    let r = sql_http(req) ?? return .Violation
+    let .Some(post) = r.requests.get_view(0) else { return .Violation }
+    let read_mode = post.url.contains("&readonly=2")
+    let write_mode = post.url.contains("&async_insert=0&mutations_sync=1&alter_sync=1")
+    observe(read_mode == read && write_mode != read && post.url.contains("&wait_end_of_query=1&"), read == (i >= 2))
+}
+
+priv fn sql_ch_budget(i: u64) -> Observation {
+    let read = i % 2 == 1
+    let size = if i < 2 { 0 } else if i < 4 { 1048576 } else { 1048577 }
+    let r = sql_http(SqlHttp { read, body: "x".repeat(size) }) ?? return .Violation
+    let .Some(post) = r.requests.get_view(0) else { return .Violation }
+    observe(post.timeout.total_ms == 15000 && post.max_response_bytes == 1048576 && post.url.contains("max_execution_time=10&") &&
+        post.url.contains("result_overflow_mode=throw&max_result_rows=4096&max_result_bytes=1048576&") &&
+        (r.error == .Some(.TooLarge)) == (size > 1048576), size > 1048576)
+}
+
+priv fn sql_ch_response(i: u64) -> Observation {
+    let codes = [200u16, 204, 307, 500]
+    let req = SqlHttp { status: codes[i % 4], id: if i & 4 == 0 { "id" } else { "" }, exception: i & 8 != 0 }
+    let r = sql_http(req) ?? return .Violation
+    let valid = i == 0
+    observe(r.error.is_none() == valid && r.requests.len() == 1, !valid)
+}
+
+priv fn sql_ch_result(i: u64) -> Observation {
+    let sizes = [0u64, 1, 4096, 4097]
+    let n = sizes[i % 4]
+    let data = if i >= 12 { r#"["bad"]"# } else { std.json.encode(Vec.filled<u64>(n, 7)) }
+    let rows = if i / 4 == 1 { n + 1 } else { n }
+    let exception = if i / 4 == 2 { ",\"exception\":\"late\"" } else { "" }
+    let req = SqlHttp { read: true, body: "{\"rows\":$rows,\"data\":$data$exception}" }
+    let r = sql_http(req) ?? return .Violation
+    if i >= 3 { return observe(r.error.is_some() && r.rows.is_empty(), true) }
+    observe(r.error.is_none() && r.rows == Vec.filled<u64>(n, 7), false)
+}
+
+priv fn sql_ch_exec(i: u64) -> Observation {
+    let bodies = ["", " ", "late error", r#"{"data":[],"rows":0}"#]
+    let r = sql_http(SqlHttp { body: bodies[i % 4].clone(), sql: if i < 4 { "INSERT" } else { "ALTER" } }) ?? return .Violation
+    observe(if i % 4 == 0 { r.error.is_none() } else { r.error == .Some(.InvalidResponse) }, i % 4 != 0)
+}
+
+test "proof sql-ch-endpoint" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-ch-endpoint", 44, sql_ch_endpoint)
+        assert_inputs("sql-ch-request-bounds", 48, sql_ch_bounds)
+        assert_inputs("sql-ch-parameters", 21, sql_ch_params)
+        assert_inputs("sql-ch-mode", 4, sql_ch_mode)
+        assert_inputs("sql-ch-budget", 6, sql_ch_budget)
+        assert_inputs("sql-ch-response", 16, sql_ch_response)
+        assert_inputs("sql-ch-query-result", 16, sql_ch_result)
+        assert_inputs("sql-ch-exec-result", 8, sql_ch_exec)
+    }
+}
+
+priv fn sql_ch_files(i: u64) -> Observation {
+    let entries = ["10_last.up.sql", "002_first.up.sql", "3_down.down.sql", "2_repeat.up.sql", "18446744073709551616_bad.up.sql", "3_.up.sql"]
+    let invalid = i & 16 != 0 || i & 10 == 10
+    let files: Vec<u64> = []
+    for j in 0..6 {
+        if i & (1u64 << j) == 0 { continue }
+        let version = clickhouse_version(entries[j]) ?? return observe(invalid, true)
+        if version is .Some(v) { files.push(v) }
+    }
+    files.sort()
+    for j in 1..files.len() { if files[j] == files[j - 1] { return observe(invalid, true) } }
+    let versions: Vec<u64> = []
+    if i & 10 != 0 { versions.push(2) }
+    if i & 1 != 0 { versions.push(10) }
+    observe(!invalid && files == versions, false)
+}
+
+priv fn sql_ch_input(i: u64) -> Observation {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db") ?? return .Violation
+        let path = "/db/1_file.up.sql"
+        let size = if i % 6 == 0 { 262144 } else if i % 6 == 1 { 262145 } else { 1 }
+        match i % 6 {
+            2 => std.sys.Fs.make_dir_all(path) ?? return .Violation,
+            3 => std.sys.Fs.symlink("/target", path) ?? return .Violation,
+            4 => std.sys.Fs.write(path, [255]) ?? return .Violation,
+            _ => std.sys.write_text(path, "X".repeat(size)) ?? return .Violation,
+        }
+        let prior = [0u64, 1023, 1024, 64, 63]
+        let total = [0u64, 1023, 1024, 16777216, 16515072]
+        let valid = (i % 6 == 0 || i % 6 == 5) && (i / 6 == 0 || i / 6 == 1 || i / 6 == 4)
+        let text = clickhouse_script(path) ?? return observe(!valid, true)
+        let accepted = prior[i / 6] < 1024 && total[i / 6] + text.len() <= 16777216
+        observe(accepted == valid, !valid)
+    }
+}
+
+priv fn sql_ch_split(i: u64) -> Observation {
+    let atoms = ["'x;y'", "\"x;y\"", "`x;y`", "'x'';y'", "'x\\';y'", "x /* ; */", "x -- ;\ny", "x # ;\ny",
+        "'x", "`x", "x /*", "/* /* */", "x\0", r"$a$x;y$a$"]
+    let token = atoms[i % 14]
+    let sizes = [1u64, 2, 256, 257]
+    let n = sizes[i / 14]
+    let statement = "SELECT $token"
+    let script = if i % 14 < 8 { "${"$statement; ;".repeat(n)}-- ignored;" } else { "${"ok;".repeat(n - 1)}$statement" }
+    let valid = i % 14 < 8 && n <= 256
+    let statements = clickhouse_statements(script) ?? return observe(!valid, true)
+    observe(valid && statements == Vec.filled<str>(n, statement.clone()), false)
+}
+
+priv fn sql_ch_file(i: u64) -> ClickHouseMigration {
+    let version: u64 = if i == 0 { 2 } else { 10 }
+    ClickHouseMigration { version, filename: "${version}_file.up.sql", checksum: "$i".repeat(64), statements: ["one", "two"] }
+}
+
+priv fn sql_ch_history(count: u64) -> Vec<ClickHouseEntry> {
+    let rows: Vec<ClickHouseEntry> = []
+    for j in 0..count {
+        let f = sql_ch_file(j / 2)
+        rows.push(ClickHouseEntry { seq: j + 1, version: f.version, dirty: if j % 2 == 0 { 1 } else { 0 },
+            filename: f.filename.clone(), checksum: f.checksum.clone() })
+    }
+    rows
+}
+
+priv fn sql_ch_sequence(i: u64) -> Observation {
+    let count = i / 16 + 1
+    let rows = sql_ch_history(count)
+    let pos = i / 4 % 4
+    if pos < count {
+        match i % 4 {
+            1 => rows[pos].seq -= 1,
+            2 => rows[pos].dirty = 1 - rows[pos].dirty,
+            3 => rows[pos].dirty = 2,
+            _ => {},
+        }
+    }
+    let bad = pos < count && i % 4 != 0
+    let checked = try clickhouse_check_history([sql_ch_file(0), sql_ch_file(1)], rows)
+    observe(if bad { checked is .Err(.InvalidHistory) } else { checked.is_ok() }, bad)
+}
+
+priv fn sql_ch_drift(i: u64) -> Observation {
+    let rows = sql_ch_history(i / 8)
+    let files: Vec<ClickHouseMigration> = [sql_ch_file(0), sql_ch_file(1)]
+    let pos = i / 4 % 2
+    match i % 4 {
+        1 => files[pos].version += 1,
+        2 => files[pos].filename = "renamed",
+        3 => files[pos].checksum = "revised",
+        _ => {},
+    }
+    let bad = rows.len() > files.len() * 2 || (rows.len() > 2 * pos && i % 4 != 0)
+    let checked = try clickhouse_check_history(files, rows)
+    observe(if bad { checked is .Err(.Drift(_)) } else { checked.is_ok() }, bad)
+}
+
+test "proof sql-ch-migration-files" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-ch-migration-files", 64, sql_ch_files)
+        assert_inputs("sql-ch-migration-input", 30, sql_ch_input)
+        assert_inputs("sql-ch-migration-split", 56, sql_ch_split)
+        assert_inputs("sql-ch-migration-sequence", 64, sql_ch_sequence)
+        assert_inputs("sql-ch-migration-drift", 48, sql_ch_drift)
+    }
+}
+
+@derive(Copy)
+priv struct SqlChWrite {}
+
+@derive(Copy, Eq, Hash)
+priv struct SqlChWriteState {
+    sent: bool = false, persisted: bool = false, replied: bool = false, timed_out: bool = false,
+    attempts: u64 = 0, acknowledged: bool = false,
+}
+
+@derive(Copy)
+priv enum SqlChWriteEvent { Send, Persist, Ack, Timeout }
+
+impl SafetyRule<SqlChWriteState, SqlChWriteEvent> for SqlChWrite {
+    fn init(_m: Self, mut out: Vec<SqlChWriteState>) { out.push(SqlChWriteState {}) }
+    fn actions(_m: Self, s: SqlChWriteState, mut out: Vec<SqlChWriteEvent>) {
+        if !s.sent { out.push(.Send); return }
+        if !s.persisted { out.push(.Persist) }
+        if !s.replied {
+            out.push(.Timeout)
+            if s.persisted { out.push(.Ack) }
+        }
+    }
+    fn step(_m: Self, s: SqlChWriteState, a: SqlChWriteEvent) -> Option<SqlChWriteState> {
+        let n = s
+        match a {
+            .Send => n.sent = true,
+            .Persist => n.persisted = true,
+            .Ack | .Timeout => {
+                n.replied = true
+                n.timed_out = a is .Timeout
+                let .Some(result) = sql_http(SqlHttp { lost: n.timed_out }) else { return .Some(n) }
+                n.attempts = result.requests.len()
+                n.acknowledged = result.error.is_none()
+            },
+        }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: SqlChWriteState) -> Observation {
+        if !s.replied { return .Pending }
+        observe(s.attempts == 1 && s.acknowledged == (s.persisted && !s.timed_out), s.timed_out && s.persisted)
+    }
+}
+
+test "proof sql-ch-no-replay" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SqlChWrite, SqlChWriteState, SqlChWriteEvent>("sql-ch-no-replay", SqlChWrite {})
+    }
+}
+
+priv fn sql_ch_marker(i: u64) -> Observation {
+    provide { http.Client.Stub(.empty()) } {
+        let summaries = ["", "{", r#"{"written_rows":"1"}"#, r#"{"written_rows":"0"}"#, r#"{"written_rows":"2"}"#]
+        let summary = summaries[i / 2 % 5]
+        let headers = http.ClientHeaders.new()
+        headers.set("X-ClickHouse-Query-Id", "id") ?? return .Violation
+        if !summary.is_empty() { headers.set("X-ClickHouse-Summary", summary) ?? return .Violation }
+        let body = if i % 2 == 0 { "" } else { "nonempty" }
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 200, move headers, std.bytes.of_str(body)))
+        let rows = sql_ch_history(2)
+        let query = "INSERT INTO schema_migrations FORMAT JSONEachRow\n${std.json.encode(rows[i / 10])}"
+        let response = clickhouse_request(ClickHouse { name: "db" }, query, [], false) ?? return .Violation
+        let expected = i % 10 == 4
+        let header = response.header("x-clickhouse-summary") ?? return observe(!expected, true)
+        let decoded = std.json.decode<ClickHouseSummary>(header) ?? return observe(!expected, true)
+        let recorded = decoded.written_rows == "1" && response.body.is_empty()
+        observe(recorded == expected, !expected)
+    }
+}
+
+test "proof sql-ch-migration-marker" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("sql-ch-migration-marker", 20, sql_ch_marker)
+    }
+}
+
+@derive(Copy)
+priv enum SqlChRule { Lock, Uncertain, Order, Failure, Replay, Confirm }
+@derive(Copy)
+priv struct SqlChRunner { rule: SqlChRule }
+
+@derive(Copy, Eq, Hash)
+priv enum SqlChPhase { Ready, Check, Dirty, Execute, Clean, Release, Done, Stranded }
+
+@derive(Eq, Hash)
+priv struct SqlChRun {
+    disabled: bool = false,
+    phase: SqlChPhase = .Ready, owner: u8 = 0, runner: u8 = 0, excluded: bool = false,
+    initial: u64 = 0, history: u64 = 0, confirm: u64 = 0, drift: bool = false, restarted: bool = false,
+    file: u64 = 0, position: u64 = 0, executed: u64 = 0, last: u64 = 0, rejected: bool = false,
+    failed_version: u64 = 0, failed_index: u64 = 0, uncertain: bool = false, marker_failed: bool = false,
+}
+
+@derive(Copy)
+priv enum SqlChEvent { Start(u8), Compete, Advance, Reject, Unavailable(bool), Invalid, Oversized, Restart(u64) }
+
+impl SafetyRule<SqlChRun, SqlChEvent> for SqlChRunner {
+    fn init(m: Self, mut out: Vec<SqlChRun>) {
+        if m.rule is .Replay | .Confirm {
+            out.push(SqlChRun { disabled: true, history: 1, initial: 1, confirm: if m.rule is .Confirm { 2 } else { 0 } })
+        }
+        for i in 0..5 {
+            out.push(SqlChRun { initial: i, history: i })
+            if m.rule is .Confirm {
+                for version in [2u64, 10] {
+                    for drift in [false, true] { out.push(SqlChRun { initial: i, history: i, confirm: version, drift }) }
+                }
+            }
+        }
+    }
+    fn actions(m: Self, s: SqlChRun, mut out: Vec<SqlChEvent>) {
+        if s.phase is .Ready {
+            out.push(.Start(1))
+            if m.rule is .Lock { out.push(.Start(2)) }
+            return
+        }
+        if s.disabled { return }
+        if !s.excluded && m.rule is .Lock | .Uncertain { out.push(.Compete) }
+        if s.phase is .Stranded { return }
+        if s.phase is .Done {
+            if !s.restarted && m.rule is .Replay | .Confirm {
+                out.push(.Restart(0))
+                if m.rule is .Confirm { out.push(.Restart(2)); out.push(.Restart(10)) }
+            }
+            return
+        }
+        out.push(.Advance)
+        if s.phase is .Dirty | .Execute | .Clean {
+            if !s.restarted { out.push(.Reject) }
+            if m.rule is .Uncertain | .Order | .Lock {
+                out.push(.Unavailable(false)); out.push(.Unavailable(true))
+                out.push(.Invalid); out.push(.Oversized)
+            }
+        }
+    }
+    fn step(_m: Self, s: SqlChRun, a: SqlChEvent) -> Option<SqlChRun> {
+        let n = s.clone()
+        match a {
+            .Start(id) => {
+                if s.disabled { n.rejected = s.confirm != 0; n.phase = .Done }
+                else { n.owner = id; n.runner = id; n.phase = .Check }
+            },
+            .Compete => {
+                if s.owner == 0 {
+                    if s.restarted { return .None }
+                    return .Some(SqlChRun { owner: 3 - s.runner, runner: 3 - s.runner, phase: .Check,
+                        history: s.history, initial: s.history, restarted: true })
+                }
+                n.excluded = true
+            },
+            .Restart(version) => {
+                return .Some(SqlChRun { history: s.history, initial: s.history, confirm: version, restarted: true, drift: s.drift })
+            },
+            .Reject => {
+                n.rejected = true
+                if s.phase is .Execute {
+                    n.failed_version = sql_ch_file(s.file).version
+                    n.failed_index = s.position + 1
+                } else { n.marker_failed = true }
+                n.phase = .Release
+            },
+            .Advance | .Unavailable(_) | .Invalid | .Oversized => {
+                let applied = !(a is .Unavailable(false))
+                match s.phase {
+                    .Check => {
+                        let files: Vec<ClickHouseMigration> = [sql_ch_file(0), sql_ch_file(1)]
+                        if s.drift { files[0].checksum = "edited" }
+                        let valid = (try clickhouse_check_history(files, sql_ch_history(s.history))).is_ok()
+                        n.file = s.history / 2
+                        if !valid { n.rejected = true; n.phase = .Release }
+                        else if s.history % 2 == 1 {
+                            if s.confirm == files[n.file].version { n.phase = .Clean }
+                            else { n.rejected = true; n.phase = .Release }
+                        } else if s.confirm != 0 { n.rejected = true; n.phase = .Release }
+                        else if n.file == files.len() { n.phase = .Release }
+                        else { n.phase = .Dirty }
+                    },
+                    .Dirty => {
+                        if applied { n.history += 1 }
+                        n.position = 0; n.phase = .Execute
+                    },
+                    .Execute => {
+                        if applied {
+                            n.last = 2 * s.file + s.position + 1
+                            n.executed += 1
+                        }
+                        n.position += 1
+                        if n.position == sql_ch_file(s.file).statements.len() { n.phase = .Clean }
+                    },
+                    .Clean => {
+                        if applied { n.history += 1 }
+                        n.file += 1
+                        n.phase = if s.confirm != 0 || n.file == 2 { .Release } else { .Dirty }
+                    },
+                    .Release => { n.owner = 0; n.phase = .Done },
+                    _ => return .None,
+                }
+                if !(a is .Advance) {
+                    n.uncertain = true; n.phase = .Stranded
+                }
+            },
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: SqlChRun) -> Observation {
+        let settled = s.phase is .Done | .Stranded
+        if s.disabled && !(s.phase is .Ready) {
+            return observe(s.phase is .Done && s.owner == 0 && s.history == s.initial &&
+                s.executed == 0 && s.rejected == (m.rule is .Confirm), true)
+        }
+        match m.rule {
+            .Lock => {
+                if s.phase is .Ready { return .Pending }
+                observe(if s.phase is .Done { s.owner == 0 } else { s.owner == s.runner && s.owner != 0 }, s.excluded)
+            },
+            .Uncertain => {
+                if !settled { return .Pending }
+                observe(if s.uncertain { s.owner == s.runner && s.owner != 0 && s.phase is .Stranded } else { s.owner == 0 }, s.uncertain)
+            },
+            .Order => {
+                if s.initial % 2 != 0 { return .Pending }
+                let writes = s.history - s.initial
+                let clean = writes / 2
+                let lower = 2 * clean
+                let upper = lower + 2 * (writes % 2)
+                observe(s.executed >= lower && s.executed <= upper && (s.executed == 0 || s.last == s.initial + s.executed),
+                    s.rejected || s.uncertain)
+            },
+            .Failure => {
+                if !settled || s.initial % 2 != 0 { return .Pending }
+                if s.failed_version == 0 {
+                    if s.rejected { return .Pending }
+                    return observe(s.history == 4 && s.initial + s.executed == 4, false)
+                }
+                let next = s.initial + s.executed
+                let expected: u64 = if next < 2 { 2 } else { 10 }
+                observe(s.rejected && s.history % 2 == 1 && s.failed_version == expected &&
+                    s.failed_index == next % 2 + 1 && (s.executed == 0 || s.last == next), true)
+            },
+            .Replay => {
+                if !settled || !s.restarted { return .Pending }
+                if s.initial % 2 == 1 { return observe(s.rejected && s.history == s.initial && s.executed == 0, true) }
+                observe(!s.rejected && s.history == 4 && s.executed + s.initial == 4, false)
+            },
+            .Confirm => {
+                if !settled || s.confirm == 0 { return .Pending }
+                let match_dirty = (s.initial == 1 && s.confirm == 2) || (s.initial == 3 && s.confirm == 10)
+                let valid = match_dirty && !s.drift
+                let appended = valid && !s.marker_failed
+                observe(s.executed == 0 && s.rejected != appended && (if appended { s.history == s.initial + 1 }
+                    else { s.history == s.initial }), !appended)
+            },
+        }
+    }
+}
+
+test "proof sql-ch-migration-lock" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SqlChRunner, SqlChRun, SqlChEvent>("sql-ch-migration-lock", SqlChRunner { rule: .Lock })
+        assert_rule<SqlChRunner, SqlChRun, SqlChEvent>("sql-ch-migration-uncertainty", SqlChRunner { rule: .Uncertain })
+        assert_rule<SqlChRunner, SqlChRun, SqlChEvent>("sql-ch-migration-order", SqlChRunner { rule: .Order })
+        assert_rule<SqlChRunner, SqlChRun, SqlChEvent>("sql-ch-migration-failure", SqlChRunner { rule: .Failure })
+        assert_rule<SqlChRunner, SqlChRun, SqlChEvent>("sql-ch-migration-replay", SqlChRunner { rule: .Replay })
+        assert_rule<SqlChRunner, SqlChRun, SqlChEvent>("sql-ch-migration-confirm", SqlChRunner { rule: .Confirm })
+    }
+}

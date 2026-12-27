@@ -1,0 +1,1891 @@
+namespace senketsu
+
+priv fn edge_book() -> Catalog {
+    Catalog { app: "shop", services: [
+        Service { name: "shop", calls: ["stock"], routes: [Route { method: "GET", path: "/item/{id}" }] },
+        Service { name: "stock", routes: [Route { method: "POST", path: "/item/{id}", public: true }] },
+    ] }
+}
+
+priv fn edge_rule(path: str, service: str = "shop", rewrite: str = "") -> GatewayRule {
+    GatewayRule { path: path.clone(), service: service.clone(), rewrite: rewrite.clone() }
+}
+
+priv layer EdgeTarget: Application {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        ctx.trace.spans[0].detail.push("T")
+        let target = http.target(req.rx.view_of(), req.head)
+        let body = std.bytes.to_str(req.body_bytes()) ?? "!"
+        http.Response.ok("$service ${http.method_name(req.method())} $target $body")
+            .with_header("X-View", req.pattern)
+            .with_header("X-One", req.param(0) ?? "-")
+            .with_header("X-Two", req.param(1) ?? "-")
+            .with_header("X-From", req.header("X-From") ?? "-")
+            .with_header("X-Fields", "${ctx.fields.len()}")
+    }
+}
+
+priv struct EdgeResult {
+    reply: http.Response,
+    traces: Vec<Trace>,
+}
+
+priv fn edge_result(move reply: http.Response) -> EdgeResult needs { Telemetry } {
+    EdgeResult { reply, traces: std.json.decode<Vec<Trace>>(Telemetry.recent()) ?? [] }
+}
+
+priv fn edge_body(r: http.Response) -> str { std.bytes.to_str(r.body.as_bytes()) ?? "!" }
+
+priv fn edge_request(verb: http.Method, path: str, headers: str = "", body: str = "") -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("${http.method_name(verb)} $path HTTP/1.1\r\n")
+    if !headers.starts_with("Host:") { rx.push_str("Host: localhost\r\n") }
+    rx.push_str(headers)
+    if !headers.is_empty() && !headers.ends_with("\r\n") { rx.push_str("\r\n") }
+    rx.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+    let scan: u64 = 0
+    let .Whole { req: wire } = http.next_request(rx.view_of(), mut scan, rx.len()) else { return .None }
+    .Some(http.Request.from_wire(wire, move rx))
+}
+
+priv fn edge_reject(status: u16) -> EdgeResult {
+    EdgeResult { reply: http.Response.status(status), traces: [] }
+}
+
+priv fn edge_default_call(move plan: Catalog, verb: http.Method, path: str, headers: str) -> EdgeResult
+    needs { http.App, Application, Telemetry, std.sys.Clock, std.sys.Random } {
+    let result = provide { Gateway(move plan) } { edge_result(http.call(verb, path, headers)) }
+    if edge_body(http.call(.Get, "/app")) != "app" { return edge_reject(500) }
+    result
+}
+
+priv fn edge_explicit_call(move table: GatewayPlan, verb: http.Method, path: str, headers: str, body: str) -> EdgeResult
+    needs { http.App, Application, Telemetry, std.sys.Clock, std.sys.Random } {
+    let result = provide { Gateway.Explicit(move table) } { edge_result(http.call(verb, path, headers, body)) }
+    if edge_body(http.call(.Get, "/app")) != "app" { return edge_reject(500) }
+    result
+}
+
+priv fn edge_route(move plan: Catalog, verb: http.Method, path: str, headers: str = "") -> EdgeResult {
+    provide { EdgeBase, std.sys.Clock.Fixed, std.sys.Random.Fixed, EdgeTarget, Telemetry.Local } {
+        edge_default_call(move plan, verb, path, headers)
+    }
+}
+
+priv fn edge_table(rules: Vec<GatewayRule>, verb: http.Method, path: str, headers: str = "",
+    policy: GatewayPolicy = GatewayPolicy {}, body: str = "") -> EdgeResult {
+    let table = edge_book().gateway(rules) ?? return EdgeResult { reply: http.Response.status(500), traces: [] }
+    table.policy = policy.clone()
+    provide { EdgeBase, std.sys.Clock.Fixed, std.sys.Random.Fixed, EdgeTarget, Telemetry.Local } {
+        edge_explicit_call(move table, verb, path, headers, body)
+    }
+}
+
+priv fn edge_both(explicit: bool, verb: http.Method, path: str, headers: str = "") -> EdgeResult {
+    if explicit { return edge_table([edge_rule("/{*rest}")], verb, path, headers) }
+    let book = edge_book()
+    book.services[0].routes.push(Route { method: http.method_name(verb), path: "/*rest", public: true })
+    edge_route(move book, verb, path, headers)
+}
+
+priv fn edge_status(r: EdgeResult, status: u16) -> Observation {
+    let blocked = status != 200
+    let ran = r.traces.len() == 1 && r.traces[0].spans[0].detail == "T"
+    observe(r.reply.status == status && (if blocked { r.traces.is_empty() } else { ran }), blocked)
+}
+
+priv fn edge_public(i: u64) -> Observation {
+    let book = edge_book()
+    book.services[0].routes[0].public = (i & 1) != 0
+    book.services[1].routes[0].public = (i & 2) != 0
+    let get = i < 4
+    let exposed = if get { (i & 1) != 0 } else { (i & 2) != 0 }
+    let r = edge_route(move book, if get { .Get } else { .Post }, "/item/9")
+    if !exposed { return observe(r.traces.is_empty() && (r.reply.status == 404 || r.reply.status == 405), true) }
+    let owner = if get { "shop" } else { "stock" }
+    observe(r.reply.status == 200 && edge_body(r.reply).starts_with("$owner ") && r.reply.header("X-One") == .Some("9"), false)
+}
+
+priv fn edge_method(i: u64) -> Observation {
+    let verbs = [http.Method.Get, .Head, .Post, .Put, .Delete, .Options, .Patch]
+    let path = if i < 7 { "/item/1" } else { "/missing" }
+    let r = edge_route(edge_book(), verbs[i % 7], path)
+    if i >= 7 { return edge_status(r, 404) }
+    if i == 2 { return edge_status(r, 200) }
+    if r.reply.header("Allow") != .Some("POST") { return .Violation }
+    edge_status(r, 405)
+}
+
+priv fn edge_reserved(i: u64) -> Observation {
+    let paths = ["/dev", "/dev/", "/dev/catalog", "/healthz", "/readyz", "/device", "/healthz/a", "/Readyz"]
+    let verb: http.Method = if (i & 1) != 0 { .Get } else { .Post }
+    edge_status(edge_both((i & 2) != 0, verb, paths[i / 4]), if i / 4 < 5 { 404 } else { 200 })
+}
+
+priv fn edge_path(i: u64) -> Observation {
+    let paths = ["/item", "/a/b", "/a/.ok", "/a/b?query", "http://localhost/item", "/a//b", "/a/./b",
+        "/a/../b", "/a/.", "/a/..", "/a\\b", "/a#b", "/a b", "/a\tb", "/café", "//a"]
+    edge_status(edge_both(i % 2 == 0, .Post, paths[i / 2]), if i / 2 < 4 { 200 } else { 400 })
+}
+
+priv fn edge_escape(i: u64) -> Observation {
+    let bytes = ["%C3%A9", "%3F", "%20", "%40", "%25", "%", "%a", "%g1", "%00", "%09", "%2f", "%5C",
+        "%7F", "%2D", "%41", "%30", "%7e", "%2E", "%FF", "%C0%AF", "%E2%9C", "%c2%80", "%C2%9F", "%5F"]
+    let path = if (i & 2) == 0 { "/a/${bytes[i / 4]}b" } else { "/${bytes[i / 4]}/z" }
+    let code: u16 = if i == 10 || i == 11 { 404 } else if i / 4 < 5 { 200 } else { 400 }
+    edge_status(edge_both(i % 2 == 0, .Post, path), code)
+}
+
+priv fn edge_known(i: u64) -> Observation {
+    let paths = ["/ok", "/device", "/dev/seed", "/dev", "/healthz", "/readyz"]
+    let plan = edge_book()
+    if (i & 1) != 0 { plan.app = "" }
+    let owner = if (i & 2) != 0 { "absent" } else { "stock" }
+    let compiled = try plan.gateway([edge_rule(paths[i / 4], owner)])
+    let ok = i == 0 || i == 4
+    observe(compiled.is_ok() == ok, !ok)
+}
+
+priv fn edge_templates(i: u64) -> Observation {
+    let path = ""
+    let cases = ["/{_X1}", "/a/{*rest}", "/a/b", "/%40", "/{x}/{x}", "/{a-b}", "/{1x}", "/{*t}/z",
+        "/{x}-z", "/a/*", "/{}", "/..", "/%41", "/a?", "/a#q", "/{é}"]
+    let n = i / 2
+    if n < 16 { path = cases[n].clone() }
+    else if n < 18 { for j in 0..n { path.push("/{v$j}") } }
+    else { path = "/"; for _ in 0..(8191 + n - 18) { path.push("b") } }
+    let caps: Vec<Capture> = []
+    let ok = n < 4 || n == 16 || n == 18
+    let accepted = if i % 2 == 0 { (try parse_template(path, mut caps)).is_ok() } else {
+        (try parse_template("/root$path", mut caps)).is_ok()
+    }
+    let expected = ok && !(i % 2 == 1 && n == 18)
+    observe(accepted == expected, !expected)
+}
+
+priv fn edge_conflict(i: u64) -> Observation {
+    let a = edge_rule("/v/{id}/%40me")
+    let options = [a.clone(), edge_rule("/v/{slug}/@me"), edge_rule("/v/{id}/%40me", "stock"),
+        edge_rule("/v/{id}/%40me", "shop", "/x/{id}"), edge_rule("/v/{id}/other"), edge_rule("/v/{*rest}")]
+    let b = options[i / 2].clone()
+    let rules: Vec<GatewayRule> = if i % 2 == 0 { [a, b] } else { [b, a] }
+    let count = (edge_book().gateway(rules) ?? return observe(i / 2 >= 1 && i / 2 <= 3, true)).routes.len()
+    observe((i / 2 == 0 && count == 1) || (i / 2 >= 4 && count == 2), false)
+}
+
+priv fn edge_binding(i: u64) -> Observation {
+    let source = if i % 2 == 0 { "/v/{x}" } else { "/v/{*x}" }
+    let destinations = ["", "/w", "/w/{*x}", "/w/{x}", source.clone(), "/{z}", "/{*z}", "/{x}/{x}"]
+    let valid = i < 7
+    let result = try edge_book().gateway([edge_rule(source, "shop", destinations[i / 2])])
+    observe(result.is_ok() == valid, !valid)
+}
+
+priv fn edge_exposure(i: u64) -> Observation {
+    let methods = [http.Method.Get, .Head, .Post, .Put, .Patch, .Delete, .Options]
+    let paths = ["/item/1", "/item", "/item/", "/Item/1"]
+    let table: Vec<GatewayRule> = []
+    if i >= 28 { table.push(edge_rule("/item/{*tail}", "shop")) }
+    let index = i / 7 % 4
+    let pass = i >= 28 && (index == 0 || index == 2)
+    edge_status(edge_table(table, methods[i % 7], paths[index]), if pass { 200 } else { 404 })
+}
+
+priv fn edge_priority(i: u64) -> Observation {
+    let rules = [edge_rule("/x/{*rest}"), edge_rule("/x/{id}", "stock"), edge_rule("/x/me"), edge_rule("/x/{id}/y", "stock")]
+    let table: Vec<GatewayRule> = []
+    for j in 0..4 { table.push(rules[(i % 4 + j) % 4].clone()) }
+    let paths = ["/x/me", "/x/ME", "/x/a/y", "/x/a/b", "/x/", "/x", "/x/a.", "/x/a%20"]
+    let views = ["/x/me", "/x/{id}", "/x/{id}/y", "/x/{*rest}", "/x/{*rest}", "", "", ""]
+    let n = i / 4
+    let r = edge_table(table, .Post, paths[n])
+    if views[n].is_empty() { return edge_status(r, 404) }
+    observe(r.reply.header("X-View") == .Some(views[n].clone()), n == 3 || n == 4)
+}
+
+priv fn edge_literals(i: u64) -> Observation {
+    let sources = ["%40", "%2A", "%7Bx%7D", "%2540"]
+    let raw = ["@", "*", "{x}", "%2540"]
+    let n = i / 3
+    let value = if i % 3 == 0 { sources[n].clone() } else if i % 3 == 1 { raw[n].clone() } else { "other" }
+    let table: Vec<GatewayRule> = [edge_rule("/x/${sources[n]}"), edge_rule("/x/{id}", "stock")]
+    let reply = edge_table(table, .Get, "/x/$value").reply
+    if i == 7 { return observe(reply.status == 400, true) }
+    let owner = if i % 3 == 2 { "stock" } else { "shop" }
+    observe(edge_body(reply) == "$owner GET /x/$value ", i % 3 == 2)
+}
+
+priv fn edge_params(i: u64) -> Observation {
+    let parts = ["id", "%E2%9C%93", "a%3Fb", "v%252F"]
+    let id = parts[i % 4]
+    let tail = ["", "a/b", "x%40/y"][i / 4 % 3]
+    let swap = i >= 12
+    let dest = if swap { "/d/{id}/{lang}" } else { "/d/{id}/{*rest}" }
+    let table: Vec<GatewayRule> = [edge_rule("/s/{lang}/{id}/{*rest}", "stock", dest)]
+    let r = edge_table(table, .Get, "/s/en/$id/$tail").reply
+    let end = if swap { "en" } else { tail.clone() }
+    observe(edge_body(r) == "stock GET /d/$id/$end " && r.header("X-View") == .Some(dest)
+        && r.header("X-One") == .Some(id.clone()) && r.header("X-Two") == .Some(end), swap || tail.is_empty())
+}
+
+priv fn edge_envelope(i: u64) -> Observation {
+    let verb: http.Method = if (i & 1) != 0 { .Put } else { .Patch }
+    let body = if (i & 2) != 0 { "payload" } else { "" }
+    let query = ["", "?", "?x=1+x&x=%2F", "?empty=&bare"][i / 4]
+    let r = edge_table([edge_rule("/s/{i}", "stock", "/d/{i}")], verb, "/s/7$query", "X-From: sender", GatewayPolicy {}, body)
+    observe(edge_body(r.reply) == "stock ${http.method_name(verb)} /d/7$query $body"
+        && r.reply.header("X-From") == .Some("sender"), i >= 4)
+}
+
+test "proof ingress-public-mount" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-public-mount", 8, edge_public)
+        assert_inputs("ingress-method-match", 14, edge_method)
+        assert_inputs("ingress-reserved-paths", 32, edge_reserved)
+        assert_inputs("ingress-path-form", 32, edge_path)
+        assert_inputs("ingress-path-escapes", 96, edge_escape)
+        assert_inputs("ingress-rule-target", 24, edge_known)
+        assert_inputs("ingress-rule-template", 40, edge_templates)
+        assert_inputs("ingress-rule-conflict", 12, edge_conflict)
+        assert_inputs("ingress-rewrite-bindings", 16, edge_binding)
+        assert_inputs("ingress-explicit-exposure", 56, edge_exposure)
+        assert_inputs("ingress-route-priority", 32, edge_priority)
+        assert_inputs("ingress-literal-decoding", 12, edge_literals)
+    }
+}
+test "proof ingress-rewrite-parameters" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-rewrite-parameters", 24, edge_params)
+        assert_inputs("ingress-rewrite-envelope", 16, edge_envelope)
+    }
+}
+
+priv fn edge_spoof(i: u64) -> Observation {
+    let names = ["X-Senketsu-Meta-Ctx-User", "x-sEnKetsu-meta-ctx-", "X-Senketsu-Meta-Ctx",
+        "X-User", "X-Other-Senketsu-Meta-Ctx-Key"]
+    let verb: http.Method = if i % 2 == 0 { .Get } else { .Post }
+    let h = "X-Safe: first\r\n${names[i / 4]}: forged"
+    edge_status(edge_both((i & 2) == 0, verb, "/ok", h), if i < 8 { 403 } else { 200 })
+}
+
+priv fn edge_duplicates(i: u64) -> Observation {
+    let headers = ["", "Origin: https://host\r\n", "Sec-Fetch-Site: none\r\n",
+        "Origin: https://host\r\nSec-Fetch-Site: none\r\n"]
+    let second = ["", "oRiGin: https://host\r\n", "Sec-Fetch-Site: same-origin\r\n",
+        "ORIGIN: https://other\r\nsec-fetch-site: none\r\n"]
+    let a = i % 4
+    let b = i / 4 % 4
+    let r = edge_both(i < 32, if (i & 16) == 0 { .Get } else { .Post }, "/ok", "${headers[a]}${second[b]}")
+    edge_status(r, if (a & b) == 0 { 200 } else { 403 })
+}
+
+priv fn edge_origins(i: u64) -> Observation {
+    let origins = ["http://shop", "https://x.test:8443", "null", "*", "file://app", "ws://app", "https://",
+        "https://app/", "http://app?x", "http://app#x", "https://*.app", "http://app:0"]
+    let origin = origins[i / 2]
+    let policy = GatewayPolicy { trusted_origins: [origin.clone()] }
+    let r = edge_table([edge_rule("/ok")], if i % 2 == 0 { .Get } else { .Post }, "/ok", "Origin: $origin", policy)
+    edge_status(r, if i < 4 { 200 } else { 403 })
+}
+
+priv fn edge_metadata(i: u64) -> Observation {
+    let sites = ["same-origin", "none", "same-site", "cross-site", "unexpected"]
+    let verbs = [http.Method.Get, .Head, .Options, .Put, .Patch, .Post, .Delete]
+    let site = i / 7 % 5
+    let trusted = i >= 35
+    let headers = "Origin: https://shop\r\nSec-Fetch-Site: ${sites[site]}\r\nCookie: session"
+    let policy = GatewayPolicy { cors: false, trusted_origins: if trusted { ["https://shop"] } else { [] } }
+    let allowed = i % 7 < 3 || site < 2 || (trusted && site < 4)
+    edge_status(edge_table([edge_rule("/ok")], verbs[i % 7], "/ok", headers, policy), if allowed { 200 } else { 403 })
+}
+
+priv fn edge_fallback(i: u64) -> Observation {
+    let origins = ["", "Origin: http://shop:81\r\n", "Origin: https://shop:81\r\n", "Origin: https://shop\r\n",
+        "Origin: https://sub.shop:81\r\n", "Origin: https://other\r\n"]
+    let policy = GatewayPolicy { cors: false, trusted_origins: if i % 2 == 0 { ["https://other"] } else { [] } }
+    let h = "Host: shop:81\r\n${origins[i / 2]}Cookie: session"
+    edge_status(edge_table([edge_rule("/ok")], .Post, "/ok", h, policy), if i < 6 || i == 10 { 200 } else { 403 })
+}
+
+priv fn edge_policy(i: u64) -> GatewayPolicy {
+    let policy = GatewayPolicy { cors: (i & 1) == 1, credentialed_origins: ["*"], trusted_origins: ["*"] }
+    if (i & 2) != 0 { policy.credentialed_origins.push("https://other") }
+    if (i & 4) != 0 { policy.trusted_origins.push("https://other") }
+    policy
+}
+
+priv fn edge_cross(i: u64) -> str {
+    let credentials = ["", "Cookie: session", "aUtHoRiZaTiOn: value", "COOKIE: x\r\nAuthorization: y"]
+    "Origin: https://other\r\nSec-Fetch-Site: cross-site\r\n${credentials[i / 8]}"
+}
+
+priv fn edge_write(i: u64) -> Observation {
+    let permitted = (i & 4) != 0 || i % 4 == 3 || (i < 8 && i % 2 == 1)
+    let r = edge_table([edge_rule("/ok")], .Post, "/ok", edge_cross(i), edge_policy(i))
+    edge_status(r, if permitted { 200 } else { 403 })
+}
+
+priv fn edge_grant(i: u64) -> Observation {
+    let r = edge_table([edge_rule("/ok")], .Get, "/ok", edge_cross(i), edge_policy(i))
+    let granted = i % 4 == 3
+    let public = i < 8 && i % 4 == 1
+    let allow = if granted { "https://other" } else if public { "*" } else { "" }
+    let credentials = if granted { "true" } else { "" }
+    observe(r.reply.status == 200 && (r.reply.header("Access-Control-Allow-Origin") ?? "") == allow
+        && (r.reply.header("Access-Control-Allow-Credentials") ?? "") == credentials, !public && !granted)
+}
+
+priv fn edge_preflight(i: u64) -> Observation {
+    let header = if i < 32 { edge_cross(i) } else { "Access-Control-Request-Method: POST" }
+    let r = edge_table([edge_rule("/ok")], .Options, "/ok", header, edge_policy(i))
+    if i >= 32 || i % 2 == 0 { return edge_status(r, 200) }
+    let granted = i < 8 || i % 4 == 3
+    let allow = r.reply.header("Access-Control-Allow-Headers")
+    observe(r.reply.status == 204 && r.traces.is_empty() && r.reply.header("X-Trace-Id").is_none()
+        && (if granted { allow == .Some("Content-Type, Authorization") } else { allow.is_none() }), true)
+}
+
+priv fn edge_fresh(i: u64) -> Observation {
+    let id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let h = ""
+    if (i & 1) != 0 { h.push("traceparent: 00-$id-00f067aa0ba902b7-00\r\n") }
+    if (i & 2) != 0 { h.push("Authorization: Bearer caller\r\nX-Identity: other\r\n") }
+    let result = edge_both(i >= 4, .Get, "/ok", h)
+    if result.traces.len() != 1 { return .Violation }
+    let trace = result.traces[0]
+    observe(trace.sampled && trace.id != id && trace.spans[0].parent.is_empty()
+        && result.reply.header("X-Fields") == .Some("0"), i % 4 != 0)
+}
+
+priv layer EdgeEntropy(kind: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if kind == 1 { fail std.os.Errno { code: std.os.EIO } }
+        if kind == 2 { return [] }
+        Vec.filled<u8>(n, if kind == 0 { 1 } else { 0 })
+    }
+}
+
+priv fn edge_entropy(i: u64) -> Observation {
+    let kind = i % 4
+    let expected: u16 = if kind == 0 { 200 } else { 503 }
+    let req = edge_request(if i < 4 { .Post } else { .Get }, "/item/9") ?? return .Violation
+    req.pattern = "/item/{id}"
+    provide { std.sys.Clock.Fixed, EdgeEntropy(kind), EdgeTarget, Telemetry.Local } {
+        edge_status(edge_result(gateway_call("shop", mut req, Rewrite {}, GatewayPolicy {}, [])), expected)
+    }
+}
+
+test "proof ingress-private-context" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-private-context", 20, edge_spoof)
+        assert_inputs("ingress-browser-ambiguity", 64, edge_duplicates)
+        assert_inputs("ingress-origin-form", 24, edge_origins)
+        assert_inputs("ingress-write-metadata", 70, edge_metadata)
+        assert_inputs("ingress-write-fallback", 12, edge_fallback)
+        assert_inputs("ingress-write-trust", 32, edge_write)
+        assert_inputs("ingress-cors-grant", 32, edge_grant)
+        assert_inputs("ingress-preflight", 40, edge_preflight)
+        assert_inputs("ingress-fresh-context", 8, edge_fresh)
+        assert_inputs("ingress-context-failure", 8, edge_entropy)
+    }
+}
+
+priv fn edge_public_view(req: http.Request) -> bool {
+    req.pattern == "/old/{id}" && req.param(0) == .Some("a%40")
+        && http.target(req.rx.view_of(), req.head) == "/old/a%40?secret"
+}
+
+priv fn edge_hook(service: str, req: http.Request, mut ctx: Context, name: str) -> HookAction {
+    if !edge_public_view(req) || service != "shop" { return .Failed }
+    let field: RequestField<str> = RequestField { name: "owner" }
+    if name == "B" && (field.get(ctx) ?? .None) != .Some("A") { return .Failed }
+    field.set(mut ctx, name) ?? return .Failed
+    ctx.trace.spans[0].detail.push(name)
+    match req.header("X-$name") ?? "" {
+        "1" => .Respond(http.Response.text(401, name.clone()))
+        "2" => .Failed
+        "3" => .Unavailable
+        _ => .Proceed
+    }
+}
+
+priv fn edge_hook_a(service: str, req: http.Request, mut ctx: Context) -> HookAction {
+    edge_hook(service, req, mut ctx, "A")
+}
+
+priv fn edge_hook_b(service: str, req: http.Request, mut ctx: Context) -> HookAction {
+    edge_hook(service, req, mut ctx, "B")
+}
+
+priv fn edge_edit(req: http.Request, mut ctx: Context, reply: http.Response, name: str) -> Option<HookHeader> {
+    ctx.trace.spans[0].detail.push(if edge_public_view(req) { name.clone() } else { "!" })
+    let prior = reply.header("X-Stack") ?? ""
+    let edit = req.header("X-Edit-$name") ?? ""
+    if edit == "1" { return .Some(HookHeader { name: "x-tRaCe-ID", value: "fake" }) }
+    if edit == "2" { return .Some(HookHeader { name: "X-Stack", value: "bad\r\n" }) }
+    if edit == "4" { return .Some(HookHeader { name: "X-Senketsu-Meta-Ctx-user", value: "fake" }) }
+    if edit == "5" { return .Some(HookHeader { name: "x-ENCORE-ID", value: "fake" }) }
+    if edit == "6" { return .Some(HookHeader { name: "Access-Control-Allow-Origin", value: "*" }) }
+    .Some(HookHeader { name: "X-Stack", value: "$prior$name" })
+}
+
+priv fn edge_unwind_a(_service: str, req: http.Request, mut ctx: Context, reply: http.Response) -> Option<HookHeader> {
+    edge_edit(req, mut ctx, reply, "a")
+}
+
+priv fn edge_unwind_b(_service: str, req: http.Request, mut ctx: Context, reply: http.Response) -> Option<HookHeader> {
+    edge_edit(req, mut ctx, reply, "b")
+}
+
+priv layer EdgeWork: Application needs { std.sys.Clock.TestControl } {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        let field: RequestField<str> = RequestField { name: "owner" }
+        if service != "shop" || req.pattern != "/new/{id}" || (field.get(ctx) ?? .None) != .Some("B") {
+            return http.Response.status(400)
+        }
+        ctx.trace.spans[0].detail.push("T")
+        if req.header("X-Edit-b") == .Some("3") { std.sys.Clock.Test.set_step(std.time.seconds(5)) }
+        http.Response.ok("done")
+    }
+}
+
+@derive(Copy)
+priv enum EdgeInvariant { Order, Unwind, Failure, Deadline, Annotation, Restore, Trace }
+@derive(Copy)
+priv struct EdgeChain { rule: EdgeInvariant }
+
+@derive(Eq, Hash)
+priv struct EdgeRun {
+    cursor: u8 = 0,
+    events: str = "",
+    code: u16 = 0,
+    a: u8 = 0,
+    b: u8 = 0,
+    inner: u8 = 0,
+    outer: u8 = 0,
+}
+
+priv fn edge_replay(s: EdgeRun) -> EdgeResult {
+    let h = "X-A: ${s.a}\r\nX-B: ${s.b}\r\nX-Edit-b: ${s.inner}\r\nX-Edit-a: ${s.outer}"
+    let req = edge_request(.Post, "/old/a%40?secret", h) ?? return edge_reject(400)
+    req.pattern = "/old/{id}"
+    req.param_count = 1
+    req.params[0] = std.bytes.Span { off: req.head.target.off + 5, len: 4 }
+    let dest = Rewrite { pattern: "/new/{id}", parts: [.Literal("new"), .Param(0)] }
+    let hooks: Vec<GatewayHook> = [
+        GatewayHook { on_request: edge_hook_a, on_response: edge_unwind_a },
+        GatewayHook { on_request: edge_hook_b, on_response: edge_unwind_b },
+    ]
+    if s.a == 5 { hooks[0].timeout_ms = 0 }
+    if s.b == 4 { hooks[1].timeout_ms = 4999 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, EdgeWork, Telemetry.Local } {
+        std.sys.Clock.Test.set_step(std.time.millis(if s.a == 4 { 5000 } else { 4999 }))
+        let r = gateway_call("shop", mut req, dest, GatewayPolicy {}, hooks)
+        if !edge_public_view(req) { return edge_reject(400) }
+        edge_result(move r)
+    }
+}
+
+impl SafetyRule<EdgeRun, u8> for EdgeChain {
+    fn init(_m: Self, mut out: Vec<EdgeRun>) { out.push(EdgeRun {}) }
+    fn actions(_m: Self, s: EdgeRun, mut out: Vec<u8>) {
+        let choices: u8 = match s.cursor { 0 => 6, 1 => 5, 2 => 7, 3 => 3, _ => 0 }
+        for i: u8 in 0..choices { out.push(i) }
+    }
+    fn step(_m: Self, s: EdgeRun, action: u8) -> Option<EdgeRun> {
+        let next = s.clone()
+        next.cursor = 4
+        if s.cursor < 2 {
+            if s.cursor == 0 { next.a = action } else { next.b = action }
+            if action != 5 { next.events.push(if s.cursor == 0 { "A" } else { "B" }) }
+            match action {
+                0 => {
+                    next.cursor = s.cursor + 1
+                    if s.cursor == 1 { next.events.push("T"); next.code = 200 }
+                }
+                1 => { next.code = 401; if s.cursor == 1 { next.cursor = 3 } }
+                2 => next.code = 500
+                _ => next.code = 503
+            }
+        } else {
+            if s.cursor == 2 {
+                next.inner = action
+                next.events.push("b")
+                if action == 0 { next.cursor = 3 }
+            } else {
+                next.outer = action
+                next.events.push("a")
+            }
+            if action > 0 { next.code = if action == 3 { 503 } else { 500 } }
+        }
+        .Some(next)
+    }
+    fn audit(m: Self, s: EdgeRun) -> Observation {
+        if s.cursor != 4 { return .Pending }
+        let actual = edge_replay(s)
+        if actual.traces.len() != 1 { return .Violation }
+        let trace = actual.traces[0]
+        let events = trace.spans[0].detail
+        let status = actual.reply.status
+        let edits = actual.reply.header("X-Stack") ?? ""
+        let normal = s.code == 200
+        let called = s.events.contains("T")
+        if events != s.events || status != s.code { return .Violation }
+        match m.rule {
+            .Order => observe(called == (s.a == 0 && s.b == 0), !called)
+            .Unwind => {
+                let wanted = if normal { "ba" } else if s.code == 401 && s.b == 1 { "a" } else { "" }
+                observe(edits == wanted, s.code == 401)
+            }
+            .Failure => {
+                let failed = s.a == 2 || s.b == 2 || s.a == 3 || s.b == 3
+                observe(!failed || (!called && !events.contains("a") && !events.contains("b")), failed)
+            }
+            .Deadline => {
+                let expired = s.a >= 4 || s.b == 4 || s.inner == 3
+                let regressed = provide { std.sys.Clock.Fixed } { hook_expired(1, 5000) }
+                observe(regressed && (!expired || (status == 503 && called == (s.inner == 3))), expired)
+            }
+            .Annotation => {
+                let bad = s.outer != 0 || (s.inner != 0 && s.inner != 3)
+                observe(!bad || (status == 500 && edits.is_empty()), bad)
+            }
+            .Restore => observe(!events.contains("!"), called && !normal)
+            .Trace => observe(trace.id == (actual.reply.header("X-Trace-Id") ?? "") && trace.service == "shop"
+                && trace.method == "POST" && trace.path == "/old/{id}" && trace.status == status
+                && !std.json.encode(trace).contains("secret"), !normal)
+        }
+    }
+}
+
+test "proof ingress-hook-order" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-order", EdgeChain { rule: .Order })
+        assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-unwind", EdgeChain { rule: .Unwind })
+        assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-failure", EdgeChain { rule: .Failure })
+        assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-deadline", EdgeChain { rule: .Deadline })
+        assert_rule<EdgeChain, EdgeRun, u8>("ingress-hook-annotation", EdgeChain { rule: .Annotation })
+        assert_rule<EdgeChain, EdgeRun, u8>("ingress-rewrite-restore", EdgeChain { rule: .Restore })
+        assert_rule<EdgeChain, EdgeRun, u8>("ingress-trace-attribution", EdgeChain { rule: .Trace })
+    }
+}
+
+priv fn edge_client_access(i: u64) -> Observation {
+    let caller = ["shop", "stock", "unknown"][i % 3]
+    let target = if i / 3 % 2 == 0 { "stock" } else { "shop" }
+    let allowed = i % 6 == 0
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", "http://local")
+        let result = if i < 6 { try edge_book().client(caller, target, "http://local") } else {
+            try edge_book().resolve(caller, target)
+        }
+        observe(if allowed { result.is_ok() } else { result is .Err(.Forbidden) }, !allowed)
+    }
+}
+
+priv fn edge_client_discovery(i: u64) -> Observation {
+    let bases = ["http://127.0.0.1:1024", "http://127.0.0.1:65535", "http://127.0.0.1:1023",
+        "http://localhost:9400", "http://127.0.0.1:9400/path", "https://stock:9400", "http://127.0.0.1:65536", ""]
+    let profiles = ["local", "external", "unknown"]
+    let expected = (i < 6 || (i >= 8 && i < 10))
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", profiles[i / 8])
+        if i % 8 != 7 { std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", bases[i % 8]) }
+        let result = try edge_book().resolve("shop", "stock")
+        observe(result.is_ok() == expected, !expected)
+    }
+}
+
+priv fn edge_client_base(i: u64) -> Observation {
+    let paths = ["svc", "svc:4321", "svc/a", "svc/a/%40", "svc/", "svc/a/", "u@svc", "svc/a?b",
+        "svc#x", "svc//a", "svc/a/..", "svc/a%2fb", "svc:0", "svc:bad"]
+    let protocol = ["http", "https", "ftp"][i / 14]
+    let ok = i < 28 && i % 14 < 4
+    let result = try edge_book().client("shop", "stock", "$protocol://${paths[i % 14]}")
+    observe(result.is_ok() == ok, !ok)
+}
+
+priv fn edge_outbound(i: u64) -> Observation {
+    let paths = ["items?a=%2f", "/items?a=%2f", "", "//elsewhere", "http://elsewhere", "bad:name",
+        "/a/../b", "../b", "/a%2fb", "/a\\b", "/a#b", "/a?x=\r\n", "/%zz", "/a//b"]
+    let method = ["GET", "PATCH", "UNKNOWN"][i / 14]
+    let valid = i < 28 && i % 14 < 2
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let client = edge_book().client("shop", "stock", "http://stock/prefix") ?? return .Violation
+        let ctx = Context.start(RequestInfo { service: "shop", method: "POST", pattern: "/" }) ?? return .Violation
+        let result = try client.call<str, u64>(mut ctx, method, paths[i % 14], "input")
+        let sent = http.ClientStubCtrl.requests()
+        if !valid { return observe(result is .Err(.Configuration) && sent.is_empty(), true) }
+        observe(sent.len() == 1 && sent[0].url == "http://stock/prefix/items?a=%2f", false)
+    }
+}
+
+test "proof ingress-client-edge" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-client-edge", 12, edge_client_access)
+        assert_inputs("ingress-client-discovery", 24, edge_client_discovery)
+        assert_inputs("ingress-client-base", 42, edge_client_base)
+        assert_inputs("ingress-client-target", 42, edge_outbound)
+    }
+}
+
+@derive(Copy)
+priv enum EdgeClientRule { Context, Request, Limits, Result }
+@derive(Copy)
+priv struct EdgeClient { rule: EdgeClientRule }
+@derive(Eq, Hash, Copy)
+priv struct EdgeSend {
+    discovered: bool,
+    field: bool = false,
+    method: u8 = 0,
+    response: u8 = 0,
+}
+
+impl SafetyRule<EdgeSend, u8> for EdgeClient {
+    fn init(_m: Self, mut out: Vec<EdgeSend>) {
+        out.push(EdgeSend { discovered: false })
+        out.push(EdgeSend { discovered: true })
+    }
+    fn actions(_m: Self, s: EdgeSend, mut out: Vec<u8>) {
+        if s.method == 0 {
+            if !s.field { out.push(0) }
+            for a: u8 in 1..=7 { out.push(a) }
+        } else if s.response == 0 {
+            for a: u8 in 1..=5 { out.push(a) }
+        }
+    }
+    fn step(_m: Self, s: EdgeSend, a: u8) -> Option<EdgeSend> {
+        let next = s
+        if a == 0 { next.field = true }
+        else if s.method == 0 { next.method = a }
+        else { next.response = a }
+        .Some(next)
+    }
+    fn audit(m: Self, s: EdgeSend) -> Observation {
+        if s.response == 0 { return .Pending }
+        let method = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"][s.method.to_u64() - 1]
+        let origin = "http://stock/svc"
+        let cfg = http.ClientStubConfig.empty()
+        if s.response != 5 {
+            let status: u16 = match s.response { 2 => 307, 3 => 503, _ => 200 }
+            let header = http.ClientHeaders.new()
+            if status == 307 { header.set("Location", "https://other/path") ?? return .Violation }
+            let bytes = std.bytes.of_str(if s.response == 4 { "bad" } else { "42" })
+            cfg.routes.push(http.StubRoute.any(.Any, .Ok { status, headers: header, body: bytes }))
+        }
+        provide { std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+            std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", origin)
+            let book = edge_book()
+            let client = if s.discovered { book.resolve("shop", "stock") ?? return .Violation }
+                else { book.client("shop", "stock", origin) ?? return .Violation }
+            let ctx = Context.start(RequestInfo { service: "shop", method: "GET", pattern: "/" }) ?? return .Violation
+            let field: RequestField<str> = RequestField { name: "user" }
+            if s.field { field.set(mut ctx, "known") ?? return .Violation }
+            let answer = try client.call<str, u64>(mut ctx, method, "item", "input")
+            let trace = ctx.finish(200)
+            let requests = http.ClientStubCtrl.requests()
+            if requests.len() != 1 || trace.spans.len() != 2 || http.ClientStubCtrl.open_body_count() != 0 {
+                return .Violation
+            }
+            let req = requests[0]
+            match m.rule {
+                .Context => {
+                    let value = req.headers.get("x-senketsu-meta-ctx-user")
+                    let forwarded = s.discovered && s.field
+                    let valid = if forwarded { (field.decode(value ?? "") ?? "") == "known" } else { value.is_none() }
+                    observe(valid && req.headers.get("traceparent") == .Some("00-${trace.id}-${trace.spans[1].id}-01"),
+                        !s.discovered && s.field)
+                }
+                .Request => {
+                    let empty = s.method <= 2
+                    let body = if empty { req.body is .Empty } else { req.body is .Json { data } && data == "\"input\"" }
+                    observe(body && http.method_name(req.method) == method, empty)
+                }
+                .Limits => observe(req.timeout.total_ms == 5000 && req.max_response_bytes == 1048576, s.response == 5)
+                .Result => {
+                    let valid = match s.response {
+                        1 => answer is .Ok(42)
+                        2 => answer is .Err(.Status(307))
+                        3 => answer is .Err(.Status(503))
+                        4 => answer is .Err(.InvalidResponse)
+                        _ => answer is .Err(.Transport)
+                    }
+                    observe(valid && trace.spans[1].ok == (s.response == 1), s.response != 1)
+                }
+            }
+        }
+    }
+}
+
+test "proof ingress-client-context" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<EdgeClient, EdgeSend, u8>("ingress-client-context", EdgeClient { rule: .Context })
+        assert_rule<EdgeClient, EdgeSend, u8>("ingress-client-request", EdgeClient { rule: .Request })
+        assert_rule<EdgeClient, EdgeSend, u8>("ingress-client-limits", EdgeClient { rule: .Limits })
+        assert_rule<EdgeClient, EdgeSend, u8>("ingress-client-result", EdgeClient { rule: .Result })
+    }
+}
+
+priv fn edge_plan(i: u64) -> Observation {
+    let plan = edge_book()
+    if (i & 1) != 0 { plan.app = "" }
+    let encoded = std.json.encode(plan)
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        if (i & 2) != 0 { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "invalid") }
+        if i >= 4 { std.sys.Env.Test.push_arg(if i < 8 { "plan" } else { "other" }) }
+        let denied = i != 0 && i != 4
+        let configured: Option<Option<Runtime>> = try configure(move plan)
+        let written = std.sys.Stdio.Capture.stdout_text() ?? return .Violation
+        if denied { return observe(configured.is_none() && written.is_empty(), true) }
+        if i == 4 { return observe(configured is .Some(.None) && written == "$encoded\n", false) }
+        observe(configured is .Some(.Some(_)) && written.is_empty(), false)
+    }
+}
+
+priv fn edge_endpoint(i: u64) -> Observation {
+    let ports = ["", "1", "65535", "0", "65536", "-1", "abc"]
+    let expected: [u16; 3] = [9400, 1, 65535]
+    let valid = i / 4 < 3 && i % 4 != 3
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        if i / 4 > 0 { std.sys.Env.Test.set("PORT", ports[i / 4]) }
+        if (i & 1) != 0 { std.sys.Env.Test.set("SENKETSU_DEV", "1") }
+        if (i & 2) != 0 { std.sys.Env.Test.set("SENKETSU_BIND_ALL", "1") }
+        let configured: Option<Option<Runtime>> = try configure(edge_book())
+        if !valid { return observe(configured.is_none(), true) }
+        let .Some(.Some(runtime)) = configured else { return .Violation }
+        observe(runtime.server.port == expected[i / 4] && runtime.server.external == (i % 4 == 2)
+            && runtime.dev == (i % 4 == 1), false)
+    }
+}
+
+priv fn edge_redact(i: u64) -> Observation {
+    let flags = ["1", "0", "true", ""]
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("SENKETSU_DEV", flags[i / 4])
+        std.sys.Env.Test.set("SENKETSU_REDACT", flags[i % 4])
+        let .Some(runtime) = configure(edge_book()) ?? return .Violation else { return .Violation }
+        observe(runtime.redact == (i == 0), i != 0)
+    }
+}
+
+priv fn edge_asset_name(i: u64) -> Observation {
+    let names = ["chunk.js", "font.woff2", "app.css", "a-b_2.svg", "binary.wasm", "data.json",
+        ".hidden.js", "a@b.js", "part.js.map", "secret.txt", "debug.html", "plain"]
+    let dirs = ["", "/_nuxt", "/dev", "/.git", "/a+b"]
+    let prefix = dirs[i / 12]
+    let path = "$prefix/${names[i % 12]}"
+    let allowed = i / 12 < 2 && (i % 12 < 5 || i == 17)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site$prefix") ?? return .Violation
+        std.sys.write_text("/site/index.html", "ok") ?? return .Violation
+        std.sys.write_text("/site$path", "payload") ?? return .Violation
+        let assets = Assets.load("/site") ?? return .Violation
+        observe(if allowed { assets.files.len() == 1 && assets.files[0].path == path } else { assets.files.is_empty() }, !allowed)
+    }
+}
+
+priv layer EdgeEntries(count: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn list(_dir: str) -> Vec<std.sys.DirEntry> {
+        let entries: Vec<std.sys.DirEntry> = []
+        for j in 0..count { entries.push(std.sys.DirEntry { name: "$j.js", kind: .File }) }
+        entries
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open(if path.ends_with(".js") { "/site/one.js" } else { path.clone() }, how)?
+    }
+    ..
+}
+
+priv fn edge_count_files(count: u64) -> Observation needs { std.sys.Fs } {
+    provide { EdgeEntries(count) } {
+        let loaded: Option<Assets> = try Assets.load("/site")
+        if loaded is .Some(assets) { return observe(count == 4096 && assets.files.len() == 4096, false) }
+        observe(count == 4097, true)
+    }
+}
+
+priv fn edge_asset_limit(i: u64) -> Observation {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site") ?? return .Violation
+        if i != 0 { std.sys.Fs.write("/site/index.html", if i == 1 { [255] } else { [65] }) ?? return .Violation }
+        if i == 2 || i == 3 {
+            std.sys.write_text("/site/one.js", "") ?? return .Violation
+            return edge_count_files(4094 + i)
+        }
+        if i == 4 || i == 5 {
+            let data = Vec.filled<u8>(33554431 + i - 4, 65)
+            std.sys.Fs.write("/site/app.js", data) ?? return .Violation
+        }
+        let ok = i == 4
+        let loaded: Option<Assets> = try Assets.load("/site")
+        observe(loaded.is_some() == ok, !ok)
+    }
+}
+
+priv fn edge_cache(i: u64) -> Observation {
+    let names = ["app.abcD_123.js", "app.abcdefg9.woff2", "app.abcdefgh.css", "app.ABCD123.js",
+        "app.ABCD1234.json", "app.js", "app.123456789.js", "abcd1234.svg"]
+    let name = names[i % 8]
+    let dir = if i < 8 { "/_nuxt" } else { "/chunks" }
+    let immutable = i == 0 || i == 1 || i == 7
+    let cache = if immutable { "private, max-age=31536000, immutable" } else { "no-store" }
+    let assets = Assets { html: "", files: [DashboardFile {
+        path: "$dir/$name", media: "text/javascript", bytes: [], immutable: hashed_asset("$dir/$name", name),
+    }] }
+    observe(asset_response(assets, 0).header("Cache-Control") == .Some(cache), !immutable)
+}
+
+test "proof ingress-plan-only" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-plan-only", 12, edge_plan)
+        assert_inputs("ingress-runtime-endpoint", 28, edge_endpoint)
+        assert_inputs("ingress-redaction-selection", 16, edge_redact)
+        assert_inputs("ingress-asset-admission", 60, edge_asset_name)
+        assert_inputs("ingress-asset-budget", 6, edge_asset_limit)
+        assert_inputs("ingress-cache-policy", 16, edge_cache)
+    }
+}
+
+priv layer EdgeBase: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/app", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.ok("app") }
+}
+
+priv layer EdgeInspect: Inspector, CronReplay {
+    fn database(body: str) -> http.Response { http.Response.ok("db:${body.len()}") }
+    fn bucket(name: str) -> http.Response { http.Response.ok("bucket:$name") }
+    fn trigger(name: str) -> http.Response { http.Response.ok("trigger:$name") }
+    fn replay(name: str, id: str) -> http.Response { http.Response.ok("replay:$name:$id") }
+}
+
+priv fn edge_assets() -> Assets {
+    Assets { html: "index", files: [DashboardFile { path: "/main.js", media: "text/javascript",
+        bytes: std.bytes.of_str("main"), immutable: false }] }
+}
+
+priv fn edge_ui(verb: http.Method, path: str, headers: str = "", body: str = "", preview: str = "") -> http.Response {
+    provide { EdgeBase, EdgeInspect, Telemetry.Local, ReplayDashboard(edge_assets(), "catalog", 9400, preview.clone()) } {
+        http.call(verb, path, "Host: localhost:9400\r\n$headers", body)
+    }
+}
+
+priv fn edge_host(i: u64) -> Observation {
+    let hosts = ["localhost:9400", "127.0.0.1:9400", "preview.test", "localhost:9401", "localhost", "elsewhere"]
+    let preview = if (i & 1) == 0 { "" } else { "preview.test" }
+    let req = edge_request(.Get, "/", "Host: ${hosts[i / 4]}") ?? return .Violation
+    req.route_id = if (i & 2) == 0 { DEV } else { DEV + 1 }
+    let allowed = i < 8 || (i < 12 && i % 2 == 1)
+    observe(local_request(req, 9400, preview) == allowed, !allowed)
+}
+
+priv fn edge_ui_origin(i: u64) -> Observation {
+    let preview = if i % 2 == 0 { "" } else { "preview.test" }
+    let ids = [DEV, ASSET, DEV + 1, 0, http.NO_ROUTE]
+    let site = ["", "Sec-Fetch-Site: same-origin\r\n", "Sec-Fetch-Site: none\r\n", "Sec-Fetch-Site: cross-site\r\n"]
+    let origins = ["", "Origin: http://localhost:9400", "Origin: https://preview.test", "Origin: https://other"]
+    let req = edge_request(.Get, "/", "Host: localhost:9400\r\n${site[i / 10 % 4]}${origins[i / 40]}") ?? return .Violation
+    req.route_id = ids[i / 2 % 5]
+    let relaxed = i % 10 == 1 || i % 10 == 3
+    let trusted = i / 40 < 2 || (i / 40 == 2 && i % 2 == 1)
+    let expected = relaxed || (trusted && i / 10 % 4 < 3)
+    observe(local_request(req, 9400, preview) == expected, !expected)
+}
+
+priv fn edge_ui_dispatch(i: u64) -> Observation {
+    let paths = ["/", "/main.js", "/dev/catalog", "/dev/traces", "/dev/metrics", "/dev/buckets/b",
+        "/app", "/dev/db", "/dev/cron/daily", "/dev/unknown", "/not-found"]
+    let expected = ["index", "main", "catalog", "[]", "senketsu_", "bucket:b", "app", "db:0", "trigger:daily"]
+    let n = i / 2
+    let post = i % 2 == 1
+    let r = edge_ui(if post { .Post } else { .Get }, paths[n], "X-Senketsu: dashboard")
+    if n >= 9 { return observe(r.status == 404, true) }
+    if post != (n >= 7) { return observe(r.status == 405, true) }
+    observe(r.status == 200 && edge_body(r).starts_with(expected[n]), false)
+}
+
+priv fn edge_intent(i: u64) -> Observation {
+    let headers = ["X-Senketsu: dashboard", "x-sENKetsu: dashboard", "X-Senketsu: Dashboard", "", "X-Other: dashboard"]
+    let h = headers[i % 5].clone()
+    if i >= 10 {
+        if !h.is_empty() { h.push("\r\n") }
+        h.push("X-Senketsu-Cron-Execution: abc")
+    }
+    let reply = edge_ui(.Post, if i < 5 { "/dev/db" } else { "/dev/cron/a" }, h)
+    observe(reply.status == (if i % 5 < 2 { 200 } else { 403 }), i % 5 >= 2)
+}
+
+priv fn edge_no_inspector(i: u64) -> Observation {
+    let ids = [DEV + 4, DEV + 5, DEV + 6, DEV + 6]
+    let h = "X-Senketsu: dashboard\r\n"
+    if i % 4 == 3 { h.push("X-Senketsu-Cron-Execution: abc") }
+    let req = edge_request(if i % 4 == 1 { .Get } else { .Post }, "/a", h) ?? return .Violation
+    req.route_id = ids[i % 4]
+    let reply = if i < 4 {
+        provide { Telemetry.Local, Inspector.None, NoReplay } { dev_reply(req, edge_assets(), "catalog") }
+    } else {
+        provide { Telemetry.Local, EdgeInspect } { dev_reply(req, edge_assets(), "catalog") }
+    }
+    observe(reply.status == (if i < 4 { 404 } else { 200 }), i < 4)
+}
+
+priv fn edge_db_body(i: u64) -> Observation {
+    let lengths: [u64; 3] = [1, 65536, 65537]
+    let n = lengths[i / 2]
+    let req = edge_request(.Post, "/dev/db", "X-Senketsu: dashboard") ?? return .Violation
+    req.route_id = DEV + 4
+    req.body_span = std.bytes.Span { off: req.rx.len().to_u32(), len: n.to_u32() }
+    req.rx.push_bytes(Vec.filled<u8>(n, if i % 2 == 0 { 65 } else { 255 }))
+    let status: u16 = if i >= 4 { 413 } else if i % 2 == 1 { 400 } else { 200 }
+    provide { Telemetry.Local, EdgeInspect } {
+        let r = dev_reply(req, edge_assets(), "{}")
+        observe(r.status == status && (status != 200 || edge_body(r) == "db:$n"), status != 200)
+    }
+}
+
+priv fn edge_cron(i: u64) -> Observation {
+    let id = ""
+    let n = i / 2
+    if n == 1 { id = "a" }
+    if n == 2 || n == 3 { for _ in 0..(126 + n) { id.push("b") } }
+    if n == 4 { id = "a b" }
+    if n == 5 { id = "é" }
+    let h = "X-Senketsu: dashboard"
+    if n != 6 { h.push("\r\nX-Senketsu-Cron-Execution: $id") }
+    let r = edge_ui(.Post, "/dev/cron/task", h, if i % 2 == 0 { "" } else { "body" })
+    if n == 6 { return observe(edge_body(r) == "trigger:task", false) }
+    let valid = i == 2 || i == 4
+    observe(if valid { edge_body(r) == "replay:task:$id" } else { r.status == 400 }, !valid)
+}
+
+priv fn edge_protection(i: u64) -> Observation {
+    let paths = ["/", "/main.js", "/dev/catalog", "/dev/db", "/dev/cron/job"]
+    let h = if i % 2 == 0 { "X-Senketsu: dashboard" } else { "" }
+    let r = edge_ui(if i >= 6 { .Post } else { .Get }, paths[i / 2], h)
+    let csp = r.header("Content-Security-Policy") ?? ""
+    let denied = i == 7 || i == 9
+    observe(r.status == (if denied { 403 } else { 200 }) && r.header("Cache-Control") == .Some("no-store")
+        && r.header("X-Content-Type-Options") == .Some("nosniff") && r.header("Referrer-Policy") == .Some("no-referrer")
+        && csp.starts_with("default-src 'self';") && csp.contains("object-src 'none'") && csp.contains("base-uri 'none'")
+        && csp.contains("form-action 'none'") && csp.contains("frame-ancestors 'none'"), denied)
+}
+
+test "proof ingress-dashboard-host" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-dashboard-host", 24, edge_host)
+        assert_inputs("ingress-dashboard-origin", 160, edge_ui_origin)
+        assert_inputs("ingress-dashboard-dispatch", 22, edge_ui_dispatch)
+        assert_inputs("ingress-dashboard-intent", 15, edge_intent)
+        assert_inputs("ingress-inspector-absent", 8, edge_no_inspector)
+        assert_inputs("ingress-database-body", 6, edge_db_body)
+        assert_inputs("ingress-cron-replay", 14, edge_cron)
+        assert_inputs("ingress-dashboard-headers", 10, edge_protection)
+    }
+}
+
+priv layer EdgeLife(healthy: bool): Lifecycle {
+    fn ready() -> bool { healthy }
+    fn tick() {}
+}
+
+priv fn edge_probe(i: u64) -> Observation {
+    let ready = i % 2 == 0
+    let path = ["/healthz", "/readyz", "/app"][i / 2 % 3]
+    provide { EdgeBase, EdgeLife(ready), Probes } {
+        let r = http.call(if i < 6 { .Get } else { .Head }, path)
+        let down = i % 6 == 3
+        let answer = if down { "unavailable\n" } else if i % 6 < 2 { "alive\n" }
+            else if i % 6 < 4 { "ready\n" } else { "app" }
+        observe(r.status == (if down { 503 } else { 200 }) && edge_body(r) == answer, down)
+    }
+}
+
+priv fn edge_limits(i: u64) -> Observation {
+    let server = Server { port: 9400 }
+    if server.external || server.max_conns != 512 || server.max_body != 65536
+        || server.drain_ms != 5000 || server.tick_ms != 250 { return .Violation }
+    if i >= 6 {
+        let cfg = http.Config { max_body: server.max_body, idle_ms: 15000, read_progress_ms: 5000, write_ms: 10000 }
+        let conn = http.Conn.open(cfg, 100)
+        let now = http.Now { ms: 100, date: [0; 37] }
+        if i >= 8 {
+            conn.rx.push_str(if i < 10 { "GET /app" } else { "GET /app HTTP/1.1\r\nHost: app\r\n\r\n" })
+            provide { EdgeBase } {
+                let router = http.compile_app() ?? return .Violation
+                http.received_service(mut conn, router, cfg, now)
+            }
+        }
+        let initial = conn.phase()
+        let limit: u64 = if i < 8 { 15100 } else if i < 10 { 5100 } else { 10100 }
+        if initial.deadline() != .Some(limit) { return .Violation }
+        now.ms = limit - 1 + i % 2
+        http.tick(mut conn, cfg, now)
+        if i % 2 == 0 { return observe(conn.phase() == initial, false) }
+        if i == 9 { return observe(conn.phase() is .Writing { keep: false, .. }, true) }
+        return observe(conn.phase() is .Closed, true)
+    }
+    if i >= 3 { server.max_body = 20; server.max_conns = 2 }
+    let n = server.max_body - 1 + i % 3
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("POST / HTTP/1.1\r\nHost: test\r\nContent-Length: $n\r\n\r\n")
+    bytes.push_bytes(Vec.filled<u8>(n, 65))
+    let scan: u64 = 0
+    let parsed = http.next_request(bytes.view_of(), mut scan, server.max_body)
+    if i % 3 == 2 { return observe(parsed is .Refused { status: 413, .. }, true) }
+    observe(parsed is .Whole { .. }, false)
+}
+
+@derive(Eq, Hash, Copy)
+priv enum EdgePhase { Starting, Bound, Serving, Draining, Closing, Stopped }
+@derive(Eq, Hash, Copy)
+priv struct EdgeServerState {
+    phase: EdgePhase = .Starting,
+    fd: bool = false,
+    signals: bool = false,
+    accepted: u8 = 0,
+    active: u8 = 0,
+    finished: u8 = 0,
+    lost: u8 = 0,
+    at_stop: u8 = 0,
+    ticks: u8 = 0,
+    tick_stop: u8 = 0,
+    error: bool = false,
+    expired: bool = false,
+}
+@derive(Copy)
+priv enum EdgeServerRule { Drain, Release }
+@derive(Copy)
+priv struct EdgeServer { rule: EdgeServerRule }
+@derive(Copy)
+priv enum EdgeEvent { Advance, Fault, Signal, Connect, Finish, Tick, Timeout }
+
+impl SafetyRule<EdgeServerState, EdgeEvent> for EdgeServer {
+    fn init(_m: Self, mut out: Vec<EdgeServerState>) { out.push(EdgeServerState {}) }
+    fn actions(_m: Self, s: EdgeServerState, mut out: Vec<EdgeEvent>) {
+        if s.phase is .Stopped { return }
+        out.push(.Advance)
+        out.push(.Fault)
+        out.push(.Signal)
+        out.push(.Connect)
+        out.push(.Finish)
+        out.push(.Tick)
+        out.push(.Timeout)
+    }
+    fn step(_m: Self, s: EdgeServerState, a: EdgeEvent) -> Option<EdgeServerState> {
+        let n = s
+        match a {
+            .Advance => match s.phase {
+                .Starting => { n.fd = true; n.phase = .Bound }
+                .Bound => { n.signals = true; n.phase = .Serving }
+                .Draining if s.active == 0 => n.phase = .Closing
+                .Closing => {
+                    if s.signals { n.signals = false }
+                    else { n.fd = false; n.phase = .Stopped }
+                }
+                _ => return .None
+            }
+            .Fault => {
+                if s.phase is .Closing { return .None }
+                n.error = true
+                n.phase = .Closing
+                n.lost = s.active
+                n.active = 0
+            }
+            .Connect => {
+                if !(s.phase is .Serving) || s.accepted == 2 { return .None }
+                n.accepted += 1
+                n.active += 1
+            }
+            .Tick => {
+                if !(s.phase is .Serving) || s.ticks == 2 { return .None }
+                n.ticks += 1
+            }
+            .Finish => {
+                if s.active == 0 { return .None }
+                n.active -= 1
+                n.finished += 1
+            }
+            .Signal => {
+                if !(s.phase is .Serving) { return .None }
+                n.phase = .Draining
+                n.at_stop = s.accepted
+                n.tick_stop = s.ticks
+            }
+            .Timeout => {
+                if !(s.phase is .Draining) || s.active == 0 { return .None }
+                n.lost = s.active
+                n.active = 0
+                n.expired = true
+                n.phase = .Closing
+            }
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: EdgeServerState) -> Observation {
+        if s.finished + s.active + s.lost != s.accepted || (s.signals && !s.fd) { return .Violation }
+        if s.active != 0 && !(s.signals && s.fd) { return .Violation }
+        if s.phase is .Serving | .Draining && !(s.fd && s.signals) { return .Violation }
+        match m.rule {
+            .Drain => {
+                if s.error || !(s.phase is .Draining | .Closing | .Stopped) { return .Pending }
+                observe(s.at_stop == s.accepted && s.tick_stop == s.ticks && (s.lost > 0) == s.expired, s.expired)
+            }
+            .Release => {
+                if !(s.phase is .Stopped) { return .Pending }
+                observe(!s.signals && !s.fd && s.active == 0, s.error)
+            }
+        }
+    }
+}
+
+test "proof ingress-probes" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("ingress-probes", 12, edge_probe)
+        assert_inputs("ingress-server-limits", 12, edge_limits)
+        assert_rule<EdgeServer, EdgeServerState, EdgeEvent>("ingress-server-drain", EdgeServer { rule: .Drain })
+        assert_rule<EdgeServer, EdgeServerState, EdgeEvent>("ingress-server-release", EdgeServer { rule: .Release })
+    }
+}
+
+@derive(Copy)
+priv enum EdgeSnapshotRule { Visibility, Snapshot }
+@derive(Copy)
+priv struct EdgeSnapshot { rule: EdgeSnapshotRule }
+@derive(Eq, Hash, Copy)
+priv struct EdgeTree {
+    dev: bool,
+    version: u8 = 0,
+    loaded: bool = false,
+    frozen: u8 = 0,
+    request: u8 = 0,
+}
+
+priv fn edge_write_site(version: u8) -> bool needs { std.sys.Fs } {
+    if version == 0 { return true }
+    std.sys.write_text("/site/index.html", "index$version") ?? return false
+    std.sys.write_text("/site/main.js", "script$version") ?? return false
+    true
+}
+
+impl SafetyRule<EdgeTree, u8> for EdgeSnapshot {
+    fn init(_m: Self, mut out: Vec<EdgeTree>) {
+        out.push(EdgeTree { dev: true })
+        out.push(EdgeTree { dev: false })
+    }
+    fn actions(_m: Self, s: EdgeTree, mut out: Vec<u8>) {
+        if s.request != 0 { return }
+        if s.version < 2 { out.push(0) }
+        if !s.loaded { out.push(1) }
+        else { for a: u8 in 2..=5 { out.push(a) } }
+    }
+    fn step(_m: Self, s: EdgeTree, a: u8) -> Option<EdgeTree> {
+        let next = s
+        if a == 0 { next.version += 1 }
+        else if a == 1 { next.loaded = true; next.frozen = s.version }
+        else { next.request = a }
+        .Some(next)
+    }
+    fn audit(m: Self, s: EdgeTree) -> Observation {
+        if s.request == 0 { return .Pending }
+        let path = ["/", "/main.js", "/dev/catalog", "/missing"][s.request.to_u64() - 2]
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Fs.make_dir_all("/site") ?? return .Violation
+            if !edge_write_site(s.frozen) { return .Violation }
+            if s.dev { std.sys.Env.Test.set("SENKETSU_DEV", "1") }
+            let .Some(runtime) = configure(edge_book()) ?? return .Violation else { return .Violation }
+            if !runtime.dev {
+                let r = edge_route(edge_book(), .Get, path)
+                return observe(!s.dev && r.reply.status == 404, true)
+            }
+            let assets = Assets.load("/site") ?? return observe(s.dev && s.frozen == 0, true)
+            if !edge_write_site(s.version) { return .Violation }
+            provide { EdgeBase, EdgeInspect, Telemetry.Local, ReplayDashboard(move assets, "catalog", 9400, "") } {
+                let r = http.call(.Get, path, "Host: localhost:9400")
+                match m.rule {
+                    .Visibility => observe(s.dev && s.frozen > 0 && r.status == (if s.request == 5 { 404 } else { 200 }),
+                        s.request == 5)
+                    .Snapshot => {
+                        if s.request == 5 { return observe(r.status == 404, true) }
+                        let body = match s.request { 2 => "index${s.frozen}", 3 => "script${s.frozen}", _ => "catalog" }
+                        observe(edge_body(r) == body && (s.request != 3 || r.content_type == "text/javascript"),
+                            s.version != s.frozen)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv layer EdgeSql(sql: bool): Inspector {
+    fn database(body: str) -> http.Response {
+        let data = std.json.Cursor.new(body)
+        let db = data.field("database") ?? return http.Response.status(400)
+        if (db.as_str() ?? "") != "orders" { return http.Response.status(404) }
+        let action = data.field("action") ?? return http.Response.status(400)
+        let name = action.as_str() ?? return http.Response.status(400)
+        if !sql && (name == "query" || name == "insert") { return http.Response.status(403) }
+        http.Response.ok("accepted:$name")
+    }
+    fn bucket(_name: str) -> http.Response { http.Response.status(404) }
+    fn trigger(_name: str) -> http.Response { http.Response.status(404) }
+}
+
+priv fn edge_sql(i: u64) -> Observation {
+    let action = ["rows", "structure", "tables", "query", "insert"][i % 5]
+    let db = if i / 5 % 2 == 0 { "orders" } else { "other" }
+    let h = if i / 10 % 2 == 0 { "X-Senketsu: dashboard" } else { "" }
+    let value = ["1", "true", "0", ""][i / 20]
+    let body = std.json.encode(DbExploreRequest { database: db.clone(), action: action.clone() })
+    let req = edge_request(.Post, "/dev/db", h, body) ?? return .Violation
+    req.route_id = DEV + 4
+    provide { std.sys.Env.Test } {
+        if !value.is_empty() { std.sys.Env.Test.set("SENKETSU_SQL", value) }
+        let sql = (std.sys.Env.var("SENKETSU_SQL") ?? "") == "1"
+        provide { EdgeSql(sql), Telemetry.Local, NoReplay } {
+            let r = dev_reply(req, edge_assets(), "")
+            let admitted = i % 20 < 5 && (i % 5 < 3 || i < 20)
+            if admitted { return observe(edge_body(r) == "accepted:$action", false) }
+            observe(r.status == 403 || r.status == 404, true)
+        }
+    }
+}
+
+priv fn edge_sized_forward(mut source: http.Request, dest: Rewrite, base: u64, mut ctx: Context) -> u16
+    needs { Application } {
+    let position = base
+    for part in dest.parts {
+        position += 1
+        match part {
+            .Literal(text) => position += text.len()
+            .Param(slot) => {
+                let value = source.param(slot) ?? return forward_gateway("shop", mut source, mut ctx, dest).status
+                position += value.len()
+                if position > std.u32.MAX.to_u64() { return 414 }
+            }
+        }
+    }
+    position += (source.head.target.len - source.head.path_len).to_u64()
+    if position > std.u32.MAX.to_u64() { return 414 }
+    forward_gateway("shop", mut source, mut ctx, dest).status
+}
+
+priv fn edge_extent(i: u64) -> Observation {
+    let query = ["", "?", "?x=1"][i / 2 % 3]
+    let source = edge_request(.Get, "/a/7$query") ?? return .Violation
+    source.pattern = "/a/{id}"
+    source.param_count = 1
+    source.params[0] = std.bytes.Span { off: source.head.target.off + 3, len: 1 }
+    let slot = i % 2
+    let dest = Rewrite { pattern: "/z/{id}", parts: [.Literal("z"), .Param(slot)] }
+    let room = 3 + i / 6
+    let base = std.u32.MAX.to_u64() - room
+    let target = "/z/7$query"
+    let expected: u16 = if slot != 0 { 400 } else if target.len() > room { 414 } else { 200 }
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, EdgeTarget } {
+        let ctx = Context.start(RequestInfo { service: "shop", method: "GET", pattern: "/a/{id}" }) ?? return .Violation
+        let code = edge_sized_forward(mut source, dest, base, mut ctx)
+        let invoked = ctx.trace.spans[0].detail == "T"
+        observe(code == expected && invoked == (expected == 200), expected != 200)
+    }
+}
+
+test "proof ingress-dev-visibility" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<EdgeSnapshot, EdgeTree, u8>("ingress-dev-visibility", EdgeSnapshot { rule: .Visibility })
+        assert_rule<EdgeSnapshot, EdgeTree, u8>("ingress-asset-snapshot", EdgeSnapshot { rule: .Snapshot })
+        assert_inputs("ingress-sql-permission", 80, edge_sql)
+        assert_inputs("ingress-rewrite-extent", 42, edge_extent)
+    }
+}
+
+priv fn edge_admin_book() -> Catalog {
+    Catalog { app: "library", services: [
+        Service { name: "operations", routes: [
+            Route { method: "GET", path: "/admin/queue" },
+            Route { method: "POST", path: "/admin/queue" },
+        ] },
+        Service { name: "other" },
+    ] }
+}
+
+priv fn edge_admin_routes() -> Vec<AdminRule> {
+    [
+        AdminRule { method: "GET", path: "/admin/queue", action: "read-queue", roles: ["viewer", "operator"] },
+        AdminRule { method: "POST", path: "/admin/queue", action: "update-queue", roles: ["operator"] },
+    ]
+}
+
+priv fn edge_admin_grant(mut plan: Catalog, name: str, owner: str = "operations", grant: bool = true) {
+    plan.resources.push(Resource { service: owner.clone(), kind: "secret", name: name.clone() })
+    if grant {
+        plan.uses.push(ResourceUse { service: owner.clone(), kind: "secret", name: name.clone(), action: "read" })
+    }
+}
+
+priv fn edge_admin_roles(previous: bool) -> Vec<AdminPrincipal> {
+    [
+        AdminPrincipal { name: "monitor", role: "viewer", secret: "Reader" },
+        AdminPrincipal { name: "scheduler", role: "operator", secret: "Operator",
+            previous: if previous { .Some(RetiringSecret { name: "OldOperator", until: 3 }) } else { .None } },
+    ]
+}
+
+@derive(Copy)
+priv enum EdgeAdminCheck { Owner, Private, Path, Rules, Grants, Principals, Scope, Format, Unique, Window, Startup }
+@derive(Copy, Eq, Hash)
+priv enum EdgeAdminResult { Start, Compiled, Catalog, Service, Rule, Principal, Secret, Rotation, Exposed, Plan, Rejected }
+@derive(Copy, Eq, Hash)
+priv struct EdgeAdminFact {
+    input: u64 = 0,
+    result: EdgeAdminResult = .Start,
+    rules: u64 = 0,
+    keys: u64 = 0,
+}
+priv struct EdgeAdminPolicy {
+    rule: EdgeAdminCheck,
+    facts: Vec<EdgeAdminFact>,
+}
+
+priv layer EdgeBeforeEpoch: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: -1_000_000_000 } }
+    ..
+}
+
+priv fn edge_admin_start(i: u64) -> EdgeAdminResult
+    needs { OpenSsl, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.sys.Stdio } {
+    let plan = edge_admin_book()
+    for key in ["Reader", "Operator", "OldOperator"] { edge_admin_grant(mut plan, key) }
+    let mode = i / 4 % 5
+    if mode == 1 { plan.app = "" }
+    if i >= 20 {
+        std.sys.Env.Test.set("SENKETSU_DEV", "1")
+        std.sys.Env.Test.set("SENKETSU_BIND_ALL", "1")
+    }
+    if mode == 4 { std.sys.Env.Test.set("PORT", "65536") }
+    if i % 4 != 0 { std.sys.Env.Test.push_arg(if i % 4 == 3 { "unknown" } else { "plan" }) }
+    if i % 4 == 2 { std.sys.Env.Test.push_arg("extra") }
+    std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__Reader", "a".repeat(64))
+    if mode != 2 { std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__Operator", "b".repeat(64)) }
+    if std.sys.Env.arg(0) is .Some(command) {
+        if command != "plan" || std.sys.Env.arg(1).is_some() { return .Rejected }
+        plan.validate() ?? return .Catalog
+        let json = std.json.encode(plan)
+        let printed = std.json.decode<Catalog>(json) ?? return .Exposed
+        if !edge_admin_clean(json) || printed.services[0].routes.any({ r => r.public }) { return .Exposed }
+        std.sys.Stdio.write_out("$json\n") ?? return .Rejected
+        return .Plan
+    }
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "9400") ?? return .Rejected
+    if port == 0 || port > 65535 { return .Rejected }
+    let roles = edge_admin_roles(mode == 3)
+    if mode == 3 { roles[1].previous = .Some(RetiringSecret { name: "OldOperator", until: 0 }) }
+    if (try plan.admin_policy("operations", edge_admin_routes(), roles)).is_err() {
+        std.sys.Stdio.eprintln("Invalid administrative access configuration")
+        return .Rejected
+    }
+    let server = Server { port: port.to_u16(), max_body: 1024, max_conns: 32 }
+    if server.external || server.port != 9400 { return .Exposed }
+    .Compiled
+}
+
+priv fn edge_admin_compile(check: EdgeAdminCheck, i: u64) -> EdgeAdminFact
+    needs { OpenSsl, std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.sys.Clock.TestControl } {
+    let plan = edge_admin_book()
+    let owner = "operations"
+    let rules = edge_admin_routes()
+    let accounts: Vec<AdminPrincipal> = []
+    match check {
+        .Startup => {
+            provide { std.sys.Stdio.Capture } {
+                let status = edge_admin_start(i)
+                let out = std.sys.Stdio.Capture.stdout_text() ?? return EdgeAdminFact { result: .Exposed }
+                let err = std.sys.Stdio.Capture.stderr_text() ?? return EdgeAdminFact { result: .Exposed }
+                let diagnostic = i % 20 == 4 || i % 20 == 8 || i % 20 == 12
+                if !edge_admin_clean(err) || !edge_admin_clean(out) || err.is_empty() == diagnostic
+                    || out.is_empty() == (status is .Plan) { return EdgeAdminFact { result: .Exposed } }
+                return EdgeAdminFact { input: i, result: status }
+            }
+        }
+        .Owner => {
+            rules.clear()
+            if (i & 1) != 0 { plan.app = "" }
+            if (i & 2) != 0 { owner = "missing" }
+        }
+        .Private => {
+            if (i & 1) != 0 { owner = "other" }
+            if (i & 2) != 0 { plan.services[0].routes[0].public = true }
+            if i / 4 == 1 { rules[0].method = "DELETE" }
+            if i / 4 == 2 { rules[0].path = "/admin/other" }
+        }
+        .Path => {
+            let prefix = "/admin/${"a".repeat(62)}/${"b".repeat(62)}/${"c".repeat(62)}/${"d".repeat(62)}/${"e".repeat(62)}/${"f".repeat(62)}/${"g".repeat(62)}/${"h".repeat(62)}"
+            let paths = ["/admin/a1", "/admin/read/queue-name", "$prefix/x", "$prefix/xx", "/admin", "/admin/",
+                "/admin/{id}", "/admin/*", "/admin/..", "/dev/x", "/admin/A", "/admin/a--b", "/admin/%40"]
+            let path = paths[i / 2]
+            rules[i % 2].path = path.clone()
+            plan.services[0].routes[i % 2].path = path.clone()
+        }
+        .Rules => {
+            if i < 3 {
+                rules.clear()
+                for k in 0..(255 + i) {
+                    let path = "/admin/q$k"
+                    plan.services[0].routes.push(Route { method: "GET", path: path.clone() })
+                    rules.push(AdminRule { action: "read$k", method: "GET", path })
+                }
+            } else {
+                if i == 3 { rules[1].method = "GET" }
+                if i == 4 { rules[1].action = "read-queue" }
+                if i == 5 { rules[1].action = "bad.action" }
+            }
+        }
+        .Grants => {
+            let grants: Vec<str> = []
+            if i < 3 { for k in 0..(63 + i) { grants.push("role$k") } }
+            if i == 3 { grants = ["x", "x"] }
+            if i == 4 { grants = ["*"] }
+            if i == 5 { grants = ["viewer", "Bad"] }
+            rules[0].roles = move grants
+        }
+        .Principals => {
+            let count = if i <= 2 { 63 + i } else { 2 }
+            for k in 0..count {
+                let name = "Private$k"
+                edge_admin_grant(mut plan, name)
+                std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__$name", std.text.fmt_hex_u64(k + 1, 16).repeat(4))
+                accounts.push(AdminPrincipal { name: "actor$k", role: "viewer", secret: name })
+            }
+            if i == 3 { accounts[1].name = "actor0" }
+            if i == 4 { accounts[1].name = "invalid actor" }
+            if i == 5 { accounts[1].role = "*" }
+        }
+        .Scope | .Format | .Unique | .Window => {
+            accounts = edge_admin_roles(true)
+            for j in 0..3 {
+                let name = ["Reader", "Operator", "OldOperator"][j]
+                let value = ["a", "b", "c"][j].repeat(64)
+                if check is .Scope && j == i % 3 {
+                    if i / 3 < 4 { std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__$name", value) }
+                    if i / 3 == 1 { continue }
+                    if i / 3 == 2 { edge_admin_grant(mut plan, name, "other"); continue }
+                    if i / 3 == 3 { edge_admin_grant(mut plan, name, "operations", false); continue }
+                    if i / 3 == 4 {
+                        edge_admin_grant(mut plan, name)
+                        for scope in ["SHARED", "GLOBAL", "SERVICE_OTHER"] {
+                            std.sys.Env.Test.set("SENKETSU_SECRET_${scope}__$name", value)
+                        }
+                        continue
+                    }
+                }
+                edge_admin_grant(mut plan, name)
+                if check is .Format && i % 3 == j {
+                    if i / 3 == 6 {
+                        std.sys.Env.Test.set_bytes("SENKETSU_SECRET_SERVICE_OPERATIONS__$name", b"\xff")
+                            ?? return EdgeAdminFact { result: .Exposed }
+                        continue
+                    }
+                    value = ["3".repeat(64), "", "a".repeat(63), "a".repeat(65), "A".repeat(64), "g".repeat(64)][i / 3].clone()
+                }
+                if check is .Unique {
+                    if i == 1 && j == 1 { value = "a".repeat(64) }
+                    if i == 2 && j == 2 { value = "a".repeat(64) }
+                    if i == 3 && j == 2 { value = "b".repeat(64) }
+                }
+                std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__$name", value)
+            }
+            if check is .Window {
+                let now: i64 = if i < 5 { 0 } else { 100 }
+                std.sys.Clock.Test.advance(std.time.seconds(now))
+                let offsets: [i64; 5] = [-1, 0, 1, 86400, 86401]
+                accounts[1].previous = .Some(RetiringSecret { name: "OldOperator", until: now + offsets[i % 5] })
+            }
+        }
+    }
+    let fact = EdgeAdminFact { input: i }
+    let result = if check is .Window && i == 10 {
+        provide { EdgeBeforeEpoch } { try plan.admin_policy(owner, rules, accounts) }
+    } else { try plan.admin_policy(owner, rules, accounts) }
+    match result {
+        .Err(err) => fact.result = match err {
+            .Catalog => .Catalog, .Service => .Service, .Rule => .Rule,
+            .Principal => .Principal, .Secret => .Secret, .Rotation => .Rotation,
+        }
+        .Ok(policy) => {
+            fact.result = .Compiled
+            fact.rules = policy.rules.len()
+            fact.keys = policy.keys.len()
+            for key in policy.keys { if "${key.value}" != "<REDACTED>" { fact.result = .Exposed } }
+        }
+    }
+    fact
+}
+
+priv fn edge_admin_policy(rule: EdgeAdminCheck) -> EdgeAdminPolicy needs { OpenSsl } {
+    let count: u64 = match rule {
+        .Owner | .Unique => 4, .Private => 12, .Path => 26, .Grants => 7, .Rules | .Principals => 6,
+        .Scope => 15, .Format => 21, .Window => 11,
+        .Startup => 40,
+    }
+    let facts: Vec<EdgeAdminFact> = []
+    for i in 0..count {
+        provide { std.sys.Env.Test, std.sys.Clock.Test } { facts.push(edge_admin_compile(rule, i)) }
+    }
+    EdgeAdminPolicy { rule, facts }
+}
+
+impl SafetyRule<EdgeAdminFact, u64> for EdgeAdminPolicy {
+    fn init(_m: Self, mut out: Vec<EdgeAdminFact>) { out.push(EdgeAdminFact {}) }
+    fn actions(m: Self, s: EdgeAdminFact, mut out: Vec<u64>) {
+        if s.result is .Start { for i in 0..m.facts.len() { out.push(i) } }
+    }
+    fn step(m: Self, _s: EdgeAdminFact, a: u64) -> Option<EdgeAdminFact> { m.facts.get_cloned(a) }
+    fn audit(m: Self, s: EdgeAdminFact) -> Observation {
+        if s.result is .Start { return .Pending }
+        let i = s.input
+        let expected: EdgeAdminResult = match m.rule {
+            .Startup => {
+                if i % 20 == 0 { .Compiled }
+                else if i % 20 == 5 { .Catalog }
+                else if i % 4 == 1 { .Plan }
+                else { .Rejected }
+            }
+            .Owner => if i == 0 { .Compiled } else if i == 2 { .Service } else { .Catalog }
+            .Private => if i == 0 { .Compiled } else { .Rule }
+            .Path => if i < 6 { .Compiled } else { .Rule }
+            .Rules => if i <= 1 { .Compiled } else { .Rule }
+            .Grants => if i <= 1 || i == 6 { .Compiled } else { .Rule }
+            .Principals => if i <= 1 { .Compiled } else { .Principal }
+            .Scope | .Format => if i < 3 { .Compiled } else { .Secret }
+            .Unique => if i == 0 { .Compiled } else { .Secret }
+            .Window => if i % 5 == 2 || i % 5 == 3 { .Compiled } else { .Rotation }
+        }
+        if expected is .Compiled {
+            if m.rule is .Rules && s.rules != i + 255 { return .Violation }
+            if m.rule is .Principals && s.keys != i + 63 { return .Violation }
+            if m.rule is .Scope | .Format | .Unique | .Window && s.keys != 3 { return .Violation }
+        }
+        observe(s.result == expected, !(expected is .Compiled))
+    }
+}
+
+test "proof ingress-admin-owner" {
+    provide { std.sys.SystemStdio, OpenSsl } {
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-owner", edge_admin_policy(.Owner))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-plan", edge_admin_policy(.Startup))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-private-route", edge_admin_policy(.Private))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-path", edge_admin_policy(.Path))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-rule-set", edge_admin_policy(.Rules))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-role-list", edge_admin_policy(.Grants))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-principals", edge_admin_policy(.Principals))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-secret-scope", edge_admin_policy(.Scope))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-key-format", edge_admin_policy(.Format))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-key-distinct", edge_admin_policy(.Unique))
+        assert_rule<EdgeAdminPolicy, EdgeAdminFact, u64>("ingress-admin-rotation-window", edge_admin_policy(.Window))
+    }
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EdgeQueueValue { paused: bool }
+
+priv struct EdgeQueueLog {
+    events: str = "",
+    actor: str = "",
+    role: str = "",
+    action: str = "",
+    body: str = "",
+    paused: bool,
+}
+
+priv service EdgeQueueProbe {
+    fn attempted()
+    fn snapshot() -> EdgeQueueLog
+}
+
+priv fn edge_queue_log(initial: bool) -> std.sync.Mutex<EdgeQueueLog> {
+    std.sync.Mutex.new(EdgeQueueLog { paused: initial })
+}
+
+priv layer EdgeQueue(initial: bool): AdminApplication, EdgeQueueProbe, AdminAudit {
+    let log: std.sync.Mutex<EdgeQueueLog> = edge_queue_log(initial)
+    fn write(_record: AdminRecord) -> bool {
+        log.with { mut entry => entry.events.push("A") }
+        false
+    }
+    fn attempted() { log.with { mut entry => entry.events.push("A") } }
+    fn snapshot() -> EdgeQueueLog { log.with { entry => entry.clone() } }
+    fn handle(actor: AdminActor, action: str, body: [u8]) -> http.Response {
+        log.with { mut entry =>
+            entry.events.push("H")
+            entry.actor = actor.name.clone()
+            entry.role = actor.role.clone()
+            entry.action = action.clone()
+            entry.body = std.bytes.to_str(body) ?? "invalid"
+            match action {
+                "read-queue" => http.Response.json(200, EdgeQueueValue { paused: entry.paused })
+                "update-queue" => {
+                    let value = std.json.decode_bytes<EdgeQueueValue>(body) ?? return http.Response.status(400)
+                    entry.paused = value.paused
+                    http.Response.status(204)
+                }
+                _ => http.Response.status(404)
+            }
+        }
+    }
+}
+
+priv layer EdgeAudit: AdminAudit needs { AdminAudit, EdgeQueueProbe } {
+    fn write(record: AdminRecord) -> bool {
+        EdgeQueueProbe.attempted()
+        AdminAudit.write(record)
+    }
+}
+
+priv struct EdgeAdminAnswer {
+    reply: http.Response,
+    log: EdgeQueueLog,
+    output: str,
+}
+
+priv fn edge_admin_request(move policy: AdminPolicy, i: u64, available: bool) -> http.Response
+    needs { http.App, AdminAudit, AdminApplication, EdgeQueueProbe, std.sys.Clock, std.sys.Stdio, OpenSsl, Lifecycle } {
+    if edge_body(http.call(.Get, "/app")) != "app" { return http.Response.status(500) }
+    let method: http.Method = match i {
+        3 | 4 | 5 | 6 | 7 | 22 | 23 | 24 | 28 => .Post
+        8 => .Delete
+        9 => .Head
+        _ => .Get
+    }
+    let path = match i {
+        10 => "/admin/missing", 11 => "/dev/catalog", 25 => "http://localhost/admin/queue",
+        26 => "/healthz", 27 => "/readyz", 28 => "/dev/db", 29 => "/admin/queue/more",
+        _ => "/admin/queue?token=request-canary",
+    }
+    let token = match i {
+        0 | 3 | 23 => "a".repeat(64), 2 | 5 => "c".repeat(64), 18 => "d".repeat(64),
+        19 => "B".repeat(64), 20 => "b".repeat(63), _ => "b".repeat(64),
+    }
+    let headers = "X-Actor: request-canary\r\nX-Role: operator\r\n"
+    if i != 15 {
+        let scheme = if i == 16 { "Basic" } else { "Bearer" }
+        headers.push("Authorization: $scheme $token\r\n")
+    }
+    match i {
+        12 => headers.push("Origin: https://request-canary.invalid"),
+        13 => headers.push("Sec-Fetch-Site: same-origin"),
+        14 => headers.push("X-SenKetsu-Meta-Ctx-User: request-canary"),
+        17 => headers.push("aUthorization: Bearer $token"),
+        _ => {}
+    }
+    let body = match i {
+        5 => "{\"paused\":false}", 6 => "{\"paused\":\"request-canary\"}",
+        7 => "{\"paused\":true,\"extra\":1}", 24 => "{}", _ => "{\"paused\":true}",
+    }
+    if !available {
+        provide { AdminRouter(move policy), Probes } { return http.call(method, path, headers, body) }
+    }
+    provide { AdminAudit.JsonLines, EdgeAudit, AdminRouter(move policy), Probes } {
+        http.call(method, path, headers, body)
+    }
+}
+
+priv fn edge_admin_capture(i: u64, epoch: u64, available: bool) -> EdgeAdminAnswer needs { OpenSsl } fails { AdminError } {
+    let plan = edge_admin_book()
+    for name in ["Reader", "Operator", "OldOperator"] { edge_admin_grant(mut plan, name) }
+    let routes = edge_admin_routes()
+    if i == 22 { routes[1].roles.clear() }
+    let actors = edge_admin_roles(epoch == 1 || epoch == 2)
+    if i == 21 { actors.clear() }
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture, EdgeBase, Lifecycle.Idle,
+        EdgeQueue(epoch == 1 || epoch == 2) } {
+        std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__Reader", "a".repeat(64))
+        std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__Operator", if epoch == 0 { "c".repeat(64) } else { "b".repeat(64) })
+        std.sys.Env.Test.set("SENKETSU_SECRET_SERVICE_OPERATIONS__OldOperator", "c".repeat(64))
+        let policy = plan.admin_policy("operations", routes, actors)?
+        std.sys.Clock.Test.advance(std.time.seconds(epoch.to_i64() + 1))
+        let reply = edge_admin_request(move policy, i, available)
+        EdgeAdminAnswer { reply, log: EdgeQueueProbe.snapshot(), output: std.sys.Stdio.Capture.stdout_text() ?? "invalid" }
+    }
+}
+
+@derive(Copy)
+priv enum EdgeAdminRule {
+    Match, Headers, Bearer, Expiry, Roles, Dispatch, Audit, Decision, Minimal, Cache, Listener, Queue, Revoke, Output,
+}
+
+priv struct EdgeAdminExchange {
+    rule: EdgeAdminRule,
+    answers: Vec<EdgeAdminAnswer>,
+}
+
+priv fn edge_admin_exchange(rule: EdgeAdminRule) -> EdgeAdminExchange needs { OpenSsl } fails { AdminError } {
+    let answers: Vec<EdgeAdminAnswer> = []
+    for i in 0..30 {
+        for epoch in 0..4 {
+            for available in [true, false] { answers.push(edge_admin_capture(i, epoch, available)?) }
+        }
+    }
+    EdgeAdminExchange { rule, answers }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct EdgeAdminState {
+    epoch: u64 = 0,
+    request: u64 = 30,
+    failed: bool = false,
+    completed: bool = false,
+}
+
+priv struct EdgeAdminWant {
+    code: u16,
+    decision: str,
+    action: str = "",
+    actor: str = "",
+    role: str = "",
+    retiring: bool = false,
+}
+
+priv fn edge_admin_expected(i: u64, epoch: u64) -> EdgeAdminWant {
+    if i == 26 || i == 27 { return EdgeAdminWant { code: 200, decision: "probe" } }
+    if (i >= 8 && i <= 11) || i == 25 || i >= 28 { return EdgeAdminWant { code: 404, decision: "unmatched" } }
+    let write = (i >= 3 && i <= 7) || (i >= 22 && i <= 24)
+    let action = if write { "update-queue" } else { "read-queue" }
+    if i >= 12 && i <= 14 { return EdgeAdminWant { code: 403, decision: "invalid_headers", action } }
+    let reader = i == 0 || i == 3 || i == 23
+    let previous = i == 2 || i == 5
+    let accepted = reader || (previous && epoch <= 1) || (!previous && epoch != 0 && (i < 15 || i > 21))
+    if !accepted { return EdgeAdminWant { code: 401, decision: "unauthenticated", action } }
+    let denied = i == 3 || i == 22 || i == 23
+    let invalid = i == 6 || i == 7 || i == 24
+    EdgeAdminWant { action, actor: if reader { "monitor" } else { "scheduler" },
+        role: if reader { "viewer" } else { "operator" }, retiring: previous && epoch == 1,
+        code: if denied { 403 } else if invalid { 400 } else if write { 204 } else { 200 },
+        decision: if denied { "forbidden" } else { "allow" } }
+}
+
+priv fn edge_admin_clean(text: str) -> bool {
+    for marker in ["request-canary", "Bearer ", "a".repeat(64), "b".repeat(64), "c".repeat(64), "d".repeat(64)] {
+        if text.contains(marker) { return false }
+    }
+    true
+}
+
+priv fn edge_admin_verify(rule: EdgeAdminRule, s: EdgeAdminState, got: EdgeAdminAnswer) -> Observation {
+    let i = s.request
+    let want = edge_admin_expected(i, s.epoch)
+    let probe = want.decision == "probe"
+    let allow = want.decision == "allow"
+    let refused = s.failed && !probe
+    let status: u16 = if refused { 503 } else { want.code }
+    let called = allow && !s.failed
+    let events = if probe { "" } else if called { "AH" } else { "A" }
+    if got.reply.status != status || got.log.events != events { return .Violation }
+    let start = s.epoch == 1 || s.epoch == 2
+    let body = edge_body(got.reply)
+    match rule {
+        .Match => observe(want.decision != "unmatched" || got.log.action.is_empty(), want.decision == "unmatched")
+        .Headers => observe(want.decision != "invalid_headers" || got.log.actor.is_empty(), want.decision == "invalid_headers")
+        .Bearer => observe((got.reply.header("WWW-Authenticate") == .Some("Bearer")) == (status == 401), status == 401)
+        .Expiry => {
+            if i != 2 && i != 5 { return .Pending }
+            observe(!called || got.log.actor == "scheduler" && got.log.role == "operator", s.epoch == 2)
+        }
+        .Roles => observe(!called || got.log.role == want.role, want.decision == "forbidden")
+        .Dispatch => {
+            let expected = match i {
+                5 => "{\"paused\":false}", 6 => "{\"paused\":\"request-canary\"}",
+                7 => "{\"paused\":true,\"extra\":1}", 24 => "{}", _ => "{\"paused\":true}",
+            }
+            observe(!called || (got.log.actor == want.actor && got.log.role == want.role
+                && got.log.action == want.action && got.log.body == expected), !called)
+        }
+        .Audit => observe((got.output.is_empty() == (s.failed || probe)) && (!refused || got.log.paused == start), refused)
+        .Decision | .Minimal => {
+            if s.failed || probe { return observe(got.output.is_empty(), true) }
+            let row = std.json.decode<AdminRecord>(got.output) ?? return .Violation
+            let method = match i {
+                8 => "DELETE", 9 => "HEAD", 28 => "POST", _ => if want.action == "update-queue" { "POST" } else { "GET" },
+            }
+            if rule is .Decision {
+                return observe(row.decision == want.decision && row.action == want.action && row.actor == want.actor
+                    && row.role == want.role && row.retiring == want.retiring && row.service == "operations"
+                    && row.method == method && row.at_ms == (s.epoch.to_i64() + 1) * 1000, !allow)
+            }
+            let fields = got.output.split("\":")
+            observe(got.output == "${std.json.encode(row)}\n" && fields.len() == 9 && edge_admin_clean(got.output)
+                && !got.output.contains("/admin") && !got.output.contains("paused"), status >= 400)
+        }
+        .Cache => observe(probe || got.reply.header("Cache-Control") == .Some("no-store"), status >= 400)
+        .Listener => {
+            let server = Server { port: 9511, max_conns: 32, max_body: 1024 }
+            let route = if i == 26 { "alive\n" } else { "ready\n" }
+            for n in 1024..=1025 {
+                let bytes = "POST /admin/queue HTTP/1.1\r\nHost: local\r\nContent-Length: $n\r\n\r\n${"a".repeat(n)}"
+                let at: u64 = 0
+                let parsed = http.next_request(bytes, mut at, server.max_body)
+                if n == 1024 && !(parsed is .Whole { .. }) { return .Violation }
+                if n == 1025 && !(parsed is .Refused { status: 413, .. }) { return .Violation }
+            }
+            observe(!server.external && server.max_conns == 32 && (if probe { body == route && got.output.is_empty() }
+                else { !called || !got.log.actor.is_empty() }), !probe)
+        }
+        .Queue => {
+            let paused = if status == 204 { i == 4 } else { start }
+            let read = if status == 200 && !probe { body == "{\"paused\":$paused}" } else { true }
+            observe(got.log.paused == paused && read, status >= 400)
+        }
+        .Revoke => {
+            if (i != 1 && i != 2) || s.failed { return .Pending }
+            observe(called == (if i == 1 { s.epoch > 0 } else { s.epoch < 2 }), s.epoch == 3)
+        }
+        .Output => observe(edge_admin_clean(body) && edge_admin_clean(got.reply.headers), status >= 400)
+    }
+}
+
+impl SafetyRule<EdgeAdminState, u64> for EdgeAdminExchange {
+    fn init(_m: Self, mut out: Vec<EdgeAdminState>) { out.push(EdgeAdminState {}) }
+    fn actions(_m: Self, s: EdgeAdminState, mut out: Vec<u64>) {
+        if s.completed { return }
+        if s.epoch < 3 { out.push(30) }
+        if !s.failed { out.push(31) }
+        if s.request == 30 { for i in 0..30 { out.push(i) } }
+        else { out.push(32) }
+    }
+    fn step(_m: Self, s: EdgeAdminState, a: u64) -> Option<EdgeAdminState> {
+        let next = s
+        match a {
+            30 => next.epoch += 1
+            31 => next.failed = true
+            32 => next.completed = true
+            _ => next.request = a
+        }
+        .Some(next)
+    }
+    fn audit(m: Self, s: EdgeAdminState) -> Observation {
+        if !s.completed { return .Pending }
+        let index = (s.request * 4 + s.epoch) * 2 + (if s.failed { 1 } else { 0 })
+        edge_admin_verify(m.rule, s, m.answers[index])
+    }
+}
+
+test "proof ingress-admin-route-match" {
+    provide { std.sys.SystemStdio, OpenSsl } {
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-route-match", edge_admin_exchange(.Match)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-header-isolation", edge_admin_exchange(.Headers)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-bearer", edge_admin_exchange(.Bearer)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-key-expiry", edge_admin_exchange(.Expiry)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-role-check", edge_admin_exchange(.Roles)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-dispatch", edge_admin_exchange(.Dispatch)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-audit-gate", edge_admin_exchange(.Audit)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-audit-decision", edge_admin_exchange(.Decision)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-audit-minimal", edge_admin_exchange(.Minimal)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-no-store", edge_admin_exchange(.Cache)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-listener", edge_admin_exchange(.Listener)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-queue", edge_admin_exchange(.Queue)?)
+    }
+}
+test "proof ingress-admin-revocation" {
+    provide { std.sys.SystemStdio, OpenSsl } {
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-revocation", edge_admin_exchange(.Revoke)?)
+        assert_rule<EdgeAdminExchange, EdgeAdminState, u64>("ingress-admin-output", edge_admin_exchange(.Output)?)
+    }
+}

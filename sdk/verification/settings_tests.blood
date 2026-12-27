@@ -1,0 +1,272 @@
+namespace senketsu
+
+priv fn secret_names(i: u64) -> Observation {
+    let names = ["key2", "_Key", "", "2key", "Key=", "X.Y"]
+    let services = ["east", "west-2", "a--b", "end-", "2nd", "a_b"]
+    let secret = Secret { service: services[i / 6].clone(), name: names[i % 6].clone() }
+    let valid = i % 6 < 2 && i / 6 < 2
+    observe((try secret.variable()).is_ok() == valid, !valid)
+}
+
+priv fn secret_scopes(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let secrets = [Secret { name: "Key", service: "orders" }, Secret { name: "Key", service: "orders-west" },
+            Secret { name: "Key", scope: .Shared }, Secret { name: "Key", scope: .Global }]
+        let keys = ["SENKETSU_SECRET_SERVICE_ORDERS__Key", "SENKETSU_SECRET_SERVICE_ORDERS_WEST__Key",
+            "SENKETSU_SECRET_SHARED__Key", "SENKETSU_SECRET_GLOBAL__Key"]
+        std.sys.Env.Test.set(keys[i % 4], "fixture")
+        let result = secrets[i / 4].optional() ?? return .Violation
+        if i / 4 == i % 4 { return observe(result is .Some(token) && token.eq_str("fixture"), false) }
+        observe(result.is_none(), true)
+    }
+}
+
+priv fn settings_env(i: u64) -> SettingsEnvironment {
+    [SettingsEnvironment.Local, .Test, .Development, .Preview, .Production][i % 5]
+}
+
+priv fn secret_required(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let secret = Secret { name: "Key", scope: .Global }
+        std.sys.Env.Test.set("SENKETSU_DEV", "1")
+        if i >= 5 { std.sys.Env.Test.set("SENKETSU_SECRET_GLOBAL__Key", "") }
+        let result = try secret.value(settings_env(i))
+        if i >= 2 && i < 5 { return observe(result is .Err(.Missing { .. }), true) }
+        observe(result is .Ok(token) && token.eq_str(""), false)
+    }
+}
+
+priv fn secret_optional(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let secret = Secret { name: "Key", scope: .Global }
+        let values = ["", "one", "two"]
+        if i / 3 > 0 { std.sys.Env.Test.set("SENKETSU_SECRET_GLOBAL__Key", values[i / 3 - 1]) }
+        let before = secret.optional() ?? return .Violation
+        std.sys.Env.Test.set("SENKETSU_SECRET_GLOBAL__Key", values[i % 3])
+        let .Some(after) = secret.optional() ?? return .Violation else { return .Violation }
+        if !after.eq_str(values[i % 3]) { return .Violation }
+        if i < 3 { return observe(before.is_none(), true) }
+        observe(before is .Some(old) && old.eq_str(values[i / 3 - 1]), false)
+    }
+}
+
+priv fn secret_encoding(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let secret = Secret { name: "Key", scope: .Global }
+        let key = "SENKETSU_SECRET_GLOBAL__Key"
+        if i < 5 { std.sys.Env.Test.set(key, "é") }
+        else { std.sys.Env.Test.set_bytes(key, b"\xff") ?? return .Violation }
+        let required = try secret.value(settings_env(i))
+        let optional = try secret.optional()
+        if i < 5 { return observe(required.is_ok() && optional.is_ok(), false) }
+        observe(required is .Err(.InvalidEncoding { .. }) && optional is .Err(.InvalidEncoding { .. }), true)
+    }
+}
+
+priv fn secret_output(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let values = ["", "synthetic", "fixture\n\"value\""]
+        let secret = Secret { name: "Key", scope: .Global }
+        std.sys.Env.Test.set("SENKETSU_SECRET_GLOBAL__Key", values[i % 3])
+        let token = secret.value(settings_env(i / 3)) ?? return .Violation
+        observe(token.eq_str(values[i % 3]) && "$token" == "<REDACTED>", i % 3 == 2)
+    }
+}
+
+test "proof settings-secret-name" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("settings-secret-name", 36, secret_names)
+        assert_inputs("settings-secret-scope", 16, secret_scopes)
+        assert_inputs("settings-secret-required", 10, secret_required)
+        assert_inputs("settings-secret-optional", 12, secret_optional)
+        assert_inputs("settings-secret-encoding", 10, secret_encoding)
+        assert_inputs("settings-secret-redaction", 15, secret_output)
+    }
+}
+
+priv fn settings_read(i: u64) -> Observation fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        let config: Config<StorageSettingsTest> = Config { path: "limits.json" }
+        match i {
+            0 => {},
+            1 => std.sys.Fs.write(config.path, [255])?,
+            2 => std.sys.write_text(config.path, r#"{"limit":"bad"}"#)?,
+            _ => std.sys.write_text(config.path, "{\"limit\":${i - 3}}")?,
+        }
+        let result = try config.get_validated() { value =>
+            if value.limit == 0 { .Some("limit") } else { .None }
+        }
+        let correct = match i {
+            0 => result is .Err(.Read { .. }),
+            1 => result is .Err(.Encoding { .. }),
+            2 => result is .Err(.Decode { .. }),
+            3 => result is .Err(.Invalid { field, .. }) && field == "limit",
+            _ => result is .Ok(value) && value.limit == i - 3,
+        }
+        observe(correct, i < 4)
+    }
+}
+
+priv fn settings_file(i: u64) -> Observation { settings_read(i) ?? .Violation }
+
+priv fn settings_layers(i: u64) -> Observation {
+    let names = ["limits", "Valid_Name", "", "../x", "/x"]
+    let envs = ["", "west-1", "a/b", "..", "West"]
+    let source = ConfigLayers { name: names[i % 5].clone(), directory: "/app", environment: .Local, environment_name: envs[i / 5].clone() }
+    let valid = i % 5 < 2 && i / 5 < 2
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app") ?? return .Violation
+        if valid { std.sys.write_text("/app/${source.name}.config.json", r#"{"name":"ok"}"#) ?? return .Violation }
+        let result = try source.open(invalid_limits_patch, invalid_limits)
+        if !valid { return observe(result is .Err(.Invalid { field, .. }) && (field == "name" || field == "environment_name"), true) }
+        observe(result.is_ok(), false)
+    }
+}
+
+priv fn settings_overrides(i: u64) -> Observation {
+    let source = ConfigLayers { name: "limits", directory: "/app", environment: settings_env(i),
+        deployed_override: if i >= 5 { .Some("{}") } else { .None } }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app") ?? return .Violation
+        std.sys.write_text("/app/limits.config.json", r#"{"name":"base"}"#) ?? return .Violation
+        std.sys.write_text("/app/limits.user.config.json", r#"{"name":"user"}"#) ?? return .Violation
+        let live = source.open(invalid_limits_patch, invalid_limits) ?? return observe(i == 5 || i == 6, true)
+        observe(i != 5 && i != 6 && live.current().name == (if i == 0 { "user" } else { "base" }), false)
+    }
+}
+
+priv fn settings_order(i: u64) -> Observation fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        let kinds = ["local", "test", "development", "preview", "production"]
+        let source = ConfigLayers { name: "limits", directory: "/app", environment: settings_env(i / 16), environment_name: "west" }
+        let kind = kinds[i / 16]
+        let paths = ["limits.config.json", "limits.$kind.config.json", "limits.@west.config.json", "limits.user.config.json"]
+        for j in 0..4 {
+            if (i & (1u64 << j)) != 0 { std.sys.write_text("/app/${paths[j]}", "{\"name\":\"$j\"}")? }
+        }
+        if i / 16 >= 2 && (i & 8) != 0 { source.deployed_override = .Some(r#"{"name":"override"}"#) }
+        let result = try source.open(invalid_limits_patch, invalid_limits)
+        let expected = if (i & 8) != 0 && kind != "test" { if kind == "local" { "3" } else { "override" } }
+            else if (i & 4) != 0 { "2" } else if (i & 2) != 0 { "1" } else if (i & 1) != 0 { "0" } else { "" }
+        if expected.is_empty() { return observe(result is .Err(.Decode { .. }), true) }
+        observe(result is .Ok(live) && live.current().name == expected, false)
+    }
+}
+
+priv fn settings_precedence(i: u64) -> Observation { settings_order(i) ?? .Violation }
+
+priv fn settings_source(i: u64, check: u64) -> Observation fails { std.sys.IoError, ConfigError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        let source = ConfigLayers { name: "limits", directory: "/app", environment: .Local }
+        let base = "/app/limits.config.json"
+        let patch = "/app/limits.local.config.json"
+        std.sys.write_text(base, r#"{"name":"base","quota":{"max":10,"burst":5},"zones":["a","b"],"label":"old"}"#)?
+        if check == 0 {
+            match i {
+                0 => {},
+                1 => std.sys.Fs.symlink(base, patch)?,
+                2 => std.sys.Fs.make_dir_all(patch)?,
+                3 => std.sys.Fs.write(patch, Vec.filled<u8>(262145, 32))?,
+                4 => std.sys.Fs.write(patch, [255])?,
+                _ => std.sys.write_text(patch, "{")?,
+            }
+            return observe((try source.open(invalid_limits_patch, invalid_limits)).is_ok() == (i == 0), i > 0)
+        }
+        if check == 1 {
+            let layers = ["{}", "[]", r#"{"quota":{"max":0}}"#, r#"{"unknown":1}"#, r#"{"name":1}"#]
+            std.sys.write_text(patch, layers[i])?
+            std.sys.write_text("/app/limits.user.config.json", r#"{"quota":{"max":30},"name":"last"}"#)?
+            return observe((try source.open(invalid_limits_patch, invalid_limits)).is_ok() == (i == 0), i != 0)
+        }
+        if check == 2 {
+            let text = if i % 2 == 0 { r#"{"quota":{"max":20},"zones":["c"],"label":null}"# }
+                else { r#"{"quota":{"burst":null},"zones":[],"name":"other"}"# }
+            if i == 2 { text = r#"{"name":"one","name":"two"}"# }
+            if i == 3 {
+                text = "{"
+                for j in 0..1025 {
+                    if j > 0 { text.push(",") }
+                    text.push("\"k$j\":$j")
+                }
+                text.push("}")
+            }
+            if i >= 2 {
+                let doc = std.json.Doc.parse_with(text, surrogates: .Reject) ?? return .Violation
+                let out = std.bytes.Bytes.new()
+                return observe((try config_merge(mut out, .None, doc.root(), patch)).is_err(), true)
+            }
+            std.sys.write_text(patch, text)?
+            let live = source.open(invalid_limits_patch, invalid_limits)?
+            let current = live.get()
+            if i == 0 {
+                return observe(current.quota == TestQuota { max: 20, burst: 5 } && current.zones == ["c"] && current.label.is_none(), false)
+            }
+            return observe(current.quota == TestQuota { max: 10, burst: 3 } && current.name == "other" && current.zones.is_empty(), false)
+        }
+        let updates = [r#"{"quota":{"max":6}}"#, r#"{"quota":{"max":5}}"#, r#"{"quota":{"max":4}}"#, r#"{"name":null}"#]
+        std.sys.write_text(patch, updates[i])?
+        let result = try source.open(invalid_limits_patch, invalid_limits)
+        observe(result.is_ok() == (i < 2), i >= 2)
+    }
+}
+
+priv fn settings_bounds(i: u64) -> Observation { settings_source(i, 0) ?? .Violation }
+priv fn settings_partial(i: u64) -> Observation { settings_source(i, 1) ?? .Violation }
+priv fn settings_merge(i: u64) -> Observation { settings_source(i, 2) ?? .Violation }
+priv fn settings_final(i: u64) -> Observation { settings_source(i, 3) ?? .Violation }
+
+@derive(Copy, Eq, Hash)
+priv struct ReloadState {
+    name: u64 = 0,
+    result: Observation = .Pending,
+}
+
+priv fn reload_snapshot(s: ReloadState, edit: u64) -> ReloadState fails { std.sys.IoError, ConfigError } {
+    provide { std.sys.MemFs } {
+        let path = "/app/limits.config.json"
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text(path, "{\"name\":\"${s.name}\"}")?
+        let source = ConfigLayers { directory: "/app", name: "limits", environment: .Test }
+        let live = source.open(invalid_limits_patch, invalid_limits)?
+        let copy = live.get()
+        let text = match edit {
+            2 => "{",
+            3 => r#"{"name":"invalid","quota":{"max":1}}"#,
+            _ => "{\"name\":\"$edit\"}",
+        }
+        std.sys.write_text(path, text)?
+        let result = try live.reload()
+        let expected = if edit < 2 { edit } else { s.name }
+        let correct = if edit < 2 { result is .Ok(changed) && changed == (s.name != edit) } else { result.is_err() }
+        let valid = correct && copy.name == "${s.name}" && live.current().name == "$expected"
+        ReloadState { name: expected, result: observe(valid, edit >= 2) }
+    }
+}
+
+@derive(Copy)
+priv struct ReloadRule {}
+
+impl SafetyRule<ReloadState, u64> for ReloadRule {
+    fn init(_m: Self, mut out: Vec<ReloadState>) { out.push(ReloadState {}) }
+    fn actions(_m: Self, _s: ReloadState, mut out: Vec<u64>) { for edit in 0..4 { out.push(edit) } }
+    fn step(_m: Self, s: ReloadState, a: u64) -> Option<ReloadState> {
+        .Some(reload_snapshot(s, a) ?? ReloadState { result: .Violation })
+    }
+    fn audit(_m: Self, s: ReloadState) -> Observation { s.result }
+}
+
+test "proof settings-file" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("settings-file", 6, settings_file)
+        assert_inputs("settings-layer-path", 25, settings_layers)
+        assert_inputs("settings-overrides", 10, settings_overrides)
+        assert_inputs("settings-precedence", 80, settings_precedence)
+        assert_inputs("settings-layer-limit", 6, settings_bounds)
+        assert_inputs("settings-layer-validation", 5, settings_partial)
+        assert_inputs("settings-merge", 4, settings_merge)
+        assert_inputs("settings-final-validation", 4, settings_final)
+        assert_rule<ReloadRule, ReloadState, u64>("settings-reload", ReloadRule {})
+    }
+}

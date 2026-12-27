@@ -1,0 +1,2494 @@
+namespace senketsu
+
+priv fn tool_bit(i: u64, mask: u64) -> bool { (i & mask) != 0 }
+
+priv fn tool_gate(actual: bool, permitted: bool) -> Observation {
+    observe(actual == permitted, !permitted)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolStage { Download, Checksum, Extract, Install, Ready, Failed }
+
+@derive(Copy, Eq, Hash)
+priv struct ToolArchive {
+    stage: ToolStage = .Download,
+    bytes: u8 = 0,
+    verified: u8 = 0,
+    extracted: u8 = 0,
+    installed: u8 = 0,
+}
+
+@derive(Copy)
+priv struct ToolInstaller {}
+
+impl SafetyRule<ToolArchive, u8> for ToolInstaller {
+    fn init(_m: Self, mut out: Vec<ToolArchive>) { out.push(ToolArchive {}) }
+    fn actions(_m: Self, _s: ToolArchive, mut out: Vec<u8>) {
+        out.push(0)
+        out.push(1)
+        out.push(2)
+    }
+    fn step(_m: Self, s: ToolArchive, a: u8) -> Option<ToolArchive> {
+        let n = s
+        match s.stage {
+            .Download => { n.bytes = a; n.stage = if a == 0 { .Failed } else { .Checksum } }
+            .Checksum => {
+                if s.bytes != 1 { n.stage = .Failed }
+                else { n.verified = s.bytes; n.stage = .Extract }
+            },
+            .Extract => {
+                if a == 0 { n.stage = .Failed }
+                else { n.extracted = s.bytes; n.stage = .Install }
+            },
+            .Install => {
+                if a == 0 { n.stage = .Failed }
+                else { n.installed = s.extracted; n.stage = .Ready }
+            },
+            .Ready | .Failed => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: ToolArchive) -> Observation {
+        if s.extracted != 0 && (s.extracted != 1 || s.verified != s.extracted) { return .Violation }
+        if s.stage is .Ready { return observe(s.installed == 1 && s.bytes == s.installed, false) }
+        if s.installed != 0 { return .Violation }
+        if s.stage is .Failed && s.bytes == 2 { return observe(s.extracted == 0, true) }
+        .Pending
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolCommand { Plan, Run, Test }
+@derive(Copy, Eq, Hash)
+priv enum ToolPhase { Build, Plan, Provision, Tests, Launch, Live, Drain, Release, Exit }
+@derive(Copy, Eq, Hash)
+priv enum ToolChange { None, Failed, Compatible, Incompatible }
+@derive(Copy, Eq, Hash)
+priv struct ToolRun {
+    command: ToolCommand,
+    phase: ToolPhase = .Build,
+    drift: bool = false,
+    compiled: bool = false,
+    printed: bool = false,
+    containers: bool = false,
+    volume: bool = false,
+    scratch: bool = true,
+    uncached: bool = false,
+    passed: bool = false,
+    app: u8 = 0,
+    ready: bool = false,
+    e2e: bool = false,
+    change: ToolChange = .None,
+    interrupted: bool = false,
+}
+@derive(Copy)
+priv enum ToolRunRule { Frozen, Plan, Cleanup, Watch, Gates, Disposable }
+@derive(Copy)
+priv struct ToolRunner { rule: ToolRunRule }
+@derive(Copy)
+priv enum ToolRunEvent { Next, Fail, Interrupt, Rebuild, Drift }
+
+impl SafetyRule<ToolRun, ToolRunEvent> for ToolRunner {
+    fn init(m: Self, mut out: Vec<ToolRun>) {
+        for command in [ToolCommand.Plan, .Run, .Test] {
+            if (m.rule is .Plan && command != .Plan) || (m.rule is .Cleanup | .Watch && command != .Run)
+                || (m.rule is .Gates | .Disposable && command != .Test) { continue }
+            out.push(ToolRun { command })
+            out.push(ToolRun { command, drift: true })
+        }
+    }
+    fn actions(_m: Self, _s: ToolRun, mut out: Vec<ToolRunEvent>) {
+        for event in [ToolRunEvent.Next, .Fail, .Interrupt, .Rebuild, .Drift] { out.push(event) }
+    }
+    fn step(_m: Self, s: ToolRun, a: ToolRunEvent) -> Option<ToolRun> {
+        let n = s
+        if s.phase is .Exit { return .None }
+        if a is .Interrupt && !(s.phase is .Drain | .Release) {
+            n.interrupted = true
+            n.phase = .Drain
+            return .Some(n)
+        }
+        if !(a is .Next | .Fail) && s.phase != .Live { return .None }
+        match s.phase {
+            .Build => {
+                if s.drift || a is .Fail { n.phase = .Drain }
+                else { n.compiled = true; n.phase = .Plan }
+            },
+            .Plan => {
+                if a is .Fail { n.phase = .Drain }
+                else if s.command == .Plan { n.printed = true; n.phase = .Drain }
+                else { n.phase = .Provision }
+            },
+            .Provision => {
+                n.containers = true
+                n.volume = true
+                n.phase = if a is .Fail { .Drain } else if s.command == .Test { .Tests } else { .Launch }
+            },
+            .Tests => {
+                n.uncached = true
+                n.passed = a is .Next
+                n.phase = if n.passed { .Launch } else { .Drain }
+            },
+            .Launch => {
+                if a is .Fail { n.phase = .Drain }
+                else { n.app = 1; n.phase = .Live }
+            },
+            .Live => {
+                if s.command == .Test {
+                    if a is .Next { n.ready = true; n.e2e = true }
+                    else if !(a is .Fail) { return .None }
+                    n.phase = .Drain
+                } else if a is .Next { n.phase = .Drain }
+                else if s.change != .None { return .None }
+                else if a is .Rebuild { n.change = .Compatible; n.app = 2 }
+                else if a is .Drift { n.change = .Incompatible; n.phase = .Drain }
+                else { n.change = .Failed }
+            },
+            .Drain => { n.app = 0; n.phase = .Release }
+            .Release => {
+                n.containers = false
+                if s.command == .Test { n.volume = false }
+                n.scratch = false
+                n.phase = .Exit
+            },
+            .Exit => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolRun) -> Observation {
+        match m.rule {
+            .Frozen => {
+                if s.drift && (s.compiled || s.containers || s.passed || s.app != 0) { return .Violation }
+                if s.compiled || (s.drift && s.phase == .Exit) { return observe(!s.drift || !s.compiled, s.drift) }
+            },
+            .Plan => {
+                if s.app != 0 || s.containers || s.volume || s.phase == .Provision { return .Violation }
+                if s.phase == .Exit { return observe(!s.printed || s.compiled, !s.printed) }
+            },
+            .Cleanup | .Disposable => {
+                if s.app != 0 && (!s.containers || !s.volume) { return .Violation }
+                if s.phase == .Release && s.app != 0 { return .Violation }
+                if s.phase == .Exit {
+                    if s.app != 0 || s.containers || s.scratch { return .Violation }
+                    if m.rule is .Disposable { return observe(!s.volume, s.interrupted) }
+                    if s.change != .None { return observe(s.volume, s.interrupted) }
+                }
+            },
+            .Watch => {
+                if s.app == 2 && s.change != .Compatible { return .Violation }
+                if s.phase == .Live && s.change != .None {
+                    return observe(s.app == (if s.change == .Failed { 1 } else { 2 }), s.change == .Failed)
+                }
+                if s.change == .Incompatible && s.phase == .Exit { return observe(s.app == 0, true) }
+            },
+            .Gates => {
+                if s.e2e && (!s.uncached || !s.passed || !s.ready) { return .Violation }
+                if s.phase == .Drain && s.uncached {
+                    return observe(!s.e2e || s.app == 1, !s.passed)
+                }
+            },
+        }
+        .Pending
+    }
+}
+
+priv fn tool_port(raw: str, minimum: u64) -> bool {
+    let number = std.num.parse_u64(raw) ?? return false
+    raw == "$number" && number >= minimum && number <= 65535
+}
+
+priv fn tool_dev_target(i: u64) -> Observation {
+    let profile = if tool_bit(i, 1) { "external" } else { "local" }
+    let target = if tool_bit(i, 2) { "aws" } else { "self-hosted" }
+    let ports = ["1", "65535", "65536", "0001", "0", "80@host"]
+    let env = std.sys.EnvMap.from([("SENKETSU_SECURITY_PROFILE", profile), ("SENKETSU_TARGET", target)]) ?? return .Violation
+    provide { std.sys.Env.Fixed(move env) } {
+        let allowed = (try validate_security()).is_ok() && !external_security() && tool_port(ports[i / 4], 1)
+        tool_gate(allowed, i == 0 || i == 4)
+    }
+}
+
+priv fn tool_cron_request(i: u64) -> Observation {
+    let names = ["job", "daily.v2", "../job", "/other", "-option", "bad?"]
+    let ids = ["", "a", "b".repeat(128), "c".repeat(129), "bad id", "bad\n"]
+    let name = names[i % 6]
+    let id = ids[i / 6]
+    let accepted = id.len() <= 128
+    for b in id.chars() { if b <= 32 || b >= 127 { accepted = false } }
+    for pos in 0..name.len() {
+        let b = name.byte(pos)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '_' && !(pos > 0 && (b == '.' || b == '-')) {
+            accepted = false
+        }
+    }
+    let expected = i % 6 < 2 && i / 6 < 3
+    if !accepted { return tool_gate(false, expected) }
+    let req = http.ClientRequest.new(.Post, "http://127.0.0.1:9400/dev/cron/$name")
+    if !id.is_empty() { req.headers.set("X-Senketsu-Cron-Execution", id) ?? return .Violation }
+    observe(expected && req.url.ends_with("/$name") && req.method == .Post
+        && (req.headers.get("x-senketsu-cron-execution") ?? "") == id, false)
+}
+
+priv fn tool_dashboard_build(i: u64) -> Observation {
+    let index = tool_bit(i, 1)
+    let prebuilt = tool_bit(i, 2)
+    let run = tool_bit(i, 4)
+    let inputs = if tool_bit(i, 8) { "new" } else { "src" }
+    let outputs = if tool_bit(i, 16) { "changed" } else { "dist" }
+    let reuse = if prebuilt { index } else { run && index && "$inputs $outputs" == "src dist" }
+    tool_gate(reuse, (i & 3) == 3 || i == 5)
+}
+
+priv fn tool_sanitized(i: u64, fork_cmd: bool) -> Vec<str> {
+    let keys = ["SENKETSU_DB_ORDERS", "SENKETSU_CACHE_MAIN", "SENKETSU_SECRET_X", "SENKETSU_SQL", "SENKETSU_TEST_DATABASE_URL", "SENKETSU_ENTRY"]
+    let kept: Vec<str> = []
+    for j in 0..keys.len() {
+        let key = keys[j]
+        if !tool_bit(i, 1 << j) || key.starts_with("SENKETSU_SECRET_") { continue }
+        if fork_cmd {
+            if key == "SENKETSU_SQL" || key == "SENKETSU_TEST_DATABASE_URL" { continue }
+        } else if key.starts_with("SENKETSU_DB_") || key.starts_with("SENKETSU_CACHE_") { continue }
+        kept.push(key.clone())
+    }
+    kept
+}
+
+priv fn tool_build_environment(i: u64) -> Observation {
+    let kept = tool_sanitized(i, false)
+    for key in kept {
+        if key != "SENKETSU_SQL" && key != "SENKETSU_TEST_DATABASE_URL" && key != "SENKETSU_ENTRY" { return .Violation }
+    }
+    observe(kept.contains("SENKETSU_ENTRY") == tool_bit(i, 32), i % 8 != 0)
+}
+
+priv fn tool_namespace_environment(i: u64) -> Observation {
+    let kept = tool_sanitized(i * 4, true)
+    let expected: Vec<str> = if i >= 8 { ["SENKETSU_ENTRY"] } else { [] }
+    observe(kept == expected, i % 8 != 0)
+}
+
+priv fn tool_test_environment(i: u64) -> Observation {
+    let env: Map<str, str> = Map.new()
+    let keys = ["db", "cache", "secret", "port", "storage", "dashboard", "SENKETSU_RUNTIME"]
+    for j in 0..keys.len() { if tool_bit(i, 1 << j) { env.insert(keys[j].clone(), "development") } }
+    for key in ["db", "cache", "secret", "dashboard", "SENKETSU_RUNTIME"] { let _ = env.remove(key) }
+    env.insert("port", "ephemeral")
+    env.insert("storage", "scratch")
+    if tool_bit(i, 128) { env.insert("secret", "fresh") }
+    for key in keys { if env.lookup(key) == .Some("development") { return .Violation } }
+    observe((env.lookup("secret") == .Some("fresh")) == (i >= 128) && env.contains("port") && env.contains("storage"), i % 128 != 0)
+}
+
+priv fn tool_test_services(i: u64) -> Observation {
+    let app = if tool_bit(i, 1) { "sdk_test" } else { "orders" }
+    let cache = if tool_bit(i, 2) { "test-redis" } else { "cart" }
+    let db_key = (Database { name: app.clone() }).env_key() ?? return .Violation
+    let cache_key = std.text.ascii_upper_str(cache).replace("-", "_")
+    if db_key == "SENKETSU_DB_SDK_TEST" || cache_key == "TEST_REDIS" { return tool_gate(false, i % 4 == 0) }
+    let run = i / 4
+    let dbs = ["$run/$app", "$run/_sdk_test", "$run/_broker_test"]
+    let caches = ["$run/$cache", "$run/_test"]
+    observe(i % 4 == 0 && dbs[0] != dbs[1] && dbs[0] != dbs[2] && dbs[1] != dbs[2] && caches[0] != caches[1], false)
+}
+
+priv fn tool_managed_resources(i: u64) -> Observation {
+    let projects = ["checkout-a/app", "checkout-b/app", "checkout-a/other", "checkout-a/entry"]
+    let bindings: Map<str, str> = Map.new()
+    for w in 0..projects.len() {
+        let resources = if tool_bit(i, 1 << w) { ["cart", "users"] } else { ["users", "cart"] }
+        for name in resources {
+            let id = "${projects[w]}/redis-$name"
+            let supplied = tool_bit(i, 16) && name == "users"
+            bindings.insert("$w:$name", if supplied { "external" } else { id })
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for w in 0..projects.len() {
+        let a = bindings.get("$w:cart") ?? return .Violation
+        let b = bindings.get("$w:users") ?? return .Violation
+        if !a.ends_with("-cart") || !seen.insert(a) { return .Violation }
+        if i >= 16 { if b != "external" { return .Violation } }
+        else if !b.ends_with("-users") || !seen.insert(b) { return .Violation }
+    }
+    observe(seen.len() == (if i >= 16 { 4 } else { 8 }), i >= 16)
+}
+
+test "proof tools-install-integrity" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ToolInstaller, ToolArchive, u8>("tools-install-integrity", ToolInstaller {})
+        assert_rule<ToolRunner, ToolRun, ToolRunEvent>("tools-locked-build", ToolRunner { rule: .Frozen })
+        assert_inputs("tools-dev-target", 24, tool_dev_target)
+        assert_inputs("tools-cron-request", 36, tool_cron_request)
+        assert_rule<ToolRunner, ToolRun, ToolRunEvent>("tools-plan-effects", ToolRunner { rule: .Plan })
+        assert_inputs("tools-managed-resources", 32, tool_managed_resources)
+        assert_rule<ToolRunner, ToolRun, ToolRunEvent>("tools-run-cleanup", ToolRunner { rule: .Cleanup })
+        assert_rule<ToolRunner, ToolRun, ToolRunEvent>("tools-watch-replacement", ToolRunner { rule: .Watch })
+        assert_inputs("tools-dashboard-build", 32, tool_dashboard_build)
+        assert_inputs("tools-build-environment", 64, tool_build_environment)
+        assert_inputs("tools-test-environment", 256, tool_test_environment)
+        assert_inputs("tools-test-services", 8, tool_test_services)
+    }
+}
+test "proof tools-test-gates" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ToolRunner, ToolRun, ToolRunEvent>("tools-test-gates", ToolRunner { rule: .Gates })
+        assert_rule<ToolRunner, ToolRun, ToolRunEvent>("tools-test-cleanup", ToolRunner { rule: .Disposable })
+        assert_inputs("tools-namespace-environment", 16, tool_namespace_environment)
+    }
+}
+
+priv fn tool_checkout_local(i: u64) -> Observation {
+    let sockets = ["unix:///var/run/docker.sock", "unix:///tmp/local", "tcp://host", "unix://relative"]
+    let socket = sockets[i % 4]
+    let qualified = if tool_bit(i, 4) { "../entry" } else { "api.main" }
+    let local = !tool_bit(i, 8) && !tool_bit(i, 16)
+    let loopback = !tool_bit(i, 32) && !tool_bit(i, 64)
+    let managed = !tool_bit(i, 128) && !tool_bit(i, 256)
+    let accepted = local && loopback && managed && !tool_bit(i, 512) && socket.starts_with("unix:///")
+        && !qualified.contains("/") && qualified.split(".").len() >= 2
+    tool_gate(accepted, i < 2)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ToolPortState {
+    request: u64,
+    busy: bool,
+    exact: u64 = 0,
+    automatic: u64 = 0,
+    owner: u8 = 0,
+}
+@derive(Copy)
+priv struct ToolPorts {}
+
+impl SafetyRule<ToolPortState, u8> for ToolPorts {
+    fn init(_m: Self, mut out: Vec<ToolPortState>) {
+        for i in 0..5 {
+            for busy in [false, true] { out.push(ToolPortState { request: i, busy }) }
+        }
+    }
+    fn actions(_m: Self, _s: ToolPortState, mut out: Vec<u8>) {
+        out.push(1)
+        out.push(2)
+    }
+    fn step(_m: Self, s: ToolPortState, a: u8) -> Option<ToolPortState> {
+        if (a == 1 && s.exact != 0) || (a == 2 && s.automatic != 0) { return .None }
+        let ports = ["1023", "1024", "65535", "65536", "01024"]
+        let raw = ports[s.request]
+        let n = s
+        let result: u64 = 1
+        if tool_port(raw, 1024) {
+            let preferred = std.num.parse_u64(raw) ?? return .None
+            if s.owner == 0 && !s.busy {
+                n.owner = a
+                result = preferred
+            } else if a == 2 {
+                result = 1024 + (preferred - 1024 + 1) % 64512
+            }
+        }
+        if a == 1 { n.exact = result } else { n.automatic = result }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: ToolPortState) -> Observation {
+        if s.exact > 1 && s.exact == s.automatic { return .Violation }
+        if s.exact == 0 || s.automatic == 0 { return .Pending }
+        if s.request != 1 && s.request != 2 { return observe(s.exact == 1 && s.automatic == 1, true) }
+        let requested: u64 = if s.request == 1 { 1024 } else { 65535 }
+        let fallback: u64 = if s.request == 1 { 1025 } else { 1024 }
+        if s.busy { return observe(s.exact == 1 && s.automatic == fallback, true) }
+        if s.exact == 1 { return observe(s.automatic == requested, true) }
+        observe(s.exact == requested && s.automatic == fallback, false)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolWatch { Absent, Starting, Running, Stopping, Stopped, Failed }
+@derive(Copy, Eq, Hash)
+priv struct ToolSession {
+    record: ToolWatch = .Absent,
+    id: u8 = 0,
+    owner: u8 = 0,
+    inherited: bool = false,
+    listener: u8 = 0,
+    healthy: bool = false,
+    stop: u8 = 0,
+    stopped: u8 = 0,
+    attached: bool = false,
+    detached: bool = false,
+    refused: bool = false,
+    log_owner: u8 = 0,
+    log: u8 = 0,
+    diagnostic: bool = false,
+}
+@derive(Copy)
+priv enum ToolSessionRule { Exclusive, Ready, Status, Stop, Log }
+@derive(Copy)
+priv enum ToolSessionOp { Start, Transfer, BadLock, Bind, Collision, Health, Restart, Attach, Detach, Stop, Timeout, Tick, Crash, Diagnostic }
+@derive(Copy)
+priv struct ToolSupervisor { rule: ToolSessionRule }
+
+priv fn tool_watch_status(s: ToolSession) -> ToolWatch {
+    if s.owner == 0 && (s.record is .Starting | .Running | .Stopping) { return .Failed }
+    s.record
+}
+
+impl SafetyRule<ToolSession, ToolSessionOp> for ToolSupervisor {
+    fn init(_m: Self, mut out: Vec<ToolSession>) { out.push(ToolSession {}) }
+    fn actions(m: Self, _s: ToolSession, mut out: Vec<ToolSessionOp>) {
+        for op in [ToolSessionOp.Start, .Transfer, .BadLock, .Bind, .Collision, .Health, .Restart,
+            .Attach, .Detach, .Stop, .Timeout, .Tick, .Crash] { out.push(op) }
+        if m.rule is .Log { out.push(.Diagnostic) }
+    }
+    fn step(_m: Self, s: ToolSession, a: ToolSessionOp) -> Option<ToolSession> {
+        let n = s
+        if a is .Start {
+            if s.owner != 0 { n.refused = true; return .Some(n) }
+            if s.id >= 2 { return .None }
+            let id = s.id + 1
+            return .Some(ToolSession { id, owner: id, record: .Starting, stop: s.stop, log: tool_watch_event("starting watch"), log_owner: id })
+        }
+        if s.owner == 0 { return .None }
+        if a is .Crash { n.owner = 0; n.inherited = false; return .Some(n) }
+        if !s.inherited {
+            if a is .BadLock { n.owner = 0; return .Some(n) }
+            if !(a is .Transfer) { return .None }
+            n.inherited = true
+            return .Some(n)
+        }
+        match a {
+            .Bind | .Collision if s.record == .Starting && s.listener == 0 => {
+                n.listener = if a is .Bind { s.id } else { 3 }
+            },
+            .Health if s.listener != 0 => n.healthy = true,
+            .Restart if s.record == .Running => {
+                n.listener = 0
+                n.healthy = false
+                n.record = .Starting
+            },
+            .Attach => n.attached = true,
+            .Detach if s.attached => { n.attached = false; n.detached = true }
+            .Diagnostic => {
+                n.diagnostic = true
+                let event = tool_watch_event("compiler: private")
+                n.log = n.log | event
+            },
+            .Stop => n.stop = s.id,
+            .Timeout if s.stop != 0 => n.attached = false,
+            .Tick => {
+                if s.record == .Stopping {
+                    n.stopped = s.owner
+                    n.record = .Stopped
+                    n.owner = 0
+                    n.inherited = false
+                    n.stop = 0
+                    n.log = n.log | tool_watch_event("stopped")
+                } else if s.stop == s.id { n.record = .Stopping }
+                else if s.record == .Starting && s.listener == s.owner && s.healthy {
+                    n.record = .Running
+                    n.log = n.log | tool_watch_event("watch ready")
+                } else { return .None }
+            },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolSession) -> Observation {
+        let status = tool_watch_status(s)
+        if s.id == 0 { return .Pending }
+        match m.rule {
+            .Exclusive => {
+                if s.owner != 0 && s.owner != s.id { return .Violation }
+                if s.inherited && s.owner == 0 { return .Violation }
+                if s.inherited { return observe(s.log_owner == s.owner, s.refused) }
+            },
+            .Ready => {
+                if status == .Running { return observe(s.listener == s.id && s.healthy && s.inherited, false) }
+                if s.listener == 3 && s.healthy { return observe(status != .Running, true) }
+            },
+            .Status => {
+                let listed = s.owner != 0 && !(s.record is .Stopped | .Failed)
+                let active = status is .Starting | .Running | .Stopping
+                if listed != active { return .Violation }
+                if s.record == .Running { return observe((status == .Failed) == (s.owner == 0), !active) }
+            },
+            .Stop => {
+                if status == .Stopping && s.stop != s.id { return .Violation }
+                if s.stopped != 0 { return observe(s.stopped == s.id && s.record == .Stopped, false) }
+                if s.detached && s.stop != 0 && s.stop != s.id && status == .Running {
+                    return observe(s.owner == s.id, true)
+                }
+            },
+            .Log => {
+                if s.log > 7 || !tool_bit(s.log.to_u64(), 1) || s.log_owner != s.id { return .Violation }
+                if status == .Starting && !s.inherited && s.log != 1 { return .Violation }
+                if status == .Running { return observe(s.log == 3, s.diagnostic && s.id == 2) }
+            },
+        }
+        .Pending
+    }
+}
+
+priv fn tool_watch_event(message: str) -> u8 {
+    match message {
+        "starting watch" => 1,
+        "watch ready" => 2,
+        "stopped" => 4,
+        _ => 0,
+    }
+}
+
+test "proof tools-checkout-local" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-checkout-local", 1024, tool_checkout_local)
+        assert_rule<ToolPorts, ToolPortState, u8>("tools-session-port", ToolPorts {})
+        assert_rule<ToolSupervisor, ToolSession, ToolSessionOp>("tools-session-exclusive", ToolSupervisor { rule: .Exclusive })
+        assert_rule<ToolSupervisor, ToolSession, ToolSessionOp>("tools-session-ready", ToolSupervisor { rule: .Ready })
+        assert_rule<ToolSupervisor, ToolSession, ToolSessionOp>("tools-session-status", ToolSupervisor { rule: .Status })
+        assert_rule<ToolSupervisor, ToolSession, ToolSessionOp>("tools-session-stop", ToolSupervisor { rule: .Stop })
+        assert_rule<ToolSupervisor, ToolSession, ToolSessionOp>("tools-session-log", ToolSupervisor { rule: .Log })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolCopyStage { Idle, Staged, Object, Pg, Cache, Moved, Complete, Aborted, Stranded }
+@derive(Copy, Eq, Hash)
+priv struct ToolCopy {
+    stage: ToolCopyStage = .Idle,
+    source: u8,
+    original: u8,
+    sibling: u8,
+    destination: u8 = 0,
+    rows: u8 = 0,
+    credential: u8 = 0,
+    aof: u8 = 0,
+    expires: u8 = 0,
+    volume_owners: u8 = 1,
+    active: u8 = 0,
+    contenders: u8 = 0,
+    denied: bool = false,
+    pending: bool = false,
+    files: bool = false,
+    staged: bool = false,
+    mutated: bool = false,
+}
+@derive(Copy)
+priv enum ToolCopyRule { Run, Locks, Database, Queues, Cache, Independent, Rollback }
+@derive(Copy)
+priv enum ToolCopyAction { From, To, Duplicate, Stop, Lock, Next, Fail, Crash, Write }
+@derive(Copy)
+priv struct ToolFork { rule: ToolCopyRule }
+
+impl SafetyRule<ToolCopy, ToolCopyAction> for ToolFork {
+    fn init(_m: Self, mut out: Vec<ToolCopy>) {
+        for rows in [1u8, 253u8, 255u8] {
+            out.push(ToolCopy { source: rows, original: rows, sibling: rows & 3 })
+        }
+    }
+    fn actions(_m: Self, _s: ToolCopy, mut out: Vec<ToolCopyAction>) {
+        for op in [ToolCopyAction.From, .To, .Duplicate, .Stop, .Lock, .Next, .Fail, .Crash, .Write] { out.push(op) }
+    }
+    fn step(_m: Self, s: ToolCopy, a: ToolCopyAction) -> Option<ToolCopy> {
+        let n = s
+        match a {
+            .From | .To | .Duplicate => {
+                let bit: u8 = if a is .From { 1 } else { 2 }
+                let identity: u8 = if a is .From { 1 } else if a is .To { 2 } else { 4 }
+                if s.pending || (s.active & bit) != 0 {
+                    n.denied = true
+                } else {
+                    n.active = s.active + bit
+                    n.contenders = s.contenders | identity
+                    if bit == 2 && s.destination == 0 { n.destination = 4 }
+                }
+            },
+            .Stop => { n.active = 0; n.contenders = 0 }
+            .Lock if s.stage == .Idle => {
+                if s.active != 0 || s.destination != 0 { n.denied = true }
+                else { n.pending = true; n.stage = .Staged }
+            },
+            .Next if s.pending => {
+                match s.stage {
+                    .Staged => { n.staged = true; n.stage = .Object }
+                    .Object => {
+                        n.volume_owners = s.volume_owners | 2
+                        n.rows = s.source
+                        for excluded in [4u8, 8u8, 16u8, 32u8, 64u8, 128u8] { n.rows = n.rows & ~excluded }
+                        n.credential = 2
+                        n.stage = .Pg
+                    },
+                    .Pg => {
+                        n.volume_owners = s.volume_owners | 4
+                        n.aof = s.source & 3
+                        n.expires = 9
+                        n.stage = .Cache
+                    },
+                    .Cache => { n.files = s.staged; n.staged = false; n.stage = .Moved }
+                    .Moved => {
+                        n.destination = n.rows
+                        n.pending = false
+                        n.stage = .Complete
+                    },
+                    _ => return .None,
+                }
+            },
+            .Fail | .Crash if s.pending && s.stage != .Stranded => {
+                if a is .Crash { n.stage = .Stranded }
+                else {
+                    n.files = false
+                    n.staged = false
+                    n.volume_owners = s.volume_owners & ~6
+                    n.rows = 0
+                    n.credential = 0
+                    n.aof = 0
+                    n.expires = 0
+                    n.pending = false
+                    n.stage = .Aborted
+                }
+            },
+            .Write if s.stage == .Complete && (s.active & 2) != 0 => {
+                n.destination = 8
+                n.aof = 8
+                n.mutated = true
+            },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolCopy) -> Observation {
+        if s.source != s.original || s.volume_owners & 1 == 0 { return .Violation }
+        match m.rule {
+            .Run => {
+                if s.active > 3 || (s.contenders & 6) == 6 || (s.pending && s.active != 0) { return .Violation }
+                if ((s.contenders & 6) != 0) != ((s.active & 2) != 0) { return .Violation }
+                if s.stage == .Stranded && s.denied { return observe(s.active == 0, true) }
+                if s.active == 3 { return observe(!s.pending, false) }
+            },
+            .Locks => {
+                if s.pending && (s.destination != 0 || s.active != 0) { return .Violation }
+                if s.stage == .Staged { return observe(s.pending && s.volume_owners == 1, s.denied) }
+                if s.stage == .Idle && s.denied { return observe(!s.pending, true) }
+            },
+            .Database => {
+                if s.stage == .Complete {
+                    return observe(s.rows == s.original % 4 && s.credential != 1 && s.credential != 0, s.source > 3)
+                }
+            },
+            .Queues => {
+                if s.stage is .Pg | .Cache | .Moved | .Complete {
+                    return observe(s.rows < 4 && s.rows == s.original % 4, s.original >= 4)
+                }
+            },
+            .Cache => {
+                if s.stage == .Complete && !s.mutated { return observe(s.aof == s.sibling && s.expires == 9, false) }
+                if s.stage == .Aborted { return observe(s.aof == 0 && s.expires == 0 && !s.files, true) }
+            },
+            .Independent => {
+                if s.stage == .Complete {
+                    let changed = s.destination != s.sibling && s.aof != s.sibling
+                    return observe(s.sibling == s.original % 4 && changed == s.mutated && s.files, s.mutated)
+                }
+            },
+            .Rollback => {
+                if s.stage == .Complete { return observe(s.files && !s.pending && s.volume_owners == 7, false) }
+                if s.stage == .Aborted {
+                    return observe(!s.files && !s.staged && !s.pending && s.volume_owners == 1 && s.credential == 0, true)
+                }
+                if s.stage == .Stranded { return observe(s.pending && s.destination == 0, true) }
+            },
+        }
+        .Pending
+    }
+}
+
+priv fn tool_fork_inputs(i: u64) -> Observation {
+    let src = ["app.blood:a", "package.lock:b", "1.up.sql:c"]
+    let dst: Vec<str> = []
+    for j in 0..src.len() {
+        let k = if i < 8 { j } else { src.len() - 1 - j }
+        dst.push(if tool_bit(i, 1 << k) { "changed" } else { src[k].clone() })
+    }
+    dst.sort()
+    let same = dst == ["1.up.sql:c", "app.blood:a", "package.lock:b"]
+    let executed = if same { "destination" } else { "" }
+    observe(executed != "source" && (executed == "destination") == (i % 8 == 0), i % 8 != 0)
+}
+
+priv fn tool_fork_volumes(i: u64) -> Observation {
+    let names: Vec<str> = []
+    if tool_bit(i, 1) { names.push("from-pg") }
+    if tool_bit(i, 2) { names.push("from-redis") }
+    if tool_bit(i, 4) { names.push("to-pg") }
+    if tool_bit(i, 8) { names.push("from-extra") }
+    let attached = tool_bit(i, 16)
+    let options = tool_bit(i, 32)
+    let driver = if tool_bit(i, 64) { "remote" } else { "local" }
+    let busy = tool_bit(i, 128)
+    let allowed = names == ["from-pg", "from-redis"] && !attached && !options && driver == "local" && !busy
+    tool_gate(allowed, i == 3)
+}
+
+priv fn tool_fork_workers(i: u64) -> Observation {
+    let command = ["pg-source", "pg-target", "redis"]
+    let role = command[i % 3]
+    let cached = tool_bit(i / 3, 1)
+    let needs_source = role != "pg-target"
+    let volume_safe = !tool_bit(i / 3, 2)
+    let flags: Vec<str> = ["--pull", "never", "--network", "none"]
+    if needs_source { flags.push("source:readonly") }
+    let pulled = !cached && !flags.contains("never")
+    let running = (cached || pulled) && (!needs_source || volume_safe)
+    let external = running && !flags.contains("none")
+    let source_write = running && needs_source && !flags.contains("source:readonly")
+    let should_run = i >= 3 && i < 6 || i == 10
+    observe(running == should_run && !pulled && !external && !source_write, !should_run)
+}
+
+priv fn tool_fork_objects(i: u64) -> Observation {
+    let names = ["cart.lock", "cart.obj", "cart.obj.revision", "foreign.obj", "cart.tmp"]
+    let file = names[i % 5]
+    let single_regular = !tool_bit(i / 5, 1) && !tool_bit(i / 5, 2)
+    let private = !tool_bit(i / 5, 4) && !tool_bit(i / 5, 8)
+    let valid = single_regular && private && file.starts_with("cart.") && !file.ends_with(".tmp")
+    let copied = valid && !file.ends_with(".lock")
+    observe(valid == (i < 3) && copied == (i == 1 || i == 2), !copied)
+}
+
+priv fn tool_fork_postgres(i: u64) -> Observation {
+    let version: u64 = if tool_bit(i, 1) { 16 } else { 17 }
+    let clean = !tool_bit(i, 2)
+    let databases = if tool_bit(i, 4) { "extra,postgres,shop" } else { "postgres,shop" }
+    let history: Vec<str> = []
+    if !tool_bit(i, 8) && !tool_bit(i, 16) {
+        history.push("1_base:a")
+        history.push(if tool_bit(i, 32) { "2_shop:c" } else { "2_shop:b" })
+    }
+    let migrations: Vec<str> = ["1_base:a", "2_shop:b"]
+    let safe = version == 17 && clean && databases == "postgres,shop" && !history.is_empty()
+    for row in history { if !migrations.contains(row) { safe = false } }
+    tool_gate(safe, i == 0)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolSmokeStage { Validate, Boot, Request, Stop, Done }
+@derive(Copy, Eq, Hash)
+priv struct ToolSmokeState {
+    stage: ToolSmokeStage = .Validate,
+    path: u64,
+    runner: bool = false,
+    owner: u8 = 0,
+    ready: bool = false,
+    gets: u8 = 0,
+    status: u8 = 0,
+    success: bool = false,
+}
+@derive(Copy)
+priv struct ToolSmoke {}
+
+impl SafetyRule<ToolSmokeState, u8> for ToolSmoke {
+    fn init(_m: Self, mut out: Vec<ToolSmokeState>) {
+        for i in 0..6 { out.push(ToolSmokeState { path: i }) }
+    }
+    fn actions(_m: Self, _s: ToolSmokeState, mut out: Vec<u8>) {
+        for code in [0u8, 1u8, 2u8, 3u8] { out.push(code) }
+    }
+    fn step(_m: Self, s: ToolSmokeState, a: u8) -> Option<ToolSmokeState> {
+        let n = s
+        match s.stage {
+            .Validate => {
+                let paths = ["/readyz", "/orders/1", "//host", "/a/../b", "-H", "/a?q"]
+                let path = paths[s.path]
+                if !path.starts_with("/") || path.starts_with("//") || path.contains("..") || path.contains("?") {
+                    n.stage = .Done
+                } else { n.runner = true; n.stage = .Boot }
+            },
+            .Boot => {
+                n.owner = if a == 0 { 0 } else if a == 1 { 2 } else { 1 }
+                n.ready = a == 1 || a == 3
+                n.stage = if n.owner == 1 && n.ready { .Request } else { .Stop }
+            },
+            .Request => {
+                n.gets += 1
+                n.status = a
+                n.success = a == 2
+                n.stage = .Stop
+            },
+            .Stop => { n.runner = false; n.stage = .Done }
+            .Done => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: ToolSmokeState) -> Observation {
+        if s.gets > 0 && (s.owner != 1 || !s.ready || s.path >= 2 || s.gets > 1) { return .Violation }
+        if s.stage != .Done { return .Pending }
+        observe(!s.runner && s.success == (s.gets == 1 && s.status == 2), !s.success)
+    }
+}
+
+test "proof tools-run-ownership" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ToolFork, ToolCopy, ToolCopyAction>("tools-run-ownership", ToolFork { rule: .Run })
+        assert_rule<ToolFork, ToolCopy, ToolCopyAction>("tools-fork-locks", ToolFork { rule: .Locks })
+        assert_inputs("tools-fork-inputs", 16, tool_fork_inputs)
+        assert_inputs("tools-fork-volumes", 256, tool_fork_volumes)
+        assert_inputs("tools-fork-workers", 12, tool_fork_workers)
+        assert_inputs("tools-fork-objects", 80, tool_fork_objects)
+        assert_inputs("tools-fork-postgres", 64, tool_fork_postgres)
+        assert_rule<ToolFork, ToolCopy, ToolCopyAction>("tools-fork-database-copy", ToolFork { rule: .Database })
+        assert_rule<ToolFork, ToolCopy, ToolCopyAction>("tools-fork-queues", ToolFork { rule: .Queues })
+        assert_rule<ToolFork, ToolCopy, ToolCopyAction>("tools-fork-cache", ToolFork { rule: .Cache })
+        assert_rule<ToolFork, ToolCopy, ToolCopyAction>("tools-fork-independent", ToolFork { rule: .Independent })
+        assert_rule<ToolFork, ToolCopy, ToolCopyAction>("tools-fork-rollback", ToolFork { rule: .Rollback })
+    }
+}
+test "proof tools-smoke" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ToolSmoke, ToolSmokeState, u8>("tools-smoke", ToolSmoke {})
+    }
+}
+
+priv fn tool_local_observer(i: u64, mcp_mode: bool) -> bool {
+    let ports = ["80", "1024", "65535", "0", "65536", "80@host"]
+    let port = ports[i % 6]
+    let flags = i / 6
+    let profile = if tool_bit(flags, 1) { "external" } else { "local" }
+    let target = if tool_bit(flags, 2) { "gcp" } else { "self-hosted" }
+    let mode = if tool_bit(flags, 4) { "managed" } else { "mtls" }
+    let env = std.sys.EnvMap.from([("SENKETSU_SECURITY_PROFILE", profile), ("SENKETSU_TARGET", target),
+        ("SENKETSU_DATA_MODE", mode)]) ?? return false
+    provide { std.sys.Env.Fixed(move env) } {
+        let dev = !tool_bit(flags, 8)
+        let bind_all = tool_bit(flags, 16)
+        let preview = tool_bit(flags, 32)
+        (try validate_security()).is_ok() && !external_security() && dev && !bind_all
+            && (!mcp_mode || !preview) && tool_port(port, if mcp_mode { 1024 } else { 1 })
+    }
+}
+
+priv fn tool_debug_local(i: u64) -> Observation {
+    tool_gate(tool_local_observer(i, false), i % 192 < 3)
+}
+
+priv fn tool_mcp_local(i: u64) -> Observation {
+    tool_gate(tool_local_observer(i, true), i == 1 || i == 2)
+}
+
+priv fn tool_debug_inputs(i: u64) -> Observation {
+    let commands = ["rows", "list", "trace", "insert"]
+    let cmd = commands[i % 4]
+    let flags = i / 4
+    let resource = if tool_bit(flags, 1) { "../dev" } else { "orders" }
+    let limit: u64 = if tool_bit(flags, 2) { 201 } else { 200 }
+    let offset: u64 = if tool_bit(flags, 4) { 1000001 } else { 1000000 }
+    let status: u64 = if tool_bit(flags, 4) { 99 } else { 599 }
+    let prefix: u64 = if tool_bit(flags, 4) { 1025 } else { 1024 }
+    let filters: Vec<str> = if tool_bit(flags, 8) { ["limit", "limit"] } else { ["limit"] }
+    let seen: Set<str> = Set.new()
+    for filter in filters { if !seen.insert(filter.clone()) { return tool_gate(false, i < 3) } }
+    let permitted = match cmd {
+        "rows" => valid_name(resource, "database") && offset <= 1_000_000,
+        "list" => valid_name(resource, "bucket") && prefix > 0 && prefix <= 1024,
+        "trace" => valid_name(resource, "service") && status >= 100 && status < 600,
+        _ => false,
+    }
+    tool_gate(permitted && limit > 0 && limit <= 200, i < 3)
+}
+
+priv fn tool_debug_sql(i: u64) -> Observation {
+    let starts = ["SELECT ", " select ", "DELETE ", "SELECTED "]
+    let ends = ["1", "1; ", "a;b", "1 --end", "1 /*stop*/", "1\0", "1".repeat(8185), "1".repeat(8186)]
+    let raw = "${starts[i % 4]}${ends[i / 4]}"
+    let normalized = std.text.ascii_upper_str(raw.trim())
+    let statement = if normalized.ends_with(";") { normalized[..normalized.len() - 1].clone() } else { normalized.clone() }
+    let valid = raw.len() <= 8192 && statement.starts_with("SELECT ") && !statement.contains(";")
+        && !statement.contains("--") && !statement.contains("/*") && !statement.contains("\0")
+    let expected = (i % 4 < 2 && i < 8) || i == 24
+    if !valid { return tool_gate(false, expected) }
+    let request = DbExploreRequest { database: "orders", action: "query", sql: raw.clone() }
+    let sent = std.json.decode<DbExploreRequest>(std.json.encode(request)) ?? return .Violation
+    observe(expected && sent.action == "query" && sent.sql == raw && sent.values.is_empty(), false)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolReadStage { Input, Fetch, Project, Response }
+@derive(Copy, Eq, Hash)
+priv struct ToolRead {
+    stage: ToolReadStage = .Input,
+    requests: u8 = 0,
+    port: u16 = 9400,
+    input: u64 = 0,
+    size: u64 = 0,
+    elapsed: u64 = 0,
+    http_status: u16 = 0,
+    malformed: bool = false,
+    reply: u64 = 0,
+    success: bool = false,
+    diagnostics: u8 = 0,
+}
+@derive(Copy)
+priv struct ToolReadModel { mcp_mode: bool }
+
+impl SafetyRule<ToolRead, u8> for ToolReadModel {
+    fn init(_m: Self, mut out: Vec<ToolRead>) { out.push(ToolRead {}) }
+    fn actions(_m: Self, _s: ToolRead, mut out: Vec<u8>) {
+        for code in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8] { out.push(code) }
+    }
+    fn step(m: Self, s: ToolRead, a: u8) -> Option<ToolRead> {
+        let n = s
+        match s.stage {
+            .Input => {
+                n.input = 65536 + a.to_u64()
+                if m.mcp_mode && n.input > 65536 {
+                    n.stage = .Response
+                } else {
+                    let url = "http://127.0.0.1:${s.port}/dev/traces"
+                    let req = http.ClientRequest.new(.Get, url)
+                    if req.method != .Get || req.url != "http://127.0.0.1:9400/dev/traces" {
+                        n.diagnostics = 2
+                        n.stage = .Response
+                        return .Some(n)
+                    }
+                    n.requests += 1
+                    n.stage = .Fetch
+                }
+            },
+            .Fetch => {
+                let statuses = [200u16, 302u16, 500u16, 200u16, 200u16, 200u16]
+                n.http_status = statuses[a.to_u64()]
+                n.elapsed = if a == 3 { 15001 } else if a == 5 { 3001 } else { 2999 }
+                n.size = if a == 4 { 4194305 } else { 4194304 }
+                let timeout: u64 = if m.mcp_mode { 3000 } else { 15000 }
+                if n.http_status == 200 && n.elapsed <= timeout && n.size <= 4194304 { n.stage = .Project }
+                else { n.stage = .Response; n.diagnostics = 1 }
+            },
+            .Project => {
+                n.malformed = a == 1
+                n.reply = if a == 2 { 524289 } else { 524288 }
+                n.success = !n.malformed && !(m.mcp_mode && n.reply > 524288)
+                if !n.success { n.diagnostics = 1 }
+                n.stage = .Response
+            },
+            .Response => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolRead) -> Observation {
+        if s.requests > 1 || s.diagnostics > 1 || s.port != 9400 { return .Violation }
+        if s.stage != .Response { return .Pending }
+        let invalid = s.size > 4 * 1024 * 1024 || s.elapsed > 15000 || s.http_status != 200 || s.malformed
+            || (m.mcp_mode && (s.input > 64 * 1024 || s.elapsed > 3000 || s.reply > 512 * 1024))
+        if (s.requests == 0) != (m.mcp_mode && s.input > 64 * 1024) { return .Violation }
+        observe(s.success != invalid && (s.success || s.requests == 0 || s.diagnostics == 1), invalid)
+    }
+}
+
+priv fn tool_debug_trace(i: u64) -> Observation {
+    let ids = ["a", if tool_bit(i, 1) { "a" } else { "b" }, "a"]
+    let services = ["orders", "billing", "worker"]
+    let status = [201u64, 200u64, 200u64]
+    let filter = if tool_bit(i, 2) { "billing" } else { "orders" }
+    let code: u64 = if tool_bit(i, 4) { 201 } else { 200 }
+    let selected: Vec<str> = []
+    for k in 0..ids.len() {
+        if services[k] == filter && status[k] == code && !selected.contains(ids[k]) { selected.push(ids[k].clone()) }
+    }
+    let result: Vec<str> = []
+    for k in 0..ids.len() {
+        if !selected.contains(ids[k]) { continue }
+        let span = Span { id: "$k", parent: "root", service: services[k].clone(), kind: "db", name: "lookup",
+            resource: "orders", detail: "private", start_us: k }
+        let safe = std.json.decode<ToolDebugSpan>(std.json.encode(span)) ?? return .Violation
+        if std.json.encode(safe).contains("private") || safe.service != services[k] { return .Violation }
+        result.push(safe.service)
+    }
+    let count: u64 = match i { 2 => 1, 3 | 5 => 3, 4 => 2, _ => 0 }
+    observe(result.len() == count && (result.contains("worker") == result.contains("orders")), count == 0)
+}
+
+@derive(std.Json)
+priv struct ToolDebugSpan {
+    id: str, parent: str, name: str, service: str, kind: str, resource: str, start_us: u64, duration_us: u64, ok: bool,
+}
+
+priv fn tool_debug_metric(i: u64) -> Observation {
+    let labels = if tool_bit(i, 1) { ["a", "a"] } else { ["a", "b"] }
+    let series = if tool_bit(i, 2) { ["east", "east"] } else { ["east", "west"] }
+    let samples = ["-1.5e-2", "0", "not-a-number", "1e999"]
+    let value = std.num.parse_f64(samples[(i / 4) % 4]) ?? return tool_gate(false, i == 0 || i == 4)
+    let lookup = if tool_bit(i, 16) { "missing" } else { "requests" }
+    let keys: Set<str> = Set.new()
+    let points: Map<str, str> = Map.new()
+    let valid = value.is_finite()
+    for label in labels {
+        if !metric_identifier(label, 32) || !keys.insert(label.clone()) { valid = false }
+    }
+    for place in series {
+        let key = "requests-$place"
+        if points.contains(key) { valid = false }
+        points.insert(key, "requests")
+    }
+    let found = points.lookup("requests-east") == .Some(lookup)
+    tool_gate(valid && found, i == 0 || i == 4)
+}
+
+priv fn tool_debug_rows(i: u64) -> Observation {
+    let row: Vec<Option<str>> = if tool_bit(i, 1) { [.Some("value"), .None] } else { [.None] }
+    let response = DbExploreResult { columns: ["field"], rows: [row],
+        total: if tool_bit(i, 2) { 0 } else { 1 }, error: if tool_bit(i, 4) { "private" } else { "" } }
+    let wire = if tool_bit(i, 8) { r#"{"columns":["field"],"rows":[[5]],"total":1}"# } else { std.json.encode(response) }
+    let result = std.json.decode<DbExploreResult>(wire) ?? return tool_gate(false, i == 0)
+    let safe = result.error.is_empty() && result.total >= result.rows.len()
+    for cells in result.rows { if cells.len() != result.columns.len() { safe = false } }
+    if !safe { return tool_gate(false, i == 0) }
+    observe(i == 0 && result.rows[0][0].is_none() && !std.json.encode(result).contains("private"), false)
+}
+
+@derive(std.Json)
+priv struct ToolObject {
+    key: str, size: u64, revision: str, etag: str, content_type: str,
+}
+
+priv fn tool_debug_bucket(i: u64) -> Observation {
+    let keys = ["other", "a.1", "ab", "a.2"]
+    let prefix = if i >= 6 { "a." } else { "a" }
+    let offset = (i / 2) % 3
+    let limit = i % 2 + 1
+    let result: Vec<str> = []
+    let matching: u64 = 0
+    for key in keys {
+        if !key.starts_with(prefix) { continue }
+        matching += 1
+        if matching <= offset || result.len() == limit { continue }
+        let item = ObjectAttrs { key: key.clone(), size: 8, revision: "rev", etag: "tag", content_type: "text", metadata: Map.new() }
+        item.metadata.insert("private", "hidden")
+        let projected = std.json.decode<ToolObject>(std.json.encode(item)) ?? return .Violation
+        if std.json.encode(projected).contains("hidden") { return .Violation }
+        result.push(projected.key)
+    }
+    let expected = ["a.1", "a.1,ab", "ab", "ab,a.2", "a.2", "a.2", "a.1", "a.1,a.2", "a.2", "a.2", "", ""]
+    observe(std.text.join(result, ",") == expected[i], i >= 6)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ToolTraceId { id: str }
+
+priv fn tool_mcp_tools(i: u64) -> Observation {
+    let names = ["service_catalog", "metrics_list", "trace_list", "trace_get", "postgres_query", "cron"]
+    let args = ["{}", r#"{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#, r#"{"id":"00000000000000000000000000000000"}"#,
+        r#"{"id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#, r#"{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://other"}"#,
+        r#"{"id":"abc"}"#, r#"{"port":9000}"#]
+    let name = names[i % 6]
+    let raw = args[i / 6]
+    let page = match name {
+        "service_catalog" => "catalog",
+        "metrics_list" => "metrics",
+        "trace_list" | "trace_get" => "traces",
+        _ => "",
+    }
+    let allowed = !page.is_empty() && raw == "{}"
+    if name == "trace_get" {
+        let query = std.json.decode<ToolTraceId>(raw) ?? return tool_gate(false, i == 9)
+        allowed = query.id.len() == 32 && std.enc.is_lower_hex(query.id) && query.id != "0".repeat(32)
+    }
+    let expected = i < 3 || i == 9
+    if !allowed { return tool_gate(false, expected) }
+    let url = "http://127.0.0.1:9400/dev/$page"
+    let req = http.ClientRequest.new(.Get, url)
+    let paths = ["/dev/catalog", "/dev/metrics", "/dev/traces", "/dev/traces"]
+    observe(expected && req.method == .Get && req.url.ends_with(paths[i % 6]), false)
+}
+
+@derive(std.Json)
+priv struct ToolMcpSummary { id: str, service: str, method: str, status: u16, duration_us: u64 }
+@derive(std.Json)
+priv struct ToolMcpLink { id: str, parent: str, kind: str, start_us: u64, duration_us: u64, ok: bool }
+@derive(std.Json)
+priv struct ToolMcpService { name: str, calls: Vec<str>, routes: Vec<Route> }
+
+priv fn tool_mcp_projection(i: u64) -> Observation {
+    let secret = "private"
+    let noise = if i >= 4 { secret.clone() } else { "" }
+    let result = match i % 4 {
+        0 => {
+            let svc = Service { name: "shop", description: noise, calls: ["cart"] }
+            let projected = std.json.decode<ToolMcpService>(std.json.encode(svc)) ?? return .Violation
+            if projected.name != "shop" || projected.calls.len() != 1 { return .Violation }
+            std.json.encode(projected)
+        },
+        1 => {
+            let counters: Map<str, u64> = Map.new()
+            for key in ["senketsu_trace_bytes", "senketsu_requests_total", noise] {
+                if key == "senketsu_trace_bytes" || key == "senketsu_requests_total" { counters.insert(key.clone(), 1) }
+            }
+            if counters.len() != 2 { return .Violation }
+            std.json.encode(counters)
+        },
+        2 => {
+            let summaries: Vec<ToolMcpSummary> = []
+            for j in 0..22 {
+                if summaries.len() == 20 { break }
+                let t = Trace { id: "$j", method: "GET", service: "shop", path: noise.clone(), started_ms: 0 }
+                summaries.push(std.json.decode<ToolMcpSummary>(std.json.encode(t)) ?? return .Violation)
+            }
+            if summaries.len() != 20 || summaries[19].id != "19" { return .Violation }
+            std.json.encode(summaries)
+        },
+        _ => {
+            let spans: Vec<ToolMcpLink> = []
+            for id in ["wanted", "other"] {
+                if id != "wanted" { continue }
+                let span = Span { id: id.clone(), parent: "root", name: noise.clone(), service: "cart", kind: "db",
+                    resource: noise.clone(), detail: noise.clone(), start_us: 1 }
+                spans.push(std.json.decode<ToolMcpLink>(std.json.encode(span)) ?? return .Violation)
+            }
+            if spans.len() != 1 || spans[0].parent != "root" { return .Violation }
+            std.json.encode(spans)
+        },
+    }
+    observe(!result.contains(secret) && !result.contains("other"), i >= 4)
+}
+
+test "proof tools-debug-local" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-debug-local", 384, tool_debug_local)
+        assert_inputs("tools-debug-inputs", 64, tool_debug_inputs)
+        assert_inputs("tools-debug-sql", 32, tool_debug_sql)
+        assert_rule<ToolReadModel, ToolRead, u8>("tools-debug-response", ToolReadModel { mcp_mode: false })
+        assert_inputs("tools-debug-trace", 8, tool_debug_trace)
+        assert_inputs("tools-debug-metric", 32, tool_debug_metric)
+        assert_inputs("tools-debug-rows", 16, tool_debug_rows)
+        assert_inputs("tools-debug-bucket", 12, tool_debug_bucket)
+        assert_inputs("tools-mcp-local", 384, tool_mcp_local)
+        assert_inputs("tools-mcp-tools", 42, tool_mcp_tools)
+        assert_inputs("tools-mcp-projection", 8, tool_mcp_projection)
+        assert_rule<ToolReadModel, ToolRead, u8>("tools-mcp-bounds", ToolReadModel { mcp_mode: true })
+    }
+}
+
+priv fn tool_openapi_document(i: u64) -> Observation {
+    let versions = ["3.0.2", "3.1.0", "3.2.0", "2.0", "3.1.x"]
+    let parts = versions[i % 5].split(".")
+    let flags = i / 5
+    let bytes: u64 = if tool_bit(flags, 1) { 1048577 } else { 1048576 }
+    let depth: u64 = if tool_bit(flags, 2) { 33 } else { 32 }
+    let keys = ["openapi", "info", "paths", if tool_bit(flags, 4) { "paths" } else { "components" }]
+    let fields: Set<str> = Set.new()
+    let valid = !tool_bit(flags, 8) && bytes <= 1048576 && depth <= 32
+    for key in keys { if !fields.insert(key.clone()) { valid = false } }
+    if tool_bit(flags, 16) { let _ = fields.insert("servers") }
+    if parts.len() != 3 { return tool_gate(false, i < 2) }
+    let patch: Option<u64> = try std.num.parse_u64(parts[2])
+    let supported = parts.len() == 3 && parts[0] == "3" && (parts[1] == "0" || parts[1] == "1")
+        && patch.is_some() && !fields.contains("servers")
+    tool_gate(valid && supported, i < 2)
+}
+
+priv fn tool_closure(edges: [u64], start: u64) -> u64 {
+    let visited = start
+    loop {
+        let prior = visited
+        for k in 0..edges.len() {
+            if tool_bit(visited, 1 << k) { visited = visited | edges[k] }
+        }
+        if visited == prior { break }
+    }
+    visited
+}
+
+priv fn tool_openapi_schema(i: u64) -> Observation {
+    let refs = [2u64, 4u64, if tool_bit(i, 1) { 1u64 } else { 0u64 }]
+    let reference = if tool_bit(i, 2) { "https://other/schema" } else { "#/components/schemas/Book" }
+    let required = if tool_bit(i, 4) { "missing" } else { "title" }
+    let fields: Vec<str> = ["title", "rating"]
+    let count: u64 = if tool_bit(i, 8) { 129 } else { 128 }
+    let scalar = if tool_bit(i, 16) { "unknown" } else { "string" }
+    let accepted = reference.starts_with("#/components/schemas/") && fields.contains(required)
+        && count <= 128 && scalar == "string"
+    for j in 0..refs.len() {
+        if tool_bit(tool_closure(refs, refs[j]), 1 << j) { accepted = false }
+    }
+    tool_gate(accepted, i == 0)
+}
+
+priv fn tool_identifier(name: str, limit: u64) -> bool {
+    if name.is_empty() || name.len() > limit || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for k in 1..name.len() {
+        let b = name.byte(k)
+        if b != '_' && !std.text.is_ascii_digit(b) && !std.text.is_ascii_alpha(b) { return false }
+    }
+    true
+}
+
+priv fn tool_openapi_identifiers(i: u64) -> Observation {
+    let ids = ["Get", "get_1", "fn", "resolve", "copy", "clone", "9get", "get\n", "x".repeat(64)]
+    let id = ids[i % 9]
+    let reserved: Vec<str> = ["fn", "resolve", "copy", "clone"]
+    let operations: Set<str> = Set.new()
+    let params: Set<str> = Set.new()
+    let _ = operations.insert("other")
+    let _ = params.insert("path:id")
+    let unique = operations.insert(if tool_bit(i / 9, 1) { "other" } else { id.clone() })
+        && params.insert(if tool_bit(i / 9, 2) { "path:id" } else { "query:id" })
+    tool_gate(unique && tool_identifier(id, 63) && !reserved.contains(id), i < 2)
+}
+
+priv fn tool_openapi_signature(i: u64) -> Observation {
+    let methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "TRACE"]
+    let method = methods[i % 6]
+    let flags = i / 6
+    let body = tool_bit(flags, 1)
+    let response: u64 = if tool_bit(flags, 2) { 204 } else { 201 }
+    let declared = if tool_bit(flags, 4) { "book" } else { "id" }
+    let path = if tool_bit(flags, 8) { "/books/partial-{id}" } else { "/books/{id}" }
+    let accepted = match method {
+        "GET" => !body,
+        "POST" | "PUT" | "PATCH" | "DELETE" => body,
+        _ => false,
+    }
+    let matched = path.ends_with("/{${declared}}")
+    let json = !tool_bit(flags, 16)
+    let extra_success = tool_bit(flags, 32)
+    tool_gate(accepted && matched && response <= 203 && json && !extra_success, i == 0 || (i >= 7 && i <= 10))
+}
+
+priv fn tool_service_catalog() -> Catalog {
+    Catalog { app: "app", services: [
+        Service { name: "front", calls: ["books"] },
+        Service { name: "books", routes: [
+            Route { method: "GET", path: "/books", public: true },
+            Route { method: "POST", path: "/books" },
+            Route { method: "GET", path: "/passthrough", public: true },
+        ] },
+    ] }
+}
+
+priv fn tool_openapi_catalog(i: u64) -> Observation {
+    let plan = tool_service_catalog()
+    let route = plan.services[1].routes[0].clone()
+    if tool_bit(i, 1) { plan.services[1].routes.push(route) }
+    if tool_bit(i, 2) { plan.services[1].name = "other" }
+    let method = if tool_bit(i, 4) { "PATCH" } else { "GET" }
+    let path = if tool_bit(i, 8) { "/books/*" } else { "/books" }
+    let keys: Map<str, bool> = Map.new()
+    for service in plan.services {
+        if service.name != "books" { continue }
+        for r in service.routes {
+            let key = "${r.method} ${r.path}"
+            if keys.contains(key) { return tool_gate(false, i == 0) }
+            keys.insert(key, r.public)
+        }
+    }
+    tool_gate(keys.contains("$method $path"), i == 0)
+}
+
+priv fn tool_openapi_exposure(i: u64) -> Observation {
+    let plan = tool_service_catalog()
+    plan.services[1].routes[0].public = tool_bit(i, 1)
+    plan.services[1].routes[1].public = tool_bit(i, 2)
+    let gateway = tool_bit(i, 4)
+    let methods: Vec<str> = []
+    let models: u64 = 0
+    for verb in ["GET", "POST"] {
+        for r in plan.services[1].routes {
+            if r.method != verb || r.path != "/books" || (gateway && !r.public) { continue }
+            methods.push(verb.clone())
+            models = models | (if verb == "GET" { 1 } else { 4 })
+        }
+    }
+    let linked = tool_closure([2u64, 8u64, 0u64, 0u64], models)
+    let expected = [15u64, 15u64, 15u64, 15u64, 0u64, 11u64, 4u64, 15u64]
+    observe(linked == expected[i] && methods.contains("GET") == (i != 4 && i != 6)
+        && methods.contains("POST") == (i != 4 && i != 5), gateway && i != 7)
+}
+
+priv fn tool_resolve(gateway: bool, caller: str) -> Client needs { std.sys.Env } fails { CallError } {
+    let plan = tool_service_catalog()
+    if !gateway { return plan.resolve(caller, "books")? }
+    validate_security() ?? fail .Configuration
+    if external_security() { fail .Configuration }
+    let origin = std.sys.Env.var("SENKETSU_GATEWAY") ?? fail .Configuration
+    plan.client(caller, "books", origin)?
+}
+
+priv fn tool_openapi_resolution(i: u64) -> Observation {
+    let gateway = tool_bit(i, 1)
+    let caller = if tool_bit(i, 2) { "other" } else { "front" }
+    let profile = if tool_bit(i, 4) { "external" } else { "local" }
+    let peer = if tool_bit(i, 8) { "http://other@bad" } else { "http://127.0.0.1:3400" }
+    let edge = if tool_bit(i, 16) { "http://edge?bad" } else { "https://edge" }
+    let env = std.sys.EnvMap.from([("SENKETSU_SECURITY_PROFILE", profile), ("SENKETSU_SERVICE_BOOKS", peer.clone()),
+        ("SENKETSU_GATEWAY", edge.clone())]) ?? return .Violation
+    let expected = if gateway { (i & 22) == 0 } else { (i & 10) == 0 }
+    provide { std.sys.Env.Fixed(move env) } {
+        let client = tool_resolve(gateway, caller) ?? return tool_gate(false, expected)
+        observe(expected && client.target == "books" && client.origin == (if gateway { edge } else { peer }), false)
+    }
+}
+
+priv fn tool_call_context() -> Context {
+    Context { trace: Trace { id: "a".repeat(32), service: "front", method: "GET", path: "/", started_ms: 0 },
+        start: 0, prefix: "b".repeat(14) }
+}
+
+priv fn tool_openapi_context(i: u64) -> Observation {
+    let gateway = tool_bit(i, 1)
+    let env = std.sys.EnvMap.from([("SENKETSU_SERVICE_BOOKS", "http://books"), ("SENKETSU_GATEWAY", "http://edge")]) ?? return .Violation
+    provide { std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let client = tool_resolve(gateway, "front") ?? return .Violation
+        let ctx = tool_call_context()
+        let field: RequestField<str> = RequestField { name: "tenant" }
+        if tool_bit(i, 2) { field.set(mut ctx, "private") ?? return .Violation }
+        http.ClientStubCtrl.on_post("/books", 200, "true")
+        let _ = client.call<str, bool>(mut ctx, "POST", "/books", "input") ?? return .Violation
+        let sent = http.ClientStubCtrl.requests()
+        if sent.len() != 1 { return .Violation }
+        let parent = sent[0].headers.get("traceparent") ?? return .Violation
+        let value = sent[0].headers.get("x-senketsu-meta-ctx-tenant")
+        if value is .Some(raw) && (field.decode(raw) ?? "") != "private" { return .Violation }
+        observe(parent.starts_with("00-${ctx.id()}-") && value.is_some() == (i == 2), i == 3)
+    }
+}
+
+@derive(http.Query)
+priv struct ToolQuery { q: str }
+
+priv fn tool_openapi_target(i: u64) -> Observation {
+    let values = ["ok", "a ?#%", "x".repeat(2048), "x".repeat(2049), "", ".", "..", "a/b", "b\\c", "\n"]
+    let queries = ["x&y", "q".repeat(8192), "q".repeat(8193)]
+    let value = values[i % 10]
+    let query = queries[i / 10]
+    let expected = i < 3
+    if value.is_empty() || value == "." || value == ".." || value.len() > 2048 || query.len() > 8192 {
+        return tool_gate(false, expected)
+    }
+    for c in value.chars() {
+        if c < 32 || c == 127 || c == '/' || c == '\\' { return tool_gate(false, expected) }
+    }
+    let path = "/books/"
+    std.url.encode_component(mut path, value)
+    if !valid_path(path) { return .Violation }
+    let suffix = http.format_query(ToolQuery { q: query.clone() })
+    path.push("?$suffix")
+    if path.len() > 8192 { return tool_gate(false, expected) }
+    observe(expected && path.ends_with("?q=x%26y") && (i != 1 || path == "/books/a%20%3F%23%25?q=x%26y"), false)
+}
+
+priv fn tool_openapi_response(i: u64) -> Observation {
+    let statuses = [200u16, 201u16, 299u16, 302u16, 404u16, 503u16]
+    let code = statuses[i % 6]
+    let body = if i >= 6 { "not-json" } else { "42" }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let client = tool_service_catalog().client("front", "books", "http://books") ?? return .Violation
+        let ctx = tool_call_context()
+        http.ClientStubCtrl.on_post("/books", code, body)
+        let result = try client.call<str, u64>(mut ctx, "POST", "/books", "data")
+        let valid = match result {
+            .Ok(value) => i < 3 && value == 42,
+            .Err(.Status(status)) => i % 6 >= 3 && status == code,
+            .Err(.InvalidResponse) => i >= 6 && i < 9,
+            _ => false,
+        }
+        observe(valid && http.ClientStubCtrl.request_count() == 1, i >= 3)
+    }
+}
+
+test "proof tools-openapi-document" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-openapi-document", 160, tool_openapi_document)
+        assert_inputs("tools-openapi-schema", 32, tool_openapi_schema)
+        assert_inputs("tools-openapi-identifiers", 36, tool_openapi_identifiers)
+        assert_inputs("tools-openapi-signature", 384, tool_openapi_signature)
+        assert_inputs("tools-openapi-catalog", 16, tool_openapi_catalog)
+        assert_inputs("tools-openapi-exposure", 8, tool_openapi_exposure)
+        assert_inputs("tools-openapi-resolution", 32, tool_openapi_resolution)
+        assert_inputs("tools-openapi-context", 4, tool_openapi_context)
+        assert_inputs("tools-openapi-target", 30, tool_openapi_target)
+        assert_inputs("tools-openapi-response", 12, tool_openapi_response)
+    }
+}
+
+priv fn tool_graphql_documents(i: u64) -> Observation {
+    let schema_bytes: u64 = if tool_bit(i, 1) { 1048577 } else { 1048576 }
+    let schema_tokens: u64 = if tool_bit(i, 2) { 32769 } else { 32768 }
+    let operation_bytes: u64 = if tool_bit(i, 4) { 65537 } else { 65536 }
+    let operation_tokens: u64 = if tool_bit(i, 8) { 4097 } else { 4096 }
+    let definitions = ["Query", if tool_bit(i, 16) { "query" } else { "Book" }]
+    let fields: Vec<str> = ["books", "title"]
+    let requested = if tool_bit(i, 32) { "missing" } else { "title" }
+    let fragments: Vec<str> = if tool_bit(i, 64) { [] } else { ["Fields"] }
+    let unused_type = if tool_bit(i, 128) { "Unknown" } else { "Book" }
+    let sdl = schema_bytes <= 1048576 && schema_tokens <= 32768 && definitions[1] != "query"
+        && definitions[1] == unused_type
+    let operations = operation_bytes <= 65536 && operation_tokens <= 4096 && fields.contains(requested)
+        && fragments.contains("Fields")
+    tool_gate(sdl && operations, i == 0)
+}
+
+priv fn tool_graphql_subset(i: u64) -> Observation {
+    let kinds = ["query", "mutation", "subscription", "fragment-only"]
+    let kind = kinds[i % 4]
+    let op_name = if tool_bit(i, 4) { "" } else { "Find" }
+    let field = if tool_bit(i, 8) { "__typename" } else { "title" }
+    let directives: Vec<str> = if tool_bit(i, 16) { ["skip"] } else { [] }
+    let result = if tool_bit(i, 32) { "interface" } else { "object" }
+    let inputs = if tool_bit(i, 64) { [2u64, 1u64] } else { [2u64, 0u64] }
+    let one_of = tool_bit(i, 128)
+    let executable = (kind == "query" || kind == "mutation") && !op_name.is_empty()
+        && directives.is_empty() && !field.starts_with("__")
+    let supported = result == "object" && !one_of && !tool_bit(tool_closure(inputs, inputs[0]), 1)
+    tool_gate(executable && supported, i < 2)
+}
+
+priv fn tool_graphql_shape(i: u64) -> Observation {
+    let names = ["bookTitle", "bookID", "book_id", "A".repeat(65), "_hidden"]
+    let wire = names[i % 5]
+    let fields: Set<str> = Set.new()
+    let _ = fields.insert("book_id")
+    let mapped = ""
+    for j in 0..wire.len() {
+        let ch = wire.byte(j)
+        if j > 0 && ch >= 'A' && ch <= 'Z' && letter(wire.byte(j - 1)) { mapped.push("_") }
+        let part = wire[j..j+1].clone()
+        mapped.push(std.text.ascii_lower_str(part))
+    }
+    let name_ok = tool_identifier(wire, 64) && fields.insert(mapped)
+    let flags = i / 5
+    let operations: u64 = if tool_bit(flags, 1) { 33 } else { 32 }
+    let lists: u64 = if tool_bit(flags, 2) { 5 } else { 4 }
+    let depth: u64 = if tool_bit(flags, 4) { 17 } else { 16 }
+    let record: u64 = if tool_bit(flags, 8) { 129 } else { 128 }
+    let variants: u64 = if tool_bit(flags, 16) { 129 } else { 128 }
+    let records: u64 = if tool_bit(flags, 32) { 9 } else { 8 }
+    let valid = operations <= 32 && lists <= 4 && depth <= 16 && record <= 128
+        && variants <= 128 && records * record <= 1024
+    tool_gate(name_ok && valid, i == 0)
+}
+
+@derive(std.Json)
+priv struct ToolVariables {
+    @std.Json(rename: "bookID")
+    book_id: str,
+    @std.Json(omit_empty)
+    limit: Option<i32> = .None,
+}
+@derive(std.Json)
+priv struct ToolGqlRequest {
+    query: str,
+    @std.Json(rename: "operationName")
+    operation_name: str,
+    variables: ToolVariables,
+}
+@derive(std.Json)
+priv struct ToolGqlReply {
+    data: Option<Vec<Option<str>>>,
+    errors: Vec<str> = [],
+}
+
+priv fn tool_graphql_request(i: u64) -> Observation {
+    let paths = ["/graphql", "/internal/v2", "//outside", "https://outside", "/a/../g", "/g?q=1"]
+    let path = paths[i % 6]
+    if !valid_path(path) { return tool_gate(false, i % 6 < 2) }
+    let first = i < 6
+    let operations = ["Find", "Change", "Identity", "Name", "Private"]
+    let start: u64 = if first { 1 } else { 2 }
+    let used = tool_closure([4u64, 16u64, 8u64, 0u64, 0u64], start)
+    let parts: Vec<str> = []
+    for j in 0..operations.len() {
+        if tool_bit(used, 1 << j) { parts.push(operations[j].clone()) }
+    }
+    let request = ToolGqlRequest { query: std.text.join(parts, " "), operation_name: parts[0].clone(),
+        variables: ToolVariables { book_id: "user-supplied" } }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let peer = tool_service_catalog().client("front", "books", "http://books") ?? return .Violation
+        http.ClientStubCtrl.on_post(path, 200, "true")
+        let ctx = tool_call_context()
+        let _ = peer.call<ToolGqlRequest, bool>(mut ctx, "POST", path, request) ?? return .Violation
+        let sent = http.ClientStubCtrl.requests()
+        if sent.len() != 1 || sent[0].url != "http://books$path" || sent[0].method != .Post { return .Violation }
+        let .Json { data } = sent[0].body else { return .Violation }
+        let wire = std.json.decode<ToolGqlRequest>(data) ?? return .Violation
+        let expected = if first { "Find Identity Name" } else { "Change Private" }
+        observe(wire.query == expected && wire.variables.book_id == "user-supplied" && wire.query.starts_with(wire.operation_name), false)
+    }
+}
+
+priv fn tool_graphql_wire(i: u64) -> Observation {
+    let id = if tool_bit(i, 1) { "a\"b" } else { "book" }
+    let limit: Option<i32> = if tool_bit(i, 2) { .Some(0) } else { .None }
+    let body = std.json.encode(ToolVariables { book_id: id.clone(), limit })
+    let cursor = std.json.Cursor.new(body)
+    let field = cursor.field("bookID") ?? return .Violation
+    if (field.as_str() ?? "") != id || body.contains("book_id") || body.contains("null") { return .Violation }
+    let present = (cursor.get_field("limit") ?? return .Violation).is_some()
+    let reply = if tool_bit(i, 4) { r#"{"data":[null,"x"]}"# } else { r#"{"data":["x"]}"# }
+    let decoded = std.json.decode<ToolGqlReply>(reply) ?? return .Violation
+    let items = decoded.data ?? return .Violation
+    observe(present == tool_bit(i, 2) && items[0].is_none() == tool_bit(i, 4), !limit.is_some())
+}
+
+priv fn tool_graphql_response(i: u64) -> Observation {
+    let cases = [r#"{"data":["ok"]}"#, r#"{"data":[null],"errors":["missing"]}"#,
+        r#"{"data":null,"errors":["missing"]}"#, r#"{"data":null}"#, "invalid"]
+    let expected = i < 3
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let peer = tool_service_catalog().client("front", "books", "http://books") ?? return .Violation
+        if i < 10 { http.ClientStubCtrl.on_post("/graphql", if i < 5 { 200 } else { 503 }, cases[i % 5]) }
+        let ctx = tool_call_context()
+        let response = peer.call<str, ToolGqlReply>(mut ctx, "POST", "/graphql", "query") ?? return tool_gate(false, expected)
+        if response.data.is_none() && response.errors.is_empty() { return tool_gate(false, expected) }
+        observe(expected && response.data.is_some() == (i < 2) && response.errors.is_empty() == (i == 0), i > 0)
+    }
+}
+
+priv fn tool_grpc_roots(i: u64) -> Observation {
+    let names = ["common/id.proto", "../id.proto", "books.proto", "link.proto", "pipe.proto"]
+    let name = names[i % 5]
+    let size: u64 = if tool_bit(i / 5, 1) { 4194305 } else { 4194304 }
+    let descriptor: u64 = if tool_bit(i / 5, 2) { 4194305 } else { 4194304 }
+    let count: u64 = if tool_bit(i / 5, 4) { 257 } else { 256 }
+    let paths: Set<str> = Set.new()
+    let _ = paths.insert("books.proto")
+    let regular = name != "link.proto" && name != "pipe.proto"
+    let safe = regular && !name.contains("../") && paths.insert(name.clone())
+    tool_gate(safe && size <= 4194304 && descriptor <= 4194304 && count <= 256, i == 0)
+}
+
+priv fn tool_rpc_methods(service: str, exposed: str, gateway: bool, imported: bool) -> Option<Vec<str>> {
+    let methods: Vec<str> = []
+    let matched = false
+    if gateway == exposed.is_empty() || !imported { return .None }
+    for name in ["shop.Books", "common.Ids"] {
+        if service.is_empty() {
+            if name != "shop.Books" { continue }
+        } else if name != service { continue }
+        let rpc: Vec<str> = if name == "shop.Books" { ["Get", "Internal"] } else { ["Echo"] }
+        for method in rpc {
+            if gateway && exposed != name && exposed != "$name.$method" { continue }
+            matched = true
+            methods.push("/$name/$method")
+        }
+    }
+    if matched { .Some(methods) } else { .None }
+}
+
+priv fn tool_grpc_selection(i: u64) -> Observation {
+    let services = ["", "shop.Books", "common.Ids", "shop.Books.Get", "Missing"]
+    let result = tool_rpc_methods(services[i % 5], "", false, i < 5)
+    let methods = result ?? return tool_gate(false, i < 3)
+    let internal = methods == ["/shop.Books/Get", "/shop.Books/Internal"]
+    let shared = methods == ["/common.Ids/Echo"]
+    observe((internal && i < 2) || (shared && i == 2), i == 2)
+}
+
+priv fn tool_grpc_unary(i: u64) -> Observation {
+    let counts = [0u64, 1u64, 256u64, 257u64]
+    let n = counts[i % 4]
+    let selectors: u64 = if tool_bit(i, 4) { 257 } else { 256 }
+    let package_name = if tool_bit(i, 8) { "" } else { "books" }
+    let syntax = if tool_bit(i, 16) { "proto2" } else { "proto3" }
+    let client_streaming = tool_bit(i, 32)
+    let server_streaming = tool_bit(i, 64)
+    let streaming = tool_bit(i, 128)
+    let valid = syntax == "proto3" && !package_name.is_empty() && selectors <= 256
+    let emitted: u64 = 0
+    for _ in 0..n {
+        if emitted >= 256 || (!streaming && (client_streaming || server_streaming)) { valid = false; break }
+        emitted += 1
+    }
+    let expected = if i < 128 { i == 1 || i == 2 } else { i % 32 == 1 || i % 32 == 2 }
+    tool_gate(valid && emitted > 0, expected)
+}
+
+priv fn tool_grpc_exposure(i: u64) -> Observation {
+    if i >= 14 {
+        let mask = (i - 14) % 16
+        let streaming = i >= 30
+        let selected: Vec<str> = []
+        let rpc = ["Lookup", "List", "Count", "Echo"]
+        for k in 0..4 { if tool_bit(mask, 1 << k) { selected.push(rpc[k].clone()) } }
+        let allowed = mask == 1 || (streaming && mask != 0)
+        let routes = tool_shelf(selected, streaming) ?? return tool_gate(false, allowed)
+        let observed: u64 = 0
+        for route in routes {
+            observed = observed | match route.path {
+                "/catalog.v1.Shelf/Lookup" => 1u64,
+                "/catalog.v1.Shelf/List" => 2u64,
+                "/catalog.v1.Shelf/Count" => 4u64,
+                "/catalog.v1.Shelf/Echo" => 8u64,
+                _ => return .Violation,
+            }
+        }
+        return observe(allowed && observed == mask, false)
+    }
+    let selectors = ["", "shop.Books", "shop.Books.Get", "shop.Books.Internal", "common.Ids", "shop.Books.*", "shop.Missing"]
+    let result = tool_rpc_methods("shop.Books", selectors[i % 7], i >= 7, true)
+    let expected = i == 0 || (i >= 8 && i <= 10)
+    let methods = result ?? return tool_gate(false, expected)
+    let get = methods.contains("/shop.Books/Get")
+    let private_rpc = methods.contains("/shop.Books/Internal")
+    observe(expected && get == (i != 10) && private_rpc == (i != 9) && methods.len() == (if i < 9 { 2 } else { 1 }), i >= 9)
+}
+
+priv fn tool_grpc_loopback(i: u64) -> Observation {
+    let ports = [1024u64, 9400u64, 65535u64]
+    let port = ports[i % 3]
+    let endpoint = http.parse_url("http://127.0.0.1:$port") ?? return .Violation
+    let delays = [1999u64, 2001u64]
+    let connect = delays[(i / 3) % 2]
+    let rpc = delays[i / 6]
+    let channel = connect <= 2000
+    let reply = channel && rpc <= 2000
+    observe(endpoint.host == "127.0.0.1" && reply == (i < 3) && channel == (i % 6 < 3), !reply)
+}
+
+test "proof tools-graphql-documents" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-graphql-documents", 256, tool_graphql_documents)
+        assert_inputs("tools-graphql-subset", 256, tool_graphql_subset)
+        assert_inputs("tools-graphql-shape", 320, tool_graphql_shape)
+        assert_inputs("tools-graphql-request", 12, tool_graphql_request)
+        assert_inputs("tools-graphql-wire", 8, tool_graphql_wire)
+        assert_inputs("tools-graphql-response", 15, tool_graphql_response)
+        assert_inputs("tools-grpc-roots", 40, tool_grpc_roots)
+        assert_inputs("tools-grpc-selection", 10, tool_grpc_selection)
+        assert_inputs("tools-grpc-unary", 256, tool_grpc_unary)
+        assert_inputs("tools-grpc-exposure", 46, tool_grpc_exposure)
+        assert_inputs("tools-grpc-loopback", 12, tool_grpc_loopback)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolGenerator { Openapi, Graphql, Grpc }
+@derive(Copy, Eq, Hash)
+priv enum ToolDestination { New, Generated, Edited, Link, Input, Manifest }
+@derive(Copy, Eq, Hash)
+priv enum ToolOutputStep { Check, Generate, Acquire, Inspect, Replace, Done, Error }
+@derive(Copy, Eq, Hash)
+priv struct ToolOutput {
+    generator: ToolGenerator,
+    destination: ToolDestination,
+    step: ToolOutputStep = .Check,
+    gateway: bool,
+    published: u64,
+    prior: u64,
+    staged: u64 = 0,
+    backup: u64 = 0,
+    competitor: bool = false,
+    locked: bool = false,
+    repeated: bool = false,
+}
+@derive(Copy)
+priv enum ToolOutputRule { Graphql, Grpc, Repeat }
+@derive(Copy)
+priv enum ToolOutputOp { Continue, Error, Contend, Retry }
+@derive(Copy)
+priv struct ToolPublication { rule: ToolOutputRule }
+
+priv fn tool_generated_set(kind: ToolGenerator, public_only: bool) -> u64 {
+    match kind {
+        .Openapi => {
+            let plan = tool_service_catalog()
+            let selected: u64 = 0
+            for r in plan.services[1].routes {
+                if r.path != "/books" || (public_only && !r.public) { continue }
+                selected = selected | (if r.method == "GET" { 4 } else { 8 })
+            }
+            selected
+        },
+        .Graphql => tool_closure([2u64, 4u64, 8u64, 0u64], 1),
+        .Grpc => {
+            let selector = if public_only { "shop.Books.Get" } else { "" }
+            let methods = tool_rpc_methods("", selector, public_only, true) ?? return 0
+            methods.len() * 8
+        },
+    }
+}
+
+impl SafetyRule<ToolOutput, ToolOutputOp> for ToolPublication {
+    fn init(m: Self, mut out: Vec<ToolOutput>) {
+        for kind in [ToolGenerator.Graphql, .Grpc, .Openapi] {
+            if (m.rule is .Graphql && kind != .Graphql) || (m.rule is .Grpc && kind != .Grpc) { continue }
+            for path in [ToolDestination.New, .Generated, .Edited, .Link, .Input, .Manifest] {
+                if m.rule is .Repeat && !(path is .New | .Generated) { continue }
+                let prior: u64 = if path == .New { 0 } else { 1 }
+                for gateway in [false, true] {
+                    out.push(ToolOutput { generator: kind, destination: path, prior, published: prior, gateway })
+                }
+            }
+        }
+    }
+    fn actions(_m: Self, _s: ToolOutput, mut out: Vec<ToolOutputOp>) {
+        for op in [ToolOutputOp.Continue, .Error, .Contend, .Retry] { out.push(op) }
+    }
+    fn step(_m: Self, s: ToolOutput, a: ToolOutputOp) -> Option<ToolOutput> {
+        let n = s
+        if a is .Retry {
+            if s.step != .Done || s.repeated { return .None }
+            return .Some(ToolOutput { generator: s.generator, gateway: s.gateway, destination: .Generated,
+                published: s.published, prior: s.published, repeated: true })
+        }
+        if s.step is .Done | .Error { return .None }
+        if a is .Contend {
+            if s.generator != .Grpc || s.locked { return .None }
+            n.competitor = true
+            return .Some(n)
+        }
+        if a is .Error {
+            if s.backup != 0 && s.published == 0 { n.published = s.backup }
+            n.backup = 0
+            n.staged = 0
+            n.step = .Error
+            return .Some(n)
+        }
+        match s.step {
+            .Check => {
+                if s.destination is .Link | .Input | .Manifest { n.step = .Error }
+                else { n.step = .Generate }
+            },
+            .Generate => {
+                n.staged = tool_generated_set(s.generator, s.gateway)
+                n.step = if s.generator == .Grpc { .Acquire } else { .Replace }
+            },
+            .Acquire => {
+                if s.competitor { n.step = .Error; n.staged = 0 }
+                else { n.locked = true; n.step = .Inspect }
+            },
+            .Inspect => {
+                if s.destination == .Edited { n.step = .Error; n.staged = 0 }
+                else if s.staged == s.published { n.step = .Done; n.staged = 0 }
+                else {
+                    n.backup = s.published
+                    n.published = 0
+                    n.step = .Replace
+                }
+            },
+            .Replace => {
+                n.published = s.staged
+                n.staged = 0
+                n.backup = 0
+                n.step = .Done
+            },
+            .Done | .Error => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolOutput) -> Observation {
+        if s.step == .Error && (s.published != s.prior || s.staged != 0) { return .Violation }
+        if s.step == .Done && (s.published == 0 || s.staged != 0) { return .Violation }
+        match m.rule {
+            .Repeat => {
+                if s.step == .Done && s.repeated { return observe(s.published == s.prior, s.gateway) }
+            },
+            .Graphql => {
+                if s.step != .Done && s.published != s.prior { return .Violation }
+                if s.step == .Done {
+                    return observe((s.destination is .New | .Generated | .Edited) && s.published == 15, false)
+                }
+                if s.step == .Error { return observe(s.backup == 0, true) }
+            },
+            .Grpc => {
+                if s.step is .Inspect | .Replace | .Done {
+                    if !s.locked || s.competitor { return .Violation }
+                }
+                if s.step == .Done { return observe(s.destination is .New | .Generated, false) }
+                if s.step == .Error && s.prior != 0 { return observe(s.backup == 0, true) }
+            },
+        }
+        .Pending
+    }
+}
+
+priv fn tool_generation_authority(i: u64) -> Observation {
+    let kinds = [ToolGenerator.Openapi, .Graphql, .Grpc]
+    let plan = tool_service_catalog()
+    if tool_bit(i / 3, 1) { plan.services[0].calls.clear() }
+    let bindings = tool_generated_set(kinds[i % 3], tool_bit(i / 3, 2))
+    let caller = if tool_bit(i / 3, 4) { "other" } else { "front" }
+    let allowed = (try plan.client(caller, "books", "http://books")).is_ok()
+    let mutating = plan.services[1].routes[1]
+    let expected = i < 3 || (i >= 6 && i < 9)
+    observe(bindings != 0 && !mutating.public && allowed == expected, !expected)
+}
+
+test "proof tools-graphql-output" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ToolPublication, ToolOutput, ToolOutputOp>("tools-graphql-output", ToolPublication { rule: .Graphql })
+        assert_rule<ToolPublication, ToolOutput, ToolOutputOp>("tools-grpc-output", ToolPublication { rule: .Grpc })
+        assert_rule<ToolPublication, ToolOutput, ToolOutputOp>("tools-generation-repeatability", ToolPublication { rule: .Repeat })
+        assert_inputs("tools-generation-authority", 24, tool_generation_authority)
+    }
+}
+
+priv fn tool_run_alias(i: u64) -> Observation {
+    let commands = ["attach", "list", "stop", "status", "--detach", "--watch", "start", "logs", "unknown"]
+    let arg = commands[i % 9]
+    let suffix = if tool_bit(i / 9, 1) { " --json" } else { "" }
+    let prefix = if tool_bit(i / 9, 2) { "--redact " } else { "" }
+    let line = "$prefix$arg$suffix"
+    let args = if line.starts_with("--redact ") { line[9..].clone() } else { line.clone() }
+    let verb = args.split(" ")[0].clone()
+    let action = match verb {
+        "attach" | "list" | "stop" | "status" => "session $args",
+        "--detach" => "session start$suffix",
+        "--watch" if suffix.is_empty() => "foreground",
+        _ => "invalid",
+    }
+    let expected = ["session attach", "session list", "session stop", "session status", "session start"]
+    if i % 9 < 5 { return observe(action == "${expected[i % 9]}$suffix", false) }
+    observe(action == (if i % 18 == 5 { "foreground" } else { "invalid" }), true)
+}
+
+priv fn tool_scaffold_dispatch(i: u64) -> Observation {
+    let commands = ["app:new", "app:init", "service:new", "service:init", "app:run"]
+    let count = 3 + (i / 5) % 4
+    let flag = if i < 20 { "--app" } else { "--root" }
+    let route = match commands[i % 5] {
+        "app:new" if count == 3 => "create",
+        "app:init" if count == 6 => "adopt",
+        "service:new" if count == 5 && flag == "--app" => "extend",
+        _ => "reject",
+    }
+    let expected = match i { 0 | 20 => "create", 16 | 36 => "adopt", 12 => "extend", _ => "reject" }
+    observe(route == expected, expected == "reject")
+}
+
+priv fn tool_scaffold_name(i: u64) -> Observation {
+    let names = ["a", "a-2", "a".repeat(63), "a".repeat(64), "a--b", "x-", "9x", "../path", "UP", "all", "shared", "a_b"]
+    let app = names[i / 12]
+    let service = names[i % 12]
+    for name in [app.clone(), service.clone()] {
+        if !valid_name(name, "service") || name == "all" || name == "shared" {
+            return tool_gate(false, i / 12 < 3 && i % 12 < 3)
+        }
+    }
+    tool_gate(true, i / 12 < 3 && i % 12 < 3)
+}
+
+priv fn tool_scaffold_path(i: u64) -> Observation {
+    let roots = ["examples/order", "apps/order", "../order", "/other", "examples/../order"]
+    let root = roots[i % 5]
+    let bits = i / 5
+    let adopt = tool_bit(bits, 1)
+    let manifest_regular = !tool_bit(bits, 2) && !tool_bit(bits, 4)
+    let canonical = if tool_bit(bits, 8) { "/other" } else { std.path.normalize("/repo/$root") }
+    let subdir = if tool_bit(bits, 16) { "../outside" } else { "src/orders" }
+    let resolved = if tool_bit(bits, 32) { "/other" } else { std.path.normalize("$canonical/$subdir") }
+    let member = !root.starts_with("/") && canonical == "/repo/$root" && manifest_regular
+    let target = if adopt { !tool_bit(bits, 64) && resolved == "$canonical/$subdir" } else { root.starts_with("examples/") }
+    let expected = if adopt { bits == 1 && i % 5 < 2 } else { bits % 16 == 0 && i % 5 == 0 }
+    tool_gate(member && target, expected)
+}
+
+priv fn tool_starter(app: str, service: str) -> Catalog {
+    let plan = Catalog { app: app.clone(), services: [] }
+    for name in ["greeter", service.clone()] {
+        plan.services.push(Service { name: name.clone(), routes: [Route { method: "GET", path: "/$name/{name}", public: true }] })
+    }
+    plan
+}
+
+priv fn tool_scaffold_identity(i: u64) -> Observation {
+    let apps = ["book-shop", "test"]
+    let names = ["status-page", "catalog"]
+    let app = apps[i / 2]
+    let service = names[i % 2]
+    let plan = tool_starter(app, service)
+    let entry = "app_${app.replace("-", "_")}.main"
+    let symbol = "route_${service.replace("-", "_")}"
+    let entries = ["app_book_shop.main", "app_test.main"]
+    let symbols = ["route_status_page", "route_catalog"]
+    let path = plan.services[1].routes[0].path
+    let valid = (try plan.validate()).is_ok() && entry == entries[i / 2] && symbol == symbols[i % 2]
+        && plan.app == app && plan.services[1].name == service && path == "/$service/{name}"
+    observe(valid, app.contains("-") || service.contains("-"))
+}
+
+priv fn tool_scaffold_routing(i: u64) -> Observation {
+    let names = ["status-page", "dev", "greeter"]
+    let paths = ["/greeter/Ada", "/status-page/Ada", "/unknown/Ada"]
+    let plan = tool_starter("book-shop", names[i / 3])
+    if (try plan.validate()).is_err() { return tool_gate(false, i < 3) }
+    let builder = http.RouterBuilder.new()
+    plan.mount(mut builder) ?? return .Violation
+    let router = builder.compile() ?? return .Violation
+    let hit = http.Hit { index: 0, params: [], query: "" }
+    match router.resolve(.Get, paths[i % 3], "", mut hit) {
+        .Some { index } => {
+            let owner = plan.services.get_view(index / 65536) ?? return .Violation
+            let expected = ["greeter", "status-page", "unknown"]
+            observe(i < 2 && owner.name == expected[i % 3] && hit.params.len() == 1 && hit.params[0].value == "Ada", false)
+        },
+        .None => observe(i == 2, true),
+        _ => .Violation,
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolCreatePhase { Idle, Staged, Handler, Registry }
+@derive(Copy, Eq, Hash)
+priv struct ToolCreate {
+    fault: u8,
+    same_name: bool,
+    owner: u8 = 0,
+    phase: ToolCreatePhase = .Idle,
+    attempted: u8 = 0,
+    accepted: u8 = 0,
+    files: u8 = 0,
+    registry: u8 = 0,
+    manifest: u8 = 0,
+    staged: u8 = 0,
+    waited: bool = false,
+    interrupted: bool = false,
+}
+@derive(Copy)
+priv enum ToolCreateRule { Lock, New, Init, Ownership, Publish }
+@derive(Copy)
+priv struct ToolScaffold { rule: ToolCreateRule }
+
+impl SafetyRule<ToolCreate, u8> for ToolScaffold {
+    fn init(m: Self, mut out: Vec<ToolCreate>) {
+        for fault in 0..6 {
+            let start: u8 = if m.rule is .New | .Init { 0 } else { 1 }
+            for same_name in [false, true] {
+                out.push(ToolCreate { fault: fault.to_u8(), same_name, files: start, registry: start, manifest: start })
+            }
+        }
+    }
+    fn actions(_m: Self, _s: ToolCreate, mut out: Vec<u8>) {
+        out.push(1)
+        out.push(2)
+        out.push(3)
+    }
+    fn step(m: Self, s: ToolCreate, a: u8) -> Option<ToolCreate> {
+        let n = s
+        if a == 3 {
+            if s.owner == 0 { return .None }
+            n.phase = .Idle
+            n.owner = 0
+            n.interrupted = true
+            return .Some(n)
+        }
+        let target: u8 = if s.same_name || a == 1 { 2 } else { 4 }
+        if s.owner != 0 && s.owner != a { n.waited = true; return .Some(n) }
+        match s.phase {
+            .Idle => {
+                if s.attempted & a != 0 { return .None }
+                n.attempted = s.attempted | a
+                let occupied = s.fault == 1 || s.fault == 2
+                let edited = s.fault == 3 || s.fault == 4
+                let conflict = s.fault == 5
+                if m.rule is .New | .Init {
+                    if occupied || conflict || s.manifest != 0 { return .Some(n) }
+                } else if occupied || edited || conflict || s.registry != s.manifest
+                    || (s.files & target) != 0 || (s.manifest & target) != 0 { return .Some(n) }
+                n.staged = s.manifest | target
+                n.owner = a
+                n.phase = .Staged
+                return .Some(n)
+            },
+            .Staged => {
+                if m.rule is .New | .Init {
+                    if m.rule is .New { n.files = s.staged; n.registry = s.staged }
+                    n.manifest = s.staged
+                } else {
+                    n.files = s.files | target
+                    n.phase = .Handler
+                    return .Some(n)
+                }
+            },
+            .Handler => { n.registry = s.staged; n.phase = .Registry; return .Some(n) }
+            .Registry => n.manifest = s.staged,
+        }
+        n.accepted = s.accepted | a
+        n.phase = .Idle
+        n.owner = 0
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolCreate) -> Observation {
+        if s.attempted == 0 { return .Pending }
+        if s.phase != .Idle && s.owner == 0 { return .Violation }
+        let blocked = s.fault == 1 || s.fault == 2 || s.fault == 5
+        match m.rule {
+            .New | .Init => {
+                if s.accepted == 3 || (blocked && s.manifest != 0) { return .Violation }
+                if m.rule is .Init && (s.files != 0 || s.registry != 0) { return .Violation }
+                if m.rule is .New && (s.files != s.registry || s.registry != s.manifest) { return .Violation }
+                if s.phase == .Idle { return observe((s.manifest != 0) == (s.accepted != 0), blocked) }
+            },
+            .Lock => {
+                if s.same_name && s.accepted == 3 { return .Violation }
+                if s.accepted == 3 { return observe(s.files == 7 && s.manifest == 7 && s.registry == 7, s.waited) }
+            },
+            .Ownership => {
+                if s.fault != 0 { return observe(s.files == 1 && s.registry == 1 && s.manifest == 1 && s.accepted == 0, true) }
+                if s.accepted != 0 { return observe((s.files & 1) != 0 && s.files != 1, false) }
+            },
+            .Publish => {
+                if s.manifest & ~s.registry != 0 || s.registry & ~s.files != 0 { return .Violation }
+                let successes: u8 = if s.same_name && s.accepted != 0 { 2 } else { s.accepted * 2 }
+                if s.manifest != 1 + successes { return .Violation }
+                if s.phase == .Idle && (s.accepted != 0 || s.interrupted) { return observe(s.files & 1 == 1, s.interrupted) }
+            },
+        }
+        .Pending
+    }
+}
+
+test "proof tools-run-alias" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-run-alias", 36, tool_run_alias)
+        assert_inputs("tools-scaffold-dispatch", 40, tool_scaffold_dispatch)
+        assert_inputs("tools-scaffold-name", 144, tool_scaffold_name)
+        assert_inputs("tools-scaffold-path", 640, tool_scaffold_path)
+        assert_rule<ToolScaffold, ToolCreate, u8>("tools-scaffold-lock", ToolScaffold { rule: .Lock })
+        assert_rule<ToolScaffold, ToolCreate, u8>("tools-scaffold-new", ToolScaffold { rule: .New })
+        assert_rule<ToolScaffold, ToolCreate, u8>("tools-scaffold-init", ToolScaffold { rule: .Init })
+        assert_rule<ToolScaffold, ToolCreate, u8>("tools-scaffold-ownership", ToolScaffold { rule: .Ownership })
+        assert_rule<ToolScaffold, ToolCreate, u8>("tools-scaffold-publication", ToolScaffold { rule: .Publish })
+        assert_inputs("tools-scaffold-identity", 4, tool_scaffold_identity)
+        assert_inputs("tools-scaffold-routing", 9, tool_scaffold_routing)
+    }
+}
+
+@derive(std.Json)
+priv struct ToolRpc {
+    path: str,
+    @std.Json(omit_empty)
+    client_streaming: Option<bool>,
+    @std.Json(omit_empty)
+    server_streaming: Option<bool>,
+}
+
+priv fn tool_shelf(selected: Vec<str>, streaming: bool) -> Option<Vec<ToolRpc>> {
+    let routes: Vec<ToolRpc> = []
+    let found: Set<str> = Set.new()
+    for method in ["Lookup", "List", "Count", "Echo"] {
+        if !selected.contains(method) { continue }
+        let client = method == "Count" || method == "Echo"
+        let server = method == "List" || method == "Echo"
+        if !streaming && (client || server) { return .None }
+        let _ = found.insert(method.clone())
+        routes.push(ToolRpc { path: "/catalog.v1.Shelf/$method",
+            client_streaming: if streaming { .Some(client) } else { .None },
+            server_streaming: if streaming { .Some(server) } else { .None } })
+    }
+    for name in selected { if !found.contains(name) { return .None } }
+    if routes.is_empty() { .None } else { .Some(routes) }
+}
+
+priv fn tool_stream_flag(i: u64) -> Observation {
+    let methods = ["Lookup", "List", "Count", "Echo"]
+    let flags = i / 4
+    let streaming = false
+    for _ in 0..flags {
+        if streaming { return tool_gate(false, i < 8 && (i == 0 || i >= 4)) }
+        streaming = true
+    }
+    let emitted = tool_shelf([methods[i % 4].clone()], streaming)
+    tool_gate(emitted.is_some(), i == 0 || (i >= 4 && i < 8))
+}
+
+priv fn tool_stream_inventory(i: u64) -> Observation {
+    let names = ["Lookup", "List", "Count", "Echo"]
+    let methods = tool_shelf([names[i % 4].clone()], i >= 4) ?? return tool_gate(false, i == 0 || i >= 4)
+    if methods.len() != 1 { return .Violation }
+    let json = std.json.encode(methods[0])
+    let expected = if i == 0 { r#"{"path":"/catalog.v1.Shelf/Lookup"}"# } else {
+        let client = i >= 6
+        let server = i % 2 == 1
+        "{\"path\":\"/catalog.v1.Shelf/${names[i % 4]}\",\"client_streaming\":$client,\"server_streaming\":$server}"
+    }
+    observe(json == expected, i == 0)
+}
+
+priv fn tool_stream_order(i: u64) -> Observation {
+    let selected: Vec<str> = if tool_bit(i, 1) { ["Echo", "List"] } else { ["List", "Echo"] }
+    if tool_bit(i, 2) { selected.push("List") }
+    if tool_bit(i, 4) { selected.push("common.Imported.Echo") }
+    let published = "prior"
+    if tool_shelf(selected, !tool_bit(i, 8)) is .Some(routes) {
+        let paths: Vec<str> = []
+        for r in routes { paths.push(r.path.clone()) }
+        published = std.text.join(paths, ",")
+    }
+    let expected = if i >= 4 { "prior" } else { "/catalog.v1.Shelf/List,/catalog.v1.Shelf/Echo" }
+    observe(published == expected, i >= 4)
+}
+
+priv fn tool_stream_envelope(i: u64) -> Observation {
+    let sizes = [2u64, 1024u64, 1025u64]
+    let announced = sizes[i % 3]
+    let actual = if tool_bit(i / 3, 1) { announced - 1 } else { announced }
+    let decoded = !tool_bit(i / 3, 2)
+    let status: u8 = if announced > 1024 { 8 } else if actual != announced { 13 } else if !decoded { 3 } else { 0 }
+    let expected = [0u8, 0u8, 8u8, 13u8, 13u8, 8u8, 3u8, 3u8, 8u8, 13u8, 13u8, 8u8]
+    observe(status == expected[i], i >= 2)
+}
+
+test "proof tools-grpc-stream-flag" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-grpc-stream-flag", 12, tool_stream_flag)
+        assert_inputs("tools-grpc-stream-inventory", 8, tool_stream_inventory)
+        assert_inputs("tools-grpc-stream-order", 16, tool_stream_order)
+        assert_inputs("tools-grpc-stream-envelope", 12, tool_stream_envelope)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolListStage { Receiving, Closed, Hook, Flush, Done }
+@derive(Copy, Eq, Hash)
+priv struct ToolListCall {
+    limit: u8,
+    phase: ToolListStage = .Receiving,
+    requests: u8 = 0,
+    hooks: u8 = 0,
+    queued: u8 = 0,
+    received: u8 = 0,
+    last: u8 = 0,
+    header: bool = false,
+    trailer: Option<u8> = .None,
+    status: u8 = 0,
+}
+@derive(Copy)
+priv enum ToolListRule { Request, Page, Metadata }
+@derive(Copy)
+priv struct ToolListModel { rule: ToolListRule }
+
+impl SafetyRule<ToolListCall, bool> for ToolListModel {
+    fn init(_m: Self, mut out: Vec<ToolListCall>) {
+        for limit in [0u8, 1u8, 3u8, 32u8, 33u8] { out.push(ToolListCall { limit }) }
+    }
+    fn actions(_m: Self, _s: ToolListCall, mut out: Vec<bool>) { out.push(true); out.push(false) }
+    fn step(_m: Self, s: ToolListCall, send: bool) -> Option<ToolListCall> {
+        let n = s
+        match s.phase {
+            .Receiving => {
+                if send {
+                    if s.requests == 2 { return .None }
+                    n.requests += 1
+                } else { n.phase = .Closed }
+            },
+            .Closed => {
+                if s.requests != 1 { n.status = 3; n.phase = .Done }
+                else { n.hooks += 1; n.phase = .Hook }
+            },
+            .Hook => {
+                if s.limit > 32 { n.status = 8; n.phase = .Done }
+                else {
+                    n.header = true
+                    n.queued = s.limit
+                    n.trailer = .Some(s.limit)
+                    n.phase = .Flush
+                }
+            },
+            .Flush => {
+                if s.queued == 0 { n.phase = .Done }
+                else {
+                    n.last = s.limit - s.queued + 1
+                    n.queued -= 1
+                    n.received += 1
+                }
+            },
+            .Done => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolListCall) -> Observation {
+        if s.hooks > 1 || (s.hooks > 0 && (s.requests != 1 || s.phase == .Receiving)) { return .Violation }
+        if s.received > 32 || s.last != s.received || (s.received > 0 && !s.header) { return .Violation }
+        if s.phase != .Done { return .Pending }
+        match m.rule {
+            .Request => {
+                if s.requests == 1 { return observe(s.hooks == 1, false) }
+                observe(s.received == 0 && s.status == 3 && s.hooks == 0, true)
+            },
+            .Page => {
+                if s.requests != 1 { return .Pending }
+                if s.limit == 33 { return observe(s.status == 8 && s.received == 0, true) }
+                observe(s.received == s.limit && s.status == 0, false)
+            },
+            .Metadata => {
+                if s.status != 0 { return observe(!s.header && s.trailer.is_none(), true) }
+                observe(s.header && s.trailer == .Some(s.received) && s.received == s.limit, false)
+            },
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ToolSlots {
+    opened: u8 = 0,
+    registered: u8 = 0,
+    ended: u8 = 0,
+    reset: u8 = 0,
+    failed: u8 = 0,
+    closed: u8 = 0,
+    refused: u8 = 0,
+    reused: bool = false,
+}
+@derive(Copy)
+priv struct ToolCounterTable { cleanup: bool }
+
+impl SafetyRule<ToolSlots, u8> for ToolCounterTable {
+    fn init(_m: Self, mut out: Vec<ToolSlots>) { out.push(ToolSlots {}) }
+    fn actions(_m: Self, _s: ToolSlots, mut out: Vec<u8>) {
+        for op in 0..15 { out.push(op.to_u8()) }
+    }
+    fn step(_m: Self, s: ToolSlots, op: u8) -> Option<ToolSlots> {
+        let id: u8 = 1 << (op % 3)
+        let n = s
+        if op < 3 {
+            if s.opened & id != 0 { return .None }
+            let used = (s.registered & 1) + ((s.registered >> 1) & 1) + ((s.registered >> 2) & 1)
+            if used >= 2 { n.refused = s.refused | id }
+            else {
+                n.opened = s.opened | id
+                n.registered = s.registered | id
+                if s.refused & id != 0 { n.reused = true }
+            }
+        } else if s.registered & id == 0 { return .None }
+        else if op < 12 && s.ended & id == 0 {
+            n.ended = s.ended | id
+            if op >= 9 { n.failed = s.failed | id }
+            else if op >= 6 { n.reset = s.reset | id }
+        } else if op >= 12 && s.ended & id != 0 {
+            n.registered = s.registered & ~id
+            n.closed = s.closed | id
+        } else { return .None }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolSlots) -> Observation {
+        if s.registered != (s.opened & ~s.closed) || s.registered == 7 { return .Violation }
+        if m.cleanup {
+            if s.closed == 0 { return .Pending }
+            if s.reused && (s.reset | s.failed) & s.closed != 0 { return observe(s.opened == 7, true) }
+            if s.reset == 0 && s.failed == 0 { return observe(s.closed & ~s.ended == 0, false) }
+        } else {
+            if s.refused != 0 { return observe((s.opened | s.refused) == 7, true) }
+            if s.registered == 3 { return observe(s.opened == 3 || s.closed == 4, false) }
+        }
+        .Pending
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ToolCounterCall {
+    sent: u64 = 0,
+    value: u64 = 0,
+    finished: bool = false,
+    overflow: bool = false,
+    reply: Option<u64> = .None,
+    late_send: bool = false,
+}
+@derive(Copy)
+priv struct ToolCounting { limit: bool }
+
+impl SafetyRule<ToolCounterCall, u8> for ToolCounting {
+    fn init(_m: Self, mut out: Vec<ToolCounterCall>) { out.push(ToolCounterCall {}) }
+    fn actions(_m: Self, _s: ToolCounterCall, mut out: Vec<u8>) {
+        out.push(0)
+        out.push(1)
+        out.push(2)
+    }
+    fn step(_m: Self, s: ToolCounterCall, op: u8) -> Option<ToolCounterCall> {
+        if s.overflow { return .None }
+        let n = s
+        if op == 0 {
+            if s.finished { n.late_send = true }
+            else {
+                n.sent += 1
+                if s.value >= 1024 { n.overflow = true } else { n.value += 1 }
+            }
+        } else if op == 1 && !s.finished { n.finished = true }
+        else if op == 2 && s.finished && s.reply.is_none() { n.reply = .Some(s.value) }
+        else { return .None }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolCounterCall) -> Observation {
+        if s.value > 1024 || (s.overflow && (s.sent != 1025 || s.reply.is_some())) { return .Violation }
+        if m.limit {
+            if s.sent >= 1024 { return observe(s.value == 1024 && s.overflow == (s.sent == 1025), s.overflow) }
+        } else if s.reply is .Some(total) { return observe(s.finished && total == s.sent, s.late_send) }
+        .Pending
+    }
+}
+
+test "proof tools-grpc-list-request" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ToolListModel, ToolListCall, bool>("tools-grpc-list-request", ToolListModel { rule: .Request })
+        assert_rule<ToolListModel, ToolListCall, bool>("tools-grpc-list-page", ToolListModel { rule: .Page })
+        assert_rule<ToolListModel, ToolListCall, bool>("tools-grpc-list-metadata", ToolListModel { rule: .Metadata })
+        assert_rule<ToolCounterTable, ToolSlots, u8>("tools-grpc-count-admission", ToolCounterTable { cleanup: false })
+        assert_rule<ToolCounterTable, ToolSlots, u8>("tools-grpc-count-close", ToolCounterTable { cleanup: true })
+        assert_rule<ToolCounting, ToolCounterCall, u8>("tools-grpc-count-limit", ToolCounting { limit: true })
+        assert_rule<ToolCounting, ToolCounterCall, u8>("tools-grpc-count-end", ToolCounting { limit: false })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ToolEchoStatus { Live, Ok, NotFound }
+@derive(Copy, Eq, Hash)
+priv struct ToolEchoCall {
+    sent: u8 = 0,
+    invalid: bool = false,
+    finished: bool = false,
+    rejected: bool = false,
+    hook: u8 = 0,
+    flushed: u8 = 0,
+    wire: u16 = 0,
+    received: u8 = 0,
+    output: u16 = 0,
+    status: ToolEchoStatus = .Live,
+    observed: ToolEchoStatus = .Live,
+    details: u16 = 0,
+    message: u8 = 0,
+    waiting: bool = false,
+    sibling: u8 = 0,
+    reset: bool = false,
+    elapsed_ms: u8 = 0,
+    sibling_released: bool = false,
+}
+@derive(Copy)
+priv enum ToolEchoOp { Send, Fault, Finish, Enter, Return, Receive, Cancel, Expire, Release }
+@derive(Copy)
+priv enum ToolEchoRule { Open, Order, HalfClose, Late, Visibility, Sibling }
+@derive(Copy)
+priv struct ToolDuplex { rule: ToolEchoRule }
+
+impl SafetyRule<ToolEchoCall, ToolEchoOp> for ToolDuplex {
+    fn init(_m: Self, mut out: Vec<ToolEchoCall>) { out.push(ToolEchoCall {}) }
+    fn actions(m: Self, _s: ToolEchoCall, mut out: Vec<ToolEchoOp>) {
+        for op in [ToolEchoOp.Send, .Fault, .Finish, .Enter, .Return, .Receive] { out.push(op) }
+        if m.rule is .Sibling { out.push(.Expire); out.push(.Cancel); out.push(.Release) }
+    }
+    fn step(_m: Self, s: ToolEchoCall, op: ToolEchoOp) -> Option<ToolEchoCall> {
+        if s.observed != .Live { return .None }
+        let n = s
+        match op {
+            .Send if s.finished => n.rejected = true,
+            .Send if !s.invalid && s.sent < 2 => n.sent += 1,
+            .Fault if !s.finished && !s.invalid => n.invalid = true,
+            .Finish if !s.finished => n.finished = true,
+            .Enter if s.hook == 0 && s.status == .Live => {
+                if s.flushed < s.sent {
+                    n.hook = if s.flushed == 0 { 0xa1 } else { 0x07 }
+                } else if s.invalid {
+                    n.status = .NotFound
+                    n.details = 0x0805
+                    n.message = 1
+                } else if s.finished { n.status = .Ok }
+                else { return .None }
+            },
+            .Return if s.hook != 0 => {
+                n.wire = (s.wire << 8) | s.hook.to_u16()
+                n.hook = 0
+                n.flushed += 1
+            },
+            .Receive => {
+                if s.received < s.flushed {
+                    let shift = (s.flushed - s.received - 1).to_u16() * 8
+                    n.output = (s.output << 8) | ((s.wire >> shift) & 255)
+                    n.received += 1
+                } else if s.status != .Live { n.observed = s.status }
+                else { n.waiting = true }
+            },
+            .Cancel | .Expire if s.sibling == 0 && s.received == 1 && !s.finished => {
+                if op is .Cancel { n.reset = true } else { n.elapsed_ms = 100 }
+                if n.reset { n.sibling = 1 }
+                else if n.elapsed_ms >= 100 { n.sibling = 4 }
+            },
+            .Release if s.sibling != 0 => n.sibling_released = true,
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ToolEchoCall) -> Observation {
+        if s.received > s.flushed || s.flushed > s.sent { return .Violation }
+        if s.observed != .Live && (s.received != s.sent || s.hook != 0) { return .Violation }
+        match m.rule {
+            .Open => {
+                if s.sent == 1 && s.received == 1 && !s.finished && !s.invalid {
+                    return observe(s.status == .Live && s.output == 161, s.waiting)
+                }
+            },
+            .Order => {
+                if s.received == 1 { return observe(s.output == 161, false) }
+                if s.received == 2 { return observe(s.output == 41223, true) }
+            },
+            .HalfClose => {
+                if s.status == .Ok && (!s.finished || s.invalid) { return .Violation }
+                if s.observed == .Ok {
+                    return observe(s.received == s.sent && s.finished, s.rejected && s.received > 0)
+                }
+            },
+            .Late => {
+                if s.observed != .Live && s.sent >= 1 {
+                    if s.invalid { return observe(s.observed == .NotFound && s.details == 2053 && s.message == 1, true) }
+                    return observe(s.observed == .Ok && s.details == 0, false)
+                }
+            },
+            .Visibility => {
+                if s.hook != 0 && s.flushed >= s.sent { return .Violation }
+                if s.hook != 0 && s.waiting { return observe(s.received < s.sent, true) }
+                if s.received > 0 { return observe(s.flushed > 0, false) }
+            },
+            .Sibling => {
+                if s.sibling != 0 && ((s.sibling == 1) != s.reset || (s.sibling == 4) != (s.elapsed_ms != 0)) {
+                    return .Violation
+                }
+                if s.sibling_released && !s.invalid && s.sent == 2 && s.observed != .Live {
+                    return observe(s.observed == .Ok && s.output == 41223, s.sibling == 4)
+                }
+            },
+        }
+        .Pending
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ToolBudget {
+    now: u64 = 0,
+    until: u64 = 0,
+    connected: bool = false,
+    replies: u8 = 0,
+    expired: bool = false,
+}
+@derive(Copy)
+priv struct ToolDeadline {}
+
+impl SafetyRule<ToolBudget, u64> for ToolDeadline {
+    fn init(_m: Self, mut out: Vec<ToolBudget>) { out.push(ToolBudget {}) }
+    fn actions(_m: Self, _s: ToolBudget, mut out: Vec<u64>) {
+        for ms in [1u64, 999u64, 1000u64, 1999u64, 2000u64] { out.push(ms) }
+    }
+    fn step(_m: Self, s: ToolBudget, ms: u64) -> Option<ToolBudget> {
+        if s.expired || s.replies == 3 { return .None }
+        let n = s
+        n.now += ms * 1000000
+        let deadline = if s.connected { s.until } else { http.read_deadline(s.now, 2000) }
+        if n.now >= deadline { n.expired = true }
+        else if !s.connected {
+            let remaining = deadline - n.now
+            n.connected = true
+            n.until = n.now + remaining
+        } else { n.replies += 1 }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: ToolBudget) -> Observation {
+        if s.connected && s.until != 2000000000 { return .Violation }
+        if s.expired != (s.now >= 2000000000) { return .Violation }
+        if s.replies > 0 { return observe(s.connected, s.expired) }
+        .Pending
+    }
+}
+
+test "proof tools-grpc-bidi-open" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-bidi-open", ToolDuplex { rule: .Open })
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-bidi-order", ToolDuplex { rule: .Order })
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-half-close", ToolDuplex { rule: .HalfClose })
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-late-status", ToolDuplex { rule: .Late })
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-hook-visibility", ToolDuplex { rule: .Visibility })
+        assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-stream-isolation", ToolDuplex { rule: .Sibling })
+        assert_rule<ToolDeadline, ToolBudget, u64>("tools-grpc-stream-deadline", ToolDeadline {})
+    }
+}

@@ -1,0 +1,82 @@
+# Framework verification rules
+
+Run `bin/senketsu setup`, then `bin/senketsu verify` with Bun 1.5.0. The same
+check runs inside `bin/senketsu test` on pull requests and main. It needs no
+cloud account and adds no deployment step. The focused command does not
+replace the live tests in [release checks](release.md).
+
+Coverage is **distinct inventoried rules with a completed exact proof / all
+inventoried rules**. Both the denominator and the model implementations are
+reviewable below. The tables describe shipped safety obligations, not every
+statement, test case, example feature or future goal in the Encore comparison.
+Each ID occurs in the table and at the corresponding `assert_rule` or
+`assert_inputs` call. Adjacent proofs share a native test named for its first ID;
+they do not share a verdict.
+
+| Inventory and assumptions | Native models | Subject |
+| --- | --- | --- |
+| [Declaration](../sdk/verification/declaration.md) | [Blood](../sdk/verification/declaration_tests.blood) | Catalog, discovery, ownership, policy, workload bindings |
+| [Ingress](../sdk/verification/ingress.md) | [Blood](../sdk/verification/ingress_tests.blood) | Routing, browser policy, gateway, private admin authorization and audit, developer plane, lifecycle |
+| [Boundary](../sdk/verification/boundary.md) | [Blood](../sdk/verification/boundary_tests.blood) | Profiles, peers, cloud SDK, bridge and workers |
+| [SQL](../sdk/verification/sql.md) | [Blood](../sdk/verification/sql_tests.blood) | PostgreSQL, reader roles, explorer, ClickHouse, migration and recovery |
+| [Storage](../sdk/verification/storage.md) | [Blood](../sdk/verification/storage_tests.blood) | Conditional writes, versioned reads, publication, retention and lifecycle |
+| [Lifecycle](../sdk/verification/lifecycle.md) | [Blood](../sdk/verification/lifecycle_tests.blood) | Local object lifecycle preview, execution, archival and failures |
+| [Settings](../sdk/verification/settings.md) | [Blood](../sdk/verification/settings_tests.blood) | Secret resolution, layers, validation and reload |
+| [Cache](../sdk/verification/cache.md) | [Blood](../sdk/verification/cache_tests.blood) | Redis protocol and transactions, test fixtures and isolation |
+| [Delivery](../sdk/verification/delivery.md) | [Blood](../sdk/verification/delivery_tests.blood) | Publication, ordering, retry, fencing, acknowledgment, UTC jobs |
+| [Telemetry](../sdk/verification/telemetry.md) | [Blood](../sdk/verification/telemetry_tests.blood) | Context, spans, logs, redaction, metrics, OTLP and dashboard projections |
+| [Tools](../sdk/verification/tools.md) | [Blood](../sdk/verification/tools_tests.blood) | Runner, scaffolding, sessions, namespace forks, inspection, MCP, client and streaming RPC generation |
+| [Workloads](../sdk/verification/workloads.md) | [Blood](../sdk/verification/workloads_tests.blood) | Runtime bindings, isolated API and worker roles, readiness and worker progress |
+| [Permissions](../sdk/verification/permissions.md) | [Blood](../sdk/verification/permissions_tests.blood) | Offline role compilation and provider-specific permission projections |
+| [Release](../sdk/verification/release.md) | [Blood](../sdk/verification/release_tests.blood) | Deployment admission, data identities, topology, scaling and recovery |
+
+## What counts
+
+The [test-only harness](../sdk/verification/proof_tests.blood) uses Blood
+0.0.25's `pkg/verify`. `verify.spec` and `try_explore` must exhaust the exact
+graph, without depth or state caps, and return `verify.Proof.Proved` with graph
+statistics. An invariant violation is a model failure. A proof must also reach
+both normal and adverse observations for that specific rule. A pending state is
+not a witness. For example, the create race checks both possible winners; a
+separate control disables exclusion and requires a six-action counterexample.
+The [real filesystem race](../sdk/storage/conditions_race_tests.blood) still runs.
+
+Protocol models enumerate enabled operations from each state, including
+conflicting operations, failed effects and retries. For decisions, `InputSpace`
+models each member of a finite input partition as an action from a common
+initial state. The successor retains the input and the outcome of checking the
+decision against the contract. For example, the range model crosses invalid
+and valid offsets with zero, short, exact and overflow-sized lengths against
+the actual in-memory bucket. An input may not be silently discarded. Exhaustion
+is over these specified domains, **not** every concrete string, machine word,
+possible deployment or unbounded population of clients.
+
+The [runner](../bin/verify.mjs) validates inventory IDs, source locations and
+model bindings before starting Blood with verdict caching disabled. It matches
+the ordered receipts emitted **after** the native assertions to the corresponding
+completed tests in Blood's JSON output. Missing, duplicate, refused, cached,
+skipped, failed, sampled, unknown and bounded proofs cannot satisfy the gate.
+Skips of unrelated live tests do not count as proofs or invalidate a proof.
+Run `bun test tests/verification.test.mjs` to check the accounting separately.
+
+## Maintaining the inventory
+
+When changing a contract, inspect the SDK, its callers, documented behavior,
+and scenario tests. Register each independent guarantee **before** implementing
+its model. Preserve the ID for an existing obligation. Add a table row with a
+repo-relative `path:line` and a single matching assertion in the area's
+`*_tests.blood` file, keeping the call on one line. Use a distinct model
+selector or decision evaluator per ID. Check that a change violating the
+contract would break the invariant, not just change an unrelated witness.
+Keep live tests, including the exceptional paths a model abstracts. The gate
+detects missing mappings, not an unregistered new requirement; reviewing the
+inventory against the code remains necessary.
+
+These are proofs about Senketsu decisions at the boundaries stated in each
+table. Many exercise production Blood functions using in-memory effects.
+Others describe protocol transitions, including SQL atomicity, OS ownership,
+provider responses and non-Blood tooling, **not** a proof of equivalence to
+the actual Bash, jq, JS, Go, SQL or infrastructure templates. They do not
+certify the compiler, third-party implementations, cryptography, cloud IAM,
+real transport or disk persistence, arbitrary application code, liveness,
+throughput, visual layout or production readiness.
