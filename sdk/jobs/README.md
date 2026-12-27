@@ -22,7 +22,7 @@ Create the pool once. It opens sockets on demand, reuses healthy connections and
 
 - `set`, `set_nx` (only if absent), `set_xx` (only if present) and `set_json` take a TTL in seconds; `0` stores without expiry. Conditions and expiry use one atomic `SET`.
 - `get` and `get_json<T: std.Json>` return `.None` on a miss. Malformed JSON fails with `InvalidJson`. `ttl` returns seconds, `-1` for persistent or `-2` for absent. `expire` changes expiry and `del` removes a key.
-- `command(["HGET", "profile", "name"])` returns a `redis.Value`. Pass trusted commands as separate arguments; session-control commands are restricted. `pipeline([["INCR", "a"], ["GET", "b"]])` sends one batch. `transaction` takes the same input inside `MULTI`/`EXEC`. Both return ordered per-command `Result`s. Queue errors discard the transaction; execution errors do not roll back other Redis commands.
+- `command(["HGET", "profile", "name"])` returns a `redis.Value`. For [one non-atomic batch](REDIS.md#pipelines), use `pipeline_exec([["INCR", "a"], ["GET", "b"]])` for whole-batch preflight and one `CachePipelineError` on failure. The existing `pipeline` sends valid neighbors of refused commands and returns per-slot `Result`s. `transaction` preflights the same input and uses `MULTI`/`EXEC`. Queue errors discard the transaction; execution errors do not roll back other Redis commands.
 
 To run the integration tests against a disposable Redis instance, set `SENKETSU_CACHE_TEST_REDIS` to its URL and run `BLOOD_NO_VERDICT_CACHE=1 blood test sdk/jobs` from the workspace root.
 

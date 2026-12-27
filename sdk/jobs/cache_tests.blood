@@ -340,3 +340,114 @@ test "Redis integration: pipeline retains successful slots around local and serv
         assert conn.del(key)?
     }
 }
+
+test "Redis integration: pipeline_exec refuses the whole batch before the first write" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let id = conn.command(["CLIENT", "ID"])?
+        assert conn.pipeline_exec([])?.is_empty()
+        let invalid: Vec<Vec<str>> = [[], ["BLPOP", key.clone(), "1"], ["SELECT", "1"], ["MSET", key.clone()]]
+        for args in invalid {
+            let rejected = try conn.pipeline_exec([["INCR", key.clone()], args.clone(), ["INCR", key.clone()]])
+            assert rejected is .Err(.Rejected { index: 1, error: .InvalidCommand })
+            assert conn.get(key)?.is_none()
+        }
+        let last = try conn.pipeline_exec([["SET", key.clone()], ["INCR", key.clone()], ["WATCH", key.clone()]])
+        assert last is .Err(.Rejected { index: 2, error: .InvalidCommand })
+        assert conn.get(key)?.is_none()
+        assert conn.pipeline_exec([["CLIENT", "ID"], ["INCR", key.clone()], ["GET", key.clone()]])?
+            == [id, .Int(1), .Bulk(std.bytes.of_str("1"))]
+        let replies = conn.pipeline_exec([["INCR", key.clone()], ["GET", key.clone()]])?
+        assert replies.len() == 2
+        let pair = (replies[0].clone().into_i64()?, replies[1].clone().into_str()?)
+        assert pair == (2, "2")
+        assert conn.del(key)?
+    }
+}
+
+test "Redis integration: pipeline_exec drains server errors and later writes before failing" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let clients = cache.pool(1)?
+        defer clients.close()
+        let peer = cache.connect()?
+        defer peer.close()
+        peer.set(key, "0", 60)?
+        let id = {
+            let lease = clients.acquire()?
+            defer lease.release()
+            let before = lease.conn.command(["CLIENT", "ID"])?
+            let commands: Vec<Vec<str>> = [["HGET", key.clone(), "field"], ["INCR", key.clone()]]
+            assert (try lease.conn.pipeline_exec(commands)).err() == .Some(.Server([(0, .WrongType)]))
+            assert peer.get(key)? == .Some("1")
+            assert lease.conn.pipeline(commands)? == [.Err(.WrongType), .Ok(.Int(2))]
+            let mixed = try lease.conn.pipeline_exec([
+                ["INCR", key.clone()], ["SET", key.clone()], ["LLEN", key.clone()], ["INCR", key.clone()],
+            ])
+            assert mixed.err() == .Some(.Server([(1, .Server), (2, .WrongType)]))
+            assert peer.get(key)? == .Some("4")
+            before
+        }
+        let next = clients.acquire()?
+        defer next.release()
+        assert next.conn.pipeline_exec([["CLIENT", "ID"], ["INCR", key.clone()], ["DEL", key.clone()]])?
+            == [id, .Int(5), .Int(1)]
+        assert peer.get(key)?.is_none()
+    }
+}
+
+test "Redis integration: pipeline_exec scopes all keys and leaves values alone across namespaces" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let other = Cache { name: "test-redis-other" }
+        let clients = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(other.env_key(), url)
+            other.pool(1)?
+        }
+        defer clients.close()
+        let lease = clients.acquire()?
+        defer lease.release()
+        let conn = cache.connect()?
+        defer conn.close()
+        let physical = "senketsu:test-redis:$key"
+        conn.set(key, "original", 60)?
+        let values = lease.conn.pipeline_exec([
+            ["mget", key.clone(), physical.clone()],
+            ["MSET", key.clone(), physical.clone(), physical.clone(), "other"],
+            ["GET", key.clone()], ["GET", physical.clone()],
+        ])?
+        assert values == [.Array([.Null, .Null]), .SimpleString("OK"),
+            .Bulk(std.bytes.of_str(physical)), .Bulk(std.bytes.of_str("other"))]
+        assert lease.conn.del_many([key.clone(), physical.clone()])? == 2
+        assert conn.get(key)? == .Some("original")
+        assert conn.del(key)?
+    }
+}
+
+test "Redis integration: pipeline_exec retires disconnected leases without replay" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let clients = cache.pool(1)?
+        defer clients.close()
+        let id = {
+            let lease = clients.acquire()?
+            defer lease.release()
+            let before = lease.conn.command(["CLIENT", "ID"])?
+            let _ = lease.conn.reader.client.cmd_strs(["QUIT"])?
+            let failed = try lease.conn.pipeline_exec([["INCR", key.clone()]])
+            assert failed is .Err(.Transport(.Connection))
+            assert lease.conn.is_closed()
+            assert (try lease.conn.pipeline_exec([["PING"]])) is .Err(.Transport(.Closed))
+            before
+        }
+        assert clients.stats().idle == 0
+        let next = clients.acquire()?
+        defer next.release()
+        assert next.conn.command(["CLIENT", "ID"])? != id
+        assert next.conn.pipeline_exec([["GET", key.clone()], ["INCR", key.clone()]])? == [.Null, .Int(1)]
+        assert next.conn.del(key)?
+    }
+}

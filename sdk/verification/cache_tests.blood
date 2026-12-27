@@ -129,7 +129,7 @@ priv fn redis_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoEr
 
 @derive(Copy, Eq, Hash)
 priv enum RedisOp {
-    Json, Variadic, Finite, Shape, Miss, Expiry, Bytes, Scores, Bounds, Range, StreamFields, Geo, Closed,
+    Json, Variadic, Finite, Shape, Miss, Expiry, Bytes, Scores, Bounds, Range, StreamFields, Geo, Closed, PipelineTransport,
     Conditional, Deadline, ReadChange, Counter, MultiWrite, Transfer, Hash, List, Move, Set, Store, Sort, Bit, Hll, Stream,
 }
 
@@ -189,6 +189,21 @@ priv fn redis_exchange(op: RedisOp, i: u64, mut conn: CacheConnection, peer: std
                 else { (try conn.command(["SET", "k", "v"])).err() }
             if occupied || present { answer == .Some(.Closed) && redis_received(peer)?.is_empty() }
             else { redis_check(peer, ["SET", key.clone(), "v"], answer.is_none())? }
+        },
+        .PipelineTransport => {
+            let commands: Vec<Vec<str>> = [["INCR", "k"], ["LLEN", "k"], ["INCR", "k"]]
+            let incr = redis_frame(["INCR", key.clone()])
+            let wire = "$incr${redis_frame(["LLEN", key.clone()])}$incr"
+            let replies = [":1", "-WRONGTYPE data", ":2"]
+            for j in 0..i { redis_reply(peer, replies[j])? }
+            if i < replies.len() { std.sys.Net.shutdown_write(peer)? }
+            let result = try conn.pipeline_exec(commands)
+            if redis_received(peer)? != wire { return false }
+            if i == replies.len() {
+                return result.err() == .Some(.Server([(1, .WrongType)])) && !conn.is_closed()
+            }
+            result is .Err(.Transport(.Connection)) && conn.is_closed()
+                && (try conn.pipeline_exec(commands)) is .Err(.Transport(.Closed)) && redis_received(peer)?.is_empty()
         },
         .Variadic => {
             let items: Vec<str> = if present { ["v"] } else { [] }
@@ -646,7 +661,7 @@ test "proof cache-stream-fields" {
 @derive(Copy, Eq, Hash)
 priv enum RedisSlot { Write, Local, Queue, Unexpected, Runtime }
 @derive(Copy, Eq, Hash)
-priv enum RedisBatchRule { Pipeline, Validation, Queue, Execution }
+priv enum RedisBatchRule { Pipeline, Preflight, Aggregate, Validation, Queue, Execution }
 @derive(Eq, Hash)
 priv struct RedisBatch {
     slots: Vec<RedisSlot> = [],
@@ -656,7 +671,7 @@ priv struct RedisBatch {
 @derive(Copy)
 priv struct RedisBatchModel { rule: RedisBatchRule }
 
-priv fn check_redis_batch(s: RedisBatch, pipeline: bool, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+priv fn check_redis_batch(s: RedisBatch, rule: RedisBatchRule, mut conn: CacheConnection, peer: std.os.Fd) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
     let commands: Vec<Vec<str>> = []
     let expected: Vec<Result<redis.Value, CacheError>> = []
@@ -691,9 +706,31 @@ priv fn check_redis_batch(s: RedisBatch, pipeline: bool, mut conn: CacheConnecti
             }
         }
     }
-    if pipeline {
+    if rule is .Pipeline {
         if !response.is_empty() { std.sys.Net.send(peer, response)? }
         return conn.pipeline(commands)? == expected && redis_received(peer)? == wire
+    }
+    if rule is .Preflight | .Aggregate {
+        if (try conn.pipeline_exec([])) != .Ok([]) || !redis_received(peer)?.is_empty() { return false }
+        let values: Vec<redis.Value> = []
+        let errors: Vec<(u64, CacheError)> = []
+        for i in 0..expected.len() {
+            match expected[i] {
+                .Err(.InvalidCommand) => {
+                    let result = try conn.pipeline_exec(commands)
+                    return result.err() == .Some(.Rejected { index: i, error: .InvalidCommand })
+                        && redis_received(peer)?.is_empty() && !conn.is_closed()
+                },
+                .Err(e) => errors.push((i, e)),
+                .Ok(value) => values.push(value.clone()),
+            }
+        }
+        std.sys.Net.send(peer, response)?
+        let result = try conn.pipeline_exec(commands)
+        let ok = if errors.is_empty() { result == .Ok(values) } else { result == .Err(.Server(errors)) }
+        if !ok || redis_received(peer)? != wire { return false }
+        redis_reply(peer, "+PONG")?
+        return redis_check(peer, ["PING"], conn.command(["PING"])? == .SimpleString("PONG"))?
     }
     if s.slots.contains(.Local) {
         return (try conn.transaction(commands)) is .Err(.InvalidCommand) && redis_received(peer)?.is_empty()
@@ -721,10 +758,10 @@ impl SafetyRule<RedisBatch, RedisSlot> for RedisBatchModel {
             return
         }
         out.push(.Write)
-        if m.rule is .Pipeline | .Validation { out.push(.Local) }
-        if m.rule is .Pipeline | .Queue { out.push(.Queue) }
+        if m.rule is .Pipeline | .Preflight | .Validation { out.push(.Local) }
+        if m.rule is .Pipeline | .Preflight | .Aggregate | .Queue { out.push(.Queue) }
         if m.rule is .Queue { out.push(.Unexpected) }
-        if m.rule is .Pipeline | .Execution { out.push(.Runtime) }
+        if m.rule is .Pipeline | .Preflight | .Aggregate | .Execution { out.push(.Runtime) }
     }
     fn step(_m: Self, s: RedisBatch, a: RedisSlot) -> Option<RedisBatch> {
         let n = s.clone()
@@ -744,18 +781,25 @@ impl SafetyRule<RedisBatch, RedisSlot> for RedisBatchModel {
             defer std.sys.Net.close_quiet(move peer)
             let adverse = match m.rule {
                 .Pipeline => s.slots.contains(.Local) && s.slots.contains(.Runtime) && s.slots.contains(.Write),
+                .Preflight => s.slots.contains(.Local),
+                .Aggregate => s.slots.contains(.Runtime) || s.slots.contains(.Queue),
                 .Validation => s.slots[0] is .Write && s.slots[2] is .Local,
                 .Queue => s.slots[0] is .Write && !(s.slots[2] is .Write),
                 .Execution => s.slots[1] is .Runtime && s.slots[2] is .Write && !s.aborted,
             }
-            observe(check_redis_batch(s, m.rule is .Pipeline, mut conn, peer) ?? false, adverse)
+            observe(check_redis_batch(s, m.rule, mut conn, peer) ?? false, adverse)
         }
     }
 }
 
+priv fn redis_pipeline_transport(i: u64) -> Observation { observe(redis_io(.PipelineTransport, i), i < 3) }
+
 test "proof cache-pipeline" {
     provide { std.sys.SystemStdio } {
         assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-pipeline", RedisBatchModel { rule: .Pipeline })
+        assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-pipeline-preflight", RedisBatchModel { rule: .Preflight })
+        assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-pipeline-exec", RedisBatchModel { rule: .Aggregate })
+        assert_inputs("cache-pipeline-transport", 4, redis_pipeline_transport)
         assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-transaction-validation", RedisBatchModel { rule: .Validation })
         assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-transaction-queue", RedisBatchModel { rule: .Queue })
         assert_rule<RedisBatchModel, RedisBatch, RedisSlot>("cache-transaction-exec", RedisBatchModel { rule: .Execution })
