@@ -45,7 +45,7 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-test-environment | bin/senketsu:381 | Test mode replaces development bindings, storage, port and dashboard settings, drops inherited runtime settings and secrets and supplies a fresh storefront E2E key. |
 | tools-test-services | bin/senketsu:422 | Tests reserve SDK binding names and use disposable app, SDK and broker databases and a distinct SDK cache. |
 | tools-test-gates | bin/senketsu:446 | Run E2E only after uncached native tests pass and the launched app is alive with a responding catalog. |
-| tools-test-cleanup | bin/README.md:132 | Test exit, failure or interrupt removes the runner's disposable containers, anonymous volumes and scratch data without removing checkout data. |
+| tools-test-cleanup | bin/README.md:134 | Test exit, failure or interrupt removes the runner's disposable containers, anonymous volumes and scratch data without removing checkout data. |
 | tools-checkout-local | bin/session:86 | Detached sessions and namespace operations require local loopback development, checkout-managed bindings and a local Unix Docker endpoint. |
 | tools-session-exclusive | bin/session:111 | A checkout and entry may have at most one session even across data homes, and the supervisor must inherit the matching locks and start ID. |
 | tools-session-port | bin/session:68 | Reserve an unused locked port in 1024–65535, failing rather than substituting for an unavailable explicit port. |

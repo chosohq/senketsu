@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
 [[ ${DOCKER_CONTEXT-default} == default && ${DOCKER_HOST-unix:///var/run/docker.sock} == unix:///* ]] || exit 1
-unset DOCKER_CONTEXT "${!SENKETSU_@}"
+unset DOCKER_CONTEXT "${!SENKETSU_@}" ENCORE_INFRA_CONFIG_PATH ENCORE_RUNTIME_CONFIG ENCORE_RUNTIME_CONFIG_PATH
 export DOCKER_HOST=${DOCKER_HOST:-unix:///var/run/docker.sock}
 export PATH="${XDG_DATA_HOME:-"$HOME/.local/share"}/senketsu/blood-0.0.25:$PATH"
 tmp=$(mktemp -d)
@@ -76,7 +76,7 @@ mcp() {
     } | "$a/bin/senketsu" mcp --pubsub -n "$ns" "$@" >"$tmp/rpc"
     ! grep -q 'operator-private' "$tmp/rpc" || exit 1
     jq -es '.[1].result.tools|length==8 and all(.name|startswith("pubsub_"))' "$tmp/rpc" >/dev/null
-    jq -cs '.[2:]|map(if .result.isError then false else .result.content[0].text|fromjson end)' "$tmp/rpc"
+    jq -cs '.[2:]|map(if .error.code==-32602 then "unknown" elif .result.isError then false else .result.content[0].text|fromjson end)' "$tmp/rpc"
 }
 start "$b"
 other=$(namespace "$b")
@@ -91,6 +91,7 @@ SENKETSU_TARGET=gcp reject psub list
 SENKETSU_REDACT=1 reject psub show 1 --payloads
 SENKETSU_PREVIEW_HOST=preview.invalid reject psub list
 SENKETSU_RUNTIME=worker reject psub list
+ENCORE_RUNTIME_CONFIG=operator-private reject psub list
 SENKETSU_DB_EVENTS=operator-private reject psub list
 reject psub queue notify
 reject psub pause notify --confirm
@@ -122,6 +123,7 @@ psub resume order.created archive --confirm >/dev/null
 psub queue order.created archive --state dead | jq -e '.total==2 and all(.entries[];.state=="dead")' >/dev/null
 psub show "$one" | jq -e '.payload==null and all(.deliveries[];.attempt_log[0].outcome=="failed")' >/dev/null
 psub show "$one" --payloads | jq -e '.payload=={body:{number:1},attributes:{region:"eu",kind:"live"},ordering_key:"k"}' >/dev/null
+psub history order.created --payloads | jq -e 'all(.messages[];.ordering_key=="k" and .payload==null)' >/dev/null
 [[ $(sql "SELECT count(*) FROM senketsu_operator.payloads WHERE projection::text LIKE '%operator-private%'") == 0 ]]
 reject psub release order.created --id "$one" --id 999999 --confirm
 reject psub release order.paid --id "$one" --confirm
@@ -189,10 +191,13 @@ mcp >"$tmp/results" <<'EOF'
 ["resume",{"topic":"order.created","subscription":"archive","confirm":true}]
 ["discard",{"topic":"order.created","ids":[],"confirm":true}]
 ["purge",{"confirm":true}]
+["queues",{"subscription":"archive"}]
+["queues",{"subscription":"notify"}]
 EOF
 four=$(jq -er 'select(.[0]==false and .[1].paused and .[3].queues[0].entries[0].id==.[2].id
     and .[3].queues[0].entries[0].preview==null and .[4].messages[0].id==.[2].id
-    and .[5].paused==false and .[6:]==[false,false]) | .[2].id' "$tmp/results")
+    and .[5].paused==false and .[6:8]==[false,"unknown"] and .[8].queues[0].topic=="order.created"
+    and .[9]==false) | .[2].id' "$tmp/results")
 [[ $(worker retry archive) == "$four 4 1" && $(worker retry notify) == "$four 4 1" ]]
 mcp --payloads >"$tmp/results" <<EOF
 ["release",{"topic":"order.created","states":["waiting"],"confirm":true}]

@@ -103,6 +103,8 @@ Use [local inspection](../docs/inspect.md) to query the running process: `trace 
 
 `bin/senketsu pubsub history issue-receipt` shows delivery transitions. Use `queue` or `failed` in place of `history` for outstanding work or dead letters. [Pause, resume and release](../docs/inspect.md#pubsub) change local broker state; they are unavailable with a preview host.
 
+For whole-topic or namespace selection, publication history, publishing, bulk controls and queue-specific MCP, enable the [private Pub/Sub operator](../docs/pubsub-operator.md) on a disposable checkout.
+
 Run `bin/senketsu policy check policy/storefront.json` to check [declared permissions](../policy/README.md). This is an offline review step, not an authorization grant. [OpenAPI generation](../codegen/README.md) writes typed Blood clients to stdout, separately for gateway and internal routes; `generate recording` emits a server-side telemetry policy instead. [GraphQL generation](../codegen/graphql/README.md) validates a schema and named operations, then writes a typed Blood client to a separate source file.
 
 For [gRPC](../sdk/grpc/README.md), install `protoc`, run `bin/senketsu generate grpc setup`, then `bin/senketsu generate grpc --protos DIR --out DIR`. Add `--streaming` to opt into server, client and bidirectional streams. The generator and consumer have a separate locked Blood workspace. Exposing methods in a generated client does not configure a public listener.

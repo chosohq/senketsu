@@ -26,6 +26,8 @@ Each successful inspection prints one JSON value. Missing IDs, metrics or resour
 
 ## Pub/Sub
 
+For **publication history, queue filters, topic-wide controls, bulk release, discard, purge, publishing and queue MCP**, see the separate [private operator](pubsub-operator.md). The forms below use only the dashboard and its structural journal.
+
 With the local storefront running, open `/#pubsub` or use:
 
 ```sh

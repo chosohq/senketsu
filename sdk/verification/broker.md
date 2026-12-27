@@ -58,7 +58,7 @@ cleanup, exactly-once effects or the dashboard transport.
 | broker-queue-counts | sdk/broker/inspection.blood:124 | Live counts distinguish due failures, live leases, expiry and delay; delayed rows count as waiting and expired rows do not count. |
 | broker-queue-pages | sdk/broker/inspection.blood:135 | Limit within topic and subscription: outstanding rows in position order, failures newest first, history newest event first, and show with the matching current row before its retained events. |
 | broker-release-atomic | sdk/broker/dead_letters.blood:73 | Competing releases can commit only once per hold; rollback leaves both the held row and journal unchanged and permits retry. |
-| broker-release-paused | docs/inspect.md:46 | Release never changes pause; a matching dead letter keeps its identity and gets a fresh attempt budget and retention at the tail. |
+| broker-release-paused | docs/inspect.md:49 | Release never changes pause; a matching dead letter keeps its identity and gets a fresh attempt budget and retention at the tail. |
 | broker-release-eligibility | sdk/broker/dead_letters.blood:69 | Only a due dead letter or attempted, unexpired retry still in backoff without a live lease is eligible; replay cannot wake a retry. |
 | broker-release-filter | sdk/broker/dead_letters.blood:61 | Release uses the locked registration, not publication-time admission. A definite exclusion removes exactly the selected delivery without returning it to the queue. |
 | broker-release-uncertain | sdk/broker/dead_letters.blood:99 | Evaluate only stored attributes using map or expression semantics; malformed shapes and indeterminate results cannot authorize requeue or deletion. |
