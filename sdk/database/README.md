@@ -2,6 +2,8 @@
 
 Set `SENKETSU_DB_ORDERS` to a PostgreSQL URL for an existing database. Resource names use lowercase ASCII letters, digits and underscores, start with a letter, end with a letter or digit, and have at most 63 bytes. `db.env_key()?` returns the environment key, never its value.
 
+See [readers](READERS.md) for separate read-only identities, primary-only reads and [opt-in replica failover](READERS.md#replica-routing). Writer bindings never participate in reader failover.
+
 Inside `provide { std.sys.Host }`, migrate before serving traffic, then share one bounded pool across handlers:
 
 ```blood

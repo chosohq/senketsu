@@ -1,0 +1,156 @@
+namespace senketsu
+
+priv const REPLICA_TIMEOUT_MS: u64 = 1000
+
+priv struct ReaderEndpoint {
+    config: pg.Config,
+    url: std.Redacted<str>,
+}
+
+pub struct ReplicaReader {
+    priv endpoints: Vec<ReaderEndpoint>,
+    priv identity: ReaderIdentity,
+    priv external: bool,
+    priv managed: bool,
+}
+
+priv fn reader_endpoint(move cfg: pg.Config, move url: str) -> ReaderEndpoint fails { pg.Error } {
+    if (try std.sys.Ipv4Addr.parse(cfg.host)).is_err()
+        || !(cfg.sslmode == .Require || (cfg.sslmode == .Disable && cfg.host == "127.0.0.1")) {
+        fail .Config("Reader routing requires IPv4 addresses and sslmode=require or explicit loopback sslmode=disable")
+    }
+    cfg.connect_timeout_ms = REPLICA_TIMEOUT_MS
+    ReaderEndpoint { config: move cfg, url: std.Redacted.new(move url) }
+}
+
+pub fn DatabaseReader.with_replicas(reader: DatabaseReader) -> ReplicaReader needs { std.sys.Env } fails { pg.Error } {
+    let (base, url) = reader_binding(reader)?
+    let identity = reader_identity(reader, base)
+    let key = "SENKETSU_DB__REPLICAS_${std.text.ascii_upper_str(reader.db.name)}"
+    let raw = std.sys.Env.var(key) ?? fail pg.Error.Config("Missing $key")
+    if raw.len() > 16384 { fail .Config("$key exceeds 16 KiB") }
+    let urls = std.json.decode<Vec<str>>(raw) ?? fail pg.Error.Config("Expected an array of PostgreSQL reader URLs in $key")
+    if urls.is_empty() || urls.len() > 3 { fail .Config("Configure one to three endpoints in $key") }
+    let endpoints: Vec<ReaderEndpoint> = [reader_endpoint(move base, move url)?]
+    for candidate in move urls {
+        let cfg = parse_database_url(reader.db, key, candidate)?
+        if cfg.user != identity.user || cfg.database != identity.database || !cfg.options.is_empty()
+            || cfg.sslmode != endpoints[0].config.sslmode || cfg.password.is_empty() != endpoints[0].config.password.is_empty() {
+            fail .Config("$key must match the database, reader login and security mode and omit startup options")
+        }
+        for endpoint in endpoints {
+            if cfg.host == endpoint.config.host && cfg.port == endpoint.config.port {
+                fail .Config("Duplicate PostgreSQL reader endpoint in $key")
+            }
+        }
+        endpoints.push(reader_endpoint(move cfg, move candidate)?)
+    }
+    ReplicaReader {
+        endpoints: move endpoints, identity, external: external_security(),
+        managed: (std.sys.Env.var("SENKETSU_DATA_MODE") ?? "") == "managed",
+    }
+}
+
+priv fn check_replica_profile(reader: ReplicaReader) needs { std.sys.Env } fails { pg.Error } {
+    validate_security() ?? fail pg.Error.Config("Invalid security profile")
+    if reader.external != external_security() || reader.managed != ((std.sys.Env.var("SENKETSU_DATA_MODE") ?? "") == "managed") {
+        fail .Config("PostgreSQL reader security profile or authentication mode changed")
+    }
+}
+
+priv fn replica_unavailable(error: pg.Error) fails { pg.Error } {
+    match error {
+        .Closed | .Io(_) => (),
+        .Server(e) if e.code == "57P01" || e.code == "57P02" || e.code == "57P03" || e.code == "53300" => (),
+        _ => fail .Config("PostgreSQL reader authentication or verification failed"),
+    }
+}
+
+priv linear struct ReplicaSession {
+    conn: pg.Conn,
+    index: u64,
+}
+
+priv layer ReplicaPoll(deadline: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>)
+        -> u64 fails { std.sys.IoError } {
+        let now = std.sys.Clock.now()
+        if now >= deadline { out.clear(); fail std.sys.io(.TimedOut, "PostgreSQL reader check") }
+        let limit = std.num.min(deadline - now, timeout_ns ?? std.u64.MAX)
+        std.sys.Poll.wait(mut p, mut out, .Some(limit))?
+    }
+    ..
+}
+
+priv fn ReplicaReader.probe(reader: ReplicaReader, move conn: pg.Conn, index: u64) -> Option<ReplicaSession>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { pg.Error } {
+    let socket = std.sync.Mutex.new(move conn)
+    let deadline = std.sys.Clock.now().saturating_add(REPLICA_TIMEOUT_MS * 1_000_000)
+    let state: Result<bool, pg.Error> = try {
+        with_timeout(std.time.millis(REPLICA_TIMEOUT_MS.to_i64())) {
+            socket.with { mut db =>
+                provide { ReplicaPoll(deadline) } {
+                    try {
+                        if reader.external { verify_database_transport(mut db, reader.managed)? }
+                        reader_in_recovery(mut db, reader.identity)?
+                    }
+                }
+            }
+        }
+    } catch {
+        std.tasks.Timeout {} => .Err(.Io("PostgreSQL reader check timed out")),
+    }
+    let checked = std.sync.Mutex.into_inner(move socket)
+    match state {
+        .Ok(recovery) => {
+            let eligible = if reader.identity.primary { !recovery } else { index == 0 || recovery }
+            if eligible { return .Some(ReplicaSession { conn: move checked, index }) }
+            checked.close()
+        }
+        .Err(error) => { checked.close(); replica_unavailable(error)? }
+    }
+    .None
+}
+
+priv fn select_replica(reader: ReplicaReader, move idle: Option<ReplicaSession>) -> ReplicaSession
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { pg.Error } {
+    let count = reader.endpoints.len()
+    let skip = count
+    match move idle {
+        .Some(session) => {
+            let ReplicaSession { conn, index } = move session
+            if conn.check_idle() {
+                if move reader.probe(move conn, index)? is .Some(ready) { return move ready }
+                skip = index
+            } else { conn.close() }
+        }
+        .None => (),
+    }
+    for turn in 0..count {
+        let index = if reader.identity.primary { turn } else { (turn + 1) % count }
+        if index == skip { continue }
+        let conn = pg.connect(reader.endpoints[index].config) catch {
+            e => { replica_unavailable(e)?; continue }
+        }
+        if move reader.probe(move conn, index)? is .Some(ready) { return move ready }
+    }
+    fail .Io("No eligible PostgreSQL reader available")
+}
+
+pub fn ReplicaReader.open(reader: ReplicaReader) -> pg.Conn
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { pg.Error } {
+    check_replica_profile(reader)?
+    let ReplicaSession { conn, .. } = select_replica(reader, .None)?
+    move conn
+}
+
+pub fn ReplicaReader.connection_string(reader: ReplicaReader) -> std.Redacted<str>
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { pg.Error } {
+    check_replica_profile(reader)?
+    let ReplicaSession { conn, index } = select_replica(reader, .None)?
+    conn.close()
+    std.Redacted.new(reader.endpoints[index].url.expose().to_owned())
+}
