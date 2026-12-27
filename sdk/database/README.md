@@ -37,7 +37,52 @@ For each pending version, Senketsu commits an attempt in `senketsu_internal.dirt
 2. Restore the database to the last clean version, undoing any committed or partial effects yourself. Keep the reviewed marker, correct the failed SQL **under the same filename**, and leave the applied prefix untouched.
 3. Call `db.repair_migration(reviewed)?` with that `DirtyMigration`. This only removes the matching attempt, checking resource, version, filename, original digest, attempt ID and applied history under lock. A fresh failure, even with identical SQL, requires a new review. Then call `db.migrate_per_file()?` separately to retry.
 
-This is an **up-only** SDK mode, not an importer for `public.schema_migrations` or a CLI implementation of down, target or arbitrary force. It accepts regular `<digits>_<description>.up.sql` files, ignores unrelated names and never executes `.down.sql`. Duplicate directions fail; a version with only a down file stops the run at that version, before marking it. The [v2.0.6 parser](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_parser/src/migrations.rs#L225-L247) also recognizes other extensions. Unlike Encore's version-only tracker, Senketsu rejects edits and backfills in the clean prefix.
+`migrate_per_file()` still applies only up files. The sequential runner pairs regular `<digits>_<description>.up.sql` and `.down.sql` files by number, not description or padding. Duplicate directions fail. A missing direction stops execution at that version **before** marking it. Unrelated names are ignored. The [v2.0.6 parser](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_parser/src/migrations.rs#L225-L247) also recognizes other extensions; Senketsu deliberately follows the Rust guide's SQL suffixes. Unlike a version-only tracker, Senketsu rejects edits and backfills in the clean prefix.
+
+### Local migration CLI
+
+Use **disposable local data**. Supply the same checkout-relative directory in the compiled plan and the SDK, for example `senketsu.Resource { kind: "database", name: db.name.clone(), service: "orders", migrations: db.migrations.clone() }`. With `SENKETSU_SOURCES`, the CLI also checks the literal source declaration and can use it when the plan omits the directory. Existing `SENKETSU_DB_*` overrides and cloud or preview profiles are not accepted. These commands use the checkout-managed Docker database, not an HTTP admin endpoint. They can start a stopped local cluster and provision an uninitialized database. Keep the volume and the private namespace files together.
+
+```sh
+bin/senketsu postgres status -d orders       # JSON: current, clean, dirty, paired files, pending count
+bin/senketsu postgres version --database orders
+bin/senketsu postgres pending -d orders      # JSON: unapplied files
+bin/senketsu postgres migrate -d orders --up=2
+bin/senketsu postgres migrate -d orders --up
+bin/senketsu postgres migrate -d orders --down=1
+bin/senketsu postgres migrate -d orders --to 10
+```
+
+`-n`/`--namespace` selects another local checkout **path** for this app and entry. The migration sources are from the invoking checkout. No arbitrary database URL or Docker volume name is accepted. Without `-n` the current checkout is used. `run --watch` ignores changes to `*.up.sql` and `*.down.sql`; inspect pending files and apply them explicitly. An app that calls `migrate()` at startup still does so on a fresh start or unrelated rebuild.
+
+Specify exactly one action. Up walks pending versions numerically, down walks applied versions in reverse. **Down runs your SQL and may destroy data.** No count or `=0` means **all**; positive counts cap the number of steps. `--to N` applies versions through N or reverts versions above N. In a gap it uses the previous source version, not a fictitious file. An already satisfied request succeeds with zero steps. Base is `-1` in JSON, distinct from an applied version zero; the text `version` command displays either as `0`, like Encore.
+
+```blood
+let status = db.migration_status()?
+let current = db.migration_version()?
+let result = db.migrate_selected(.Down(1))?  // also .Up(0), .To(10)
+```
+
+These SDK calls use the bound writer. Inspection uses a read-only snapshot. `status` validates the applied files and lists pairs oldest first; `version` reads the tracker even if the source has drifted. Down-only files appear under `missing_up`, not as pending up files. [Pending](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_cli/src/daemon/run/migrations.rs#L98-L114) means above the reported version, plus that version if dirty. For a failed down, `version` reports the **destination** as dirty. The marker still identifies the attempted **source** file and its original digest. The last clean prefix is unchanged, so a pending entry can still be marked `applied` there. `repair_migration` accepts the reviewed attempt after restoring the last clean state, including for a failed down.
+
+### Change bookkeeping only
+
+Stop other writers. Inspect the marker, actual schema and data, reconcile partial effects and correct any failed file under the same name. To recover at the last clean version (say 2):
+
+```sh
+bin/senketsu postgres migrate -d orders --set 2
+# Review the JSON preview; it exits 2 and does not change migration history.
+bin/senketsu postgres migrate -d orders --set 2 --review TOKEN
+bin/senketsu postgres migrate -d orders --up
+```
+
+Substitute the exact reviewed token. `--set` accepts `-1` (base) or a nonnegative bigint, even outside the file list. It **never executes a migration file**. It trims or stamps the known up-file prefix through the selected version, records the forced version and clears only the reviewed dirty attempt. Moving a version backwards this way does **not** undo SQL. Moving it forwards does **not** create the schema. A wrong version can make the next migration unsafe. The token binds the local namespace and physical database, resource, target, revision, dirty attempt, correction and newly assumed file digests. A changed review or drift fails closed. For the SDK use `db.review_migration_version(target, scope)?`, inspect the result and then `db.set_migration_version(target, token, scope)?`; use a stable, unique physical database identity for `scope`. Review tokens detect stale state, not authority.
+
+`senketsu_internal.migrations` is the checked, currently applied prefix, including operator assertions. `senketsu_internal.migration_events` retains the destination, direction (`up`, `down`, `set`), revision and file or review digest in the same publication transaction. A database predating events starts at its existing checked prefix. Old binaries do not honor forced versions: upgrade all runners together. There is no import, mirroring or shared locking with Encore's `public.schema_migrations`. Do not mix trackers or edit internal tables.
+
+`bin/senketsu postgres mcp -d orders` explicitly enables a separate stdio server for that database. `postgres_migrations` inspects history (optional `review_set` previews a force); `postgres_migrate` requires `database`, `confirm: true` after user approval, and defaults to up. `operation` may also be `down`, `to` or `set`; `count` supplies the count or required target, and `review` supplies the exact set token. The ordinary `bin/senketsu mcp` observer stays read-only. No reset or cloud actions are available here.
+
+See the [Rust guide](https://encore.dev/docs/rs/primitives/databases#migrations), [CLI reference](https://encore.dev/docs/cli/cli-reference#migrate-1), [daemon count semantics](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_cli/src/daemon/api/postgres.rs#L583-L603) and [step selection](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_migrate/src/migrate.rs#L78-L184). `bash tests/postgres-cli.sh` uses a temporary app, two checkout paths, disposable PostgreSQL and independent schema and tracker queries.
 
 Stable sources: [CLI file pairing](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_cli/src/daemon/infra/postgres/setup.rs#L693-L755), [dirty protocol](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_migrate/src/migrate.rs#L185-L228), [PostgreSQL backend](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_migrate/src/database/postgres.rs#L144-L181) and [recovery test](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_migrate/tests/postgres.rs#L156-L189). Run `bash tests/postgres-migrations.sh` after `bin/senketsu setup` for the disposable PostgreSQL restart, recovery and contention fixture.
 

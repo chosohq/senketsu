@@ -3,6 +3,7 @@ namespace senketsu
 priv struct MigrationFile {
     version: u64,
     name: str,
+    down: str = "",
 }
 
 priv fn migration_files(dir: str) -> Vec<MigrationFile> needs { std.sys.Fs } fails { pg.Error } {
@@ -12,7 +13,7 @@ priv fn migration_files(dir: str) -> Vec<MigrationFile> needs { std.sys.Fs } fai
 priv fn list_migrations(dir: str, per_file: bool) -> Vec<MigrationFile> needs { std.sys.Fs } fails { pg.Error } {
     let entries = std.sys.Fs.list(dir) ?? fail pg.Error.Config("Cannot list migrations in $dir")
     let files: Vec<MigrationFile> = []
-    let down: Set<u64> = Set.new()
+    let down: Map<u64, str> = Map.new()
     for entry in entries {
         let name = entry.name
         let reverse = per_file && name.ends_with(".down.sql")
@@ -25,13 +26,16 @@ priv fn list_migrations(dir: str, per_file: bool) -> Vec<MigrationFile> needs { 
         }
         if version > std.i64.MAX.to_u64() { fail pg.Error.Config("Migration version is too large in $name") }
         if reverse {
-            if !down.insert(version) { fail pg.Error.Config("Duplicate down migration version $version") }
+            if down.contains(version) { fail pg.Error.Config("Duplicate down migration version $version") }
+            down.insert(version, name.clone())
             continue
         }
         files.push(MigrationFile { version, name: name.clone() })
     }
-    for file in files { let _ = down.remove(file.version) }
-    for version in down.items_view() { files.push(MigrationFile { version, name: "" }) }
+    for file in mut files { file.down = down.remove(file.version) ?? "" }
+    for version in down.keys_view() {
+        files.push(MigrationFile { version, name: "", down: down.lookup(version) ?? "" })
+    }
     files.sort_by { a, b => a.version.cmp(b.version) }
     for i in 1..files.len() {
         if files[i].version == files[i - 1].version {
@@ -50,7 +54,7 @@ priv fn sql_checksum(mut tx: pg.Conn, script: str) -> str
     std.bytes.to_str(bytes) ?? fail pg.Error.Codec("Invalid migration checksum")
 }
 
-@derive(Eq, sql.Row)
+@derive(Eq, sql.Row, std.Json)
 pub struct DirtyMigration {
     pub resource: str,
     pub version: i64,
@@ -79,9 +83,13 @@ pub fn Database.dirty_migration(db: Database) -> Option<DirtyMigration>
     read_dirty(mut conn, db.name)?
 }
 
-priv fn migration_script(db: Database, file: MigrationFile) -> str needs { std.sys.Fs } fails { pg.Error } {
-    if file.name.is_empty() { fail pg.Error.Config("Missing up migration for version ${file.version}") }
-    let path = std.path.join(db.migrations, file.name)
+priv fn migration_script(db: Database, file: MigrationFile, reverse: bool = false) -> str needs { std.sys.Fs } fails { pg.Error } {
+    let name = if reverse { file.down.clone() } else { file.name.clone() }
+    if name.is_empty() {
+        let direction = if reverse { "down" } else { "up" }
+        fail pg.Error.Config("Missing $direction migration for version ${file.version}")
+    }
+    let path = std.path.join(db.migrations, name)
     std.sys.Fs.read_text(path) ?? fail pg.Error.Config("Cannot read UTF-8 migration $path")
 }
 
@@ -124,18 +132,24 @@ priv fn record_migration(mut tx: pg.Conn, params: [pg.Param]) needs { std.sys.Ne
     if recorded != 1 { fail pg.Error.Config("Could not record migration") }
 }
 
-priv fn apply_migration_file(mut conn: pg.Conn, file: MigrationFile, script: str, params: [pg.Param])
+priv fn apply_migration_file(mut conn: pg.Conn, file: MigrationFile, script: str, params: [pg.Param], target: i64)
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let marked = conn.exec(
         "INSERT INTO senketsu_internal.dirty_migrations (resource, version, filename, checksum) VALUES ($1, $2, $3, $4)",
         params, 0, .None)?
     if marked != 1 { fail pg.Error.Config("Could not mark migration ${file.version} dirty") }
     let results = conn.simple_query(script)?
-    if !complete_batch(conn.tx_status(), results) {
-        fail pg.Error.Config("Migration ${file.name} did not complete its transaction")
-    }
+    if !complete_batch(conn.tx_status(), results) { fail pg.Error.Config("Migration ${file.version} did not complete its transaction") }
     conn.tx<()>(|mut tx: pg.Conn| {
-        record_migration(mut tx, params)?
+        let reverse = target < file.version.to_i64()
+        if reverse {
+            let removed = tx.exec("DELETE FROM senketsu_internal.migrations WHERE resource = $1 AND version = $2",
+                params[0..2], 0, .None)?
+            if removed != 1 { fail pg.Error.Config("Could not revert migration") }
+        } else {
+            record_migration(mut tx, params)?
+        }
+        record_migration_event(mut tx, params[0], target, if reverse { "down" } else { "up" }, params[2], params[3])?
         let cleared = tx.exec("""
             DELETE FROM senketsu_internal.dirty_migrations
             WHERE resource = $1 AND version = $2 AND filename = $3 AND checksum = $4
@@ -144,9 +158,7 @@ priv fn apply_migration_file(mut conn: pg.Conn, file: MigrationFile, script: str
     })?
 }
 
-priv fn apply_migrations(mut conn: pg.Conn, db: Database, files: Vec<MigrationFile>, per_file: bool) -> u64
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
-    migration_lock(mut conn, per_file)?
+priv fn migration_tables(mut conn: pg.Conn, per_file: bool) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let _ = conn.simple_query("""
         CREATE SCHEMA IF NOT EXISTS senketsu_internal;
         CREATE TABLE IF NOT EXISTS senketsu_internal.migrations (
@@ -156,6 +168,16 @@ priv fn apply_migrations(mut conn: pg.Conn, db: Database, files: Vec<MigrationFi
             checksum text NOT NULL,
             applied_at timestamptz NOT NULL DEFAULT now(),
             PRIMARY KEY (resource, version)
+        );
+        CREATE TABLE IF NOT EXISTS senketsu_internal.migration_events (
+            resource text NOT NULL,
+            revision bigint GENERATED ALWAYS AS IDENTITY,
+            version bigint NOT NULL,
+            action text NOT NULL,
+            filename text NOT NULL,
+            checksum text NOT NULL,
+            recorded_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY (resource, revision)
         )
     """)?
     if per_file {
@@ -169,24 +191,37 @@ priv fn apply_migrations(mut conn: pg.Conn, db: Database, files: Vec<MigrationFi
             )
         """)?
     }
+}
+
+priv fn apply_migrations(mut conn: pg.Conn, db: Database, files: Vec<MigrationFile>, per_file: bool,
+    action: MigrationAction = .Up(0)) -> MigrationResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    migration_lock(mut conn, per_file)?
+    migration_tables(mut conn, per_file)?
     if read_dirty(mut conn, db.name)? is .Some(dirty) {
         fail pg.Error.Config("Migration ${dirty.version} is dirty for ${db.name}; inspect and repair before retrying")
     }
     let applied = migration_prefix(mut conn, db, files)?
-    for i in applied..files.len() {
-        let file = files[i]
-        let script = migration_script(db, file)?
+    let head = migration_head(mut conn, db.name)?
+    let steps = migration_steps(files, applied, head, action)?
+    let version = head.version
+    for step in steps {
+        let file = files[step.index]
+        let script = migration_script(db, file, step.reverse)?
         let checksum = sql_checksum(mut conn, script)?
-        let params = [pg.Param.text(db.name), pg.Param.text("${file.version}"), pg.Param.text(file.name), pg.Param.text(checksum)]
+        let name = if step.reverse { file.down.clone() } else { file.name.clone() }
+        let params = [pg.Param.text(db.name), pg.Param.text("${file.version}"), pg.Param.text(name), pg.Param.text(checksum)]
         if per_file {
-            apply_migration_file(mut conn, file, script, params)?
+            apply_migration_file(mut conn, file, script, params, step.target)?
         } else {
             let _ = conn.simple_query(script)?
             if !(conn.tx_status() is .InTx) { fail pg.Error.Config("Migration ${file.name} ended its transaction") }
             record_migration(mut conn, params)?
+            record_migration_event(mut conn, params[0], step.target, "up", params[2], params[3])?
         }
+        version = step.target
     }
-    files.len() - applied
+    MigrationResult { version, steps: steps.len() }
 }
 
 pub fn Database.migrate(db: Database) -> u64
@@ -196,17 +231,14 @@ pub fn Database.migrate(db: Database) -> u64
     let files = migration_files(db.migrations)?
     let conn = db.open()?
     defer conn.close()
-    conn.tx<u64>(|mut tx: pg.Conn| -> u64 { apply_migrations(mut tx, db, files, false)? })?
+    conn.tx<u64>(|mut tx: pg.Conn| -> u64 { apply_migrations(mut tx, db, files, false)?.steps })?
 }
 
 pub fn Database.migrate_per_file(db: Database) -> u64
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { pg.Error } {
     if db.migrations.is_empty() { return 0 }
-    let files = list_migrations(db.migrations, true)?
-    let conn = db.open()?
-    defer conn.close()
-    apply_migrations(mut conn, db, files, true)?
+    db.migrate_selected(.Up(0))?.steps
 }
 
 priv fn repair_matches(dirty: DirtyMigration, expected: DirtyMigration, file: MigrationFile) -> bool {
@@ -224,11 +256,8 @@ pub fn Database.repair_migration(db: Database, expected: DirtyMigration)
         migration_lock(mut tx, false)?
         let .Some(dirty) = read_dirty(mut tx, db.name)? else { fail pg.Error.Config("No dirty migration for ${db.name}") }
         let applied = migration_prefix(mut tx, db, files)?
-        let .Some(file) = files.get_view(applied) else { fail pg.Error.Config("Missing dirty migration") }
-        if !repair_matches(dirty, expected, file) {
-            fail pg.Error.Config("Dirty migration changed; review the current attempt")
-        }
-        let _ = migration_script(db, file)?
+        validate_migration_head(files, applied, migration_head(mut tx, db.name)?)?
+        let _ = validate_dirty_file(db, files, applied, dirty, expected)?
         if tx.exec("DELETE FROM senketsu_internal.dirty_migrations WHERE resource = $1 AND attempt = $2",
             [pg.Param.text(db.name), pg.Param.text("${dirty.attempt}")], 0, .None)? != 1 {
             fail pg.Error.Config("Could not clear dirty migration")

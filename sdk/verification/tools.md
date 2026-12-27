@@ -19,9 +19,9 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| tools-install-integrity | bin/senketsu:177 | Setup may install a downloaded toolchain only after its pinned archive checksum passes. |
+| tools-install-integrity | bin/senketsu:183 | Setup may install a downloaded toolchain only after its pinned archive checksum passes. |
 | tools-locked-build | bin/README.md:21 | Workspace checks, builds and tests must use frozen dependencies, not resolve new versions. |
-| tools-run-alias | bin/senketsu:105 | Run forwards attach, list, stop and status to the same session actions and options after optional redaction; only detach requests a new session. |
+| tools-run-alias | bin/senketsu:111 | Run forwards attach, list, stop and status to the same session actions and options after optional redaction; only detach requests a new session. |
 | tools-scaffold-dispatch | bin/scaffold:14 | Dispatch only app new, app init and service new with their exact operand counts and required app option, never a runner launch. |
 | tools-scaffold-name | bin/scaffold:7 | App and service names must be lowercase ASCII slugs of 1–63 characters with an initial letter, single internal hyphens and no all or shared. |
 | tools-scaffold-path | bin/scaffold:11 | Adoption and service addition require canonical relative package members with regular nonlinked manifests; adopted directories must resolve inside the member and generated apps must be under examples. |
@@ -32,19 +32,19 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-scaffold-publication | bin/scaffold:126 | Install the new handler without replacement before registry then manifest, never replacing another handler or reporting success after a partial move. |
 | tools-scaffold-identity | bin/README.md:26 | Normalize hyphens only in Blood symbols and entry names; emitted source roots, registry services and their public GET routes must retain the original identities. |
 | tools-scaffold-routing | bin/scaffold:71 | Generated dispatch must select the route's service and reject unknown services; the generated entry must configure a valid catalog before running. |
-| tools-dev-target | bin/senketsu:116 | Run, inspect, cron and MCP require the local self-hosted profile and a valid TCP port. |
-| tools-cron-request | bin/senketsu:132 | Manual cron sends an empty loopback dashboard POST to one literal job and only attaches a validated explicit replay ID. |
-| tools-plan-effects | bin/senketsu:368 | Printing a plan must not provision services or start the app listener. |
-| tools-run-ownership | bin/senketsu:399 | Only one run may hold a checkout, entry and app namespace and no run may enter a fork in progress or a pending fork. |
+| tools-dev-target | bin/senketsu:122 | Run, inspect, cron and MCP require the local self-hosted profile and a valid TCP port. |
+| tools-cron-request | bin/senketsu:138 | Manual cron sends an empty loopback dashboard POST to one literal job and only attaches a validated explicit replay ID. |
+| tools-plan-effects | bin/senketsu:375 | Printing a plan must not provision services or start the app listener. |
+| tools-run-ownership | bin/senketsu:406 | Only one run may hold a checkout, entry and app namespace and no run may enter a fork in progress or a pending fork. |
 | tools-managed-resources | bin/README.md:58 | Development preserves explicit bindings and otherwise assigns persistent resources by checkout, entry, app and logical name, never declaration order. |
-| tools-run-cleanup | bin/senketsu:155 | Runner cleanup stops its own app before its managed containers and retains development volumes. |
-| tools-watch-replacement | bin/senketsu:475 | A failed build leaves the previous app running and a rebuilt app may replace it only under an unchanged managed manifest. |
-| tools-dashboard-build | bin/senketsu:297 | Reuse a dashboard only with a nonempty index and either an explicit prebuilt root or matching input and output stamps in run mode. |
-| tools-build-environment | bin/senketsu:313 | Dashboard builds, GraphQL generation and MCP startup discard inherited database, cache and secret bindings. |
-| tools-test-environment | bin/senketsu:378 | Test mode replaces development bindings, storage, port and dashboard settings, drops inherited runtime settings and secrets and supplies a fresh storefront E2E key. |
-| tools-test-services | bin/senketsu:417 | Tests reserve SDK binding names and use disposable app, SDK and broker databases and a distinct SDK cache. |
-| tools-test-gates | bin/senketsu:441 | Run E2E only after uncached native tests pass and the launched app is alive with a responding catalog. |
-| tools-test-cleanup | bin/README.md:132 | Test exit, failure or interrupt removes the runner's disposable containers, anonymous volumes and scratch data without removing checkout data. |
+| tools-run-cleanup | bin/senketsu:161 | Runner cleanup stops its own app before its managed containers and retains development volumes. |
+| tools-watch-replacement | bin/senketsu:487 | A failed build leaves the previous app running and a rebuilt app may replace it only under an unchanged managed manifest. |
+| tools-dashboard-build | bin/senketsu:303 | Reuse a dashboard only with a nonempty index and either an explicit prebuilt root or matching input and output stamps in run mode. |
+| tools-build-environment | bin/senketsu:319 | Dashboard builds, GraphQL generation and MCP startup discard inherited database, cache and secret bindings. |
+| tools-test-environment | bin/senketsu:385 | Test mode replaces development bindings, storage, port and dashboard settings, drops inherited runtime settings and secrets and supplies a fresh storefront E2E key. |
+| tools-test-services | bin/senketsu:425 | Tests reserve SDK binding names and use disposable app, SDK and broker databases and a distinct SDK cache. |
+| tools-test-gates | bin/senketsu:453 | Run E2E only after uncached native tests pass and the launched app is alive with a responding catalog. |
+| tools-test-cleanup | bin/README.md:134 | Test exit, failure or interrupt removes the runner's disposable containers, anonymous volumes and scratch data without removing checkout data. |
 | tools-checkout-local | bin/session:86 | Detached sessions and namespace operations require local loopback development, checkout-managed bindings and a local Unix Docker endpoint. |
 | tools-session-exclusive | bin/session:111 | A checkout and entry may have at most one session even across data homes, and the supervisor must inherit the matching locks and start ID. |
 | tools-session-port | bin/session:68 | Reserve an unused locked port in 1024–65535, failing rather than substituting for an unavailable explicit port. |
@@ -65,20 +65,20 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-fork-independent | tests/namespaces.sh:163 | Writes to a published fork cannot change its source or another fork's database, cache or objects. |
 | tools-fork-rollback | bin/namespace:120 | Publish only after all stages succeed; on ordinary failure roll back only the fork's owned containers, volumes and staged or partially moved files. |
 | tools-smoke | bin/namespace:25 | Smoke sends a single literal-path GET to its ready child on loopback, fails on boot or HTTP errors and stops its own runner on exit. |
-| tools-debug-local | bin/debug:32 | Debug inspection requires loopback development, local self-hosted settings and a valid port, without starting or provisioning an app. |
-| tools-debug-inputs | bin/debug:38 | For read commands accept only valid identifiers, single applicable filters and bounded status, prefix, limit and offset. |
-| tools-debug-sql | bin/debug:111 | The query command submits only a single SELECT of at most 8192 bytes without comment openers, NUL or internal semicolons and exposes no insert. |
+| tools-debug-local | bin/debug:33 | Debug inspection requires loopback development, local self-hosted settings and a valid port, without starting or provisioning an app. |
+| tools-debug-inputs | bin/debug:39 | For read commands accept only valid identifiers, single applicable filters and bounded status, prefix, limit and offset. |
+| tools-debug-sql | bin/debug:112 | The query command submits only a single SELECT of at most 8192 bytes without comment openers, NUL or internal semicolons and exposes no insert. |
 | tools-debug-response | bin/debug.jq:6 | Inspect fixed loopback endpoints without redirects or proxies, fail closed on timeout, non-200, oversized or invalid data and omit raw errors. |
 | tools-debug-trace | bin/debug.jq:28 | Group only identical trace IDs, apply filters to the same segment before limiting whole groups and omit span details. |
 | tools-debug-metric | bin/debug.jq:51 | Reject malformed, nonfinite or duplicate metric series and duplicate labels; lookup returns only the named series. |
 | tools-debug-rows | bin/debug.jq:64 | Return only a successful rectangular table of text or null cells with a consistent total, never a raw database error. |
 | tools-debug-bucket | bin/debug.jq:75 | Filter object keys by literal prefix before paging and return only key, size, content type, ETag and revision. |
-| tools-queue-input | bin/debug:68 | Queue commands require a valid subscription, a canonical positive signed 64-bit ID only for show and release, and bounded limits only on list operations. |
+| tools-queue-input | bin/debug:69 | Queue commands require a valid subscription, a canonical positive signed 64-bit ID only for show and release, and bounded limits only on list operations. |
 | tools-queue-projection | bin/debug.jq:82 | Preserve exact decimal ID strings and only structural fields; reject a mismatched subscription, invalid state or oversized page rather than printing raw diagnostics. |
 | tools-queue-selection | dashboard/app/components/PubSubQueue.vue:30 | A stale view response or superseded lookup must not display one message's rows for a different selection. |
 | tools-queue-mutation | dashboard/app/components/PubSubQueue.vue:50 | The UI dispatches a release only after confirming the selected dead letter or delayed retry under local control and never issues a second mutation while the first is pending. |
 | tools-queue-release | bin/debug.jq:85 | Project only a known disposition on release, never one on reads or other controls. Distinguish a discard from both returns to the queue. |
-| tools-mcp-local | bin/senketsu:210 | The stdio observer requires local loopback development without preview hosts and a nonprivileged port. |
+| tools-mcp-local | bin/senketsu:216 | The stdio observer requires local loopback development without preview hosts and a nonprivileged port. |
 | tools-mcp-tools | cli/mcp/observer/main.blood:82 | Only catalog, counters and trace reads may issue fixed loopback GETs; accept no arguments except a nonzero lower-hex trace ID for trace_get. |
 | tools-mcp-projection | cli/mcp/README.md:9 | Project only catalog structure, built-in integer counters, at most 20 recent summaries or matching structural trace links, never payloads or resource values. |
 | tools-mcp-bounds | cli/mcp/observer/main.blood:154 | Bound messages to 64 KiB, fetches to 3 seconds and 4 MiB and replies to 512 KiB, using generic errors for unavailable data. |

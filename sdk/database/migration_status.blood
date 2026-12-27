@@ -1,0 +1,217 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct MigrationVersion {
+    pub version: i64,
+    pub clean: i64,
+    pub revision: i64,
+    pub dirty: Option<DirtyMigration>,
+}
+
+@derive(std.Json)
+pub struct MigrationEntry {
+    pub version: i64,
+    pub up: str,
+    pub down: str,
+    pub applied: bool,
+    pub pending: bool,
+}
+
+@derive(std.Json)
+pub struct MigrationStatus {
+    pub database: str,
+    pub current: MigrationVersion,
+    pub pending: u64,
+    pub migrations: Vec<MigrationEntry>,
+    pub missing_up: Vec<str>,
+}
+
+@derive(Copy, sql.Row)
+priv struct MigrationTarget { version: i64 }
+
+priv fn reported_version(mut conn: pg.Conn, db: Database, head: MigrationHead) -> MigrationVersion
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let dirty = read_dirty(mut conn, db.name)?
+    let version = head.version
+    if dirty is .Some(marker) {
+        version = marker.version
+        if marker.filename.ends_with(".down.sql") {
+            let previous = query_one<MigrationTarget>(mut conn, """
+                SELECT COALESCE(max(version), -1) AS version FROM senketsu_internal.migrations
+                WHERE resource = $1 AND version < $2
+            """, [pg.Param.text(db.name), pg.Param.text("${marker.version}")]) catch {
+                QueryError.Postgres(e) => fail e,
+                _ => fail pg.Error.Codec("Invalid migration predecessor"),
+            }
+            version = previous.version
+        }
+    }
+    MigrationVersion { version, clean: head.version, revision: head.revision, dirty }
+}
+
+priv fn migration_snapshot(mut tx: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = tx.simple_query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")?
+}
+
+pub fn Database.migration_version(db: Database) -> MigrationVersion
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    let conn = db.open()?
+    defer conn.close()
+    conn.tx<MigrationVersion>(|mut tx: pg.Conn| -> MigrationVersion {
+        migration_snapshot(mut tx)?
+        let head = migration_head(mut tx, db.name)?
+        reported_version(mut tx, db, head)?
+    })?
+}
+
+priv fn checked_prefix(mut conn: pg.Conn, db: Database, files: Vec<MigrationFile>, head: MigrationHead) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let applied = if head.action == "base" { 0 } else { migration_prefix(mut conn, db, files)? }
+    validate_migration_head(files, applied, head)?
+    applied
+}
+
+priv fn migration_listing(db: Database, files: Vec<MigrationFile>, applied: u64, move current: MigrationVersion) -> MigrationStatus {
+    let entries: Vec<MigrationEntry> = []
+    let missing_up: Vec<str> = []
+    let pending: u64 = 0
+    for index in 0..files.len() {
+        let file = files[index]
+        if file.name.is_empty() { missing_up.push(file.down.clone()); continue }
+        let version = file.version.to_i64()
+        let outstanding = version > current.version || (version == current.version && current.dirty.is_some())
+        if outstanding { pending += 1 }
+        entries.push(MigrationEntry {
+            version, up: file.name.clone(), down: file.down.clone(), applied: index < applied, pending: outstanding,
+        })
+    }
+    MigrationStatus { database: db.name.clone(), current, pending, migrations: entries, missing_up }
+}
+
+pub fn Database.migration_status(db: Database) -> MigrationStatus
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    let files: Vec<MigrationFile> = if db.migrations.is_empty() { [] } else { list_migrations(db.migrations, true)? }
+    let conn = db.open()?
+    defer conn.close()
+    conn.tx<MigrationStatus>(|mut tx: pg.Conn| -> MigrationStatus {
+        migration_snapshot(mut tx)?
+        let head = migration_head(mut tx, db.name)?
+        let applied = checked_prefix(mut tx, db, files, head)?
+        migration_listing(db, files, applied, reported_version(mut tx, db, head)?)
+    })?
+}
+
+@derive(std.Json)
+pub struct MigrationReview {
+    pub database: str,
+    pub scope: str,
+    pub current: MigrationVersion,
+    pub target: i64,
+    pub adding: u64,
+    pub removing: u64,
+    pub token: str,
+}
+
+@derive(std.Json)
+priv struct MigrationStamp {
+    version: i64,
+    filename: str,
+    checksum: str,
+}
+
+priv struct MigrationChange {
+    review: MigrationReview,
+    stamps: Vec<MigrationStamp>,
+}
+
+priv fn migration_review_identity(review: MigrationReview, dir: str, stamps: Vec<MigrationStamp>, repaired: str) -> str {
+    let identity: Vec<str> = [std.json.encode(review), dir.clone(), std.json.encode(stamps), repaired.clone()]
+    std.json.encode(identity)
+}
+
+priv fn migration_change_range(files: Vec<MigrationFile>, applied: u64, target: i64) -> (u64, u64) {
+    let end: u64 = 0
+    for file in files {
+        if file.version.to_i64() > target { break }
+        end += 1
+    }
+    (if end < applied { applied - end } else { 0 }, std.num.max(applied, end))
+}
+
+priv fn migration_change(mut conn: pg.Conn, db: Database, target: i64, scope: str) -> MigrationChange
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.migrations.is_empty() || target < -1 || scope.is_empty() { fail pg.Error.Config("Expected a directory, review scope and version of at least -1") }
+    let files = list_migrations(db.migrations, true)?
+    let head = migration_head(mut conn, db.name)?
+    let applied = checked_prefix(mut conn, db, files, head)?
+    let current = reported_version(mut conn, db, head)?
+    let repaired = ""
+    if current.dirty is .Some(marker) {
+        let script = validate_dirty_file(db, files, applied, marker, marker)?
+        repaired = sql_checksum(mut conn, script)?
+    }
+    let stamps: Vec<MigrationStamp> = []
+    let (removing, end) = migration_change_range(files, applied, target)
+    for i in applied..end {
+        let file = files[i]
+        stamps.push(MigrationStamp {
+            version: file.version.to_i64(), filename: file.name.clone(),
+            checksum: sql_checksum(mut conn, migration_script(db, file)?)?,
+        })
+    }
+    let review = MigrationReview {
+        database: db.name.clone(), scope: scope.clone(), current, target, adding: stamps.len(), removing, token: "",
+    }
+    review.token = sql_checksum(mut conn, migration_review_identity(review, db.migrations, stamps, repaired))?
+    MigrationChange { review, stamps }
+}
+
+pub fn Database.review_migration_version(db: Database, target: i64, scope: str) -> MigrationReview
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    let conn = db.open()?
+    defer conn.close()
+    conn.tx<MigrationReview>(|mut tx: pg.Conn| -> MigrationReview {
+        migration_snapshot(mut tx)?
+        migration_change(mut tx, db, target, scope)?.review
+    })?
+}
+
+priv fn publish_migration_change(mut tx: pg.Conn, change: MigrationChange, token: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let review = change.review
+    if token.is_empty() || review.token != token { fail pg.Error.Config("Migration review changed; inspect before setting the version") }
+    migration_tables(mut tx, true)?
+    let name = review.database
+    let removed = tx.exec("DELETE FROM senketsu_internal.migrations WHERE resource = $1 AND version > $2",
+        [pg.Param.text(name), pg.Param.text("${review.target}")], 0, .None)?
+    if removed != review.removing.to_i64() { fail pg.Error.Config("Migration history changed during review") }
+    for stamp in change.stamps {
+        record_migration(mut tx, [pg.Param.text(name), pg.Param.text("${stamp.version}"),
+            pg.Param.text(stamp.filename), pg.Param.text(stamp.checksum)])?
+    }
+    if review.current.dirty is .Some(marker) {
+        let cleared = tx.exec("""
+            DELETE FROM senketsu_internal.dirty_migrations WHERE resource = $1 AND version = $2
+            AND filename = $3 AND checksum = $4 AND attempt = $5
+        """, [pg.Param.text(name), pg.Param.text("${marker.version}"), pg.Param.text(marker.filename),
+            pg.Param.text(marker.checksum), pg.Param.text("${marker.attempt}")], 0, .None)?
+        if cleared != 1 { fail pg.Error.Config("Dirty migration changed during review") }
+    }
+    record_migration_event(mut tx, pg.Param.text(name), review.target, "set", pg.Param.text(""), pg.Param.text(token))?
+}
+
+pub fn Database.set_migration_version(db: Database, target: i64, token: str, scope: str) -> MigrationResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    let conn = db.open()?
+    defer conn.close()
+    conn.tx<MigrationResult>(|mut tx: pg.Conn| -> MigrationResult {
+        migration_lock(mut tx, false)?
+        let change = migration_change(mut tx, db, target, scope)?
+        publish_migration_change(mut tx, change, token)?
+        MigrationResult { version: target, steps: 0 }
+    })?
+}

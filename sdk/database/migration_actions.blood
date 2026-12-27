@@ -1,0 +1,121 @@
+namespace senketsu
+
+@derive(Copy, Eq)
+pub enum MigrationAction { Up(u64), Down(u64), To(u64) }
+
+@derive(Copy, Eq, std.Json)
+pub struct MigrationResult {
+    pub version: i64,
+    pub steps: u64,
+}
+
+@derive(Copy, Eq)
+priv struct MigrationStep {
+    index: u64,
+    reverse: bool,
+    target: i64,
+}
+
+@derive(sql.Row, std.Json)
+priv struct MigrationHead {
+    version: i64,
+    revision: i64,
+    action: str,
+}
+
+priv fn record_migration_event(mut tx: pg.Conn, resource: pg.Param, target: i64, action: str, filename: pg.Param, checksum: pg.Param)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let recorded = tx.exec("""
+        INSERT INTO senketsu_internal.migration_events (resource, version, action, filename, checksum)
+        VALUES ($1, $2, $3, $4, $5)
+    """, [resource.clone(), pg.Param.text("$target"), pg.Param.text(action), filename.clone(), checksum.clone()], 0, .None)?
+    if recorded != 1 { fail pg.Error.Config("Could not record migration event") }
+}
+
+priv fn migration_table(mut conn: pg.Conn, table: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let result = conn.query("SELECT 1 WHERE to_regclass($1) IS NOT NULL", [pg.Param.text("senketsu_internal.$table")], 0, .None)?
+    !result.rows.is_empty()
+}
+
+priv fn migration_head(mut conn: pg.Conn, resource: str) -> MigrationHead
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let params = [pg.Param.text(resource)]
+    if migration_table(mut conn, "migration_events")? {
+        let latest = query_opt<MigrationHead>(mut conn, """
+            SELECT version, revision, action FROM senketsu_internal.migration_events
+            WHERE resource = $1 ORDER BY revision DESC LIMIT 1
+        """, params) catch {
+            QueryError.Postgres(e) => fail e,
+            _ => fail pg.Error.Codec("Invalid migration event"),
+        }
+        if move latest is .Some(head) { return head }
+    }
+    if !migration_table(mut conn, "migrations")? { return MigrationHead { version: -1, revision: 0, action: "base" } }
+    query_one<MigrationHead>(mut conn, """
+        SELECT COALESCE(max(version), -1) AS version, 0::bigint AS revision, 'legacy'::text AS action
+        FROM senketsu_internal.migrations WHERE resource = $1
+    """, params) catch {
+        QueryError.Postgres(e) => fail e,
+        _ => fail pg.Error.Codec("Invalid migration head"),
+    }
+}
+
+priv fn previous_version(files: Vec<MigrationFile>, index: u64) -> i64 {
+    if index == 0 { -1 } else { files[index - 1].version.to_i64() }
+}
+
+priv fn validate_migration_head(files: Vec<MigrationFile>, applied: u64, head: MigrationHead) fails { pg.Error } {
+    if applied > files.len() { fail pg.Error.Config("Missing applied migrations") }
+    let last = previous_version(files, applied)
+    if head.version < last || (head.version != last && head.action != "set")
+        || (applied < files.len() && files[applied].version.to_i64() <= head.version) {
+        fail pg.Error.Config("Migration history changed; restore the recorded prefix")
+    }
+}
+
+priv fn migration_steps(files: Vec<MigrationFile>, applied: u64, head: MigrationHead, action: MigrationAction)
+    -> Vec<MigrationStep> fails { pg.Error } {
+    validate_migration_head(files, applied, head)?
+    let reverse = match action {
+        .Down(_) => true,
+        .Up(_) => false,
+        .To(n) => {
+            if n > std.i64.MAX.to_u64() { fail pg.Error.Config("Migration target is too large") }
+            n.to_i64() < head.version
+        },
+    }
+    let steps: Vec<MigrationStep> = []
+    let index = applied
+    while if reverse { index > 0 } else { index < files.len() } {
+        if reverse { index -= 1 }
+        let version = files[index].version
+        match action {
+            .Up(n) | .Down(n) => { if n != 0 && steps.len() >= n { break } },
+            .To(n) => { if (version <= n) == reverse { break } },
+        }
+        steps.push(MigrationStep { index, reverse, target: if reverse { previous_version(files, index) } else { version.to_i64() } })
+        if !reverse { index += 1 }
+    }
+    steps
+}
+
+pub fn Database.migrate_selected(db: Database, action: MigrationAction) -> MigrationResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { pg.Error } {
+    if db.migrations.is_empty() { fail pg.Error.Config("Missing migrations directory") }
+    let files = list_migrations(db.migrations, true)?
+    let conn = db.open()?
+    defer conn.close()
+    apply_migrations(mut conn, db, files, true, action)?
+}
+
+priv fn validate_dirty_file(db: Database, files: Vec<MigrationFile>, applied: u64, dirty: DirtyMigration, expected: DirtyMigration)
+    -> str needs { std.sys.Fs } fails { pg.Error } {
+    let reverse = dirty.filename.ends_with(".down.sql")
+    if reverse && applied == 0 { fail pg.Error.Config("Missing applied migration") }
+    let index = if reverse { applied - 1 } else { applied }
+    let .Some(file) = files.get_view(index) else { fail pg.Error.Config("Missing dirty migration") }
+    let source = MigrationFile { version: file.version, name: if reverse { file.down.clone() } else { file.name.clone() } }
+    if !repair_matches(dirty, expected, source) { fail pg.Error.Config("Dirty migration changed; review the current attempt") }
+    migration_script(db, file, reverse)?
+}

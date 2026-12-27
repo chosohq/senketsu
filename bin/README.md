@@ -72,7 +72,7 @@ location are scoped to the checkout path, Blood entry and plan's app name.
 Keep the generated PostgreSQL password file with its volume. Only one `run`
 per app and checkout may hold the lock.
 
-`--watch` polls Blood sources, lockfiles, JSON, SQL and dashboard sources once
+`--watch` polls Blood sources, lockfiles, JSON, non-migration SQL and dashboard sources once
 per second. It ignores generated Nuxt directories and dependencies. With
 `SENKETSU_DASHBOARD`, it watches that prebuilt tree instead. A successful
 rebuild restarts the app; a build error leaves the previous app running.
@@ -100,6 +100,8 @@ An explicit execution ID sends an empty POST and `X-Senketsu-Cron-Execution` (1â
 `bin/senketsu namespace fork SOURCE_CHECKOUT` [copies stopped development data](../docs/namespaces.md) into a fresh matching checkout without transferring queue or acknowledgement state. `namespace smoke /orders` checks the checkout's own app and data on a temporary loopback port.
 
 Use [local inspection](../docs/inspect.md) to query the running process: `trace list`, `trace get ID`, `metrics list`, `postgres tables orders` and `bucket list invoices`. When using a detached session, set `PORT` to the value in its status.
+
+`postgres status -d orders` lists [local PostgreSQL migrations](../sdk/database/README.md#local-migration-cli). Up/down files added during a session stay pending until you apply them or restart an app that migrates on startup. Use `postgres migrate -d orders --up`; see `postgres migrate --help` before reverting or forcing history.
 
 `bin/senketsu pubsub history issue-receipt` shows delivery transitions. Use `queue` or `failed` in place of `history` for outstanding work or dead letters. [Pause, resume and release](../docs/inspect.md#pubsub) change local broker state; they are unavailable with a preview host.
 
