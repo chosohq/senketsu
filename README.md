@@ -89,6 +89,7 @@ The storefront uses the same Blood application and PostgreSQL/Redis security pro
 
 ```sh
 bin/senketsu check
+bin/senketsu verify
 bin/senketsu test
 SENKETSU_ENTRY=hello.main bin/senketsu test
 bash tests/policy.sh
@@ -118,7 +119,9 @@ bash tests/chart.sh
 bash tests/acme.sh
 ```
 
-`test` needs Docker. It typechecks and generates the dashboard, checks and lints the Blood workspace, builds the selected entry, disables cached test verdicts, and runs the native suite plus a live HTTP exercise with temporary resources. Running plain `blood test` alone does **not** establish integration coverage.
+`verify` runs the [framework safety proofs](docs/verification.md) without Docker. It checks a completed, exact Blood proof against every inventoried rule. This measures coverage of finite models, not line coverage or proof of the deployed implementation.
+
+`test` includes the same gate and needs Docker. It typechecks and generates the dashboard, checks and lints the Blood workspace, builds the selected entry, disables cached test verdicts, and runs the native suite plus a live HTTP exercise with temporary resources. Running plain `blood test` alone does **not** establish integration coverage.
 
 The provider build and tests need Go 1.26+; the deployment tests need current Docker Compose, Python 3.10+, OpenSSL 3 and curl 7.88+ with OpenSSL. The peer test uses Linux user/network namespaces, HAProxy with OpenSSL and iproute2. For gRPC, install `protobuf-compiler` and curl with HTTP/2 support. `tests/multiworker.sh` includes `tests/cloud.sh` and `tests/external.sh`. The ClickHouse test that skips in an ordinary workspace run executes in `tests/clickhouse.sh`. These checks use ephemeral databases, certificates, mock cloud transports and a local ACME CA, not cloud accounts or public DNS.
 

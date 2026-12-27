@@ -1,0 +1,115 @@
+# Security, peers and cloud boundaries
+
+## Modeling assumptions, limitations and effects
+
+The contracts below are Senketsu decisions, not proofs of the compiler, OpenSSL,
+HAProxy, provider SDKs, IAM or a deployment. Assume trusted operator settings and
+bindings, a private loopback namespace and socket directory, and single-hop HTTP
+clients. A protocol marker, request field or trace is **not** caller identity.
+The peer proxies supply certificate verification and a leaf fingerprint; the
+model can check how these results are used, not whether a certificate is genuine.
+
+The finite inputs cross representative names, paths, byte boundaries, status
+codes and wire shapes; exhaustion does not cover every possible string or
+serialization. Profile and cloud decisions exercise SDK code using a test
+environment and injected in-memory HTTP replies. Peer dispatch composes the
+real pin, header, route and trace operations in a model rather than opening a
+listener. Native result codes, buffer ownership and erasure, provider replies,
+deadlines, cancellation and durable writes are effects. Go adapter and storefront
+transitions are protocol models, not execution of those binaries. Assume atomic SQL commit, fenced SQL
+settlement and atomic provider create-if-absent; publication, receipt storage
+and acknowledgment are separate effects. A lost reply may follow a successful
+write. Duplicates, stale claims, failure and restart matter; eventual delivery,
+exactly-once processing, real-time bounds, memory erasure and live URL acceptance
+are not established by finite exploration. See docs/release.md:8–16 and :33–40.
+
+Bridge admission tracks sixteen occupied slots, one distinguished provider
+operation and interchangeable other requests. Object and relay schedules use
+two contenders for one key or delivery; body lengths and opaque receipts may be
+represented by a size class or distinct identity. The relay distinguishes a
+rejected publish, a successful publish with a lost reply, and a confirmed one.
+Retries and restarts represent ordering windows, not an unbounded workload.
+Transport checks concern the configured hop, not credential lookup or DNS.
+
+Database and Redis binding checks, profiled file storage, generic routing and
+request-field limits, broker leases and telemetry formatting belong to their
+respective inventories. Here the worker is included because it implements the
+documented cloud delivery contract, not to specify application business policy.
+
+| Rule | Source | Safety contract |
+| --- | --- | --- |
+| boundary-profile-selection | sdk/profile.blood:39 | Only local and external validate; an absent profile defaults to local, whereas invalid bytes or names must not select local behavior. |
+| boundary-target-selection | sdk/profile.blood:15 | Resolve only self-hosted, aws or gcp, defaulting only an absent target to self-hosted. |
+| boundary-cloud-profile | sdk/profile.blood:41 | An AWS or GCP deployment requires the external security profile. |
+| boundary-data-mode | sdk/profile.blood:28 | An explicit data mode must be mtls or managed, and managed requires external security. |
+| boundary-external-flags | sdk/profile.blood:47 | External security rejects any present developer, SQL or bind-all flag other than literal zero. |
+| boundary-provider-origin | sdk/profile.blood:54 | External service discovery accepts only literal HTTP 127.0.0.1 origins with a canonical decimal port from 1024 through 65535. |
+| boundary-digest-lifetime | sdk/security/openssl.blood:39 | A digest is returned only after successful creation, update and full 32-byte finalization, releasing every allocated context on success or failure. |
+| boundary-secret-comparison | sdk/security/openssl.c:33 | Accept a secret only after two successful full-input digests of the required size compare equal using the fixed-size native comparison. |
+| boundary-comparison-cleanup | sdk/security/openssl.c:37 | Both temporary digest buffers must be cleansed before a comparison result or failure returns. |
+| boundary-peer-configuration | sdk/peers/peers.blood:20 | Private routes require a valid catalog, a known destination and only known caller services in the pin set. |
+| boundary-peer-pins | sdk/peers/peers.blood:31 | Each pin is exactly 64 lowercase hex digits and unique across all bindings; distinct pins may identify one service during rotation. |
+| boundary-peer-socket | sdk/peers/peers.blood:84 | Listen only under validated external security on a fresh absolute owner-only Unix socket, removing only a successfully bound path on normal teardown. |
+| boundary-peer-transport | sdk/peers/README.md:21 | The peer proxies require trusted client and destination certificates with the configured server name, replacing caller-supplied identity with the verified leaf pin. |
+| boundary-peer-header | sdk/peers/peers.blood:41 | A missing, malformed or duplicate fingerprint header yields 401 even when other identity headers look valid. |
+| boundary-peer-authorization | sdk/peers/peers.blood:66 | Only a pinned caller with a directed call edge may reach route matching; all other well-formed pins yield 403 without dispatch or telemetry. |
+| boundary-peer-destination | sdk/peers/peers.blood:56 | Even an authorized caller can dispatch only matching methods and routes of the selected service, including its private routes. |
+| boundary-peer-context | sdk/peers/peers.blood:69 | Each dispatched peer request starts an independent context joined to its valid trace parent and passes the verified caller separately from request fields. |
+| boundary-peer-resolution | sdk/peers/client.blood:19 | Peer resolution requires a permitted call, valid external settings, a configured provider and an empty or safe absolute prefix without a trailing slash. |
+| boundary-peer-path | sdk/peers/client.blood:30 | The joined path stays under the resolved prefix using unreserved ASCII and single slashes, with no dot segments, escaped path or absolute URL. |
+| boundary-peer-forwarding | sdk/peers/peers_tests.blood:124 | A peer call sends its child trace and context fields only to the resolved provider, without asserting a fingerprint or following redirects. |
+| boundary-cloud-names | sdk/cloud/README.md:43 | Before transport, restrict logical names to the kind-specific ASCII grammar and 1–63 bytes, allowing internal periods only for topics and identifier syntax for secrets. |
+| boundary-cloud-destination | sdk/cloud/protocol.blood:51 | Send a marked JSON POST only to the fixed loopback bridge route for kind, logical name and action; keys, data and receipts stay in the body. |
+| boundary-cloud-single-hop | sdk/cloud/README.md:28 | No redirect, transport error or ambiguous write may cause automatic replay, alternate provider access or local fallback. |
+| boundary-cloud-budget | sdk/cloud/protocol.blood:56 | Each request sets a 30-second total deadline and limits even error responses to the operation payload allowance plus 1024 bytes. |
+| boundary-cloud-errors | sdk/cloud/protocol.blood:61 | Only a valid 200 envelope succeeds; map known statuses and transport failures to typed errors without exposing upstream data, treating other statuses as bad responses. |
+| boundary-cloud-cleanup | sdk/cloud/protocol.blood:65 | Zeroize every received body on exit and the encoded data of secret or signed-link replies after use, including decode failures. |
+| boundary-cloud-base64 | sdk/cloud/protocol.blood:77 | Decode only standard padded base64 within both encoded and decoded size limits. |
+| boundary-cloud-keys | sdk/cloud/storage.blood:26 | Keys are relative UTF-8 paths of at most 1024 bytes without control characters, backslashes, empty or dot segments; only prefixes may be empty or end in one slash. |
+| boundary-cloud-object | sdk/cloud/storage.blood:41 | Get, put and delete preserve the exact key and binary contents as applicable; reads and writes through the bridge are limited to 4 MiB. |
+| boundary-cloud-create | providers/bridge/awsprovider/bucket.go:62 | Only create-only puts set a single provider-side absence precondition, using S3 If-None-Match star or GCS generation zero, never a read followed by an unconditional write. |
+| boundary-cloud-conflict | providers/bridge/awsprovider/errors_test.go:51 | A failed create precondition reports Exists; a temporary write conflict or uncertain outcome must not be mistaken for an existing object or success. |
+| boundary-cloud-page-request | sdk/cloud/storage.blood:89 | Request a single page with the supplied prefix and opaque cursor of at most 16 KiB and 1–1000 entries, defaulting to 100. |
+| boundary-cloud-page-result | sdk/cloud/storage.blood:96 | Reject excessive page counts, cursors over 16 KiB and invalid or out-of-prefix keys instead of returning partial results. |
+| boundary-cloud-secret | sdk/cloud/storage.blood:103 | Return at most 64 KiB of secret data as a redacted value, preserving binary bytes and rejecting invalid UTF-8 for text reads. |
+| boundary-cloud-sign-request | sdk/cloud/storage.blood:65 | Signing requires a valid object key and lifetime of 1–604800 seconds, defaulting to 3600, with distinct upload and download actions. |
+| boundary-cloud-sign-result | sdk/cloud/storage.blood:70 | Expose only a redacted, parseable HTTPS link of at most 16 KiB with a query and no fragment. |
+| boundary-cloud-publish | sdk/cloud/messages.blood:40 | A publication sends one typed JSON value with a 256 KiB limit including any context envelope and succeeds only with a nonempty ID of at most 16 KiB. |
+| boundary-cloud-envelope | sdk/cloud/messages.blood:63 | Only opted-in messages use validated context; opted-in pull accepts legacy data but never treats an invalid reserved envelope as legacy. |
+| boundary-cloud-delivery | sdk/cloud/messages.blood:56 | A delivery requires nonempty ID and token each at most 16 KiB and at most 256 KiB of decodable typed UTF-8 JSON; malformed deliveries are not acknowledged. |
+| boundary-cloud-settlement | sdk/cloud/messages.blood:76 | Ack and retry use the original subscription and opaque token for that delivery, never its message ID or another delivery’s receipt. |
+| boundary-bridge-startup | providers/bridge/cmd/bridge/main.go:38 | Open only the IPv4 loopback listener after loading bindings and initializing exactly the selected AWS or GCP adapter. |
+| boundary-bridge-bindings | providers/bridge/proxy/proxy.go:48 | Accept only a JSON document of at most 1 MiB with at least one cloud binding, rejecting unknown or malformed groups and ignoring database, cache and dead-letter outputs. |
+| boundary-bridge-targets | providers/bridge/proxy/proxy.go:62 | Every cloud binding requires a valid logical name and a nonempty physical identifier of at most 2048 bytes free of whitespace and controls. |
+| boundary-bridge-origin | providers/bridge/proxy/proxy.go:168 | Require the literal bridge authority and no browser origin; only exact GET health is exempt from marked POST admission and it never contacts a provider. |
+| boundary-bridge-dispatch | providers/bridge/proxy/proxy.go:180 | Dispatch only exact versioned routes for supported kind-action pairs and bound logical names, substituting the configured physical identifier. |
+| boundary-bridge-sign-grant | providers/bridge/proxy/proxy.go:187 | Download and upload signing are independently disabled unless the matching grant names the very same bucket binding at load and dispatch. |
+| boundary-bridge-capacity | providers/bridge/proxy/proxy.go:192 | At most 16 calls may occupy slots; reject excess requests without dispatch and release every acquired slot on all exits. |
+| boundary-bridge-body | providers/bridge/proxy/proxy.go:200 | Before dispatch decode one non-null request with no unknown fields or trailing values, bounded by 6 MiB for put, 352 KiB for publish and 128 KiB otherwise. |
+| boundary-bridge-input | providers/bridge/proxy/proxy.go:119 | Even direct bridge calls must satisfy key or prefix rules, cursor and token limits of 16 KiB, list limits of 0–1000 and nonempty settlement tokens. |
+| boundary-bridge-data | providers/bridge/proxy/proxy.go:134 | Only put and publish admit data, requiring strict standard base64 without line breaks and at most 4 MiB for put or 1 to 262144 bytes for publish. |
+| boundary-bridge-sign-input | providers/bridge/proxy/proxy.go:112 | A signing request contains only a valid key and lifetime of 1–604800 seconds, and non-signing actions reject nonzero lifetimes. |
+| boundary-bridge-deadline | providers/bridge/proxy/proxy.go:213 | Provider calls inherit cancellation with an eight-second maximum context deadline and the context is canceled on return. |
+| boundary-bridge-response | providers/bridge/proxy/proxy.go:216 | Return non-cacheable JSON with a non-null items array on success or status alone on failure, mapping invalid, forbidden, missing, exists and other errors to 400, 403, 404, 409 and 503. |
+| boundary-bridge-drain | providers/bridge/cmd/bridge/main.go:72 | On interrupt or termination stop accepting work and request a bounded twelve-second shutdown, propagating failure rather than reporting a clean drain. |
+| boundary-provider-egress | providers/bridge/awsprovider/provider.go:58 | Use standard provider API endpoints without redirects or arbitrary endpoint overrides, limiting AWS non-HTTPS exceptions to the listed metadata addresses. |
+| boundary-provider-resources | providers/bridge/gcpprovider/provider.go:116 | Reject malformed physical bucket names, noncanonical SQS queue URLs and GCP resource paths not matching the requested kind before remote dispatch. |
+| boundary-provider-diagnostics | providers/bridge/gcpprovider/provider_test.go:317 | Disable provider logging and convert credential, transport and API errors to sanitized bridge failures with no partial response, raw credentials or diagnostics. |
+| boundary-provider-read | providers/bridge/awsprovider/bucket.go:44 | Reject declared or actual object reads above 4 MiB, including missing lengths, and never return partial bytes on read failure. |
+| boundary-provider-page | providers/bridge/awsprovider/bucket.go:119 | Reject overfull or malformed provider pages, unrepresentable sizes and oversized continuation tokens; decode S3 URL keys and require a token when truncated. |
+| boundary-provider-secret | providers/bridge/gcpprovider/provider.go:136 | Read only current AWS or latest GCP secret data without cache or fallback, rejecting oversized or ambiguous values and mismatching nonzero GCP checksums. |
+| boundary-provider-sign-method | providers/bridge/awsprovider/bucket.go:88 | Sign exactly the bound bucket and key for the requested lifetime with GET for download and PUT for upload, without performing object I/O. |
+| boundary-provider-sign-identity | providers/bridge/gcpprovider/storage.go:76 | GCS signing requires a configured valid service-account email, V4 IAM signBlob for that account, a valid 1–1024 byte result and matching expiry. |
+| boundary-provider-sign-host | providers/bridge/contract/contract.go:37 | Return only links of at most 16 KiB under the expected HTTPS authority for regional S3 or storage.googleapis.com. |
+| boundary-provider-publish | providers/bridge/awsprovider/messaging.go:17 | Send one nonempty bounded base64 payload unchanged to the bound SNS or Pub/Sub topic, accepting one nonempty ID of at most 100 AWS bytes or 16 KiB on GCP. |
+| boundary-provider-poll | providers/bridge/gcpprovider/pubsub.go:30 | Short-poll for one message, requesting zero SQS wait or immediate Pub/Sub return with at most two seconds, without extending an earlier deadline. |
+| boundary-provider-empty | providers/bridge/awsprovider/messaging.go:41 | Only an empty successful provider poll becomes 404 and no delivery; a missing remote subscription or timeout remains a failure. |
+| boundary-provider-delivery | providers/bridge/awsprovider/messaging.go:52 | Forward only a single well-formed delivery with bounded base64 data and nonempty ID and receipt, enforcing AWS 100 and 1024 byte bounds or GCP 16 KiB each. |
+| boundary-provider-settlement | providers/bridge/gcpprovider/pubsub.go:58 | Only a valid receipt may delete or acknowledge a message; retry instead sets its visibility or acknowledgment deadline to zero. |
+| boundary-worker-placement | examples/storefront/main.blood:69 | Start the separate worker only for a validated cloud target with migrated runtime access, and disable local receipt consumption in the cloud API. |
+| boundary-outbox-commit | examples/storefront/orders.blood:117 | Commit the order and SQL delivery together, exposing neither to the relay on rollback. |
+| boundary-outbox-settlement | examples/storefront/cloud.blood:21 | A relay may acknowledge a claim only after a successful publish; publication failure requests SQL retry, and stale workers cannot remove a reclaimed delivery. |
+| boundary-worker-receipt | examples/storefront/cloud.blood:32 | Only positive IDs reach receipt storage, using create-only writes keyed by order ID so duplicate or conflicting delivery never replaces stored bytes. |
+| boundary-worker-settlement | examples/storefront/cloud.blood:53 | Acknowledge only after a confirmed write or byte-identical conflict read; storage failure or mismatch requests cloud retry instead. |
+| boundary-worker-context | tests/multiworker.sh:48 | Preserve the publish-to-relay-to-delivery parent chain and opted-in metadata across retries without including payload data in structural logs. |
+| boundary-worker-drain | examples/storefront/cloud.blood:78 | Check for stop before each claim and pull, finish active work before closing the pool and back off 500 ms after an idle iteration. |

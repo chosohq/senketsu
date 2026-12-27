@@ -1,0 +1,2043 @@
+namespace senketsu
+
+priv fn delivery_name_case(i: u64) -> Observation {
+    let name = ["a", "a-1", std.text.repeat("a", 63), "a.b", "a-", "a.", "A", "1a", "a_b", "", std.text.repeat("a", 64)][i / 2]
+    let topic = i % 2 == 1
+    let valid = i < 6 || i == 7
+    observe((try broker_check_name(name, topic)).is_ok() == valid, !valid)
+}
+
+priv fn delivery_defaults(i: u64) -> Observation {
+    let t = if i % 2 == 0 { Topic.utf8("x") } else { Topic.new<str>("x") }
+    let a = t.subscription("a")
+    a.policy = .{ lease_ms: 1, max_attempts: 2, retry_ms: 0, max_retry_ms: 1, retention_ms: 3 }
+    let topic = if i >= 2 { t.exactly_once() } else { t }
+    let p = topic.subscription("b").policy
+    observe(p.lease_ms == 30_000 && p.max_attempts == 100 && p.retry_ms == 10_000 &&
+        p.max_retry_ms == 600_000 && p.retention_ms == 604_800_000 && a.policy.lease_ms == 1, i >= 2)
+}
+
+priv fn delivery_bounds(i: u64) -> Observation {
+    let edge: Vec<i64> = [-1, 0, 1, 2]
+    let gap = edge[i % 4]
+    let p = DeliveryPolicy {}
+    let k = i / 4
+    match k {
+        0 => p.max_attempts = 1 + gap,
+        1 => p.max_attempts = 100 - gap,
+        2 => p.lease_ms = 1 + gap,
+        3 => p.lease_ms = 86_400_000 - gap,
+        4 => p.retention_ms = 1 + gap,
+        5 => p.retention_ms = 2_678_400_000 - gap,
+        6 => p.retry_ms = gap,
+        7 => p.max_retry_ms = 86_400_000 - gap,
+        _ => p.max_retry_ms = p.retry_ms + gap,
+    }
+    observe((try broker_check_policy(p)).is_ok() == (gap >= 0), gap < 0)
+}
+
+priv fn delivery_confirmed(i: u64) -> Observation {
+    let t = if i % 2 == 0 { Topic.utf8("x") } else { Topic.new<str>("x") }
+    let sub = t.exactly_once().subscription("a")
+    let text = if i < 2 { "" } else { "\"\n" }
+    let bytes = broker_payload(sub.topic, text) ?? return .Violation
+    let decode = sub.topic.decode
+    let (value, wire) = decode(move bytes)
+    let original = broker_payload(t, text) ?? return .Violation
+    observe(!t.confirmed && sub.topic.confirmed && sub.topic.wire == t.wire && sub.topic.name == "x" &&
+        wire == original && value == .Some(text), i >= 2)
+}
+
+priv fn delivery_json(i: u64) -> Observation {
+    let sample = ["", "\n\"", "é", "\0"][i / 2]
+    let topic = Topic.new<str>("events")
+    let encoded = broker_payload(topic, sample) ?? return .Violation
+    let expected = std.bytes.of_str(std.json.encode(sample))
+    if encoded != expected { return .Violation }
+    let corrupt = i % 2 == 1
+    if corrupt { encoded.push(91) }
+    let decode = topic.decode
+    let (value, wire) = decode(encoded.clone())
+    observe(wire == encoded && (if corrupt { value.is_none() } else { value == .Some(sample.clone()) }), corrupt)
+}
+
+priv fn delivery_bytes(i: u64) -> Observation {
+    let raw = Topic.raw("events")
+    let text = Topic.utf8("events")
+    let data: Vec<Vec<u8>> = [[], [0], [195, 169], [255], [195], [0, 128]]
+    let payload = broker_payload(raw, data[i]) ?? return .Violation
+    let as_text = text.decode
+    let as_raw = raw.decode
+    let (decoded, bytes) = as_text(payload.clone())
+    let (binary, copy) = as_raw(move payload)
+    if raw.wire != text.wire || bytes != data[i] || copy != data[i] || binary != .Some(data[i].clone()) { return .Violation }
+    if decoded is .Some(value) {
+        return observe(i < 3 && (broker_payload(text, value) ?? return .Violation) == bytes, false)
+    }
+    observe(i >= 3, true)
+}
+
+priv fn delivery_size(i: u64) -> Observation {
+    let n = 8_388_608 + i % 2
+    let ok = if i < 2 { (try broker_payload(Topic.raw("x"), Vec.filled<u8>(n, 255))).is_ok() }
+        else if i < 4 { (try broker_payload(Topic.utf8("x"), std.text.repeat("x", n))).is_ok() }
+        else { (try broker_payload(Topic.new<str>("x"), std.text.repeat("x", n - 2))).is_ok() }
+    observe(ok == (i % 2 == 0), i % 2 == 1)
+}
+
+priv fn delivery_key(i: u64) -> Observation {
+    let n: Vec<u64> = [0, 1, 511, 512, 513]
+    let key = std.text.repeat("x", n[i / 2])
+    if i % 2 == 1 { key.push("\0") }
+    let valid = i == 2 || i == 4 || i == 6
+    observe((try broker_check_key(key)).is_ok() == valid, !valid)
+}
+
+priv const DELIVERY_PARENT: str = "00-123456789abcdef0123456789abcdef0-123456789abcdef0-01"
+
+priv fn delivery_context() -> Context {
+    let trace = Trace { id: "123456789abcdef0123456789abcdef0", service: "billing", method: "SUB", path: "x", started_ms: 0 }
+    Context { trace, start: 0, prefix: "123456789abcde" }
+}
+
+priv fn delivery_export(i: u64) -> Observation {
+    let ctx = delivery_context()
+    if i >= 4 {
+        ctx.trace.spans.push(Span { id: "123456789abcdef0", parent: "", name: "x", service: "billing", kind: "client",
+            resource: "", detail: "", start_us: 0 })
+        ctx.active.push(0)
+    }
+    let first = RequestField<str> { name: "tenant", pubsub: i % 2 == 1 }
+    let second = RequestField<str> { name: "sku", pubsub: i % 4 >= 2 }
+    first.set(mut ctx, "tenant-a") ?? return .Violation
+    second.set(mut ctx, "part") ?? return .Violation
+    let meta = ctx.message()
+    let parent = if i >= 4 { DELIVERY_PARENT } else { "" }
+    observe(meta.traceparent == parent && meta.attributes.is_empty() &&
+        meta.fields.contains("tenant") == first.pubsub && meta.fields.contains("sku") == second.pubsub &&
+        (!first.pubsub || meta.fields.lookup("tenant") == .Some("InRlbmFudC1hIg")), !first.pubsub)
+}
+
+priv fn delivery_import(i: u64) -> Observation {
+    let ctx = delivery_context()
+    let field = RequestField<str> { name: "tenant", pubsub: i < 4 }
+    field.set(mut ctx, "before") ?? return .Violation
+    let meta = MessageContext {}
+    if i % 4 > 0 { meta.fields.insert("tenant", ["", "ImFmdGVyIg", "%%%","MTI"][i % 4].clone()) }
+    let success = (try field.from_message(mut ctx, meta)).is_ok()
+    let expected = if i == 1 { "after" } else { "before" }
+    observe(success == (i < 2) && (field.get(ctx) ?? return .Violation) == .Some(expected), i >= 2)
+}
+
+priv fn delivery_parent(i: u64) -> Observation {
+    let parent = ["", DELIVERY_PARENT, DELIVERY_PARENT.replace("-01", "-00"), "$DELIVERY_PARENT-00",
+        "invalid", DELIVERY_PARENT.replace("123456789abcdef0", "0000000000000000"), DELIVERY_PARENT.replace("1", "g")][i]
+    observe(MessageContext { traceparent: parent.clone() }.valid() == (i < 3), i >= 3)
+}
+
+priv fn delivery_entries(i: u64) -> Observation {
+    let meta = MessageContext {}
+    let key = ["k", "a-b", "a.b", "senketsu-a", "x-", ""][i / 4]
+    let value = ["", std.text.repeat("x", 1024), "a\0b", std.text.repeat("x", 1025)][i % 4]
+    meta.attributes.insert(key.clone(), value.clone())
+    let valid = i < 8 && i % 4 < 2
+    observe(meta.valid() == valid && message_map_valid(meta.attributes) == valid, !valid)
+}
+
+priv fn delivery_budgets(i: u64) -> Observation {
+    let meta = MessageContext {}
+    let count: Vec<u64> = [8, 9, 64, 65]
+    for k in 0..count[i % 4] {
+        meta.fields.insert("f$k", std.text.repeat("x", if i % 4 < 2 { 1024 } else { 128 }))
+    }
+    for k in 0..count[i / 4] {
+        meta.attributes.insert("a$k", std.text.repeat("x", if i / 4 < 2 { 1024 } else { 1 }))
+    }
+    let valid = i % 2 == 0 && (i / 4) % 2 == 0
+    observe(meta.valid() == valid && message_map_valid(meta.fields) == (i % 2 == 0), !valid)
+}
+
+priv fn delivery_reasons(i: u64) -> Observation {
+    let reason = ["busy", "error-1", "foo.bar", "raw failure!", std.text.repeat("x", 64), ""][i]
+    let stored = if (try broker_check_name(reason, false)).is_ok() { reason.clone() } else { "handler-error" }
+    observe(stored == (if i < 2 { reason.clone() } else { "handler-error" }), i >= 2)
+}
+
+test "proof delivery-binding-names" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("delivery-binding-names", 22, delivery_name_case)
+        assert_inputs("delivery-policy-defaults", 4, delivery_defaults)
+        assert_inputs("delivery-policy-bounds", 36, delivery_bounds)
+        assert_inputs("delivery-confirmed-binding", 4, delivery_confirmed)
+        assert_inputs("delivery-json-wire", 8, delivery_json)
+        assert_inputs("delivery-raw-wire", 6, delivery_bytes)
+        assert_inputs("delivery-payload-limit", 6, delivery_size)
+        assert_inputs("delivery-ordering-key", 10, delivery_key)
+        assert_inputs("delivery-context-export", 8, delivery_export)
+        assert_inputs("delivery-context-import", 8, delivery_import)
+        assert_inputs("delivery-trace-parent", 7, delivery_parent)
+        assert_inputs("delivery-map-entries", 24, delivery_entries)
+    }
+}
+test "proof delivery-map-budgets" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("delivery-map-budgets", 16, delivery_budgets)
+        assert_inputs("delivery-retry-reason", 6, delivery_reasons)
+    }
+}
+
+priv fn delivery_job(schedule_text: str) -> Job {
+    Job { name: "work", path: "/worker", schedule: schedule_text.clone() }
+}
+
+priv fn delivery_job_name(i: u64) -> Observation {
+    let job = delivery_job(if i % 2 == 0 { "1m" } else { "0 0 * * *" })
+    job.name = ["a", "a-1", "a-", "", "1a", "A", "a_b", "a.b", "aé"][i / 2].clone()
+    observe((try job.validate()).is_ok() == (i < 6), i >= 6)
+}
+
+priv fn delivery_job_path(i: u64) -> Observation {
+    let job = delivery_job("1h")
+    let suffix = ["", "x", "é", " ", "\r", "\u{007f}", "\0"][i / 2]
+    job.path = if i % 2 == 0 { "/x$suffix" } else { "x$suffix" }
+    let valid = i < 6 && i % 2 == 0
+    observe((try job.validate()).is_ok() == valid, !valid)
+}
+
+priv fn delivery_interval(i: u64) -> Observation {
+    if i > 1441 {
+        let expr = ["", "2s", "1m2h", "+1h", "1h 2m", "18446744073709551616m", "1.5h"][i - 1442]
+        return observe((try delivery_job(expr).validate()).is_err(), true)
+    }
+    let result = try delivery_job("${i}m").validate()
+    if i > 0 && 1440 % i == 0 { return observe(result.is_ok(), false) }
+    let divisors: Vec<u64> = [1,2,3,4,5,6,8,9,10,12,15,16,18,20,24,30,32,36,40,45,48,60,72,80,90,96,120,144,160,180,240,288,360,480,720,1440]
+    let best: i64 = 1
+    for d in divisors {
+        if (d.to_i64() - i.to_i64()).abs() < (best - i.to_i64()).abs() { best = d.to_i64() }
+    }
+    observe(result is .Err(.InvalidInterval { nearest_minutes: n }) && n == best.to_u64(), true)
+}
+
+priv fn delivery_cron(i: u64) -> Observation {
+    let expr = ["0 0 * * 0", "0-30/10 0 * JAN,JUN MON-FRI", "*/5 3 * * SUN", "0 0 * * 7", "0 0 * * 1,5-07/2",
+        "0 24 * * *", "0 0 31 feb *", "* * * *", "* * * * * *", "*/0 * * * *", "@daily"][i / 2]
+    let padded = std.text.repeat(" ", 1024 - expr.len() + i % 2)
+    let valid = i < 6 && i % 2 == 0
+    observe((try delivery_job("$padded$expr").validate()).is_ok() == valid, !valid)
+}
+
+priv const DELIVERY_MINUTE: i64 = 60_000_000_000
+
+priv fn delivery_next(i: u64) -> Observation {
+    let expr = ["45m", "1h30m", "24h", "0,30 * * * *", "0 0 * * 0"][i / 5]
+    let grid: Vec<i64> = [45, 90, 1440, 30, 10080]
+    let offset: i64 = if i / 5 == 4 { 4320 * DELIVERY_MINUTE } else { 0 }
+    let interval = grid[i / 5] * DELIVERY_MINUTE
+    let times: Vec<i64> = [offset - 1, offset, offset + 1, offset + interval - 1, std.i64.MAX]
+    let result = try delivery_job(expr).next_due(times[i % 5])
+    if i % 5 == 4 { return observe(result is .Err(.OutOfRange), true) }
+    let expected = if i % 5 == 0 { offset } else { offset + interval }
+    observe(result is .Ok(ns) && ns == expected, i % 5 == 0)
+}
+
+priv fn delivery_unique(i: u64) -> Observation {
+    let a = delivery_job("1m")
+    let b = delivery_job(if i % 4 < 2 { "1h" } else { "7h" })
+    b.name = if i % 2 == 0 { "different" } else { "work" }
+    let ok = (try JobRunner.start([a, b], i >= 4, 0)).is_ok()
+    observe(ok == (i % 4 == 0), i % 4 != 0)
+}
+
+priv fn delivery_manual(i: u64) -> Observation {
+    let job = delivery_job(if i < 12 { "1h" } else { "7h" })
+    job.run_in_local = i % 2 == 0
+    let id = ["abc-42", "!~", "", "a b", "x\n", "é"][i % 12 / 2]
+    let result = try job.manual(id)
+    if i >= 4 { return observe(result is .Err(_), true) }
+    let .Ok(run) = result else { return .Violation }
+    observe(run.execution_id == id && run.name == "work" && run.path == "/worker" &&
+        run.trigger == "manual" && run.attempt == 1 && run == (job.manual(id) ?? return .Violation), false)
+}
+
+priv fn delivery_scheduled(i: u64) -> Observation {
+    let job = delivery_job("1m")
+    let due = (i % 3).to_i64() * DELIVERY_MINUTE
+    if i >= 3 { job.path = "/moved" }
+    let run = scheduled_run(job, due)
+    observe(run.execution_id == "work:$due" && run.name == "work" && run.trigger == "scheduled" &&
+        run.path == job.path && run.attempt == 1, i >= 3)
+}
+
+priv fn delivery_enabled(i: u64) -> Observation {
+    let job = delivery_job(if i % 3 == 2 { "7h" } else { "1m" })
+    job.name = std.text.repeat("x", 63 + i % 3 % 2)
+    job.run_in_local = i % 6 >= 3
+    let result = try job.durable(i >= 6)
+    if i % 3 != 0 { return observe(result is .Err(_), true) }
+    let .Ok(enabled) = result else { return .Violation }
+    observe(enabled.is_some() == (i != 6), i == 6)
+}
+
+test "proof delivery-job-name" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("delivery-job-name", 18, delivery_job_name)
+        assert_inputs("delivery-job-path", 14, delivery_job_path)
+        assert_inputs("delivery-job-interval", 1449, delivery_interval)
+        assert_inputs("delivery-job-cron", 22, delivery_cron)
+        assert_inputs("delivery-job-next", 25, delivery_next)
+        assert_inputs("delivery-job-unique", 8, delivery_unique)
+        assert_inputs("delivery-job-manual", 24, delivery_manual)
+        assert_inputs("delivery-job-identity", 6, delivery_scheduled)
+        assert_inputs("delivery-durable-enable", 12, delivery_enabled)
+    }
+}
+
+@derive(Eq, Hash)
+priv struct DeliveryPoll {
+    local: bool,
+    ticks: Vec<i64> = [],
+}
+
+@derive(Copy)
+priv struct DeliveryRunner { local_rule: bool }
+
+impl SafetyRule<DeliveryPoll, i64> for DeliveryRunner {
+    fn init(_m: Self, mut out: Vec<DeliveryPoll>) {
+        for local in [true, false] { out.push(DeliveryPoll { local }) }
+    }
+    fn actions(_m: Self, s: DeliveryPoll, mut out: Vec<i64>) {
+        let ticks: Vec<i64> = [0, 1, 2, 5, 6]
+        if s.ticks.len() < 3 { for tick in ticks { out.push(tick) } }
+    }
+    fn step(_m: Self, s: DeliveryPoll, a: i64) -> Option<DeliveryPoll> {
+        let next = s.clone()
+        next.ticks.push(a)
+        .Some(move next)
+    }
+    fn audit(m: Self, s: DeliveryPoll) -> Observation {
+        if s.ticks.is_empty() { return .Pending }
+        let a = delivery_job("1m")
+        a.run_in_local = true
+        let b = delivery_job("*/2 * * * *")
+        b.name = "other"
+        let runner = JobRunner.start([a, b], s.local, 0) ?? return .Violation
+        let high: i64 = 0
+        let result: Observation = .Pending
+        for tick in s.ticks {
+            let runs = runner.take_due(tick * DELIVERY_MINUTE)
+            let second = 2 * (high / 2 + 1)
+            let count: u64 = 0
+            if tick > high { count += 1 }
+            if tick >= second && !s.local { count += 1 }
+            if m.local_rule {
+                let other = false
+                for run in runs { if run.name == "other" { other = true } }
+                if other != (tick >= second && !s.local) { return .Violation }
+                if tick >= second { result = observe(runs.len() == count, s.local) }
+            } else {
+                if runs.len() != count { return .Violation }
+                if count > 0 && runs[0].execution_id != "work:${(high + 1) * DELIVERY_MINUTE}" { return .Violation }
+                if count == 2 && runs[1].execution_id != "other:${second * DELIVERY_MINUTE}" { return .Violation }
+                for run in runs { if run.trigger != "scheduled" { return .Violation } }
+                result = observe(runs.len() <= 2, tick > high + 1 || (high > 0 && tick <= high))
+            }
+            high = std.num.max(high, tick)
+        }
+        result
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct DeliveryDispatchState {
+    manual: bool,
+    attempts: u64 = 0,
+    success: bool = false,
+}
+
+@derive(Copy)
+priv struct DeliveryDispatch {}
+
+impl SafetyRule<DeliveryDispatchState, bool> for DeliveryDispatch {
+    fn init(_m: Self, mut out: Vec<DeliveryDispatchState>) {
+        for manual in [true, false] { out.push(DeliveryDispatchState { manual }) }
+    }
+    fn actions(_m: Self, s: DeliveryDispatchState, mut out: Vec<bool>) {
+        if !s.success && s.attempts < 3 { out.push(true); out.push(false) }
+    }
+    fn step(_m: Self, s: DeliveryDispatchState, a: bool) -> Option<DeliveryDispatchState> {
+        .Some(DeliveryDispatchState { manual: s.manual, attempts: s.attempts + 1, success: a })
+    }
+    fn audit(_m: Self, s: DeliveryDispatchState) -> Observation {
+        if !s.success && s.attempts < 3 { return .Pending }
+        let job = delivery_job("1m")
+        let run = if s.manual { job.manual("test") ?? return .Violation } else { scheduled_run(job, 0) }
+        provide { std.sys.Clock.Test } {
+            let calls: u64 = 0
+            let valid = true
+            let times: Vec<u64> = [0, 100_000_000, 300_000_000]
+            let result = run.dispatch() { req =>
+                let expected = run.clone()
+                expected.attempt = calls + 1
+                if calls >= 3 || req != expected || std.sys.Clock.Test.reading() != times[calls] { valid = false }
+                calls += 1
+                s.success && calls == s.attempts
+            }
+            observe(valid && calls == s.attempts && result == s.success && std.sys.Clock.Test.reading() == times[s.attempts - 1], !s.success)
+        }
+    }
+}
+
+test "proof delivery-job-local" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryRunner, DeliveryPoll, i64>("delivery-job-local", DeliveryRunner { local_rule: true })
+        assert_rule<DeliveryRunner, DeliveryPoll, i64>("delivery-job-coalesce", DeliveryRunner { local_rule: false })
+        assert_rule<DeliveryDispatch, DeliveryDispatchState, bool>("delivery-job-dispatch", DeliveryDispatch {})
+    }
+}
+
+@derive(Copy)
+priv enum DeliverySchemaCheck { Broker, Legacy, Identity, Cron }
+@derive(Copy)
+priv struct DeliverySchema { rule: DeliverySchemaCheck }
+
+@derive(Eq, Hash)
+priv struct DeliveryTables {
+    version: u64,
+    original: u64,
+    locked: bool = false,
+    setup: u64 = 0,
+    blocked: bool = false,
+    seq: u64 = 0,
+    subscriptions: u64 = 0,
+    queued: u64 = 0,
+    confirmed: u64 = 0,
+    wire: Option<str> = .None,
+    mode: Option<bool> = .None,
+    policy: bool = false,
+    expires: bool = false,
+    payload: str = "",
+    due: i64 = 0,
+    attempts: i64 = 0,
+    insert: u64 = 0,
+    rows: u64 = 0,
+}
+
+@derive(Copy)
+priv enum DeliveryDdl { Begin, Commit, Add(u64) }
+
+impl SafetyRule<DeliveryTables, DeliveryDdl> for DeliverySchema {
+    fn init(_m: Self, mut out: Vec<DeliveryTables>) {
+        out.push(DeliveryTables { version: 0, original: 0 })
+        out.push(DeliveryTables { version: 1, original: 1, seq: 11, subscriptions: 1, queued: 9, payload: " 123 " })
+        out.push(DeliveryTables { version: 2, original: 2, seq: 14, subscriptions: 2, queued: 9,
+            confirmed: 8, wire: .Some("raw"), mode: .Some(true), policy: true, expires: true, payload: "x",
+            due: DELIVERY_MINUTE, attempts: 2 })
+    }
+    fn actions(_m: Self, s: DeliveryTables, mut out: Vec<DeliveryDdl>) {
+        if s.setup < 2 { out.push(.Begin) }
+        if s.locked { out.push(.Commit) }
+        if s.version == 2 && !s.locked && s.insert == 0 {
+            for choice in 1..=5 { out.push(.Add(choice)) }
+        }
+    }
+    fn step(m: Self, s: DeliveryTables, a: DeliveryDdl) -> Option<DeliveryTables> {
+        let next = s.clone()
+        match a {
+            .Begin => {
+                if s.locked { next.blocked = true } else { next.locked = true }
+            },
+            .Commit => {
+                next.setup += 1
+                next.locked = false
+                if s.version == 0 { next.seq = 1 }
+                if s.wire.is_none() { next.wire = .Some("json") }
+                if s.mode.is_none() { next.mode = .Some(false) }
+                next.version = 2
+            },
+            .Add(which) => {
+                next.insert = which
+                if m.rule is .Cron {
+                    let due = if which == 2 { 1 } else { 2 * DELIVERY_MINUTE }
+                    let attempt: i64 = if which == 3 { 4 } else if which == 4 { -1 } else { 3 }
+                    if (s.due == 0 || which != 5) && due % DELIVERY_MINUTE == 0 && attempt >= 0 && attempt <= 3 {
+                        next.rows += 1
+                    }
+                } else {
+                    let sub: u64 = if which == 3 { 2 } else { 1 }
+                    let id: u64 = if which == 1 || which == 3 { s.queued } else { 10 }
+                    let topic = if which == 4 { "missing" } else { "orders" }
+                    if topic == "orders" && s.subscriptions >= sub && (sub != 1 || id != s.queued) { next.rows += 1 }
+                }
+            },
+        }
+        .Some(next)
+    }
+    fn audit(m: Self, s: DeliveryTables) -> Observation {
+        if s.setup == 0 { return .Pending }
+        let retained = s.seq == (if s.original == 0 { 1 } else if s.original == 1 { 11 } else { 14 }) &&
+            s.subscriptions == s.original && s.queued == (if s.original > 0 { 9 } else { 0 }) &&
+            s.confirmed == (if s.original == 2 { 8 } else { 0 })
+        match m.rule {
+            .Broker => observe(retained && s.version == 2, s.blocked && s.setup == 2),
+            .Legacy => {
+                if s.original == 0 { return .Pending }
+                if s.original == 1 {
+                    return observe(retained && s.wire == .Some("json") && s.mode == .Some(false) &&
+                        !s.policy && !s.expires && s.payload == " 123 ", true)
+                }
+                observe(retained && s.wire == .Some("raw") && s.mode == .Some(true) &&
+                    s.policy && s.expires && s.payload == "x", false)
+            },
+            .Identity => {
+                if s.insert == 0 { return .Pending }
+                let reject = s.original == 0 || s.insert == 1 || s.insert == 4 || (s.insert == 3 && s.original == 1)
+                observe(s.rows == (if reject { 0 } else { 1 }), reject)
+            },
+            .Cron => {
+                if s.insert == 0 { return .Pending }
+                let existing = s.original == 2
+                let allowed = s.insert == 1 || (s.insert == 5 && !existing)
+                observe(s.rows == (if allowed { 1 } else { 0 }) && s.due == (if existing { DELIVERY_MINUTE } else { 0 }) &&
+                    s.attempts == (if existing { 2 } else { 0 }), !allowed)
+            },
+        }
+    }
+}
+
+test "proof delivery-broker-schema" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliverySchema, DeliveryTables, DeliveryDdl>("delivery-broker-schema", DeliverySchema { rule: .Broker })
+        assert_rule<DeliverySchema, DeliveryTables, DeliveryDdl>("delivery-legacy-upgrade", DeliverySchema { rule: .Legacy })
+        assert_rule<DeliverySchema, DeliveryTables, DeliveryDdl>("delivery-broker-identity", DeliverySchema { rule: .Identity })
+        assert_rule<DeliverySchema, DeliveryTables, DeliveryDdl>("delivery-durable-schema", DeliverySchema { rule: .Cron })
+    }
+}
+
+@derive(Copy)
+priv enum DeliveryRegisterRule { Isolation, Compatibility, Update }
+@derive(Copy)
+priv struct DeliveryRegistration { rule: DeliveryRegisterRule }
+
+@derive(Copy, Eq, Hash)
+priv struct DeliveryCatalog {
+    owner: u64 = 0,
+    first: u64 = 0,
+    second: u64 = 0,
+    attempted: u64 = 0,
+    conflict: bool = false,
+    high_isolation: bool = false,
+    queued: bool = false,
+    replaced_after_queue: bool = false,
+    filter_on: bool = true,
+    policy: u64 = 1,
+    previous: u64 = 0,
+}
+
+@derive(Copy)
+priv enum DeliveryInstall { Lock(u64, bool), Commit, Abort, Queue, Replace(bool) }
+
+impl SafetyRule<DeliveryCatalog, DeliveryInstall> for DeliveryRegistration {
+    fn init(_m: Self, mut out: Vec<DeliveryCatalog>) { out.push(DeliveryCatalog {}) }
+    fn actions(_m: Self, s: DeliveryCatalog, mut out: Vec<DeliveryInstall>) {
+        if s.owner != 0 { out.push(.Abort); out.push(.Commit) }
+        if s.first == 0 { out.push(.Lock(1, false)) }
+        if s.second == 0 { for i in 2..=4 { out.push(.Lock(i, false)) } }
+        out.push(.Lock(1, true))
+        if s.first != 0 && s.owner == 0 {
+            out.push(.Queue)
+            out.push(.Replace(true))
+            out.push(.Replace(false))
+        }
+    }
+    fn step(_m: Self, s: DeliveryCatalog, a: DeliveryInstall) -> Option<DeliveryCatalog> {
+        let next = s
+        next.high_isolation = false
+        next.attempted = 0
+        next.previous = s.owner
+        next.conflict = false
+        match a {
+            .Lock(who, repeatable) => {
+                next.attempted = who
+                next.high_isolation = repeatable
+                let level = if repeatable { "repeatable read" } else { "read committed" }
+                if level == "read committed" && s.owner == 0 { next.owner = who }
+            },
+            .Commit => {
+                let mode = if s.owner <= 2 { 1 } else { s.owner - 1 }
+                let installed = std.num.max(s.first, s.second)
+                if installed != 0 && installed != mode { next.conflict = true }
+                else if s.owner == 1 { next.first = mode }
+                else { next.second = mode }
+                next.owner = 0
+            },
+            .Abort => next.owner = 0,
+            .Queue => { if s.policy == 1 { next.queued = true } },
+            .Replace(filtered) => {
+                next.replaced_after_queue = s.queued
+                next.policy = if filtered { 2 } else { 3 }
+                next.filter_on = filtered
+            },
+        }
+        .Some(next)
+    }
+    fn audit(m: Self, s: DeliveryCatalog) -> Observation {
+        match m.rule {
+            .Isolation => {
+                if s.high_isolation { return observe(s.previous == s.owner, true) }
+                if s.attempted == 0 { return .Pending }
+                let busy = s.previous != 0
+                observe(s.owner == (if busy { s.previous } else { s.attempted }), busy)
+            },
+            .Compatibility => {
+                if s.first != 0 && s.second > 1 { return .Violation }
+                if s.conflict { return observe((s.first == 1 && s.previous >= 3) || (s.second > 1 && s.previous == 1), true) }
+                if s.first == 0 || s.second == 0 { return .Pending }
+                observe(s.first == s.second, false)
+            },
+            .Update => {
+                if !s.replaced_after_queue { return .Pending }
+                observe(s.queued && s.first == 1 && s.policy > 1 && s.filter_on == (s.policy == 2), !s.filter_on)
+            },
+        }
+    }
+}
+
+test "proof delivery-register-isolation" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryRegistration, DeliveryCatalog, DeliveryInstall>("delivery-register-isolation", DeliveryRegistration { rule: .Isolation })
+        assert_rule<DeliveryRegistration, DeliveryCatalog, DeliveryInstall>("delivery-register-compatibility", DeliveryRegistration { rule: .Compatibility })
+        assert_rule<DeliveryRegistration, DeliveryCatalog, DeliveryInstall>("delivery-register-update", DeliveryRegistration { rule: .Update })
+    }
+}
+
+@derive(Copy)
+priv enum DeliveryPublishRule { Binding, Transaction, Independence, Id, Filter, Fanout, Retention }
+@derive(Copy)
+priv struct DeliveryPublisher { rule: DeliveryPublishRule }
+
+@derive(Copy, Eq, Hash)
+priv struct DeliveryEnvelope {
+    id: u64,
+    sub: u64,
+    key: u64,
+    bytes: u64,
+    attributes: u64,
+    published: u64,
+    expires: u64,
+}
+
+@derive(Eq, Hash)
+priv struct DeliveryPublication {
+    binding: u64,
+    attrs: u64,
+    prior: bool,
+    staged: Vec<DeliveryEnvelope> = [],
+    visible: Vec<DeliveryEnvelope> = [],
+    pending: bool = false,
+    committed: bool = false,
+    aborted: bool = false,
+    app_row: bool = false,
+    acked: u64 = 0,
+    late: bool = false,
+    id: u64 = 0,
+    seq: u64 = 20,
+    duplicate: u64 = 0,
+    copies: Vec<DeliveryEnvelope> = [],
+}
+
+@derive(Copy)
+priv enum DeliveryPublish { Begin, Commit, Abort, RegisterLate, Ack(u64), Repeat }
+
+priv fn delivery_fanout(s: DeliveryPublication, id: u64) -> Vec<DeliveryEnvelope> {
+    let rows: Vec<DeliveryEnvelope> = []
+    for sub in 1..=3 {
+        if sub == 2 && s.binding == 4 { continue }
+        if sub == 3 && !s.late { continue }
+        let filter: u64 = if sub == 1 { 3 } else { 0 }
+        if (s.attrs & filter) != filter { continue }
+        rows.push(DeliveryEnvelope { id, sub, key: 4, bytes: 17, attributes: s.attrs,
+            published: 50, expires: 50 + sub * 10 })
+    }
+    rows
+}
+
+impl SafetyRule<DeliveryPublication, DeliveryPublish> for DeliveryPublisher {
+    fn init(_m: Self, mut out: Vec<DeliveryPublication>) {
+        for binding in 0..6 {
+            for attrs in 0..8 {
+                for prior in [true, false] {
+                    out.push(DeliveryPublication { binding, attrs, prior, app_row: prior })
+                }
+            }
+        }
+    }
+    fn actions(_m: Self, s: DeliveryPublication, mut out: Vec<DeliveryPublish>) {
+        if s.pending {
+            out.push(.Commit)
+            out.push(.Abort)
+        } else if !s.committed && !s.aborted { out.push(.Begin) }
+        if (s.pending || s.committed) && s.duplicate == 0 { out.push(.RegisterLate) }
+        if s.committed {
+            if s.acked == 0 { for row in s.visible { out.push(.Ack(row.sub)) } }
+            if s.duplicate == 0 { out.push(.Repeat) }
+        }
+    }
+    fn step(_m: Self, s: DeliveryPublication, a: DeliveryPublish) -> Option<DeliveryPublication> {
+        let next = s.clone()
+        match a {
+            .Begin => {
+                let exists = s.binding != 0
+                let policy = s.binding != 1
+                let wire = s.binding != 2
+                let mode = s.binding != 3
+                if !exists || !policy || !wire || !mode { next.aborted = true }
+                else {
+                    next.pending = true
+                    next.seq += 1
+                    next.id = next.seq
+                    next.staged = delivery_fanout(s, next.id)
+                }
+            },
+            .Commit => {
+                next.app_row = true
+                next.committed = true
+                next.pending = false
+                next.visible = std.mem.take(mut next.staged)
+            },
+            .Abort => { next.staged.clear(); next.pending = false; next.aborted = true },
+            .RegisterLate => next.late = true,
+            .Ack(sub) => {
+                next.acked = sub
+                next.visible.clear()
+                for row in s.visible { if row.sub != sub { next.visible.push(row) } }
+            },
+            .Repeat => {
+                next.seq += 1
+                next.duplicate = next.seq
+                next.copies = delivery_fanout(s, next.duplicate)
+            },
+        }
+        .Some(move next)
+    }
+    fn audit(m: Self, s: DeliveryPublication) -> Observation {
+        if !s.pending && !s.committed && !s.aborted { return .Pending }
+        let valid = s.binding >= 4
+        let matched = s.attrs == 3 || s.attrs == 7
+        let a: u64 = if matched && s.acked != 1 { 1 } else { 0 }
+        let b: u64 = if s.binding == 5 && s.acked != 2 { 1 } else { 0 }
+        match m.rule {
+            .Binding => observe((s.id > 0) == valid && (valid || (s.aborted && s.staged.is_empty() && s.visible.is_empty())), !valid),
+            .Transaction => {
+                if s.prior || !valid || !matched { return .Pending }
+                let count: u64 = if s.committed { a + b } else { 0 }
+                observe(s.app_row == s.committed && s.visible.len() == count && (s.pending || s.staged.is_empty()), s.aborted)
+            },
+            .Independence => {
+                if !s.prior || s.pending { return .Pending }
+                observe(s.app_row && (!s.aborted || s.visible.is_empty()), s.aborted)
+            },
+            .Id => {
+                if s.duplicate == 0 { return .Pending }
+                let expected: u64 = (if matched { 1 } else { 0 }) + (if s.binding == 5 { 1 } else { 0 }) + (if s.late { 1 } else { 0 })
+                for row in s.copies {
+                    if row.id != s.duplicate || row.bytes != 17 || row.attributes != s.attrs { return .Violation }
+                }
+                observe(s.id > 0 && s.duplicate != s.id && s.duplicate > 0 && s.copies.len() == expected,
+                    s.acked == 0 && !s.visible.is_empty())
+            },
+            .Filter => {
+                if !s.committed || s.acked != 0 || s.binding != 4 { return .Pending }
+                observe(s.visible.len() == a && s.id > 0, !matched)
+            },
+            .Fanout => {
+                if !s.committed { return .Pending }
+                let seen: u64 = 0
+                for row in s.visible {
+                    if row.id != s.id || row.key != 4 || row.bytes != 17 || row.published != 50 ||
+                        row.attributes != s.attrs || row.sub == s.acked { return .Violation }
+                    seen += row.sub
+                }
+                observe(s.visible.len() == a + b && seen == a + b * 2, s.late && s.acked != 0)
+            },
+            .Retention => {
+                if s.visible.is_empty() { return .Pending }
+                for row in s.visible {
+                    if row.expires != (if row.sub == 1 { 60 } else { 70 }) || row.published != 50 { return .Violation }
+                }
+                observe(s.visible.len() == a + b, s.visible.len() == 2)
+            },
+        }
+    }
+}
+
+test "proof delivery-publish-binding" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryPublisher, DeliveryPublication, DeliveryPublish>("delivery-publish-binding", DeliveryPublisher { rule: .Binding })
+        assert_rule<DeliveryPublisher, DeliveryPublication, DeliveryPublish>("delivery-publish-transaction", DeliveryPublisher { rule: .Transaction })
+        assert_rule<DeliveryPublisher, DeliveryPublication, DeliveryPublish>("delivery-publish-independence", DeliveryPublisher { rule: .Independence })
+        assert_rule<DeliveryPublisher, DeliveryPublication, DeliveryPublish>("delivery-publish-id", DeliveryPublisher { rule: .Id })
+        assert_rule<DeliveryPublisher, DeliveryPublication, DeliveryPublish>("delivery-filter", DeliveryPublisher { rule: .Filter })
+        assert_rule<DeliveryPublisher, DeliveryPublication, DeliveryPublish>("delivery-fanout", DeliveryPublisher { rule: .Fanout })
+        assert_rule<DeliveryPublisher, DeliveryPublication, DeliveryPublish>("delivery-retention-start", DeliveryPublisher { rule: .Retention })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct DeliveryWriters {
+    key_a: u64,
+    key_b: u64,
+    left: u64 = 0,
+    right: u64 = 0,
+    attempts: u64 = 0,
+}
+
+@derive(Copy)
+priv struct DeliveryOrder {}
+
+impl SafetyRule<DeliveryWriters, u64> for DeliveryOrder {
+    fn init(_m: Self, mut out: Vec<DeliveryWriters>) {
+        for a in 0..3 { for b in 0..3 { out.push(DeliveryWriters { key_a: a, key_b: b }) } }
+    }
+    fn actions(_m: Self, _s: DeliveryWriters, mut out: Vec<u64>) {
+        for i in 0..4 { out.push(i) }
+    }
+    fn step(_m: Self, s: DeliveryWriters, a: u64) -> Option<DeliveryWriters> {
+        let next = s
+        let left = a < 2
+        let stage = if left { s.left } else { s.right }
+        let peer = if left { s.right } else { s.left }
+        if stage > 1 { return .None }
+        if stage == 0 && s.key_a == s.key_b && s.key_a != 0 && peer == 1 {
+            next.attempts = 2
+        } else {
+            if stage == 0 && peer == 1 { next.attempts = 1 }
+            let result: u64 = if stage == 0 { 1 } else { 2 + a % 2 }
+            if left { next.left = result } else { next.right = result }
+        }
+        .Some(next)
+    }
+    fn audit(_m: Self, s: DeliveryWriters) -> Observation {
+        let ordered = (s.key_a == 1 && s.key_b == 1) || (s.key_a == 2 && s.key_b == 2)
+        if ordered && s.left == 1 && s.right == 1 { return .Violation }
+        if s.attempts == 0 { return .Pending }
+        observe((s.attempts == 2) == ordered, ordered)
+    }
+}
+
+test "proof delivery-publisher-order" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryOrder, DeliveryWriters, u64>("delivery-publisher-order", DeliveryOrder {})
+    }
+}
+
+@derive(Copy)
+priv enum DeliveryBatchRule { Preflight, Results, Skip }
+@derive(Copy)
+priv struct DeliveryBatch { rule: DeliveryBatchRule }
+
+@derive(Eq, Hash)
+priv struct DeliveryBatchState {
+    input: u64,
+    keys: Vec<u64>,
+    staged: u64 = 0,
+    size: u64 = 0,
+    checked: bool = false,
+    rejected: bool = false,
+    processed: u64 = 0,
+    failed: Vec<u64> = [],
+    results: Vec<i64> = [],
+    sent: Vec<u64> = [],
+    committed: Vec<u64> = [],
+}
+
+impl SafetyRule<DeliveryBatchState, bool> for DeliveryBatch {
+    fn init(m: Self, mut out: Vec<DeliveryBatchState>) {
+        for i in 0..9 {
+            if !(m.rule is .Preflight) && i >= 2 { continue }
+            let keys: Vec<u64> = if i == 0 { [] } else { [1, 0, 2, 1, 0, 2] }
+            out.push(DeliveryBatchState { input: i, keys })
+        }
+    }
+    fn actions(_m: Self, s: DeliveryBatchState, mut out: Vec<bool>) {
+        if !s.checked { out.push(false) }
+        else if !s.rejected && s.processed < s.keys.len() { out.push(true); out.push(false) }
+    }
+    fn step(_m: Self, s: DeliveryBatchState, fail_item: bool) -> Option<DeliveryBatchState> {
+        let next = s.clone()
+        if !s.checked {
+            let count: u64 = if s.input == 3 { 1001 } else if s.input == 2 { 1000 } else { s.keys.len() }
+            if count > 1000 { next.rejected = true }
+            else if s.staged < s.keys.len() {
+                let index = s.staged
+                let meta = MessageContext {}
+                if s.input == 6 && index == 4 { meta.traceparent = "bad" }
+                let key = if s.input == 5 && index == 2 { "" } else { "key" }
+                let key_ok = s.keys[index] == 0 || (try broker_check_key(key)).is_ok()
+                let bytes: u64 = if s.input == 2 || s.input == 4 {
+                    if index < 4 { 8_388_608 } else if index == 4 && s.input == 4 { 1 } else { 0 }
+                } else if s.input == 7 && index == 3 { 8_388_609 } else { 1 }
+                let malformed = s.input == 8 && index == 5
+                next.size += bytes
+                next.rejected = !key_ok || !meta.valid() || malformed || bytes > BROKER_MAX_PAYLOAD || next.size > 33_554_432
+                if !next.rejected { next.staged += 1 }
+            }
+            next.checked = next.rejected || next.staged == s.keys.len()
+        } else {
+            let index = s.processed
+            next.processed += 1
+            let key = s.keys[index]
+            if s.failed.contains(key) { next.results.push(-2) }
+            else {
+                next.sent.push(index)
+                if fail_item {
+                    next.results.push(-1)
+                    if key != 0 { next.failed.push(key) }
+                } else {
+                    next.committed.push(index)
+                    next.results.push(index.to_i64() + 100)
+                }
+            }
+        }
+        .Some(move next)
+    }
+    fn audit(m: Self, s: DeliveryBatchState) -> Observation {
+        if !s.checked {
+            if !s.sent.is_empty() || !s.results.is_empty() { return .Violation }
+            return .Pending
+        }
+        if m.rule is .Preflight {
+            let invalid = s.input >= 3
+            let clean = s.sent.is_empty() && s.results.is_empty() && s.committed.is_empty()
+            return observe(s.rejected == invalid && (if invalid { clean } else { s.staged == s.keys.len() }), invalid && s.staged > 0)
+        }
+        if s.rejected { return .Pending }
+        if s.results.len() != s.processed || s.processed > s.keys.len() { return .Violation }
+        let successes: Vec<u64> = []
+        let failed_after_success = false
+        let skipped = false
+        for i in 0..s.results.len() {
+            let blocked = false
+            for j in 0..i {
+                if s.results[j] == -1 && s.keys[i] != 0 && s.keys[i] == s.keys[j] { blocked = true }
+            }
+            if m.rule is .Skip {
+                if blocked != (s.results[i] == -2) || blocked == s.sent.contains(i) { return .Violation }
+            } else if s.results[i] == i.to_i64() + 100 { successes.push(i) }
+            else if s.results[i] == -1 && !successes.is_empty() { failed_after_success = true }
+            else if s.results[i] != -1 && s.results[i] != -2 { return .Violation }
+            if blocked { skipped = true }
+        }
+        if m.rule is .Skip { return observe(s.sent.len() <= s.processed, skipped) }
+        observe(s.committed == successes, failed_after_success)
+    }
+}
+
+test "proof delivery-batch-preflight" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryBatch, DeliveryBatchState, bool>("delivery-batch-preflight", DeliveryBatch { rule: .Preflight })
+        assert_rule<DeliveryBatch, DeliveryBatchState, bool>("delivery-batch-results", DeliveryBatch { rule: .Results })
+        assert_rule<DeliveryBatch, DeliveryBatchState, bool>("delivery-batch-skip", DeliveryBatch { rule: .Skip })
+    }
+}
+
+@derive(Copy)
+priv enum DeliveryPickRule { Binding, Selection, Order }
+@derive(Copy)
+priv struct DeliveryPick { rule: DeliveryPickRule }
+
+@derive(Copy, Eq, Hash)
+priv enum DeliveryHead { Waiting, Locked, Live, ExpiredLive, Backoff, Expired, Dead, Resolved }
+
+@derive(Copy, Eq, Hash)
+priv struct DeliveryQueue {
+    head: DeliveryHead,
+    binding: u64,
+    same: bool,
+    parallel: bool,
+    polled: bool = false,
+    error: bool = false,
+    attempts: u64 = 0,
+    chosen: u64 = 0,
+    cleaned: bool = false,
+}
+
+@derive(Copy)
+priv enum DeliveryPollAction { Lock, Release, Expire, Claim }
+
+impl SafetyRule<DeliveryQueue, DeliveryPollAction> for DeliveryPick {
+    fn init(_m: Self, mut out: Vec<DeliveryQueue>) {
+        let heads: Vec<DeliveryHead> = [.Waiting, .Backoff, .Live, .Dead, .Expired]
+        for head in heads {
+            for binding in 0..5 {
+                for same in [true, false] {
+                    for parallel in [true, false] { out.push(DeliveryQueue { head, binding, same, parallel }) }
+                }
+            }
+        }
+    }
+    fn actions(_m: Self, s: DeliveryQueue, mut out: Vec<DeliveryPollAction>) {
+        if s.polled { return }
+        out.push(.Claim)
+        if s.head is .Waiting { out.push(.Lock) }
+        if s.head is .Live { out.push(.Expire) }
+        if s.head is .Locked | .Live | .ExpiredLive { out.push(.Release) }
+    }
+    fn step(_m: Self, s: DeliveryQueue, a: DeliveryPollAction) -> Option<DeliveryQueue> {
+        let next = s
+        match a {
+            .Lock => next.head = .Locked,
+            .Release => next.head = .Resolved,
+            .Expire => next.head = .ExpiredLive,
+            .Claim => {
+                next.polled = true
+                let topic = if s.binding == 2 { Topic.new<str>("x") } else { Topic.utf8("x") }
+                let worker = if s.binding == 3 { topic.exactly_once() } else { topic }
+                let sub = worker.subscription("a")
+                if s.binding == 4 { sub.policy.lease_ms = 10 }
+                if s.binding == 1 || sub.topic.wire != "raw" || sub.topic.confirmed ||
+                    std.json.encode(sub.policy) != std.json.encode(DeliveryPolicy {}) {
+                    next.error = true
+                    return .Some(next)
+                }
+                next.cleaned = s.head is .Expired
+                let best_time: u64 = 100
+                for pos in 1..=3 {
+                    if pos == 1 && !(s.head is .Waiting) { continue }
+                    if pos == 2 && s.same && !(s.head is .Expired | .Dead | .Resolved) { continue }
+                    if pos == 3 && !s.parallel { continue }
+                    let ready: u64 = if pos == 2 { 8 } else { 5 }
+                    if ready < best_time { best_time = ready; next.chosen = pos }
+                }
+                if next.chosen != 0 { next.attempts += 1 }
+            },
+        }
+        .Some(next)
+    }
+    fn audit(m: Self, s: DeliveryQueue) -> Observation {
+        if !s.polled { return .Pending }
+        if m.rule is .Binding {
+            if s.binding == 0 { return observe(!s.error, false) }
+            return observe(s.error && s.attempts == 0 && s.chosen == 0 && !s.cleaned, true)
+        }
+        if s.binding != 0 { return .Pending }
+        let blocked = s.same && (s.head is .Locked | .Live | .ExpiredLive | .Backoff)
+        if m.rule is .Order {
+            if s.head is .Waiting { return .Pending }
+            let expected: u64 = if s.parallel { 3 } else if blocked { 0 } else { 2 }
+            return observe(s.chosen == expected, blocked)
+        }
+        let expected: u64 = if s.head is .Waiting { 1 } else if s.parallel { 3 } else if blocked { 0 } else { 2 }
+        observe(s.chosen == expected && s.attempts == (if expected == 0 { 0 } else { 1 }), s.head is .Locked)
+    }
+}
+
+test "proof delivery-claim-binding" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryPick, DeliveryQueue, DeliveryPollAction>("delivery-claim-binding", DeliveryPick { rule: .Binding })
+        assert_rule<DeliveryPick, DeliveryQueue, DeliveryPollAction>("delivery-claim-selection", DeliveryPick { rule: .Selection })
+        assert_rule<DeliveryPick, DeliveryQueue, DeliveryPollAction>("delivery-consumer-order", DeliveryPick { rule: .Order })
+    }
+}
+
+@derive(Copy)
+priv enum DeliveryCleanupRule { Waiting, Receipts, Letters }
+@derive(Copy)
+priv struct DeliveryCleanup { rule: DeliveryCleanupRule }
+
+@derive(Eq, Hash)
+priv struct DeliverySweep {
+    now: u64 = 0,
+    locked: bool = false,
+    swept: bool = false,
+    limit: u64,
+    rejected: bool = false,
+    selected: Vec<u64> = [],
+    metadata: Vec<str> = [],
+}
+
+priv fn delivery_sort_letters(mut letters: Vec<DeadLetter>) {
+    letters.sort_by { a, b => (b.dead_ms * 10 + b.id).cmp(a.dead_ms * 10 + a.id) }
+}
+
+impl SafetyRule<DeliverySweep, bool> for DeliveryCleanup {
+    fn init(_m: Self, mut out: Vec<DeliverySweep>) {
+        let limits: Vec<u64> = [0, 1, 5, 1000, 1001]
+        for limit in limits {
+            for locked in [true, false] { out.push(DeliverySweep { limit, locked }) }
+        }
+    }
+    fn actions(_m: Self, s: DeliverySweep, mut out: Vec<bool>) {
+        if !s.swept { out.push(true); if s.now < 70 { out.push(false) } }
+    }
+    fn step(m: Self, s: DeliverySweep, sweep: bool) -> Option<DeliverySweep> {
+        let next = s.clone()
+        if !sweep { next.now += 35; return .Some(move next) }
+        next.swept = true
+        if m.rule is .Letters {
+            if s.limit > 1000 { next.rejected = true; return .Some(move next) }
+            let letters: Vec<DeadLetter> = []
+            for id in 1..=8 {
+                let sub = if id == 5 { "other" } else { "audit" }
+                let death = (id / 2) * 15
+                if sub == "audit" && death <= s.now {
+                    letters.push(DeadLetter { id: id.to_i64(), ordering_key: "a", published_ms: 0,
+                        dead_ms: death.to_i64(), attempt: 3, reason: "busy" })
+                }
+            }
+            delivery_sort_letters(mut letters)
+            for letter in letters {
+                if next.selected.len() == s.limit { break }
+                next.selected.push(letter.id.to_u64())
+                next.metadata.push(std.json.encode(letter))
+            }
+        } else {
+            let eligible: Vec<u64> = []
+            for offset in 0..72 {
+                let id = 72 - offset
+                let expires = id
+                let dead = id == 2
+                let lease: u64 = if id == 3 { 100 } else { 0 }
+                let sub = if id == 4 { "other" } else { "audit" }
+                if s.locked && id == 1 { continue }
+                if m.rule is .Waiting && (dead || lease > s.now || sub != "audit") { continue }
+                if expires <= s.now { eligible.push(id) }
+            }
+            eligible.sort()
+            next.selected = eligible.slice(0, std.num.min(64, eligible.len()))
+        }
+        .Some(move next)
+    }
+    fn audit(m: Self, s: DeliverySweep) -> Observation {
+        if !s.swept { return .Pending }
+        let expected: Vec<u64> = []
+        if m.rule is .Letters {
+            let ids: Vec<u64> = if s.now == 0 { [1] } else if s.now == 35 { [4,3,2,1] } else { [8,7,6,4,3,2,1] }
+            if s.limit <= 1000 { expected = ids.slice(0, std.num.min(ids.len(), s.limit)) }
+            if s.metadata.len() != expected.len() { return .Violation }
+            for i in 0..s.metadata.len() {
+                let wire = s.metadata[i]
+                let letter = std.json.decode<DeadLetter>(wire) ?? return .Violation
+                if letter.id != expected[i].to_i64() || letter.reason != "busy" || letter.attempt != 3 ||
+                    wire.contains("payload") || wire.contains("context") { return .Violation }
+            }
+            return observe(s.selected == expected && s.rejected == (s.limit == 1001), s.rejected || s.limit == 1)
+        }
+        let start: u64 = if s.locked { 2 } else { 1 }
+        if m.rule is .Waiting {
+            if !s.locked && s.now > 0 { expected.push(1) }
+            start = 5
+        }
+        let end = std.num.min(s.now + 1, start + 64 - expected.len())
+        if start < end { for k in start..end { expected.push(k) } }
+        observe(s.selected == expected, s.locked && s.now > 64)
+    }
+}
+
+test "proof delivery-retention-cleanup" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryCleanup, DeliverySweep, bool>("delivery-retention-cleanup", DeliveryCleanup { rule: .Waiting })
+        assert_rule<DeliveryCleanup, DeliverySweep, bool>("delivery-confirmation-cleanup", DeliveryCleanup { rule: .Receipts })
+        assert_rule<DeliveryCleanup, DeliverySweep, bool>("delivery-dead-list", DeliveryCleanup { rule: .Letters })
+    }
+}
+
+@derive(Copy)
+priv enum DeliveryFenceRule { Claim, Backoff, Retry, Limit, Extend, Budget, Ack }
+@derive(Copy)
+priv struct DeliveryFence { rule: DeliveryFenceRule }
+
+@derive(Eq, Hash)
+priv struct DeliveryFlight {
+    duration: i64,
+    now: i64 = 10,
+    start: i64 = 0,
+    attempt: i64 = 0,
+    token: i64 = 0,
+    until: i64 = 0,
+    available: i64 = 0,
+    renew: i64 = 0,
+    dead: i64 = 0,
+    seq: i64 = 0,
+    removed: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum DeliveryChange { Start, Claim, Rollback, Advance, Ack, Retry, Extend }
+
+@derive(Copy, Eq, Hash)
+priv struct DeliveryRequest {
+    cmd: DeliveryChange,
+    receipt: i64 = 0,
+    locked: bool = false,
+}
+
+@derive(Eq, Hash)
+priv struct DeliveryExchange {
+    row: DeliveryFlight,
+    before: DeliveryFlight,
+    request: DeliveryRequest = DeliveryRequest { cmd: .Start },
+    accepted: bool = false,
+}
+
+impl SafetyRule<DeliveryExchange, DeliveryRequest> for DeliveryFence {
+    fn init(_m: Self, mut out: Vec<DeliveryExchange>) {
+        let durations: Vec<i64> = [2700, 4200]
+        for duration in durations {
+            let row = DeliveryFlight { duration }
+            out.push(DeliveryExchange { row: row.clone(), before: row })
+        }
+    }
+    fn actions(_m: Self, s: DeliveryExchange, mut out: Vec<DeliveryRequest>) {
+        let r = s.row
+        out.push(DeliveryRequest { cmd: .Claim })
+        if r.seq == 0 { out.push(DeliveryRequest { cmd: .Rollback }) }
+        if r.seq == 0 { return }
+        if r.removed { out.push(DeliveryRequest { cmd: .Ack, receipt: r.seq }); return }
+        if r.until > r.now || (r.dead == 0 && r.available > r.now) { out.push(DeliveryRequest { cmd: .Advance }) }
+        let cmds: Vec<DeliveryChange> = [.Retry, .Ack, .Extend]
+        for cmd in cmds {
+            out.push(DeliveryRequest { cmd, receipt: r.seq })
+            if r.seq > 1 { out.push(DeliveryRequest { cmd, receipt: r.seq - 1 }) }
+        }
+        out.push(DeliveryRequest { cmd: .Extend, receipt: r.seq, locked: true })
+    }
+    fn step(_m: Self, s: DeliveryExchange, a: DeliveryRequest) -> Option<DeliveryExchange> {
+        let old = s.row.clone()
+        let r = old.clone()
+        let ok = false
+        match a.cmd {
+            .Start => return .None,
+            .Advance => {
+                if r.now == r.start && r.until > r.now { r.now += 1200 }
+                else if r.until > r.now { r.now = r.until }
+                else { r.now = r.available }
+            },
+            .Claim | .Rollback => {
+                if !r.removed && r.dead == 0 && r.available <= r.now {
+                    r.seq += 1
+                    if a.cmd is .Claim {
+                        r.attempt += 1
+                        r.start = r.now
+                        r.token = r.seq
+                        r.until = r.start + r.duration
+                        r.available = r.until + std.num.min(5 * (1 << (r.attempt - 1).to_u64()), 12).to_i64()
+                        r.renew = std.num.max(r.until, r.start + 3600)
+                        if r.attempt >= 3 { r.dead = r.until }
+                        ok = true
+                    }
+                }
+            },
+            .Ack | .Retry | .Extend => {
+                if !a.locked && r.token == a.receipt && r.until > r.now {
+                    if a.cmd is .Extend {
+                        let deadline = std.num.min(r.renew, r.now + r.duration)
+                        if deadline > r.until {
+                            r.available += deadline - r.until
+                            r.until = deadline
+                            if r.dead != 0 { r.dead = deadline }
+                            ok = true
+                        }
+                    } else if a.cmd is .Retry {
+                        r.available = r.now + (r.available - r.until)
+                        if r.dead != 0 { r.dead = r.now }
+                        r.token = 0
+                        r.until = 0
+                        ok = true
+                    } else {
+                        r.removed = true
+                        r.token = 0
+                        ok = true
+                    }
+                }
+            },
+        }
+        .Some(DeliveryExchange { row: r, before: old, request: a, accepted: ok })
+    }
+    fn audit(m: Self, s: DeliveryExchange) -> Observation {
+        let a = s.request
+        let old = s.before
+        let r = s.row
+        let owned = old.token > 0 && old.token == a.receipt && old.now < old.until
+        let waits: Vec<i64> = [0, 5, 10, 12]
+        if r.attempt > 3 { return .Violation }
+        match m.rule {
+            .Claim => {
+                if a.cmd is .Rollback { return observe(r.seq > old.seq && r.attempt == old.attempt && r.token == 0, true) }
+                if !(a.cmd is .Claim) { return .Pending }
+                let ready = !old.removed && old.attempt < 3 && old.now >= old.available
+                if !ready { return observe(!s.accepted && r == old, true) }
+                observe(s.accepted && r.attempt == old.attempt + 1 && r.token > old.seq &&
+                    r.until - old.now == old.duration, old.seq != old.attempt)
+            },
+            .Backoff => {
+                if !s.accepted || !(a.cmd is .Claim | .Retry) { return .Pending }
+                let base = if a.cmd is .Claim { r.until } else { old.now }
+                observe(r.available - base == waits[r.attempt.to_u64()], a.cmd is .Retry)
+            },
+            .Retry => {
+                if !(a.cmd is .Retry) { return .Pending }
+                if !owned { return observe(!s.accepted && r == old, true) }
+                observe(s.accepted && r.token == 0 && r.until == 0 && !r.removed && r.attempt == old.attempt, false)
+            },
+            .Limit => {
+                if r.removed || r.attempt == 0 { return .Pending }
+                if r.attempt < 3 { return observe(r.dead == 0, false) }
+                let live = r.token != 0 && r.now < r.until
+                observe(r.dead > 0 && (r.dead > r.now) == live && (!(a.cmd is .Claim) || old.attempt < 3 || !s.accepted), !live)
+            },
+            .Extend => {
+                if !(a.cmd is .Extend) { return .Pending }
+                let advances = owned && !a.locked && old.duration < 3600 && old.now > old.start && old.until < old.start + 3600
+                if !advances { return observe(!s.accepted && r == old, true) }
+                observe(s.accepted && r.until > old.until && r.token == old.token, false)
+            },
+            .Budget => {
+                if !(a.cmd is .Extend) || !owned || a.locked { return .Pending }
+                let max_end = r.start + (if r.duration == 2700 { 3600 } else { 4200 })
+                let expected = std.num.min(max_end, r.now + r.duration)
+                observe(r.until == expected && r.available - r.until == waits[r.attempt.to_u64()] &&
+                    r.dead == (if r.attempt == 3 { expected } else { 0 }), r.attempt == 3 && s.accepted)
+            },
+            .Ack => {
+                if !(a.cmd is .Ack) { return .Pending }
+                if !owned { return observe(!s.accepted && r == old, true) }
+                observe(s.accepted && r.removed && r.token == 0, false)
+            },
+        }
+    }
+}
+
+test "proof delivery-claim-lease" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryFence, DeliveryExchange, DeliveryRequest>("delivery-claim-lease", DeliveryFence { rule: .Claim })
+        assert_rule<DeliveryFence, DeliveryExchange, DeliveryRequest>("delivery-backoff", DeliveryFence { rule: .Backoff })
+        assert_rule<DeliveryFence, DeliveryExchange, DeliveryRequest>("delivery-retry-fence", DeliveryFence { rule: .Retry })
+        assert_rule<DeliveryFence, DeliveryExchange, DeliveryRequest>("delivery-attempt-limit", DeliveryFence { rule: .Limit })
+        assert_rule<DeliveryFence, DeliveryExchange, DeliveryRequest>("delivery-extend-fence", DeliveryFence { rule: .Extend })
+        assert_rule<DeliveryFence, DeliveryExchange, DeliveryRequest>("delivery-extend-budget", DeliveryFence { rule: .Budget })
+        assert_rule<DeliveryFence, DeliveryExchange, DeliveryRequest>("delivery-ack-fence", DeliveryFence { rule: .Ack })
+    }
+}
+
+@derive(Copy)
+priv enum DeliveryReadRule { Envelope, Context, Codec }
+@derive(Copy)
+priv struct DeliveryReader { rule: DeliveryReadRule }
+
+@derive(Eq, Hash)
+priv struct DeliveryRead {
+    context: u64,
+    payload: u64,
+    raw: bool,
+    peer_acked: bool = false,
+    attempt: i64 = 0,
+    reason: str = "",
+    handler: bool = false,
+    id: i64 = 0,
+    published: i64 = 0,
+    key: str = "",
+    trace: str = "",
+    bytes: Vec<u8> = [],
+    data: str = "",
+}
+
+priv fn delivery_parse_row(mut state: DeliveryRead) {
+    let topic = if state.raw { Topic.utf8("a") } else { Topic.new<str>("a") }
+    let json = if state.payload == 1 { "123" } else { "\"ok\"" }
+    let raw = if state.payload == 1 { "\\xff" } else { "\\x6f6b" }
+    let row: Vec<Option<Vec<u8>>> = [.Some(std.bytes.of_str("13")), .Some(std.bytes.of_str("91")),
+        .Some(std.bytes.of_str("${state.attempt}")), .Some(std.bytes.of_str("k")), .Some(std.bytes.of_str(json)),
+        .None, .Some(std.bytes.of_str("101")), .None]
+    if state.raw != (state.payload == 2) { row[7] = .Some(std.bytes.of_str(raw)) }
+    let contexts = ["", std.json.encode(MessageContext { traceparent: DELIVERY_PARENT }), "{", std.json.encode(MessageContext { traceparent: "bad" })]
+    if state.context > 0 { row[5] = .Some(std.bytes.of_str(contexts[state.context])) }
+    state.reason = "invalid-context"
+    let meta = if row[5].is_some() {
+        let parsed = std.json.decode<MessageContext>(broker_column(row, 5) ?? return) ?? return
+        if !parsed.valid() { return }
+        move parsed
+    } else { MessageContext {} }
+    state.reason = "invalid-payload"
+    let bytes = broker_wire_data(mut row, topic.wire) ?? return
+    let decode = topic.decode
+    let (decoded, actual) = decode(move bytes)
+    let .Some(value) = decoded else { return }
+    state.data = value.clone()
+    state.bytes = move actual
+    state.trace = meta.traceparent.clone()
+    state.key = broker_column(row, 3) ?? return
+    state.id = pg.decode_i64(broker_column(row, 0) ?? return) ?? return
+    state.published = pg.decode_i64(broker_column(row, 6) ?? return) ?? return
+    state.handler = true
+    state.reason = ""
+}
+
+impl SafetyRule<DeliveryRead, bool> for DeliveryReader {
+    fn init(_m: Self, mut out: Vec<DeliveryRead>) {
+        for raw in [true, false] {
+            for context in 0..4 { for payload in 0..3 { out.push(DeliveryRead { context, payload, raw }) } }
+        }
+    }
+    fn actions(_m: Self, s: DeliveryRead, mut out: Vec<bool>) {
+        if !s.peer_acked { out.push(false) }
+        if !s.handler && s.attempt < 2 { out.push(true) }
+    }
+    fn step(_m: Self, s: DeliveryRead, pull: bool) -> Option<DeliveryRead> {
+        let next = s.clone()
+        if pull { next.attempt += 1; delivery_parse_row(mut next) }
+        else { next.peer_acked = true }
+        .Some(move next)
+    }
+    fn audit(m: Self, s: DeliveryRead) -> Observation {
+        if s.attempt == 0 { return .Pending }
+        match m.rule {
+            .Envelope => {
+                if s.context > 1 || s.payload != 0 { return .Pending }
+                let expected = if s.raw { "ok" } else { "\"ok\"" }
+                observe(s.handler && s.data == "ok" && s.bytes == std.bytes.of_str(expected) &&
+                    s.id == 13 && s.published == 101 && s.key == "k" && s.attempt == 1 &&
+                    s.trace == (if s.context == 0 { "" } else { DELIVERY_PARENT }), s.context == 0)
+            },
+            .Context => {
+                if s.context <= 1 { return observe(s.reason != "invalid-context", false) }
+                observe(!s.handler && s.reason == "invalid-context", true)
+            },
+            .Codec => {
+                if s.context > 1 { return .Pending }
+                if s.payload == 0 { return observe(s.handler && s.reason.is_empty(), false) }
+                observe(!s.handler && s.reason == "invalid-payload", s.peer_acked && s.attempt == 2)
+            },
+        }
+    }
+}
+
+test "proof delivery-message-envelope" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryReader, DeliveryRead, bool>("delivery-message-envelope", DeliveryReader { rule: .Envelope })
+        assert_rule<DeliveryReader, DeliveryRead, bool>("delivery-context-rejection", DeliveryReader { rule: .Context })
+        assert_rule<DeliveryReader, DeliveryRead, bool>("delivery-codec-rejection", DeliveryReader { rule: .Codec })
+    }
+}
+
+@derive(Copy)
+priv struct DeliveryConfirm { retry: bool }
+
+@derive(Copy, Eq, Hash)
+priv struct DeliveryAccepted {
+    current: u64 = 1,
+    staged: bool = false,
+    removed: bool = false,
+    stored: u64 = 0,
+    expires: u64 = 0,
+    failed: bool = false,
+    hour: u64 = 0,
+    retry: u64 = 0,
+    answer: bool = false,
+}
+
+@derive(Copy)
+priv enum DeliveryAckAction { Redeliver, Begin, Commit, Abort, InsertFailure, Age, Retry(u64) }
+
+impl SafetyRule<DeliveryAccepted, DeliveryAckAction> for DeliveryConfirm {
+    fn init(_m: Self, mut out: Vec<DeliveryAccepted>) { out.push(DeliveryAccepted {}) }
+    fn actions(_m: Self, s: DeliveryAccepted, mut out: Vec<DeliveryAckAction>) {
+        if s.retry != 0 { return }
+        if s.staged {
+            out.push(.Commit)
+            out.push(.Abort)
+            out.push(.InsertFailure)
+        } else if !s.removed {
+            out.push(.Begin)
+            if s.current == 1 { out.push(.Redeliver) }
+        } else {
+            if s.hour < 24 { out.push(.Age) }
+            for token in 1..=5 { out.push(.Retry(token)) }
+        }
+    }
+    fn step(_m: Self, s: DeliveryAccepted, a: DeliveryAckAction) -> Option<DeliveryAccepted> {
+        let next = s
+        match a {
+            .Redeliver => next.current += 1,
+            .Begin => next.staged = true,
+            .Abort | .InsertFailure => { next.staged = false; next.failed = true },
+            .Commit => {
+                next.removed = true
+                next.stored = s.current
+                next.expires = s.hour + 24
+                next.staged = false
+            },
+            .Age => next.hour = if s.hour == 0 { 23 } else { 24 },
+            .Retry(token) => {
+                next.retry = token
+                let topic = if token == 3 { "orders" } else { "events" }
+                let sub = if token == 4 { "other" } else { "audit" }
+                let id: u64 = if token == 5 { 12 } else { 11 }
+                let lease: u64 = if token <= 2 { token } else { s.current }
+                next.answer = topic == "events" && sub == "audit" && id == 11 && lease == s.stored && s.hour < s.expires
+            },
+        }
+        .Some(next)
+    }
+    fn audit(m: Self, s: DeliveryAccepted) -> Observation {
+        if !m.retry {
+            if s.removed { return observe(s.stored == s.current && !s.staged && s.expires == 24, false) }
+            return observe(s.stored == 0 && s.expires == 0 && s.current > 0, s.failed)
+        }
+        if s.retry == 0 { return .Pending }
+        let accepted = s.retry == s.current && s.hour <= 23
+        observe(s.removed && s.answer == accepted, !accepted)
+    }
+}
+
+test "proof delivery-confirmation-atomicity" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryConfirm, DeliveryAccepted, DeliveryAckAction>("delivery-confirmation-atomicity", DeliveryConfirm { retry: false })
+        assert_rule<DeliveryConfirm, DeliveryAccepted, DeliveryAckAction>("delivery-confirmation-retry", DeliveryConfirm { retry: true })
+    }
+}
+
+@derive(Copy)
+priv struct DeliveryReplay { tail: bool }
+
+@derive(Eq, Hash)
+priv struct DeliveryLetter {
+    due: bool,
+    binding: u64,
+    now: u64 = 15,
+    dead: u64,
+    position: u64 = 2,
+    tail: u64 = 6,
+    id: u64 = 2,
+    published: u64 = 1,
+    bytes: u64 = 7,
+    context: u64 = 5,
+    key: u64 = 3,
+    attempts: u64 = 3,
+    token: u64 = 8,
+    expires: u64 = 10,
+    error: bool = true,
+    polls: u64 = 0,
+    wins: u64 = 0,
+    replayed_at: u64 = 0,
+}
+
+@derive(Copy)
+priv enum DeliveryRequeue { Try, Publish, Advance }
+
+impl SafetyRule<DeliveryLetter, DeliveryRequeue> for DeliveryReplay {
+    fn init(_m: Self, mut out: Vec<DeliveryLetter>) {
+        for binding in 0..5 {
+            for due in [true, false] { out.push(DeliveryLetter { due, binding, dead: if due { 15 } else { 20 } }) }
+        }
+    }
+    fn actions(_m: Self, s: DeliveryLetter, mut out: Vec<DeliveryRequeue>) {
+        if s.polls < 2 { out.push(.Try) }
+        if s.tail == 6 { out.push(.Publish) }
+        if s.now == 15 && s.polls == 0 { out.push(.Advance) }
+    }
+    fn step(_m: Self, s: DeliveryLetter, a: DeliveryRequeue) -> Option<DeliveryLetter> {
+        let next = s.clone()
+        match a {
+            .Publish => next.tail = std.num.max(s.position, s.tail) + 1,
+            .Advance => next.now += 5,
+            .Try => {
+                next.polls += 1
+                if s.binding == 0 && s.dead > 0 && s.dead <= s.now {
+                    next.position = s.tail + 1
+                    next.replayed_at = s.now
+                    next.expires = s.now + 30
+                    next.attempts = 0
+                    next.dead = 0
+                    next.token = 0
+                    next.error = false
+                    next.wins += 1
+                }
+            },
+        }
+        .Some(next)
+    }
+    fn audit(m: Self, s: DeliveryLetter) -> Observation {
+        if s.polls == 0 { return .Pending }
+        let eligible = (s.due || s.now == 20) && s.binding == 0
+        if !m.tail {
+            if !eligible { return observe(s.wins == 0 && s.position == 2 && s.error && s.attempts == 3, true) }
+            return observe(s.wins == 1, s.polls == 2)
+        }
+        if !eligible { return .Pending }
+        let expected: u64 = if s.tail == 7 { 8 } else { 7 }
+        observe(s.position == expected && s.attempts == 0 && !s.error && s.token == 0 && s.dead == 0 &&
+            s.expires == s.replayed_at + 30 && s.id == 2 && s.published == 1 &&
+            s.bytes == 7 && s.key == 3 && s.context == 5, s.tail == 7)
+    }
+}
+
+test "proof delivery-replay-gate" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryReplay, DeliveryLetter, DeliveryRequeue>("delivery-replay-gate", DeliveryReplay { tail: false })
+        assert_rule<DeliveryReplay, DeliveryLetter, DeliveryRequeue>("delivery-replay-tail", DeliveryReplay { tail: true })
+    }
+}
+
+@derive(Copy)
+priv enum DeliveryHandleRule { Connections, Lifetime, Result, Failure }
+@derive(Copy)
+priv struct DeliveryHandle { rule: DeliveryHandleRule }
+
+@derive(Copy, Eq, Hash)
+priv enum DeliveryPhase { Poll, Handling, Join, Resolve, Complete }
+
+@derive(Copy, Eq, Hash)
+priv enum DeliveryResult { None, Idle, Acked, Stale, HandlerError, Config }
+
+@derive(Eq, Hash)
+priv struct DeliveryHandler {
+    worker: u64,
+    heartbeat: u64,
+    lease: u64,
+    phase: DeliveryPhase = .Poll,
+    result: DeliveryResult = .None,
+    callbacks: u64 = 0,
+    renewals: u64 = 0,
+    now: u64 = 0,
+    deadline: u64 = 0,
+    active: bool = false,
+    stopped: bool = false,
+    joined: bool = false,
+    failed: bool = false,
+    ack: bool = false,
+    retry: bool = false,
+    retry_ok: bool = false,
+}
+
+@derive(Copy)
+priv enum DeliveryWork { Poll(bool), Tick(bool), Timeout, Finish(bool), Join, Resolve(bool) }
+
+impl SafetyRule<DeliveryHandler, DeliveryWork> for DeliveryHandle {
+    fn init(_m: Self, mut out: Vec<DeliveryHandler>) {
+        let leases: Vec<u64> = [2, 300, 3_600_000]
+        for worker in 0..3 {
+            for heartbeat in 0..4 {
+                if heartbeat == 3 && worker != 0 { continue }
+                for lease in leases { out.push(DeliveryHandler { worker, heartbeat, lease }) }
+            }
+        }
+    }
+    fn actions(_m: Self, s: DeliveryHandler, mut out: Vec<DeliveryWork>) {
+        match s.phase {
+            .Poll => { out.push(.Poll(true)); out.push(.Poll(false)) },
+            .Handling => {
+                out.push(.Finish(true))
+                out.push(.Finish(false))
+                if s.now < s.deadline { out.push(.Timeout) }
+                if s.active && s.renewals < 3 { out.push(.Tick(true)); out.push(.Tick(false)) }
+            },
+            .Join => out.push(.Join),
+            .Resolve => { out.push(.Resolve(true)); out.push(.Resolve(false)) },
+            .Complete => {},
+        }
+    }
+    fn step(_m: Self, s: DeliveryHandler, a: DeliveryWork) -> Option<DeliveryHandler> {
+        let next = s.clone()
+        match a {
+            .Poll(ready) => {
+                let automatic = s.heartbeat != 3
+                if automatic && (s.worker != 0 || s.heartbeat != 0) {
+                    next.result = .Config
+                    next.phase = .Complete
+                } else if !ready {
+                    next.result = .Idle
+                    next.phase = .Complete
+                } else {
+                    next.callbacks += 1
+                    next.deadline = s.now + s.lease
+                    next.active = automatic && s.lease < 3_600_000
+                    next.phase = .Handling
+                }
+            },
+            .Tick(ok) => {
+                next.now += std.num.max(1, s.lease / 3)
+                if ok && s.deadline > next.now {
+                    next.deadline = next.now + s.lease
+                    next.renewals += 1
+                } else {
+                    next.active = false
+                    next.stopped = true
+                }
+            },
+            .Timeout => next.now = s.deadline,
+            .Finish(ok) => {
+                next.active = false
+                next.failed = !ok
+                next.phase = if s.heartbeat == 3 { .Resolve } else { .Join }
+            },
+            .Join => { next.joined = true; next.phase = .Resolve },
+            .Resolve(ok) => {
+                if s.failed {
+                    next.retry = true
+                    next.retry_ok = ok && s.now < s.deadline
+                    next.result = .HandlerError
+                } else {
+                    next.ack = true
+                    next.result = if s.now < s.deadline { .Acked } else { .Stale }
+                }
+                next.phase = .Complete
+            },
+        }
+        .Some(next)
+    }
+    fn audit(m: Self, s: DeliveryHandler) -> Observation {
+        if s.phase is .Poll { return .Pending }
+        if s.callbacks > 1 { return .Violation }
+        let automatic = s.heartbeat != 3
+        match m.rule {
+            .Connections => {
+                if !automatic { return .Pending }
+                if s.heartbeat == 0 && s.worker == 0 { return observe(!(s.result is .Config), false) }
+                observe(s.result is .Config && s.callbacks == 0 && !s.active, true)
+            },
+            .Lifetime => {
+                if !automatic || s.callbacks == 0 { return .Pending }
+                let interval: u64 = if s.lease == 2 { 1 } else { 100 }
+                if s.lease >= 3_600_000 && (s.active || s.renewals > 0) { return .Violation }
+                if s.active && (!(s.phase is .Handling) || s.stopped) { return .Violation }
+                if (s.phase is .Resolve | .Complete) && !s.joined { return .Violation }
+                observe(s.deadline == s.lease + interval * s.renewals, s.stopped && s.joined)
+            },
+            .Result => {
+                if !(s.phase is .Complete) || s.failed || s.result is .Config { return .Pending }
+                if s.callbacks == 0 { return observe(s.result is .Idle && !s.ack, false) }
+                let lost = s.now >= s.deadline
+                let expected: DeliveryResult = if lost { .Stale } else { .Acked }
+                observe(s.result == expected && s.ack && !s.retry, lost)
+            },
+            .Failure => {
+                if !s.failed || !(s.phase is .Complete) { return .Pending }
+                observe(s.retry && !s.ack && s.result is .HandlerError, !s.retry_ok)
+            },
+        }
+    }
+}
+
+test "proof delivery-handler-result" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryHandle, DeliveryHandler, DeliveryWork>("delivery-handler-result", DeliveryHandle { rule: .Result })
+        assert_rule<DeliveryHandle, DeliveryHandler, DeliveryWork>("delivery-handler-failure", DeliveryHandle { rule: .Failure })
+        assert_rule<DeliveryHandle, DeliveryHandler, DeliveryWork>("delivery-heartbeat-connections", DeliveryHandle { rule: .Connections })
+        assert_rule<DeliveryHandle, DeliveryHandler, DeliveryWork>("delivery-heartbeat-lifetime", DeliveryHandle { rule: .Lifetime })
+    }
+}
+
+@derive(Copy)
+priv struct DeliveryDurableSetup { restart: bool }
+
+@derive(Copy, Eq, Hash)
+priv struct DeliveryInitial {
+    sampled: i64,
+    due: i64 = 0,
+    every_two: bool = false,
+    token: u64 = 0,
+    delay: u64 = 0,
+    attempts: u64 = 0,
+    failures: u64 = 0,
+    retried: bool = false,
+    changed: bool = false,
+    rejected: bool = false,
+    prior: u64 = 0,
+}
+
+@derive(Copy)
+priv enum DeliveryRegisterJob { Register(bool), Reserve, Retry, Fail }
+
+impl SafetyRule<DeliveryInitial, DeliveryRegisterJob> for DeliveryDurableSetup {
+    fn init(_m: Self, mut out: Vec<DeliveryInitial>) {
+        let times: Vec<i64> = [0, 1, DELIVERY_MINUTE - 1, DELIVERY_MINUTE, 2 * DELIVERY_MINUTE - 1, 2 * DELIVERY_MINUTE]
+        for sampled in times { out.push(DeliveryInitial { sampled }) }
+    }
+    fn actions(_m: Self, s: DeliveryInitial, mut out: Vec<DeliveryRegisterJob>) {
+        if s.retried { return }
+        out.push(.Register(false))
+        out.push(.Register(true))
+        if s.due > 0 && s.attempts == 0 && s.failures == 0 { out.push(.Reserve); out.push(.Fail) }
+        if s.token != 0 { out.push(.Retry) }
+    }
+    fn step(_m: Self, s: DeliveryInitial, a: DeliveryRegisterJob) -> Option<DeliveryInitial> {
+        let next = s
+        match a {
+            .Register(two) => {
+                let expr = if two { "*/2 * * * *" } else { "1m" }
+                let j = delivery_job(expr)
+                let clock = if s.due == 0 { s.sampled } else { s.sampled + 10 * DELIVERY_MINUTE }
+                let due = j.next_due(clock / 1_000_000_000 * 1_000_000_000) ?? -1
+                if due < 0 { next.due = due; return .Some(next) }
+                if s.due == 0 { next.due = due; next.every_two = two }
+                else {
+                    next.retried = true
+                    next.changed = two != s.every_two
+                    let stored = if s.every_two { "*/2 * * * *" } else { "1m" }
+                    next.rejected = stored != j.schedule
+                    next.prior = if s.token > 0 { 1 } else if s.delay > 0 { 2 } else if s.failures > 0 { 3 } else { 0 }
+                }
+            },
+            .Reserve => { next.token = 8; next.delay = 90; next.attempts = 1 },
+            .Retry => { next.delay = 5; next.token = 0 },
+            .Fail => { next.failures = 1; next.due += if s.every_two { 2 * DELIVERY_MINUTE } else { DELIVERY_MINUTE } },
+        }
+        .Some(next)
+    }
+    fn audit(m: Self, s: DeliveryInitial) -> Observation {
+        if s.due < 0 { return .Violation }
+        if s.due == 0 { return .Pending }
+        let grid = if s.every_two { 2 * DELIVERY_MINUTE } else { DELIVERY_MINUTE }
+        let initial = (s.sampled / grid + 1) * grid
+        if !m.restart {
+            if s.failures != 0 { return .Pending }
+            return observe(s.due == initial && s.due > s.sampled, s.sampled % grid == 0)
+        }
+        if !s.retried { return .Pending }
+        let kept = match s.prior {
+            1 => s.attempts == 1 && s.token == 8 && s.delay == 90,
+            2 => s.attempts == 1 && s.token == 0 && s.delay == 5,
+            3 => s.failures == 1 && s.attempts == 0 && s.token == 0,
+            _ => s.failures == 0 && s.attempts == 0 && s.delay == 0,
+        }
+        observe(kept && s.due == initial + (if s.prior == 3 { grid } else { 0 }) && s.rejected == s.changed, s.changed)
+    }
+}
+
+test "proof delivery-durable-register" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryDurableSetup, DeliveryInitial, DeliveryRegisterJob>("delivery-durable-register", DeliveryDurableSetup { restart: false })
+        assert_rule<DeliveryDurableSetup, DeliveryInitial, DeliveryRegisterJob>("delivery-durable-restart", DeliveryDurableSetup { restart: true })
+    }
+}
+
+@derive(Copy)
+priv enum DeliveryCursorRule { Claim, Lease, Finish, Retry, Crash, Recovery, Failures }
+@derive(Copy)
+priv struct DeliveryDurable { rule: DeliveryCursorRule }
+
+@derive(Eq, Hash)
+priv struct DeliveryCursor {
+    due: i64 = DELIVERY_MINUTE,
+    behind: bool = false,
+    locked: bool = false,
+    staged: bool = false,
+    remaining: i64 = 0,
+    token: i64 = 0,
+    seq: i64 = 0,
+    attempt: i64 = 0,
+    calls: i64 = 0,
+    reaping: bool = false,
+    failures: i64 = 0,
+    last: i64 = 0,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum DeliveryCronAction {
+    Begin, Tick, Claim, Stage, Commit, Abort, Lock, Unlock, Changed, Accept, Decline, Late, LateRetry, WrongDate, Retire,
+}
+
+@derive(Eq, Hash)
+priv struct DeliveryCursorStep {
+    old: DeliveryCursor = DeliveryCursor {},
+    row: DeliveryCursor = DeliveryCursor {},
+    action: DeliveryCronAction = .Begin,
+    accepted: bool = false,
+    dispatched: bool = false,
+}
+
+impl SafetyRule<DeliveryCursorStep, DeliveryCronAction> for DeliveryDurable {
+    fn init(_m: Self, mut out: Vec<DeliveryCursorStep>) { out.push(DeliveryCursorStep {}) }
+    fn actions(_m: Self, s: DeliveryCursorStep, mut out: Vec<DeliveryCronAction>) {
+        let r = s.row
+        if r.due > 3 * DELIVERY_MINUTE { return }
+        out.push(.Claim)
+        out.push(.Changed)
+        if r.staged { out.push(.Abort); out.push(.Commit); return }
+        if r.locked { out.push(.Unlock) }
+        else {
+            if !r.behind || (r.remaining > 0 && !r.reaping) { out.push(.Tick) }
+            if r.seq == 0 && r.behind { out.push(.Stage) }
+            if r.seq <= 2 && !r.reaping { out.push(.Lock) }
+        }
+        if r.reaping { out.push(.Retire) }
+        else if r.seq > 0 {
+            out.push(.Accept)
+            out.push(.Decline)
+            out.push(.Late)
+            out.push(.LateRetry)
+            out.push(.WrongDate)
+        }
+    }
+    fn step(_m: Self, s: DeliveryCursorStep, a: DeliveryCronAction) -> Option<DeliveryCursorStep> {
+        let old = s.row.clone()
+        let r = old.clone()
+        let accepted = false
+        let dispatched = false
+        match a {
+            .Begin => return .None,
+            .Tick => { r.remaining = 0; r.behind = true },
+            .Lock => r.locked = true,
+            .Unlock => r.locked = false,
+            .Stage => { r.seq += 1; r.locked = true; r.staged = true },
+            .Abort => { r.staged = false; r.locked = false },
+            .Commit => {
+                r.locked = false
+                r.staged = false
+                r.token = r.seq
+                r.remaining = 90
+                r.attempt += 1
+                r.calls += 1
+                dispatched = true
+                accepted = true
+            },
+            .Claim | .Changed => {
+                let clock = if r.behind { 10 * DELIVERY_MINUTE } else { 0 }
+                let schedule_text = if a is .Changed { "2m" } else { "1m" }
+                if r.due <= clock && r.remaining <= 0 && !r.locked && schedule_text == "1m" {
+                    r.seq += 1
+                    r.token = r.seq
+                    r.remaining = 90
+                    r.reaping = old.attempt == 3
+                    r.attempt = std.num.min(old.attempt + 1, 3)
+                    accepted = true
+                    if !r.reaping { dispatched = true; r.calls += 1 }
+                }
+            },
+            .Accept | .Decline | .Late | .LateRetry | .WrongDate | .Retire => {
+                let presented = if a is .Late | .LateRetry { r.seq - 1 } else { r.seq }
+                let due = if a is .WrongDate { r.due - DELIVERY_MINUTE } else { r.due }
+                if !r.locked && r.token > 0 && r.token == presented && r.due == due && r.remaining > 0 {
+                    accepted = true
+                    let success = a is .Accept | .Late | .WrongDate
+                    r.token = 0
+                    if !success && r.attempt < 3 { r.remaining = 5 * r.attempt }
+                    else {
+                        if !success { r.failures += 1; r.last = r.due }
+                        r.due = delivery_job("1m").next_due(r.due) ?? -1
+                        r.remaining = 0
+                        r.attempt = 0
+                        r.calls = 0
+                        r.reaping = false
+                    }
+                }
+            },
+        }
+        .Some(DeliveryCursorStep { old, row: r, action: a, accepted, dispatched })
+    }
+    fn audit(m: Self, s: DeliveryCursorStep) -> Observation {
+        if s.row.due < DELIVERY_MINUTE { return .Violation }
+        let o = s.old
+        let r = s.row
+        let a = s.action
+        let owned = !o.locked && o.remaining > 0 && o.token != 0
+        let finish = a is .Accept | .Decline | .Late | .LateRetry | .WrongDate | .Retire
+        let failed = owned && o.calls == 3 && (a is .Decline | .Retire)
+        let advanced = failed || (owned && a is .Accept)
+        let claim = !o.locked && o.behind && o.remaining == 0 && a is .Claim
+        match m.rule {
+            .Claim => {
+                if a is .Commit { return observe(s.accepted && s.dispatched && r.due == o.due && r.calls == 1, false) }
+                if !(a is .Claim | .Changed) { return .Pending }
+                if !claim { return observe(!s.accepted && !s.dispatched && r == o, true) }
+                observe(s.accepted && s.dispatched == (o.calls < 3) && r.due == o.due, false)
+            },
+            .Lease => {
+                if a is .Stage { return observe(r.seq > o.seq && r.token == 0 && r.attempt == 0 && r.locked, true) }
+                if a is .Abort { return observe(r.seq == o.seq && r.token == 0 && r.attempt == 0 && !r.locked, true) }
+                if a is .Commit { return observe(r.token == o.seq && r.remaining == 90 && !r.locked, false) }
+                if !claim { return .Pending }
+                observe(r.token > o.seq && r.remaining == 90 && r.token == r.seq, o.token != 0)
+            },
+            .Finish => {
+                if !finish { return .Pending }
+                if !owned || a is .Late | .LateRetry | .WrongDate { return observe(!s.accepted && r == o, true) }
+                observe(s.accepted && r.token == 0, false)
+            },
+            .Retry => {
+                if !owned || !(a is .Decline) || o.calls >= 3 { return .Pending }
+                let wait: i64 = if o.calls == 1 { 5 } else { 10 }
+                observe(r.remaining == wait && r.due == o.due && r.token == 0 && r.attempt == o.calls, o.calls == 2)
+            },
+            .Crash => {
+                if r.calls > 3 || r.attempt != r.calls { return .Violation }
+                if a is .Retire { return observe(r.due > o.due && !s.dispatched && r.failures == o.failures + 1, true) }
+                if !claim || o.token == 0 { return .Pending }
+                if o.calls == 3 { return observe(r.reaping && !s.dispatched && r.calls == 3, true) }
+                observe(s.dispatched && r.calls == o.calls + 1, false)
+            },
+            .Recovery => {
+                if !advanced { return observe(r.due == o.due, false) }
+                observe(r.due == o.due + DELIVERY_MINUTE && r.attempt == 0 && r.token == 0 && r.remaining == 0, failed)
+            },
+            .Failures => {
+                if failed { return observe(r.last == o.due && r.failures == o.failures + 1, true) }
+                observe(r.last == o.last && r.failures == o.failures, false)
+            },
+        }
+    }
+}
+
+test "proof delivery-durable-claim" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryDurable, DeliveryCursorStep, DeliveryCronAction>("delivery-durable-claim", DeliveryDurable { rule: .Claim })
+        assert_rule<DeliveryDurable, DeliveryCursorStep, DeliveryCronAction>("delivery-durable-lease", DeliveryDurable { rule: .Lease })
+        assert_rule<DeliveryDurable, DeliveryCursorStep, DeliveryCronAction>("delivery-durable-finish", DeliveryDurable { rule: .Finish })
+        assert_rule<DeliveryDurable, DeliveryCursorStep, DeliveryCronAction>("delivery-durable-retry", DeliveryDurable { rule: .Retry })
+        assert_rule<DeliveryDurable, DeliveryCursorStep, DeliveryCronAction>("delivery-durable-crash", DeliveryDurable { rule: .Crash })
+        assert_rule<DeliveryDurable, DeliveryCursorStep, DeliveryCronAction>("delivery-durable-recovery", DeliveryDurable { rule: .Recovery })
+        assert_rule<DeliveryDurable, DeliveryCursorStep, DeliveryCronAction>("delivery-durable-failures", DeliveryDurable { rule: .Failures })
+    }
+}
+
+@derive(Copy)
+priv struct DeliveryReport {}
+
+@derive(Eq, Hash)
+priv struct DeliveryLedger {
+    owner: u64 = 1,
+    rows: Vec<str> = [],
+    amounts: Vec<u64> = [],
+    attempts: Vec<u64> = [],
+    due: i64 = 0,
+}
+
+@derive(Copy)
+priv enum DeliveryReportAction { Insert, Crash, Finish }
+
+impl SafetyRule<DeliveryLedger, DeliveryReportAction> for DeliveryReport {
+    fn init(_m: Self, mut out: Vec<DeliveryLedger>) { out.push(DeliveryLedger {}) }
+    fn actions(_m: Self, s: DeliveryLedger, mut out: Vec<DeliveryReportAction>) {
+        if s.due >= 2 * DELIVERY_MINUTE { return }
+        out.push(.Insert)
+        if s.owner < 3 { out.push(.Crash) }
+        if s.attempts.contains(s.owner) { out.push(.Finish) }
+    }
+    fn step(_m: Self, s: DeliveryLedger, a: DeliveryReportAction) -> Option<DeliveryLedger> {
+        let next = s.clone()
+        match a {
+            .Crash => next.owner += 1,
+            .Finish => { next.due += DELIVERY_MINUTE; next.owner = 1; next.attempts.clear() },
+            .Insert => {
+                let id = scheduled_run(delivery_job("1m"), s.due).execution_id
+                if !s.rows.contains(id) { next.rows.push(id.clone()); next.amounts.push(s.owner) }
+                if !s.attempts.contains(s.owner) { next.attempts.push(s.owner) }
+            },
+        }
+        .Some(move next)
+    }
+    fn audit(_m: Self, s: DeliveryLedger) -> Observation {
+        let prior = (s.due / DELIVERY_MINUTE).to_u64()
+        let total = prior + (if s.attempts.is_empty() { 0 } else { 1 })
+        if s.rows.len() != total || s.amounts.len() != total { return .Violation }
+        if s.attempts.is_empty() { return .Pending }
+        observe(s.rows[prior] == "work:${s.due}" && s.amounts[prior] == s.attempts[0], s.attempts.len() >= 2)
+    }
+}
+
+test "proof delivery-report-replay" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<DeliveryReport, DeliveryLedger, DeliveryReportAction>("delivery-report-replay", DeliveryReport {})
+    }
+}
