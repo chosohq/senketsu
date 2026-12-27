@@ -1,19 +1,12 @@
 namespace library
 
 @derive(std.Json)
-struct Bindings {
-    hosted_services: Vec<str>,
-    hosted_workers: Vec<str>,
-    hosted_gateways: Vec<str>,
-    colocated: Vec<str>,
-}
-
-@derive(std.Json)
 struct Page {
     count: u64,
     origin: str,
     environment: str,
     discovery: str,
+    metadata: senketsu.AppMeta,
 }
 
 service Books {
@@ -40,7 +33,7 @@ layer Remote(peer: senketsu.Client): Books needs { http.Client, std.sys.Clock, s
     }
 }
 
-layer Library(plan: senketsu.Catalog, reader: bool, origin: str, environment: str, discovery: str):
+layer Library(plan: senketsu.Catalog, reader: bool, origin: str, metadata: senketsu.AppMeta, discovery: str):
     http.App, senketsu.Lifecycle needs { Books } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         if reader { plan.mount(mut b)? } else { b.add(.Get, "/count", 1)? }
@@ -50,7 +43,8 @@ layer Library(plan: senketsu.Catalog, reader: bool, origin: str, environment: st
         if http.unmatched_response(req) is .Some(r) { return r }
         let .Some(count) = Books.count() else { return http.Response.status_json(503) }
         if !reader { return http.Response.json(200, count) }
-        http.Response.json(200, Page { count, origin: origin.clone(), environment: environment.clone(), discovery: discovery.clone() })
+        http.Response.json(200, Page { count, origin: origin.clone(), environment: metadata.environment.name.clone(),
+            discovery: discovery.clone(), metadata: metadata.clone() })
     }
 
     fn ready() -> bool { Books.count().is_some() }
@@ -62,7 +56,7 @@ fn problem(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-fn job(db: senketsu.Database, command: str, bindings: Bindings) -> u8
+fn job(db: senketsu.Database, command: str, bindings: senketsu.Workload) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
         std.sys.Random, std.sys.TlsRoots } {
     if command == "migrate" {
@@ -81,47 +75,38 @@ fn job(db: senketsu.Database, command: str, bindings: Bindings) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup,
+    provide { std.sys.Host, senketsu.OpenSsl, http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         senketsu.validate_security() ?? return problem("Invalid profile")
         if senketsu.external_security() || std.sys.Env.arg(1).is_some() { return problem("Local example only") }
-        let raw = std.sys.Fs.read_text("runtime.json") ?? return problem("Missing bindings")
-        let bindings = std.json.decode<Bindings>(raw) ?? return problem("Invalid bindings")
-        let settings = std.json.Cursor.new(raw)
-        let edge = settings.field("gateways") ?? return problem("Missing gateways")
-        let gateway = edge.field("edge") ?? return problem("Missing edge")
-        let canonical = gateway.field("canonical") ?? return problem("Missing canonical origin")
-        let origin = canonical.as_str() ?? return problem("Invalid canonical origin")
-        let meta = settings.field("metadata") ?? return problem("Missing metadata")
-        let env = meta.field("environment") ?? return problem("Missing environment")
-        let name = env.field("name") ?? return problem("Missing environment name")
-        let environment = name.as_str() ?? return problem("Invalid environment name")
+        let spec = std.sys.Fs.read_text("catalog.json") ?? return problem("Missing catalog")
+        let plan = std.json.decode<senketsu.Catalog>(spec) ?? return problem("Invalid catalog")
+        let deployment = senketsu.Deployment.load(plan) ?? return problem("Invalid bindings")
+        let bindings = deployment.workload
+        let gateway = deployment.gateways.get("edge") ?? return problem("Missing edge")
+        let origin = gateway.canonical
         let reader = bindings.hosted_services.contains("reader")
         let local = bindings.hosted_services.contains("catalog")
         if reader != bindings.hosted_gateways.contains("edge") || !(reader || local)
             || bindings.colocated.contains("catalog") != (reader && local) { return problem("Invalid placement") }
-        let spec = std.sys.Fs.read_text("catalog.json") ?? return problem("Missing catalog")
-        let plan = std.json.decode<senketsu.Catalog>(spec) ?? return problem("Invalid catalog")
-        plan.validate() ?? return problem("Inconsistent catalog")
         let server = senketsu.Server { port: 9400, external: true }
         if local {
             let db = senketsu.Database { name: "books", migrations: "migrations" }
             if std.sys.Env.arg(0) is .Some(command) { return job(db, command, bindings) }
-            let configs = settings.field("app_configs") ?? return problem("Missing configs")
-            let config = configs.field("catalog") ?? return problem("Missing catalog settings")
-            let page = config.field("PageSize") ?? return problem("Missing page size")
+            let config = deployment.app_configs.get("catalog") ?? return problem("Missing catalog settings")
+            let page = config.get("PageSize") ?? return problem("Missing page size")
             let limit = page.as_u64() ?? return problem("Invalid page size")
             if limit < 1 || limit > 100 { return problem("Page size out of bounds") }
             let pool = db.pool(4) ?? return problem("Invalid database binding")
             defer pool.close()
-            provide { Local(pool, limit), Library(plan, reader, origin, environment, "colocated") } {
+            provide { Local(pool, limit), Library(plan, reader, origin, deployment.meta, "colocated") } {
                 if !senketsu.Lifecycle.ready() { return problem("Check database and migrations") }
                 server.listen() ?? return problem("Server failed")
             }
         } else {
             if std.sys.Env.arg(0).is_some() { return problem("This workload has no jobs") }
             let peer = plan.resolve("reader", "catalog") ?? return problem("Missing catalog peer")
-            provide { Remote(peer), Library(plan, reader, origin, environment, "remote") } {
+            provide { Remote(peer), Library(plan, reader, origin, deployment.meta, "remote") } {
                 server.listen() ?? return problem("Server failed")
             }
         }
