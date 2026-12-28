@@ -127,10 +127,10 @@ DELETE, HEAD and OPTIONS.
 | declaration-source-queue-key | bin/discover.mjs:336 | Resolve a single topic edge before duplicate detection; references to the same topic collide regardless of spelling. Shared names produce distinct qualified consume edges and source sites. |
 | declaration-source-named | bin/discover.mjs:320 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
 | declaration-source-shared-binding | bin/discover.mjs:211 | Unowned libraries may bind a named database, declare an app-wide secret or receive a restricted handle, but never declare a service-owned resource or acquire the handle themselves. |
-| declaration-source-rename | tests/discovery.sh:186 | File and migration moves must preserve resource identity while a logical rename must update all references and resulting grants together. |
+| declaration-source-rename | tests/discovery.sh:208 | File and migration moves must preserve resource identity while a logical rename must update all references and resulting grants together. |
 | declaration-source-symbols | bin/discover.mjs:342 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
 | declaration-source-direct-use | bin/discover.mjs:352 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
-| declaration-source-operation | bin/discover.mjs:8 | A tracked method grants exactly its mapped actions at the caller, distinguishing database reader from writer, cache dual access and all four bucket operations. |
+| declaration-source-operation | bin/discover.mjs:8 | A tracked method grants exactly its mapped actions at the caller, distinguishing database and cache readers from writers, cache dual access and all four bucket operations. |
 | declaration-source-consumer | bin/discover.mjs:20 | Subscription filter registration, inspection, release, replay and pause are consume uses only in the owning service; other resource kinds do not inherit them. |
 | declaration-source-scoped-use | bin/discover.mjs:355 | Private secret, subscription and cron operations must remain in the owning service. |
 | declaration-source-sites | bin/discover.mjs:359 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |

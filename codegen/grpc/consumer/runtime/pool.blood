@@ -1,0 +1,118 @@
+namespace rpcchannel
+
+priv const KEEP: u64 = 64
+priv const IDLE_NS: u64 = 300_000_000_000
+priv const CONNECT_NS: u64 = 10_000_000_000
+
+priv linear struct Entry {
+    priv base: str
+    priv used: u64
+    priv link: Shared<Mutex<Session>>
+}
+
+priv linear struct Cache {
+    priv entries: Vec<Entry>
+    priv opening: Set<str>
+}
+
+pub struct Pool {
+    priv policy: Policy
+    priv ca_file: str
+    priv cache: Shared<Mutex<Cache>>
+}
+
+pub fn Pool.new(policy: Policy = Policy {}) -> Pool needs { std.sys.Env } {
+    let ca_file = std.sys.Env.var("SSL_CERT_FILE") ?? ""
+    Pool { policy, ca_file, cache: Shared.new_mutex(Cache { entries: Vec.new_linear<Entry>(), opening: Set.new() }) }
+}
+
+pub fn Pool.share(p: Pool) -> Pool {
+    Pool { policy: p.policy, ca_file: p.ca_file.clone(), cache: p.cache.share() }
+}
+
+priv fn release(move link: Shared<Mutex<Session>>) needs { Transport } {
+    Shared.release_mutex_with(move link) { move session =>
+        let Session { socket, .. } = move session
+        socket_close(move socket)
+    }
+}
+
+priv fn Entry.close(move e: Entry) needs { Transport } {
+    let Entry { link, .. } = move e
+    release(move link)
+}
+
+pub fn Pool.close(move p: Pool) needs { Transport } {
+    let Pool { cache, .. } = move p
+    Shared.release_mutex_with(move cache) { move state =>
+        let Cache { entries, .. } = move state
+        for entry in move entries { entry.close() }
+    }
+}
+
+priv enum Reservation { Wait, Dial, Reuse(Shared<Mutex<Session>>) }
+
+priv fn Cache.reserve(mut cache: Cache, key: str, now: u64) -> Reservation needs { Transport } {
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        let stale = now.saturating_sub(cache.entries[i].used) >= IDLE_NS
+        let same = cache.entries[i].base == key
+        let dead = same && cache.entries[i].link.with_mutex() { mut s => s.failed || s.h2.draining() }
+        if stale || dead {
+            let entry = cache.entries.swap_remove(i) ?? break
+            entry.close()
+        } else {
+            i += 1
+        }
+    }
+    for j in 0..cache.entries.len() {
+        if cache.entries[j].base == key {
+            cache.entries[j].used = now
+            return .Reuse(cache.entries[j].link.share())
+        }
+    }
+    if cache.opening.len() >= KEEP || !cache.opening.insert(key.clone()) { return .Wait }
+    .Dial
+}
+
+priv fn Cache.save(mut cache: Cache, move entry: Entry) needs { Transport } {
+    let _ = cache.opening.remove(entry.base)
+    if cache.entries.len() >= KEEP {
+        let oldest: u64 = 0
+        for i in 1..cache.entries.len() {
+            if cache.entries[i].used < cache.entries[oldest].used { oldest = i }
+        }
+        match try cache.entries.swap_remove(oldest) {
+            .Ok(evicted) => evicted.close(),
+            .Err(_) => {},
+        }
+    }
+    cache.entries.push_linear(move entry)
+}
+
+priv fn acquire(p: Pool, t: Target, until: u64) -> Shared<Mutex<Session>>
+    needs { Transport, std.sys.Clock } fails { grpc.Status } {
+    let connect = std.num.min(until, std.sys.Clock.now().saturating_add(CONNECT_NS))
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail expired() }
+        if now >= connect { fail grpc.Status.unavailable("connection timed out") }
+        let choice = p.cache.with_mutex() { mut cache => cache.reserve(t.base, now) }
+        match move choice {
+            .Wait => std.sys.Clock.sleep(std.time.nanos(std.num.min(connect - now, 500_000))),
+            .Reuse(link) => break move link,
+            .Dial => {
+                let socket = dial(t.url, p.policy.allow_private, p.ca_file, connect) catch { e => {
+                    p.cache.with_mutex() { mut cache => let _ = cache.opening.remove(t.base) }
+                    if std.sys.Clock.now() >= until { fail expired() }
+                    if e.code is .DeadlineExceeded { fail grpc.Status.unavailable("connection timed out") }
+                    fail e
+                } }
+                let link = Shared.new_mutex(new_session(move socket))
+                let entry = Entry { base: t.base.clone(), used: std.sys.Clock.now(), link: link.share() }
+                p.cache.with_mutex() { mut cache => cache.save(move entry) }
+                break move link
+            },
+        }
+    }
+}

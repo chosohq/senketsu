@@ -1,0 +1,147 @@
+namespace rpcchannel
+
+priv struct Header { priv name: str, priv value: str }
+
+@derive(Copy)
+priv enum Limit { Inherit, Disabled, Millis(u64) }
+
+pub struct Options {
+    priv fields: Vec<Header> = []
+    priv limit: Limit = .Inherit
+}
+
+pub fn Options.new() -> Options { Options {} }
+
+pub fn Options.timeout_ms(move o: Options, ms: u64) -> Options {
+    o.limit = .Millis(ms)
+    o
+}
+
+pub fn Options.no_timeout(move o: Options) -> Options {
+    o.limit = .Disabled
+    o
+}
+
+pub fn Options.header(move o: Options, name: str, value: str) -> Options {
+    o.fields.push(Header { name: std.text.ascii_lower_str(name), value: value.clone() })
+    o
+}
+
+pub struct Client {
+    priv base: str
+    priv defaults: Options
+}
+
+pub fn Client.new(base: str) -> Client {
+    Client { base: base.clone(), defaults: Options.new().timeout_ms(30_000) }
+}
+
+pub fn Client.base_url(move c: Client, base: str) -> Client {
+    c.base = base.clone()
+    c
+}
+
+pub fn Client.header(move c: Client, name: str, value: str) -> Client {
+    c.defaults.fields.push(Header { name: std.text.ascii_lower_str(name), value: value.clone() })
+    c
+}
+
+pub fn Client.timeout_ms(move c: Client, ms: u64) -> Client {
+    c.defaults.limit = .Millis(ms)
+    c
+}
+
+pub fn Client.no_timeout(move c: Client) -> Client {
+    c.defaults.limit = .Disabled
+    c
+}
+
+@derive(Copy)
+pub struct Policy {
+    pub allow_http: bool = false
+    pub allow_private: bool = false
+}
+
+priv struct Target {
+    priv base: str
+    priv url: http.Url
+    priv authority: str
+    priv scheme: str
+    priv prefix: str
+}
+
+priv fn target(base: str, policy: Policy) -> Target fails { grpc.Status } {
+    let invalid = grpc.Status.invalid_argument("invalid gRPC base URL")
+    if base.len() > 4096 || base.contains("?") || base.contains("#") || base.contains("\\") {
+        fail invalid
+    }
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    let key = base[0..end].clone()
+    let url = http.parse_url(key) ?? fail invalid
+    if url.scheme is .Http && !policy.allow_http {
+        fail grpc.Status.invalid_argument("cleartext gRPC disabled")
+    }
+    let prefix = if url.target == "/" { "" } else { url.target.clone() }
+    for part in prefix.split("/") {
+        if part == "." || part == ".." { fail invalid }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' && b != '~' { fail invalid }
+        }
+    }
+    let scheme = if url.scheme is .Http { "http" } else { "https" }
+    let authority = if url.port == http.default_port(url.scheme) { url.host.clone() } else { "${url.host}:${url.port}" }
+    Target { base: key, url, authority, scheme, prefix }
+}
+
+priv fn deadline(c: Client, opts: Options, now: u64) -> u64 {
+    let limit = if opts.limit is .Inherit { c.defaults.limit } else { opts.limit }
+    let .Millis(ms) = limit else { return std.u64.MAX }
+    if ms >= (std.u64.MAX - now) / 1_000_000 { return std.u64.MAX }
+    now + ms * 1_000_000
+}
+
+priv fn binary(value: [u8]) -> Vec<u8> fails { grpc.Status } {
+    let alphabet = if value.len > 0 && value[value.len - 1] == '=' { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
+    std.enc.base64_decode_vec(value, alphabet) ?? fail grpc.Status.invalid_argument("binary metadata must be base64")
+}
+
+priv fn metadata(c: Client, opts: Options) -> grpc.Metadata fails { grpc.Status } {
+    let out = grpc.Metadata.new()
+    let fields = c.defaults.fields.clone()
+    for h in opts.fields { fields.push(h.clone()) }
+    if fields.len() > 256 { fail grpc.Status.resource_exhausted("too many metadata fields") }
+    let total: u64 = 0
+    for i in 0..fields.len() {
+        let h = fields[i]
+        let overridden = for j in i + 1..fields.len() {
+            if fields[j].name == h.name { break true }
+        } else { false }
+        if overridden { continue }
+        total = total.saturating_add(h.name.len()).saturating_add(h.value.len()).saturating_add(32)
+        if total > 32_768 { fail grpc.Status.resource_exhausted("metadata too large") }
+        if h.name.ends_with("-bin") {
+            out.append_bytes(h.name, binary(h.value)?)?
+        } else {
+            out.append(h.name, h.value)?
+        }
+    }
+    out
+}
+
+priv fn request(t: Target, path: str, move fields: grpc.Metadata, until: u64, now: u64)
+    -> Vec<http.H2Field> fails { grpc.Status } {
+    if now >= until { fail expired() }
+    let options = grpc.CallOptions.default().with_metadata(move fields)
+    if until != std.u64.MAX { options = options.with_timeout_ns(until - now) }
+    let headers = grpc.request_headers(path, t.scheme, t.authority, move options, 0)?
+    if !t.prefix.is_empty() {
+        for field in mut headers {
+            if std.bytes.eq(field.name, b":path") { field.value = std.bytes.of_str("${t.prefix}$path") }
+        }
+    }
+    headers
+}
+
+priv fn expired() -> grpc.Status { grpc.Status.deadline_exceeded("call exceeded its timeout") }

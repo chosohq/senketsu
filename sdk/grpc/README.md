@@ -40,7 +40,7 @@ and preservation of unknown fields through an internal call. A separate curl HTT
 uses `protoc --encode`/`--decode` and checks gRPC framing, status trailers and rejection of two
 messages on a unary call. The streaming test uses the same tools. It checks all three streaming
 shapes, including an independent Node HTTP/2 upload that reads the first response **before**
-sending the second message or half-closing. No cloud, TLS, public listener or credentials.
+sending the second message or half-closing. It also runs the [shared caller suite](#shared-callers) with an ephemeral test CA. No cloud, public listener or credentials.
 
 ## Generate
 
@@ -227,6 +227,114 @@ to 1 KiB and active counters to two. The pinned transport defaults to 4 MiB per 
 64 messages / 8 MiB per receive queue. Its server caps each synchronous sink at 64 messages
 and the response queue at 64 actions / 8 MiB. Don't use it for an unbounded push loop.
 
-This is not integrated discovery, a gateway process, authenticated transport,
-telemetry policy, or a shared connection pool. Never use cleartext outside an isolated test
-boundary or rely on Blood's unaudited TLS for production. See [toolchain limits](../../docs/blood.md).
+The original `ServiceClient.new(channel)` interface above doesn't manage a shared pool.
+Never rely on Blood's unaudited TLS for production. See [toolchain limits](../../docs/blood.md).
+
+## Shared callers
+
+Add `--pooled` for an additional `ServiceCalls` type alongside each selected `ServiceClient`.
+For example, `Shelf` generates `catalog.v1.ShelfCalls`. `--streaming` is still required for
+streaming methods. Both flags work with service manifests and with filtered gateway bindings.
+Neither changes which RPCs are selected. No `protoc` is required.
+
+```sh
+bin/senketsu generate grpc --pooled --streaming --protos codegen/grpc/fixtures/streaming \
+    --include codegen/grpc/fixtures/shared --out .senketsu/shelf
+bash tests/grpc-channel.sh
+```
+
+For this interface, put the [runtime](../../codegen/grpc/consumer/runtime) under your consumer
+package and include its `ffi` and dependencies from the
+[manifest](../../codegen/grpc/consumer/package.blood). The C source path is relative to that
+package. The optional runtime targets Linux with glibc 2.31+ and OpenSSL 3 development files
+(`libssl-dev` on Ubuntu). A legacy consumer that does not generate pooled bindings need not
+copy the runtime or grant the FFI symbols.
+
+Create **one pool per application trust boundary**, not per client. Borrow it across tasks,
+or use `pool.share()` for another independently closed owner. Inside
+`provide { std.sys.Host, rpcchannel.Transport }`, with a trusted HTTPS base URL:
+
+```blood
+let pool = rpcchannel.Pool.new()
+defer pool.close()
+let client = catalog.v1.ShelfCalls {
+    client: rpcchannel.Client.new(base).timeout_ms(2_000).header("x-tenant", "default"),
+}
+let options = rpcchannel.Options.new().header("x-tenant", "books").header("x-id-bin", "AP8Q")
+let reply = client.lookup(pool, common.Id { id: 42 }, options)?
+let chat = client.echo(pool, rpcchannel.Options.new().timeout_ms(500))?
+defer chat.close()
+chat.send(reply.value)?
+let echoed = chat.message()?
+chat.finish()?
+let end = chat.message()?
+```
+
+`Client` holds only settings, not sockets. `base_url`, `header`, `timeout_ms` and `no_timeout`
+return updated settings. Every generated method accepts optional `Options` as the last argument.
+The last case-insensitive header wins within a call, without changing any other client or call.
+Use printable ASCII and standard padded or unpadded base64 for `-bin` values. The runtime
+refuses protocol and connection fields, more than 256 declarations, or over 32 KiB of effective
+metadata including field overhead. Peer HTTP/2 limits also apply.
+
+| Generated method | Result |
+| --- | --- |
+| `lookup(pool, id)` | `Reply` containing exactly one typed `value` and `info` |
+| `list(pool, page)` | Response stream, with initial headers available on return |
+| `count(pool)` | Request stream: `send` zero or more IDs, `finish`, then `recv` one `Reply` |
+| `echo(pool)` | Bidirectional stream: `send` without waiting for headers, interleave reads, `finish` when done writing |
+
+Use `defer stream.close()` on every returned handle. Early close cancels a live RPC;
+`cancel()` interrupts that call without losing siblings. `message()?` returns a typed option;
+`next()` returns an optional result. After end or an observed error further reads return
+`.None`. Reads and writes are synchronous; multiple threads can drive different calls over
+the same connection. A poll pumps the shared HTTP/2 session. Avoid blocking an event-loop
+thread. The per-session call limit is 64, with the same per-message and per-call receive
+queue limits as above. A peer may impose a lower limit.
+
+Use `reply.info`, `stream.response_info()` or `err.info` to inspect a per-call snapshot.
+`status` is the actual HTTP status (zero before headers); `headers` holds initial metadata,
+including a trailers-only error. `trailers` becomes visible at stream completion. `get` reads
+the first wire value, `get_bin` decodes its first binary value and `fields` retains repeated
+fields. An earlier call cannot overwrite another call's snapshot.
+
+`rpcchannel.CallError` carries `code` (`grpc.Code`), `message`, `status`, `grpc_details`
+and `info`. A service gRPC error maps to the canonical HTTP status; a non-gRPC 4xx/5xx
+preserves that HTTP status and uses the gRPC fallback code (e.g. 502 → Unavailable).
+Transport and local failures have `status == 0`. A text proxy response can contribute up to
+4096 bytes to `message`; do not blindly log it or relay upstream errors. A valid
+`google.rpc.Status` yields repeated `Detail` values: use `detail.type_url`, `detail.value`
+or `detail.to_msg("common.Id", catalog.v1.IdDecoder {})?`. Use
+`rpcchannel.unless_not_found(try client.lookup(pool, id))?` to translate only NotFound.
+
+### Connection policy and deadlines
+
+- HTTPS verifies the DNS or IP identity, negotiates `h2` by ALPN and uses system roots, or
+  only the nonempty `SSL_CERT_FILE` captured when the pool was created. Supply a trusted,
+  local PEM bundle; recreate the pool on trust changes. Certificate file I/O is synchronous.
+  There is no fallback to h2c or HTTP/1. Private IPs and cleartext are denied by default.
+  A trusted local test may explicitly opt in with
+  `rpcchannel.Policy { allow_http: true, allow_private: true }`. Never use h2c on an
+  untrusted network. Validate caller-supplied targets before granting network capabilities.
+- The pool keys by base URL, trimming trailing slashes. Prefix segments accept ASCII
+  letters, digits, `-`, `_`, `~` and `.`, not `.` or `..` segments. No query, userinfo,
+  fragment or redirect. After five minutes idle, entries expire on lookup. The pool retains
+  at most 64 entries, evicting the least recently used; live streams retain their connection
+  until closed. A lost or draining connection is not used for new calls once detected.
+  Failed calls are never automatically replayed, even if the peer disconnected before a reply.
+- The default RPC budget remains 30 seconds. A call's `timeout_ms` replaces that budget;
+  `no_timeout` disables it, **not** the independent ten-second connection ceiling. A timeout
+  that cannot fit the monotonic clock is treated as disabled. Resolution, TCP, TLS, send,
+  headers and all messages consume one deadline. The peer gets the remaining `grpc-timeout`.
+  Expiry is observed on the next operation, not by an unbounded background worker. The
+  Linux resolver uses a bounded wait for system `getaddrinfo`; a timed-out resolver can
+  finish independently, retaining no application buffers (64 simultaneous lookups maximum).
+
+The [executable caller](../../codegen/grpc/fixtures/channel.blood) and
+[independent loopback peer](../../tests/grpc-channel.mjs) cover both transports, metadata,
+late errors, deadline overrides, cancellation, concurrent calls, eviction and recovery.
+Compare [the Rust reference](https://encore.dev/docs/rs/runtime/clients#generated-clients),
+[pinned client](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/sdk/rs/encore/src/clients/generated/grpc.rs)
+and [caller tests](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/tests/rs/clients/tests/calls.rs#L717-L988).
+This is explicit Blood ownership, not a process-global runtime or Rust futures. It does not
+add automatic service discovery, context injection, signing, tracing, a gateway, or a TLS server.

@@ -102,6 +102,43 @@ batch.publish("room:1", "updated")
 let results = batch.transaction(mut lease.conn)?
 ```
 
+## Cursor scans
+
+Use the [scan group](cache_scan.blood) for [lazy Redis scans](https://encore.dev/docs/rs/primitives/redis#scanning). Keep the group and its owner alive until the last `next()`. The group is a Blood borrow, not another socket. For example, inside `provide { std.sys.Host }`:
+
+```blood
+let reader = sessions().read()?
+defer reader.close()
+let group = reader.scans()
+let options = senketsu.ScanOptions.default().pattern("user:*").count(32)
+let keys = group.scan<str>(options)
+while keys.next() is .Some(item) {
+    let logical_key = item?
+    std.sys.Stdio.write_out("$logical_key\n")?
+}
+```
+
+Here `sessions()` is a binding returning `senketsu.Cache { name: "sessions" }`. The [source analyzer](../../codegen/discovery/README.md) grants `read` for `.read()` and `.read_primary()`. Both return a scan-only `CacheScanReader` with a bounded pool (default one slot, override with e.g. `.read(4)`). `.read()` prefers `SENKETSU_CACHE__READ_SESSIONS` if present. It must use the same database number and security profile. A malformed or unavailable reader is an error, not permission to retry elsewhere. `.read_primary()` always targets the primary. Use the latter for read-after-write; replicas may lag.
+
+On a read/write `CachePool`, `pool.scans()` uses the primary pool. Each fetch borrows one lease and releases it **before** yielding. `conn.scans()`, `lease.conn.scans()` and `read.scans()` inside WATCH use the existing connection, including a test fixture's private prefix. The connection serializes wire requests but does not hold a lock while application code handles a result. Queues have no scan methods. The raw APIs still refuse all four verbs; none of these paths permits `KEYS` or unscoped `SCAN`.
+
+| Method on `group` | Item |
+| --- | --- |
+| `scan<str>(options)` | Logical key, without the cache prefix |
+| `hscan<(str, i64), str>("profiles", options)` | Field and value |
+| `sscan<Vec<u8>, str>("members", options)` | Member bytes |
+| `zscan<(str, f64), str>("leaders", options)` | Member and score; `redis.ScoredMember` also works |
+
+The first type argument selects the result. The second, when required, encodes the aggregate's single key with `CacheArgument`, including `Vec<u8>` for non-UTF-8 keys. The key is prefixed exactly once even if it already looks physical. Use `CachePayload` scalars, pairs of them, `redis.Value`, or an application implementation of `from_payload` or `from_pair`. Use `Vec<u8>` rather than `str` for arbitrary key, member, field or value bytes. Conversions are per item, not per page.
+
+Options are optional. `ScanOptions.default()` has neither a user glob nor a work hint. Clone options with `.clone()` before chaining overrides. Redis applies `MATCH` to logical key names, hash **fields** or members, never to hash values or scores. `COUNT` is a hint, not a page limit; zero is sent as supplied and Redis 7 rejects it. Use modest hints: Redis may still return a whole compact aggregate, and the driver's normal reply limits apply.
+
+`CacheScan<T>.next()` performs no I/O until needed. It skips empty non-final pages and returns `.Some(.Ok(item))`, `.Some(.Err(error))` or `.None`. A conversion error consumes **one** item; call `next()` again to continue. A failed fetch (including malformed replies, wrong type, lost connection or full pool) yields one error, then `.None` permanently. A new scan starts at zero.
+
+Dropping the iterator or calling `cancel()` between calls needs no server cleanup. Inside a native task, cancellation also interrupts a stalled poll and retires that connection. Construct the scan group inside the task; do not pass it across tasks. Explicitly close the reader or release your lease as usual.
+
+Stable matching entries are returned at least once, possibly repeatedly. Entries added or removed during a scan may or may not be returned. There is no snapshot, deduplication, sorting or database-sized client collection. Make repeated work safe. See [Encore's cursor implementation](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/sdk/rs/encore/src/storage/redis/commands.rs#L966-L1201) and the [real Redis tests](cache_scan_tests.blood).
+
 ## Limits and testing
 
 Typed operations prefix **every** source and destination, including logical keys already resembling physical keys. `copy_key` does not accept Redis `DB` options; raw `COPY` remains disabled. The sorted-set stores accept only the exact source count, without trailing options. This is not full Encore parity: no typed blocking pops, stream consumers, scripts, cluster routing, general key-command replica selection or automatic call-site permission tracking.
@@ -110,5 +147,5 @@ Run `bin/senketsu test` for disposable Redis and PostgreSQL integration tests. T
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native \
-  sdk/jobs/cache_tests.blood sdk/jobs/cache_typed_tests.blood sdk/jobs/cache_pubsub_tests.blood
+  sdk/jobs/cache_tests.blood sdk/jobs/cache_typed_tests.blood sdk/jobs/cache_pubsub_tests.blood sdk/jobs/cache_scan_tests.blood
 ```
