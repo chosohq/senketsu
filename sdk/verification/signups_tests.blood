@@ -72,6 +72,58 @@ priv fn signups_reentry(i: u64) -> Observation needs { senketsu.pubsub.Runtime }
     }
 }
 
+priv fn signups_delivery_limit(size: u64, feedback: bool) -> Observation needs { senketsu.pubsub.Runtime } {
+    let topic = senketsu.pubsub.Topic.new<u64>("events")
+    let sub = senketsu.pubsub.Subscription.new(topic, "notify")
+    let initial = if feedback { 1 } else { size }
+    for i in 0..initial { let _ = topic.publish(i) ?? return .Violation }
+    let calls: u64 = 0
+    let result = try sub.deliver { msg =>
+        if msg.data != calls || msg.delivery_attempt != 1 { return .Err(.Handler("out of order")) }
+        calls += 1
+        if feedback && calls < size {
+            let _ = topic.publish(calls) ?? return .Err(.Handler("cannot publish"))
+        }
+        .Ok(())
+    }
+    if size > 10_000 {
+        return observe(calls == 10_000 && result is .Err(.ResourceExhausted(_)), true)
+    }
+    observe(calls == size && result is .Ok(size_handled) && size_handled == size, false)
+}
+
+priv fn signups_delivery_resume(fail_at: u64) -> Observation needs { senketsu.pubsub.Runtime } {
+    let topic = senketsu.pubsub.Topic.new<u64>("events")
+    let sub = senketsu.pubsub.Subscription.new(topic, "notify")
+    let ids: Vec<str> = []
+    for i in 1..=10_001 { ids.push(topic.publish(i) ?? return .Violation) }
+    let first = try sub.deliver { msg =>
+        if msg.data == fail_at { return .Err(.Handler("before limit")) }
+        .Ok(())
+    }
+    if fail_at == 10_000 {
+        if !(first is .Err(.Handler("before limit"))) { return .Violation }
+    } else if !(first is .Err(.ResourceExhausted(_))) { return .Violation }
+    if fail_at == 10_001 {
+        let failed = try sub.deliver { msg =>
+            if msg.id != ids[10_000] || msg.delivery_attempt != 1 { return .Err(.Handler("charged on refusal")) }
+            .Err(.Handler("after limit"))
+        }
+        if !(failed is .Err(.Handler("after limit"))) { return .Violation }
+    }
+    let next: u64 = if fail_at == 10_000 { 10_000 } else { 10_001 }
+    let resumed = sub.deliver { msg =>
+        let attempt: u32 = if next == fail_at { 2 } else { 1 }
+        if next > 10_001 || msg.id != ids[next - 1] || msg.data != next || msg.delivery_attempt != attempt {
+            return .Err(.Handler("wrong retry"))
+        }
+        next += 1
+        .Ok(())
+    } ?? return .Violation
+    let empty = sub.deliver({ _ => .Err(.Handler("duplicate")) }) ?? return .Violation
+    observe(next == 10_002 && resumed == (if fail_at == 10_000 { 2 } else { 1 }) && empty == 0, fail_at != 0)
+}
+
 priv fn signups_attributes(i: u64) -> Observation needs { senketsu.pubsub.Runtime } {
     {
         let t = senketsu.pubsub.Topic.new<str>("signups")
@@ -124,6 +176,25 @@ test "proof signups-declaration" {
         assert_rule<SignupRuns, Decision, u64>("signups-retry", SignupRuns { outcomes: retries })
         assert_rule<SignupRuns, Decision, u64>("signups-reentry", SignupRuns { outcomes: recursive })
         assert_rule<SignupRuns, Decision, u64>("signups-attributes", SignupRuns { outcomes: attributes })
+    }
+}
+
+test "proof signups-delivery-limit" {
+    provide { std.sys.SystemStdio, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let limits: Vec<Observation> = []
+        let resumes: Vec<Observation> = []
+        for size in [9_999u64, 10_000, 10_001] {
+            for feedback in [false, true] {
+                provide { senketsu.pubsub.Runtime.ServiceTest } {
+                    limits.push(signups_delivery_limit(size, feedback))
+                }
+            }
+        }
+        for fail_at in [0u64, 10_000, 10_001] {
+            provide { senketsu.pubsub.Runtime.ServiceTest } { resumes.push(signups_delivery_resume(fail_at)) }
+        }
+        assert_rule<SignupRuns, Decision, u64>("signups-delivery-limit", SignupRuns { outcomes: limits })
+        assert_rule<SignupRuns, Decision, u64>("signups-delivery-resume", SignupRuns { outcomes: resumes })
     }
 }
 

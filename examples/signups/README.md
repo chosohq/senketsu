@@ -122,8 +122,13 @@ separate execution modes are:
 
 1. [Service tests](users/events_tests.blood) intercept the same producer in
    a fresh scoped journal. No subscriber runs on publish. `deliver` calls
-   the real handler once, then returns zero. Run this case alone with
-   `blood --frozen test examples/signups` from the checkout root.
+   the real handler once and returns one; the next call returns zero.
+   Each call handles at most 10,000 messages, including new ones the
+   handler publishes to the same topic. If more remain, it returns
+   `ResourceExhausted` and leaves the next message untouched. A handler
+   error stops delivery immediately; the next call retries that message
+   with an incremented attempt. Run the [boundary and recovery tests](users/journal_tests.blood)
+   with `blood --frozen test examples/signups` from the checkout root.
 2. Explicit test instances use one native **in-memory** broker with physical
    topic and channel suffixes. The alpha channel exists before sending;
    beta's send cannot enter it.
