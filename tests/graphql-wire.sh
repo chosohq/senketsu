@@ -10,6 +10,8 @@ app=$scratch/examples/hello
 mkdir -p "$app"
 cp examples/hello/package.blood "$app/"
 cp tests/graphql/caller.blood "$app/main.blood"
+cp tests/graphql/production.blood "$app/"
+bin/senketsu generate internal codegen/testdata/plan.json book-store codegen/testdata/books.json hello.books >"$app/books.blood"
 cat >"$scratch/schema.graphql" <<'SDL'
 schema { query: Query, mutation: Mutation, subscription: Feed }
 type Query { ready: Boolean! }
@@ -38,7 +40,7 @@ openssl req -new -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 -days 
     -subj /CN=fixture-root -addext basicConstraints=critical,CA:true -keyout ca.key -out ca.pem 2>/dev/null
 openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 -subj /CN=localhost \
     -keyout server.key -out server.csr 2>/dev/null
-printf 'subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:false\nextendedKeyUsage=serverAuth\n' >ext
+printf 'subjectAltName=IP:127.0.0.1,DNS:api.test\nbasicConstraints=CA:false\nextendedKeyUsage=serverAuth\n' >ext
 openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
     -out server.pem -days 1 -extfile ext 2>/dev/null
 "$blood" --frozen check examples/hello

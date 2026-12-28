@@ -1,0 +1,66 @@
+namespace senketsu
+
+priv struct ClientLookup {
+    name: str,
+    deadline: u64,
+    reply: std.sync.Sink<Vec<str>>,
+}
+
+pub struct ClientResolver {
+    priv pending: std.sync.Channel<ClientLookup>,
+}
+
+priv fn client_resolve(move lookup: ClientLookup) needs { http.HostLookup, std.sys.Clock } {
+    let ClientLookup { name, deadline, reply } = move lookup
+    defer reply.release()
+    if std.tasks.scope_cancelled() || std.sys.Clock.now() >= deadline { return }
+    let result = http.HostLookup.resolve(name) ?? []
+    let _ = reply.try_send(move result)
+}
+
+pub fn ClientResolver.serve(resolver: ClientResolver) needs { http.HostLookup, std.sys.Clock } {
+    while !resolver.pending.is_closed() {
+        let lookup = resolver.pending.recv() ?? return
+        client_resolve(move lookup)
+    }
+}
+
+priv fn drop_lookup(move lookup: ClientLookup) {
+    let ClientLookup { reply, .. } = move lookup
+    reply.release()
+}
+
+pub fn ClientResolver.release(move resolver: ClientResolver) {
+    resolver.pending.close_drain { move item => drop_lookup(move item) }
+}
+
+pub fn ClientResolver.new() -> ClientResolver {
+    ClientResolver { pending: std.sync.Channel.new(64) }
+}
+
+pub fn ClientResolver.close(resolver: ClientResolver) {
+    resolver.pending.close()
+}
+
+priv fn client_addresses(resolver: ClientResolver, name: str, deadline: u64)
+    -> Vec<str> needs { std.sys.Clock } fails { GraphqlCallError } {
+    if std.tasks.scope_cancelled() || std.sys.Clock.now() >= deadline { fail graphql_transport(deadline) }
+    if http.parse_ip(name).is_some() { return [name.clone()] }
+    let result = std.sync.Channel.new<Vec<str>>(1)
+    defer result.release()
+    let query = ClientLookup { name: name.clone(), deadline, reply: result.sink() }
+    match move resolver.pending.try_send(move query) {
+        .Ok(_) => (),
+        .Err(err) => {
+            match move err {
+                .Full { item } => drop_lookup(move item),
+                .Closed { item } => drop_lookup(move item),
+            }
+            fail graphql_transport(deadline)
+        },
+    }
+    let remaining = std.u64.saturating_sub(deadline, std.sys.Clock.now())
+    let .Ok(ips) = result.recv_timeout(remaining) else { fail graphql_transport(deadline) }
+    if ips.is_empty() || std.sys.Clock.now() >= deadline || std.tasks.scope_cancelled() { fail graphql_transport(deadline) }
+    ips
+}

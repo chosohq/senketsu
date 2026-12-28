@@ -339,6 +339,13 @@ function generate(schema, operations, namespace, path, service) {
     let document = ${request}
     subscribe<${data}, R>(peer, mut ctx, mut call, move document, handle)?
 }`);
+      output.push(`pub fn tls_${fn}<R>(${args},
+    handle: senketsu.GraphqlSubscription<${data}> -> R from { handle } fails E,
+) -> R needs { senketsu.ClientStreams, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { senketsu.GraphqlCallError, E } {
+    let document = ${request}
+    subscribe_tls<${data}, R>(peer, mut ctx, mut call, move document, handle)?
+}`);
       continue;
     }
     output.push(`pub fn execute_${snake(operation)}(${args})

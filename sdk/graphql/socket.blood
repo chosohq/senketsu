@@ -34,9 +34,8 @@ priv fn graphql_allowed(ips: Vec<str>, dial: GraphqlDial) -> bool {
     !ips.is_empty()
 }
 
-priv fn graphql_connect(url: http.Url, dial: GraphqlDial) -> std.os.Fd
-    needs { std.sys.Net, std.sys.Clock, http.HostLookup } fails { GraphqlCallError } {
-    let ips = http.HostLookup.resolve(url.host) ?? fail graphql_transport(dial.deadline)
+priv fn client_connect(url: http.Url, dial: GraphqlDial, ips: Vec<str>) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { GraphqlCallError } {
     let addresses = std.sys.SocketAddr.from_dns(ips, url.port) ?? fail graphql_failed(.Unavailable)
     if !graphql_allowed(ips, dial) { fail graphql_failed(.PermissionDenied) }
     for i in 0..addresses.len() {
@@ -56,7 +55,8 @@ priv fn graphql_socket(url: http.Url, dial: GraphqlDial) -> http.Socket
     let name = tls.ServerName.parse(url.host) ?? fail graphql_failed(.InvalidArgument)
     if url.scheme is .Http {
         if !dial.allow_http { fail graphql_failed(.PermissionDenied) }
-        let fd = graphql_connect(url, dial)?
+        let ips = http.HostLookup.resolve(url.host) ?? fail graphql_transport(dial.deadline)
+        let fd = client_connect(url, dial, ips)?
         return http.Socket.from_fd(move fd) ?? fail graphql_transport(dial.deadline)
     }
     let roots = tls.TrustStore.system() ?? fail graphql_transport(dial.deadline)
@@ -65,7 +65,8 @@ priv fn graphql_socket(url: http.Url, dial: GraphqlDial) -> http.Socket
     let seed = tls.array32(random.view_of())
     std.crypto.Wipe.wipe_in_place(mut random)
     defer std.mem.volatile_zero(mut seed)
-    let fd = graphql_connect(url, dial)?
+    let ips = http.HostLookup.resolve(url.host) ?? fail graphql_transport(dial.deadline)
+    let fd = client_connect(url, dial, ips)?
     std.sys.Net.set_nonblocking(fd, true) catch {
         _ => {
             std.sys.Net.close_quiet(move fd)
@@ -93,7 +94,7 @@ priv fn graphql_codec(url: http.Url, headers: http.ClientHeaders) -> http.WsClie
 }
 
 priv struct GraphqlWire {
-    socket: http.Socket,
+    socket: ServiceSocket,
     codec: http.WsClient,
     events: Vec<http.WsEvent> = [],
     subscribed: bool = false,
@@ -101,24 +102,24 @@ priv struct GraphqlWire {
 }
 
 priv fn graphql_flush(mut wire: GraphqlWire, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { GraphqlCallError } {
+    needs { ClientIO, std.sys.Clock, std.sys.Random } fails { GraphqlCallError } {
     while wire.codec.has_pending_reply() { let _ = wire.codec.encode_next_reply(graphql_mask()?) }
     if !wire.codec.has_tx() { return }
     wire.broken = true
-    wire.socket.write_all(wire.codec.tx_view(), deadline) ?? fail graphql_transport(deadline)
+    ClientIO.write(mut wire.socket, wire.codec.tx_view(), deadline) ?? fail graphql_transport(deadline)
     wire.codec.consume_tx(wire.codec.tx_view().len())
     wire.broken = false
 }
 
 priv fn graphql_send(mut wire: GraphqlWire, text: str, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { GraphqlCallError } {
+    needs { ClientIO, std.sys.Clock, std.sys.Random } fails { GraphqlCallError } {
     if std.sys.Clock.now() >= deadline { fail graphql_failed(.DeadlineExceeded) }
     wire.codec.send_text(text, graphql_mask()?) ?? fail graphql_failed(.Unavailable)
     graphql_flush(mut wire, deadline)?
 }
 
 priv fn graphql_close(mut wire: GraphqlWire, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { GraphqlCallError } {
+    needs { ClientIO, std.sys.Clock, std.sys.Random } fails { GraphqlCallError } {
     if wire.broken || !(wire.codec.phase() is .Open) { return }
     if wire.subscribed { graphql_send(mut wire, r#"{"type":"complete","id":"1"}"#, deadline)? }
     wire.codec.close(http.WsClose.normal(), graphql_mask()?) ?? fail graphql_failed(.Unavailable)
@@ -127,7 +128,7 @@ priv fn graphql_close(mut wire: GraphqlWire, deadline: u64)
     while !(wire.codec.phase() is .Closed) && std.sys.Clock.now() < deadline {
         rx.clear()
         wire.events.clear()
-        let n = wire.socket.read(mut rx, 16384, deadline) ?? fail graphql_transport(deadline)
+        let n = ClientIO.read(mut wire.socket, mut rx, 16384, deadline) ?? fail graphql_transport(deadline)
         if n == 0 { return }
         wire.codec.receive(rx.view_of(), mut wire.events) ?? fail graphql_failed(.Unavailable)
         graphql_flush(mut wire, deadline)?
@@ -135,11 +136,11 @@ priv fn graphql_close(mut wire: GraphqlWire, deadline: u64)
 }
 
 priv fn graphql_finish(move wire: GraphqlWire)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { ClientIO, std.sys.Clock, std.sys.Random } {
     let deadline = http.read_deadline(std.sys.Clock.now(), 1000)
     let closed = (try graphql_close(mut wire, deadline)).is_ok()
     let GraphqlWire { socket, .. } = move wire
-    socket.close_before(if closed { deadline } else { 0 })
+    ClientIO.close(move socket, if closed { deadline } else { 0 })
 }
 
 priv fn graphql_response(head: http.ReplyHead) -> GraphqlInfo fails { GraphqlCallError } {
@@ -153,7 +154,7 @@ priv fn graphql_response(head: http.ReplyHead) -> GraphqlInfo fails { GraphqlCal
 }
 
 priv fn GraphqlWire.rejected(mut wire: GraphqlWire, mut rx: std.bytes.Bytes, head: http.ReplyHead, deadline: u64)
-    -> GraphqlCallError needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    -> GraphqlCallError needs { ClientIO, std.sys.Clock } {
     let decoder = http.ChunkedDecoder.new()
     let decoded = std.bytes.Bytes.new()
     let offset = head.body_start
@@ -172,7 +173,7 @@ priv fn GraphqlWire.rejected(mut wire: GraphqlWire, mut rx: std.bytes.Bytes, hea
             .UntilClose => {},
         }
         if std.sys.Clock.now() >= deadline { break }
-        let n = wire.socket.read(mut rx, 16384, deadline) ?? break
+        let n = ClientIO.read(mut wire.socket, mut rx, 16384, deadline) ?? break
         if n == 0 {
             if head.framing is .UntilClose { return graphql_http_error(head.status, rx.view_of()[offset..]) }
             break
@@ -182,14 +183,14 @@ priv fn GraphqlWire.rejected(mut wire: GraphqlWire, mut rx: std.bytes.Bytes, hea
 }
 
 priv fn graphql_upgrade(mut wire: GraphqlWire, mut info: GraphqlInfo, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { GraphqlCallError } {
+    needs { ClientIO, std.sys.Clock, std.sys.Random } fails { GraphqlCallError } {
     graphql_flush(mut wire, deadline)?
     let rx = std.bytes.Bytes.new()
     let scan: u64 = 0
     loop {
         if rx.len() >= GRAPHQL_HEAD_LIMIT || std.sys.Clock.now() >= deadline { fail graphql_transport(deadline) }
         let remaining = GRAPHQL_HEAD_LIMIT - rx.len()
-        let n = wire.socket.read(mut rx, remaining, deadline) ?? fail graphql_transport(deadline)
+        let n = ClientIO.read(mut wire.socket, mut rx, remaining, deadline) ?? fail graphql_transport(deadline)
         if n == 0 { fail graphql_failed(.Unavailable) }
         if (try http.scan_head(rx.view_of(), mut scan)).is_ok() { break }
     }

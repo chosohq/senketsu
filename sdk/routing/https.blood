@@ -1,0 +1,236 @@
+namespace senketsu
+
+priv struct IdleClient {
+    origin: str,
+    expires: u64,
+    wire: ServiceSocket,
+}
+
+priv struct BufferedReply {
+    body: Vec<u8>,
+    at: u64 = 0,
+}
+
+priv struct HttpsState {
+    issuer: http.BodyMintCap = http.next_client_issuer(),
+    next: u64 = 1,
+    bodies: Map<u64, BufferedReply> = Map.new(),
+    idle: Vec<IdleClient> = Vec.new_linear<IdleClient>(),
+}
+
+priv fn release_https(move state: std.sync.Mutex<HttpsState>) needs { ClientIO } {
+    let HttpsState { idle, bodies, .. } = state.into_inner()
+    for entry in move idle { ClientIO.close(move entry.wire, 0) }
+    let values = bodies.values_view_mut()
+    for reply in mut values { std.mem.volatile_zero(mut reply.body) }
+}
+
+priv fn https_failure(req: http.ClientRequest, move kind: http.RequestError) -> http.ClientError {
+    http.ClientError.Request { method: req.method, url: req.url.clone(), kind }
+}
+
+priv fn https_interrupted(req: http.ClientRequest, deadline: u64, phase: http.TimeoutPhase)
+    -> http.ClientError needs { std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return https_failure(req, .Cancelled) }
+    if std.sys.Clock.now() >= deadline { return https_failure(req, .Timeout { phase }) }
+    https_failure(req, .Transport { detail: "HTTPS exchange failed" })
+}
+
+priv fn https_take(mut pool: HttpsState, origin: str, now: u64) -> Option<IdleClient> {
+    for i in 0..pool.idle.len_linear() {
+        let item = pool.idle.view_linear()[i]
+        if item.expires <= now || item.origin == origin {
+            return .Some(pool.idle.swap_remove(i) ?? return .None)
+        }
+    }
+    .None
+}
+
+priv fn https_connect(state: std.sync.Mutex<HttpsState>, req: http.ClientRequest, url: http.Url, deadline: u64)
+    -> ServiceSocket needs { ClientIO, std.sys.Clock } fails { http.ClientError } {
+    let origin = http.origin(url)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || std.tasks.scope_cancelled() { fail https_interrupted(req, deadline, .Connect) }
+        let taken = state.with { mut pool => https_take(mut pool, origin, now) }
+        match move taken {
+            .None => break,
+            .Some(entry) => {
+                let IdleClient { expires, wire, .. } = move entry
+                if expires > now { return move wire }
+                ClientIO.close(move wire, 0)
+            },
+        }
+    }
+    let dial = GraphqlDial { deadline, allow_http: false, allow_private_ips: true }
+    ClientIO.open(url, dial) catch {
+        GraphqlCallError { code: .DeadlineExceeded, .. } => fail https_failure(req, .Timeout { phase: .Connect }),
+        GraphqlCallError { code: .Canceled, .. } => fail https_failure(req, .Cancelled),
+        GraphqlCallError { code: .PermissionDenied, .. } => fail https_failure(req, .PrivateAddress { host: url.host.clone(), addr: "" }),
+        _ => fail https_failure(req, .Tls { kind: .Handshake, detail: "HTTPS connection failed" }),
+    }
+}
+
+priv fn https_reusable(minor: u8, headers: http.ClientHeaders, framing: http.BodyFraming, trailing: u64) -> bool {
+    if minor != 1 || trailing != 0 || framing is .UntilClose || headers.contains("upgrade") { return false }
+    let found = false
+    for field in headers.entries() {
+        if field.name.eq_ignore_ascii_case("connection") {
+            if found || !std.bytes.eq_ignore_ascii_case(field.value, 0, field.value.len(), "keep-alive") { return false }
+            found = true
+        }
+    }
+    true
+}
+
+priv fn https_return(state: std.sync.Mutex<HttpsState>, url: http.Url, move wire: ServiceSocket)
+    needs { ClientIO, std.sys.Clock } {
+    let expires = http.read_deadline(std.sys.Clock.now(), 15000)
+    let surplus: Option<ServiceSocket> = state.with { mut pool =>
+        if pool.idle.len_linear() >= 16 { return .Some(move wire) }
+        pool.idle.push_linear(IdleClient { origin: http.origin(url), expires, wire })
+        .None
+    }
+    if move surplus is .Some(socket) { ClientIO.close(move socket, 0) }
+}
+
+priv fn https_head(req: http.ClientRequest, url: http.Url) -> str fails { http.ClientError } {
+    if !(url.scheme is .Https) { fail https_failure(req, .Insecure) }
+    for name in ["host", "connection", "upgrade", "transfer-encoding", "content-length", "trailer", "expect"] {
+        if req.headers.contains(name) { fail https_failure(req, .Transport { detail: "unsupported framing header" }) }
+    }
+    let fields = ""
+    defer std.text.zeroize(mut fields)
+    for entry in req.headers.entries() {
+        let value = std.bytes.to_str(entry.value) ?? fail https_failure(req, .Transport { detail: "invalid header" })
+        fields.push("${entry.name}: $value\r\n")
+    }
+    if !req.headers.contains("content-type") && req.body.default_content_type() is .Some(kind) {
+        fields.push("Content-Type: $kind\r\n")
+    }
+    http.format_request_head(req.method, url, "*/*", fields, req.body.len(), true)
+        ?? fail https_failure(req, .InvalidUrl { detail: "invalid service request" })
+}
+
+priv fn https_send(mut wire: ServiceSocket, head: str, body: http.ClientBody, until: u64)
+    needs { ClientIO } fails { std.sys.IoError } {
+    ClientIO.write(mut wire, head, until)?
+    match body {
+        .Empty => (),
+        .Bytes { data } => ClientIO.write(mut wire, data, until)?,
+        .Json { data } | .Text { data } => ClientIO.write(mut wire, data, until)?,
+    }
+}
+
+priv fn https_deadline(now: u64, ms: u64, total: u64) -> u64 {
+    if ms == 0 { total } else { std.num.min<u64>(total, http.read_deadline(now, ms)) }
+}
+
+priv fn https_limit(req: http.ClientRequest, budget: u64) -> u64 {
+    std.num.min<u64>(1048576, std.num.min<u64>(budget, req.max_response_bytes))
+}
+
+priv fn batch_remaining(remaining: u64, reply: Result<http.ClientResponse, http.ClientError>) -> u64 {
+    if reply is .Ok(answer) { remaining - answer.body.len() } else { remaining }
+}
+
+priv fn https_exchange(state: std.sync.Mutex<HttpsState>, req: http.ClientRequest, budget: u64)
+    -> http.ClientResponse needs { ClientIO, std.sys.Clock } fails { http.ClientError } {
+    let now = std.sys.Clock.now()
+    let total = http.read_deadline(now, if req.timeout.total_ms == 0 { 5000 } else { req.timeout.total_ms })
+    let url = http.parse_url(req.url) ?? fail https_failure(req, .InvalidUrl { detail: "invalid service URL" })
+    let head = https_head(req, url)?
+    defer std.text.zeroize(mut head)
+    let socket = https_connect(state, req, url, https_deadline(now, req.timeout.connect_ms, total))?
+    errdefer ClientIO.close(move socket, 0)
+    let until = https_deadline(std.sys.Clock.now(), req.timeout.headers_ms, total)
+    https_send(mut socket, head, req.body, until) ?? fail https_interrupted(req, until, .Header)
+    let rx = std.bytes.Bytes.new()
+    let (status, headers, framing, minor) = upload_head(mut socket, mut rx, req.method == .Head, until)
+        ?? fail https_interrupted(req, until, .Header)
+    let limit = https_limit(req, budget)
+    let body = upload_body(mut socket, mut rx, framing, limit, req.timeout.idle_ms, total) catch {
+        ServiceBodyError.Timeout => fail https_failure(req, .Timeout { phase: if std.sys.Clock.now() >= total { .Total } else { .Idle } }),
+        ServiceBodyError.TooLarge(seen) => fail http.ClientError.Response { method: req.method, url: req.url.clone(), status, headers,
+            body: [], kind: .BodyTooLarge { seen, max: limit } },
+        ServiceBodyError.Invalid => {
+            if std.tasks.scope_cancelled() || std.sys.Clock.now() >= total { fail https_interrupted(req, total, .Total) }
+            fail http.ClientError.Response { method: req.method, url: req.url.clone(), status, headers, body: [],
+                kind: .Malformed { detail: "invalid HTTPS body" } }
+        },
+    }
+    if status == 205 && !body.is_empty() {
+        fail http.ClientError.Response { method: req.method, url: req.url.clone(), status, headers, body: [],
+            kind: .Malformed { detail: "unexpected response body" } }
+    }
+    if https_reusable(minor, headers, framing, rx.len()) && ClientIO.clean(socket) {
+        https_return(state, url, move socket)
+    } else {
+        ClientIO.close(move socket, total)
+    }
+    http.ClientResponse { status, headers, body, url: req.url.clone(), method: req.method }
+}
+
+priv fn https_body_id(slot: u32, gen: u32) -> u64 {
+    slot.to_u64() | (gen.to_u64() << 32)
+}
+
+priv fn https_save(mut state: HttpsState, move bytes: Vec<u8>) -> Option<http.BodyHandle> {
+    if state.next == std.u64.MAX || state.bodies.len() >= 256 { return .None }
+    let id = state.next
+    state.next += 1
+    state.bodies.insert(id, BufferedReply { body: move bytes })
+    .Some(http.BodyHandle.mint(state.issuer, (id & 4294967295).to_u32(), (id >> 32).to_u32()))
+}
+
+priv fn https_read(mut state: HttpsState, handle: http.BodyHandle, max: u64) -> Option<http.ClientBodyChunk> {
+    let (slot, gen) = http.BodyHandle.parts(state.issuer, handle)?
+    let id = https_body_id(slot, gen)
+    let entry = state.bodies.remove(id)?
+    let end = entry.at + std.num.min<u64>(max, entry.body.len() - entry.at)
+    let chunk = http.ClientBodyChunk { data: entry.body.slice(entry.at, end), done: end == entry.body.len() }
+    entry.at = end
+    state.bodies.insert(id, move entry)
+    .Some(move chunk)
+}
+
+priv fn https_close(mut state: HttpsState, move handle: http.BodyHandle) -> bool {
+    let .Some((slot, gen)) = http.BodyHandle.unpack(state.issuer, move handle) else { return false }
+    let .Some(entry) = state.bodies.remove(https_body_id(slot, gen)) else { return false }
+    std.mem.volatile_zero(mut entry.body)
+    true
+}
+
+pub layer Https: http.Client needs { ClientStreams, std.sys.Clock } {
+    let state: std.sync.Mutex<HttpsState> = std.sync.Mutex.new(HttpsState {})
+    defer release_https(move state)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let response = https_exchange(state, req, 1048576)?
+        let body = state.with { mut pool => https_save(mut pool, move response.body) }
+            ?? fail https_failure(req, .Transport { detail: "too many open service replies" })
+        http.OpenedResponse.new(response.status, move response.headers, move body)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        if std.tasks.scope_cancelled() { fail http.ClientError.Request { method: .Get, url: "", kind: .Cancelled } }
+        state.with { mut pool => https_read(mut pool, handle, max_bytes) }
+            ?? fail http.invalid_body_handle_error(.Get, "", "invalid service reply")
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let closed = state.with { mut pool => https_close(mut pool, move handle) }
+        if !closed { fail http.invalid_body_handle_error(.Get, "", "invalid service reply") }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let replies: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        let remaining = http.CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES
+        for req in reqs {
+            let reply = try https_exchange(state, req, remaining)
+            remaining = batch_remaining(remaining, reply)
+            replies.push(move reply)
+        }
+        replies
+    }
+}

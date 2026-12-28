@@ -78,12 +78,13 @@ let raw = hello.users.execute<std.json.Value>(peer, mut ctx, mut call,
 ```
 
 Subscriptions use a scoped callback. Its result becomes the call's result.
-Provide `std.sys.Host`, `std.tasks.PoolTasks` and `http.DnsLookup` (or
-`http.LiteralLookup` for IP literals) for the live WebSocket transport.
-For a generated operation `OnChange`:
+For production use the [OpenSSL client profile](../../sdk/routing/README.md#production-https-and-wss)
+with `senketsu.ClientStreams`, `std.sys.Clock`, `std.sys.Random` and
+`std.tasks.Tasks`. Select the generated `tls_call_` function explicitly.
+For an operation `OnChange`:
 
 ```blood
-let first = hello.users.call_on_change(peer, mut ctx, mut call,
+let first = hello.users.tls_call_on_change(peer, mut ctx, mut call,
     hello.users.OnChangeVariables { user_id: "42" }) { stream =>
     try stream.message()
 }?
@@ -97,7 +98,7 @@ means completion. For multiple events, use `stream.next()` for an
 stream.items()` and handle each `Result`. A terminal error appears once,
 then the stream ends. Both reads and iteration consume the same queue.
 
-For a raw subscription use `hello.users.subscribe<T, R>(peer, mut ctx,
+For a raw subscription use `hello.users.subscribe_tls<T, R>(peer, mut ctx,
 mut call, document) { stream => ... }` with result type `R`. Use
 `std.json.Value` for `T` to inspect arbitrary JSON. In a raw document,
 `variables` must be a JSON object (default or null means `{}`); optionally
@@ -140,16 +141,22 @@ explicitly rather than exposing upstream content.
 
 ## Limits and trust boundary
 
-HTTP uses the application's `http.Client`. WS/WSS uses Blood's `http.WsClient`
-over `http.Socket` so the caller can also inspect upgrade metadata and HTTP
-rejections. The scheme follows the authorized peer (`http` → WS, `https` →
-WSS). By default the WebSocket client rejects cleartext and non-global
-addresses; opt into `allow_http` and `allow_private_ips` separately only for
-trusted fixtures or private networks. WSS uses system roots. **Blood 0.0.25
-TLS and cryptography are unaudited**; see [deployment limits](../../docs/blood.md).
+HTTP uses the application's `http.Client`; use `senketsu.Https` for production
+queries and mutations. `tls_call_*` and `subscribe_tls` use `http.WsClient`
+for WebSocket framing over verified OpenSSL TLS, retaining upgrade metadata
+and HTTP rejections. These calls require HTTPS origins, ignoring `allow_http`.
+Non-global addresses require **both** `ClientTrust.allow_private_ips` and
+`GraphqlCall.allow_private_ips`. A failed handshake never retries in cleartext.
+
+**Development compatibility only:** `call_on_change` and `subscribe` still
+use `http.Socket` with `std.sys.Host`, `std.tasks.PoolTasks` and `http.DnsLookup`
+(or `http.LiteralLookup` for IP literals). They do not inherit `Https`.
+The scheme follows the peer (`http` → WS, `https` → WSS); `allow_http` and
+`allow_private_ips` are separate, default-off opt-ins. **Blood 0.0.25 TLS and
+cryptography are unaudited**; see [deployment limits](../../docs/blood.md).
 The default 5-second timeout covers opening through subscribe, not stream
-lifetime. A synchronous resolver itself cannot be interrupted; a late result
-does not extend the deadline. Zero budget fails immediately. Requests and
+lifetime. The production resolver bounds the caller's wait; the older path
+cannot preempt a synchronous resolver. Zero budget fails immediately. Requests and
 responses (per WS message) are capped at 1 MiB, upgrade headers at 16 KiB;
 raw documents at 64 KiB.
 
