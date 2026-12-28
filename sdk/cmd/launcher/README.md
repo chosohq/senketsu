@@ -1,6 +1,8 @@
 # Native application CLI
 
-Use **`.senketsu/bin/senketsu`**, not `bin/senketsu`, for local Pub/Sub.
+Use **`.senketsu/bin/senketsu`**, not `bin/senketsu`, for local Pub/Sub and
+[cron](../../../examples/cron/README.md). The jobs example uses the same
+workspace and service port, without a subscriber or broker.
 This path needs no dashboard, Bun, jq, Docker, PostgreSQL, Redis, migrations,
 external NSQ or cloud credentials. The local broker owns its own private
 storage. The signup example has a typed publisher and a registered
@@ -101,10 +103,11 @@ and `SENKETSU_WORKSPACE_IDLE_SECS` overrides at startup. A cold attachment
 can supply a new environment; a running service keeps its own. The status
 comparison is a boolean, never environment contents.
 
-The scope is a single local Linux app, one JSON topic and subscriber. Not
+The scope is a local Linux checkout, one main service, any declared jobs,
+and optionally one JSON topic and subscriber. Not
 a machine-wide worktree registry, generic service expression engine,
 file watcher, multi-service HTTP gateway, interactive TUI, independent
-telemetry history or scheduler. Local app and NSQ traffic is trusted
+telemetry history or deployed scheduler. Local app and NSQ traffic is trusted
 loopback. Do not grant untrusted applications or users access to your
 local development environment.
 
@@ -147,6 +150,10 @@ for the repeated compiler checks and process launches.
   UTF-8 JSON metadata, never a file, secret store or input authority.
   The 120 KiB limit includes discovery's newline; normal OS argument and
   environment limits also apply.
+- `daemon` starts the owner without opening Run. `cron trigger JOB` uses
+  that owner or starts one. The daemon checks discovery itself and refreshes
+  the declaration model before resolving the target; a cold service builds on
+  demand. Neither command accepts an inherited catalog as authority.
 - The CLI replaces its process with the installed `pubsubd.main` binary.
   The original argument vector after argv zero, working directory, stdio,
   signals and user environment pass through. The CLI replaces root, source,

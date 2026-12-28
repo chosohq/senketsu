@@ -1,9 +1,19 @@
-# Native Pub/Sub discovery
+# Native application discovery
 
-This is the compiler-backed path for a Blood app using `senketsu.pubsub`.
+This is the compiler-backed path for a Blood app using `senketsu.pubsub`
+or [`senketsu.cron`](../../examples/cron/README.md).
 It does not invoke the app, provision a database, connect to a broker, create
 an HTTP route or replace the existing discovery commands for other resources.
-The application needs the canonical Pub/Sub SDK and a checked workspace.
+The application needs the canonical SDK and a checked workspace.
+
+Run `.senketsu/bin/senketsu discover examples/cron --locations` to inspect
+the three job constants in the HTTP example. Each `cron` resource includes
+its checked declaration: service, original service-relative path, schedule,
+position, optional doc, title and `runIn`, domain and tags. The constructor
+must be a direct module-level `senketsu.cron.Job.new` constant initializer
+with literal arguments. The compiler identifies callers; a matching string
+or a function with a similar name isn't a declaration. Jobs add no usage
+grant, subscription or synthetic handler.
 
 Run from the checkout root with the pinned Blood 0.0.25 compiler. For the
 signup application (supplied with the Pub/Sub runtime):

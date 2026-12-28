@@ -1,0 +1,110 @@
+namespace pubsubd
+
+fn parse_trigger(args: [str]) -> Trigger fails { Error } {
+    let usage = problem("usage: cron trigger JOB [--execution-id ID] [--no-rebuild]")
+    if args.len() < 3 || args[1] != "trigger" { fail usage }
+    let run = Trigger { job: "", rebuild: true, client: "senketsu cron trigger" }
+    let id = false
+    let i: u64 = 2
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--no-rebuild" && run.rebuild { run.rebuild = false }
+        else if arg == "--execution-id" && !id && i < args.len() && !args[i].starts_with("-") {
+            run.execution_id = args[i].clone()
+            id = true
+            i += 1
+        } else if arg.starts_with("--execution-id=") && !id {
+            run.execution_id = arg[15..].clone()
+            id = true
+        } else if !arg.starts_with("-") && !arg.is_empty() && run.job.is_empty() { run.job = arg.clone() }
+        else { fail usage }
+    }
+    if run.job.is_empty() { fail usage }
+    run
+}
+
+fn Cron.worker(c: Cron) needs { Host } {
+    while !c.stopping.load(.Acquire) {
+        let item = c.pending.recv() ?? return
+        let call = match move item {
+            .Api { request, root, reply } => {
+                defer reply.release()
+                let _ = reply.try_send(c.reply(request, root))
+                continue
+            },
+            .Cli(request) => move request,
+        }
+        let .Some(run) = call.cmd.trigger.clone() else { complete(move call, .Err(problem("missing cron request"))); continue }
+        if !call.identity.is_empty() && !c.model.with({ m => m.plan.entry == call.identity }) {
+            complete(move call, .Err(problem("application entry does not match discovery")))
+            continue
+        }
+        run.environ = call.environment.clone()
+        let result = try c.trigger(run)
+        match result {
+            .Ok(reply) => complete(move call, .Ok(std.json.encode(reply))),
+            .Err(e) => complete(move call, .Err(e.clone())),
+        }
+    }
+}
+
+fn CallResult.text(call: CallResult) -> str {
+    let bytes = std.enc.base64_decode_vec(call.body, .Standard) ?? return ""
+    std.text.from_utf8(bytes) ?? "<binary response>"
+}
+
+fn CallResult.render_events(call: CallResult) -> str {
+    let out = ""
+    for event in call.events {
+        if event.start is .Some(start) {
+            let kind = if start.source == "REQUEST_SOURCE_CRON" { "CRON" } else { "HTTP" }
+            out.push("$kind   ${start.path}   ${call.status}   ${start.service}\n")
+        }
+    }
+    out
+}
+
+fn cron_client(args: Vec<str>) -> u8 needs { Host } fails { Error } {
+    let root = workspace_state("")?
+    let app = std.sys.Env.var("SENKETSU_ROOT") ?? fail problem("missing workspace")
+    let source = std.sys.Env.var("SENKETSU_SOURCES") ?? fail problem("missing source")
+    let socket = match move connect(.None, root)? {
+        .Some(existing) => move existing,
+        .None => {
+            let plan = load_plan(true)?
+            let .Some(started) = move connect(.Some(plan), root)? else { fail problem("workspace unavailable") }
+            move started
+        },
+    }
+    defer std.sys.Net.close_quiet(move socket)
+    let request = Request { args: args.clone(), fingerprint: "", grant: false,
+        identity: std.sys.Env.var("SENKETSU_ENTRY") ?? "", environment: app_environment("$app/$source") }
+    transmit(socket, std.json.encode(request))?
+    if args[0] != "cron" { return follow(socket)? }
+    let job = parse_trigger(args)?.job
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 660_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let before = bytes.len()
+        if line(socket, mut bytes)? is .Some(line) {
+            let reply = std.json.decode<Reply>(line) ?? fail problem("invalid daemon response")
+            if !reply.error.is_empty() { fail problem(reply.error) }
+            let done = std.json.decode<Triggered>(reply.text) ?? fail problem("invalid trigger response")
+            let call = done.call
+            let out = "triggered cron job $job: POST ${done.path} on ${done.service} · execution ${done.execution_id} · HTTP ${call.status} · ${call.duration_ms} ms\ntrace ${call.trace}\n"
+            let body = call.text()
+            if !body.trim().is_empty() { out.push("\n${std.text.trim_end(body)}\n") }
+            if !call.events.is_empty() { out.push("\n${call.render_events()}") }
+            std.sys.Stdio.write_out_no_sigpipe(out) ?? fail problem("cannot print response")
+            if !call.stale.is_empty() {
+                std.sys.Stdio.eprintln("note: ${std.text.join(call.stale, ", ")} responded from a build older than the current source")
+            }
+            for issue in call.problems { std.sys.Stdio.eprintln("problem: ${issue.summary}") }
+            if call.status < 200 || call.status >= 300 { fail problem("cron job $job failed: endpoint returned HTTP ${call.status}") }
+            return 0
+        }
+        if bytes.len() == before { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    fail problem("daemon response timed out")
+}

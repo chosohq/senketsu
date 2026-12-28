@@ -212,10 +212,12 @@ fn Plan.test_sessions(plan: Plan) needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let cmd = plan.command(["test", plan.source.clone(), "--show-output"])
     let _ = std.sys.Process.run(cmd) ?? fail problem("service tests failed")
+    if plan.registration.is_none() { return }
     let dir = std.r#test.TempDir.with_prefix("senketsu-system") ?? fail problem("cannot create test session")
     defer std.r#test.TempDir.close_quiet(move dir)
     let root = dir.path()
-    let entry = plan.registration.entry
+    let registration = plan.subscriber()?
+    let entry = registration.entry
     let probe = "$root/probe"
     plan.build("${entry[..entry.len() - 5]}.probe.main", probe)?
     let spec = std.sys.command(probe)
@@ -231,12 +233,47 @@ fn Plan.test_sessions(plan: Plan) needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     plan.build(entry, programs.service)?
     plan.build(plan.publisher()?, programs.publisher)?
     plan.build("pubsubd.repair.main", programs.repair)?
-    let _ = programs.session(nsq.Options {}, plan.registration)?
+    let _ = programs.session(nsq.Options {}, registration)?
     let system = nsq.Options { dir: "$root/pubsub" }
-    let id = programs.session(system, plan.registration)?
-    programs.recover("$root/recovery", plan.registration)?
+    let id = programs.session(system, registration)?
+    programs.recover("$root/recovery", registration)?
     let reopened = nsq.Broker.open(system) ?? fail problem("cannot reopen system broker")
     defer nsq.Broker.close(move reopened)
-    assert_ack(reopened, id, plan.registration.subscription)?
+    assert_ack(reopened, id, registration.subscription)?
     std.sys.Stdio.eprintln("Pub/Sub: service journal, explicit shared memory and temporary system session passed")
+}
+
+fn Plan.test_http(plan: Plan, args: Vec<str>) -> u8 needs { Host } fails { Error } {
+    if plan.registration.is_some() { fail problem("expected a service without a registered subscriber") }
+    let dir = std.r#test.TempDir.with_prefix("senketsu-system") ?? fail problem("cannot create test session")
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let state = State { path: dir.path(), fingerprint: "" }
+    plan.build(plan.entry, "${state.path}/service")?
+    let listener = http.listen(0) ?? fail problem("cannot bind Test app port")
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? fail problem("cannot locate Test app port")
+    let route_state = route()
+    let history = feed()
+    defer { let _ = std.sync.Mutex.into_inner(move history.state) }
+    let brokers = Vec.new_linear<nsq.Broker>()
+    defer { for broker in move brokers { nsq.Broker.close(move broker) } }
+    let env = app_environment("${plan.root}/${plan.source}")
+    let service = start_service(state, .None, brokers, route_state, plan.guard_environment(env)?)?
+    defer { let _ = service.stop()? }
+    let cmd = std.sys.command(args[1])
+    cmd.args = args.slice(2, args.len())
+    env.push("SENKETSU_TEST_APP_PORT=http://127.0.0.1:$port")
+    cmd.env = .Some(env)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let result = scope {
+        let port_task = fork { try serve_app(listener, port, plan.service, "test", route_state, history) }
+        let result = try std.sys.Process.run_status(cmd)
+        route_state.closing.store(true, .Release)
+        port_task.join_ok()?
+        result
+    }
+    let .Ok(outcome) = result else { fail problem("could not run test command") }
+    let .Code { code } = outcome.status else { fail problem("test command interrupted") }
+    code
 }

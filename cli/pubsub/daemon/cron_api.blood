@@ -1,0 +1,150 @@
+namespace pubsubd
+
+@derive(std.Json)
+priv struct Jobs { jobs: Vec<CronState> }
+
+@derive(std.Json)
+priv struct Updated { job: CronState }
+
+@derive(std.Json)
+priv struct Override {
+    job: str,
+    @std.Json(rename: "runLocally", omit_empty)
+    enabled: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct Ref {
+    @std.Json(rename: "appRoot")
+    root: str = "",
+    @std.Json(rename: "ref")
+    name: str = "",
+    r#namespace: str = "",
+    @std.Json(rename: "testSession")
+    test_session: bool = false,
+}
+
+@derive(std.Json)
+priv struct Target { workspace: Ref }
+
+@derive(std.Json)
+priv struct Failure { code: str, message: str }
+
+priv fn local_request(req: http.Request, port: u16) -> bool {
+    let host = req.header("host") ?? return false
+    if host != "127.0.0.1:$port" && host != "localhost:$port" { return false }
+    if req.header("origin") is .Some(origin) && origin != "http://$host" { return false }
+    for name in ["host", "origin"] {
+        let first = http.header(req.rx.view_of(), req.head, name) ?? continue
+        let start = first.off + first.len
+        let rest = std.bytes.Span { off: start, len: req.head.headers.off + req.head.headers.len - start }
+        if (try http.header_in(req.rx.view_of(), rest, name)).is_ok() { return false }
+    }
+    true
+}
+
+priv fn Cron.target(c: Cron, root: str, target: Ref) -> bool needs { std.sys.Fs } {
+    if !target.root.is_empty() {
+        return target.root.starts_with("/") && (std.sys.Fs.resolve(target.root) ?? "") == root
+    }
+    target.name == "${c.store.app_id}#${c.store.workspace}" ||
+        (c.store.workspace == "default" && target.name == c.store.app_id)
+}
+
+priv fn rpc_error(e: Error) -> http.Response {
+    let (status, code) = if e.reason.starts_with("NotFound:") { (404u16, "not_found") }
+        else if e.reason.starts_with("Unavailable:") { (503u16, "unavailable") }
+        else if e.reason.starts_with("DeadlineExceeded:") || e.reason.contains("timed out") { (504u16, "deadline_exceeded") }
+        else if e.reason.starts_with("Internal:") { (500u16, "internal") }
+        else if e.reason.starts_with("InvalidArgument:") { (400u16, "invalid_argument") }
+        else { (400u16, "failed_precondition") }
+    http.Response.json(status, Failure { code, message: e.reason.clone() })
+}
+
+priv fn Cron.call_rpc(c: Cron, root: str, req: http.Request, text: str) -> http.Response needs { Host } fails { Error } {
+    let invalid = problem("InvalidArgument: invalid workspace request")
+    let target = std.json.decode<Target>(text) ?? fail invalid
+    let selector = target.workspace
+    let scope_name = selector.r#namespace
+    if selector.root.is_empty() == selector.name.is_empty() || scope_name == "." || scope_name == ".." ||
+        scope_name.contains("/") || scope_name.contains("\0") { fail invalid }
+    if !c.target(root, target.workspace) { fail problem("NotFound: checkout does not belong to this workspace") }
+    match req.route_id {
+        1 => http.Response.json(200, Jobs { jobs: c.list()? }),
+        2 => {
+            let request = std.json.decode<Override>(text) ?? fail invalid
+            http.Response.json(200, Updated { job: c.set(request.job, request.enabled)? })
+        },
+        3 => {
+            let request = std.json.decode<Trigger>(text) ?? fail invalid
+            if !request.environ.is_empty() {
+                let key = req.header("X-Senketsu-Client") ?? ""
+                if std.enc.hex_str(std.crypto.sha256(key)) != c.environment_key {
+                    return http.Response.json(403, Failure { code: "permission_denied",
+                        message: "a process environment requires this daemon's private client key" })
+                }
+                request.environ = process_environment(root, request.environ)?
+            }
+            http.Response.json(200, c.trigger(request)?)
+        },
+        4 => http.Response.json(200, c.feed.state.with { data => data.clone() }),
+        _ => http.Response.status(404),
+    }
+}
+
+fn Cron.reply(cron: Cron, req: http.Request, root: str) -> http.Response needs { Host } {
+    if req.method() is .Delete && req.route_id == 6 {
+        let id = req.header("mcp-session-id") ?? return http.Response.status(405)
+        let ended = cron.mcp.with { mut map => map.remove(id).is_some() }
+        return http.Response.status(if ended { 204 } else { 404 })
+    }
+    let mime = std.text.splitn(req.header("Content-Type") ?? "", ";", 2)[0].trim()
+    if !std.text.eq_ignore_ascii_case(mime, "application/json") { return http.Response.status(415) }
+    let text = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+    if req.route_id == 5 { return cron.call_mcp(req, root, text) }
+    cron.call_rpc(root, req, text) catch { e => rpc_error(e) }
+}
+
+priv fn discard_control(move item: Control) needs { std.sys.Net } {
+    match move item {
+        .Cli(call) => std.sys.Net.close_quiet(move call.socket),
+        .Api { reply, .. } => reply.release(),
+    }
+}
+
+priv layer CronApi(port: u16, root: str, cron: Cron): http.App needs { std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/encore.daemon.v3.Workspaces/ListCronJobs", 1)?
+        b.add(.Post, "/encore.daemon.v3.Workspaces/SetCronJobOverride", 2)?
+        b.add(.Post, "/encore.daemon.v3.Workspaces/TriggerCronJob", 3)?
+        b.add(.Post, "/senketsu.Workspaces/RequestFeed", 4)?
+        b.add(.Post, "/mcp", 5)?
+        b.add(.Delete, "/mcp", 6)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !local_request(req, port) { return http.Response.status(403) }
+        if req.route_id < 1 || req.route_id > 6 { return http.Response.status(404) }
+        let result = std.sync.Channel.new<http.Response>(1)
+        defer result.release()
+        let query = Control.Api { request: req.clone(), root: root.clone(), reply: result.sink() }
+        match move cron.pending.try_send(move query) {
+            .Ok(()) => result.recv() ?? http.Response.status(503),
+            .Err(err) => {
+                match move err {
+                    .Full { item } => discard_control(move item),
+                    .Closed { item } => discard_control(move item),
+                }
+                http.Response.status(503)
+            },
+        }
+    }
+}
+
+fn serve_cron_api(listener: std.os.Fd, port: u16, root: str, cron: Cron) needs { Host } {
+    provide { CronApi(port, root, cron) } {
+        http.serve_on(listener, tick_ms: .Some(50), drain_ms: 5000) { _ =>
+            if cron.stopping.load(.Acquire) { .Stop } else { .Continue }
+        } ?? cron.feed.record("workspace control listener stopped")
+    }
+}

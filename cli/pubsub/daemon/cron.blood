@@ -1,0 +1,217 @@
+namespace pubsubd
+
+@derive(std.Json)
+struct CronState {
+    name: str, title: str, schedule: str, service: str, path: str,
+    @std.Json(rename: "declaredLocal")
+    declared_local: bool,
+    @std.Json(rename: "overrideLocal", omit_empty)
+    override_local: Option<bool>,
+    @std.Json(rename: "runLocally")
+    run_locally: bool,
+    @std.Json(rename: "nextRunUnixMs")
+    next_run: str,
+}
+
+@derive(std.Json)
+struct Trigger {
+    job: str,
+    @std.Json(rename: "executionId")
+    execution_id: str = "",
+    rebuild: bool = false,
+    environ: Vec<str> = [],
+    client: str = "",
+    @std.Json(rename: "timeoutSeconds")
+    timeout: u32 = 0,
+}
+
+struct Model { revision: str, plan: Plan }
+
+enum Control {
+    Cli(Call),
+    Api { request: http.Request, root: str, reply: std.sync.Sink<http.Response> },
+}
+
+fn Control.reject(move item: Control) needs { Host } {
+    match move item {
+        .Cli(call) => complete(move call, .Err(problem("Unavailable: daemon busy or stopping"))),
+        .Api { reply, .. } => reply.release(),
+    }
+}
+
+struct Cron {
+    model: std.sync.Mutex<Model>,
+    store: CronStore,
+    serving: std.sync.Atomic<bool>,
+    stopping: std.sync.Atomic<bool>,
+    pending: std.sync.Channel<Control>,
+    feed: Feed,
+    mcp: std.sync.Mutex<Map<str, str>>,
+    environment_key: str,
+}
+
+fn Cron.open(plan: Plan, state: State) -> Cron needs { Host } fails { Error } {
+    let store = cron_store(plan) ?? CronStore { app_id: plan.app.clone(), workspace: "default" }
+    let revision = plan.revision()?
+    let key = identifier(32)?
+    state.put("cron-client", key)?
+    Cron { model: std.sync.Mutex.new(Model { plan: plan.clone(), revision }), store,
+        environment_key: std.enc.hex_str(std.crypto.sha256(key)),
+        serving: std.sync.Atomic.new(false), stopping: std.sync.Atomic.new(false),
+        pending: std.sync.Channel.new<Control>(64), feed: feed(), mcp: std.sync.Mutex.new(Map.new<str, str>()) }
+}
+
+fn Cron.close(move cron: Cron) needs { Host } {
+    let Cron { model, pending, feed: journal, serving, stopping, mcp, .. } = move cron
+    let _ = std.sync.Mutex.into_inner(move mcp)
+    let _ = std.sync.Mutex.into_inner(move model)
+    let _ = std.sync.Atomic.into_inner(move serving)
+    let _ = std.sync.Atomic.into_inner(move stopping)
+    let _ = std.sync.Mutex.into_inner(move journal.state)
+    pending.close_drain { move item => item.reject() }
+}
+
+fn Cron.latest(c: Cron) -> Plan needs { Host } fails { Error } {
+    c.model.with { mut model =>
+        let revision = model.plan.revision()?
+        if model.revision != revision {
+            let next = model.plan.current()?
+            if next.revision()? != revision { fail problem("source changed during discovery") }
+            model.plan = next
+            model.revision = revision
+        }
+        model.plan.clone()
+    }
+}
+
+fn Plan.job(plan: Plan, name: str) -> cronplan.Definition fails { Error } {
+    let names: Vec<str> = []
+    for r in plan.jobs {
+        if r.name == name {
+            if r.cron is .Some(d) && !d.target_service.is_empty() && d.target_path.starts_with("/") { return d.clone() }
+            fail problem("FailedPrecondition: cron job \"$name\" is missing a target service or path in app metadata")
+        }
+        names.push(r.name.clone())
+    }
+    if names.is_empty() { fail problem("NotFound: this app declares no cron jobs") }
+    names.sort()
+    fail problem("NotFound: cron job \"$name\" not found; available cron jobs: ${std.text.join(names, ", ")}")
+}
+
+fn job_state(name: str, d: cronplan.Definition, setting: Option<bool>, serving: bool, now: i64) -> CronState {
+    let local = d.runs_locally(setting)
+    let next = d.next_run(setting, serving, now)
+    CronState { name: name.clone(), title: d.title.clone() ?? "", schedule: d.schedule.clone(),
+        service: d.target_service.clone(), path: d.target_path.clone(), declared_local: d.declared_local(),
+        override_local: setting, run_locally: local, next_run: "$next" }
+}
+
+fn Cron.list(c: Cron) -> Vec<CronState> needs { Host } fails { Error } {
+    let plan = c.latest()?
+    let overrides = c.store.read()?
+    let serving = c.serving.load(.Acquire)
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let jobs: Vec<CronState> = []
+    for r in plan.jobs {
+        if r.cron is .Some(job) { jobs.push(job_state(r.name, job, overrides.lookup(r.name), serving, now)) }
+    }
+    jobs
+}
+
+fn Cron.set(c: Cron, name: str, setting: Option<bool>) -> CronState needs { Host } fails { Error } {
+    let job = c.latest()?.job(name)?
+    c.store.set(name, setting)?
+    job_state(name, job, setting, c.serving.load(.Acquire), std.sys.Clock.wall().ns / 1_000_000)
+}
+
+fn Cron.trigger(c: Cron, request: Trigger) -> Triggered needs { Host } fails { Error } {
+    let plan = c.latest()?
+    let job = plan.job(request.job)?
+    let id = request.execution_id.trim()
+    if id.is_empty() { id = identifier(8)? }
+    let began = std.sys.Clock.now()
+    let budget = if request.timeout == 0 { 60u64 } else { request.timeout.to_u64() }
+    let deadline = began.saturating_add(budget * 1_000_000_000)
+    let caller = if request.client.is_empty() { "call" } else { request.client.clone() }
+    let lease = attach_caller(plan, caller, request.environ, deadline, request.rebuild)?
+    let reply = try lease.send_job(job, "manual", id, deadline, c.feed, request.client)
+    lease.release()
+    let result = reply?
+    result.call.duration_ms = "${(std.sys.Clock.now() - began) / 1_000_000}"
+    move result
+}
+
+priv fn scheduled(c: Cron, run: OpenRun, root: str, name: str, job: cronplan.Definition) needs { Host } {
+    let id = identifier(8) ?? return
+    let deadline = std.sys.Clock.now() + 600_000_000_000
+    let result = try {
+        let lease = attach_open(run, "cron", deadline)?
+        defer lease.release()
+        lease.send_job(job, "scheduled", id, deadline, c.feed, "cron")?
+    }
+    let text = match result {
+        .Ok(reply) => "ran cron job on schedule: HTTP ${reply.call.status}",
+        .Err(e) => "running cron job on schedule failed: ${e.reason}",
+    }
+    c.feed.record("$root $name execution $id: $text")
+}
+
+fn Cron.due(c: Cron, run: OpenRun, minute: i64) needs { Host } {
+    let plan = c.latest() catch {
+        e => { c.feed.record("no cron jobs run on schedule: no metadata: ${e.reason}"); return }
+    }
+    let overrides = c.store.read() catch {
+        e => { c.feed.record("no cron jobs run on schedule: reading the overrides failed: ${e.reason}"); return }
+    }
+    let root = "${plan.root}/${plan.source}"
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..plan.jobs.len() {
+            let r = plan.jobs[i]
+            let .Some(job) = r.cron else { continue }
+            if !job.runs_locally(overrides.lookup(r.name)) || job.target_service.is_empty() || job.target_path.is_empty() { continue }
+            let .Some(schedule) = cronplan.parse(job.schedule) else { continue }
+            if schedule.is_due(minute) {
+                let task = fork {
+                    let item = plan.jobs[i]
+                    if item.cron is .Some(def) { scheduled(c, run, root, item.name, def) }
+                }
+                tasks.push(move task)
+            }
+        }
+        for task in move tasks { task.join_ok() }
+    }
+}
+
+fn Cron.schedule(c: Cron, run: OpenRun, closing: std.sync.Atomic<bool>) needs { Host } {
+    let done = std.sync.Channel.new<i64>(0)
+    defer done.release()
+    scope {
+        let minutes: Vec<i64> = []
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let cursor = cronplan.MinuteCursor.new()
+        while !closing.load(.Acquire) && !std.tasks.scope_cancelled() {
+            let wait = 60_000_000_000 - std.i64.rem_floor(std.sys.Clock.wall().ns, 60_000_000_000)
+            std.tasks.sleep(std.time.nanos(wait.to_u64())) ?? break
+            if closing.load(.Acquire) || std.tasks.scope_cancelled() { break }
+            while done.try_recv() is .Ok(completed) {
+                for i in 0..minutes.len() {
+                    if minutes[i] == completed {
+                        let _ = minutes.swap_remove(i) ?? break
+                        if move (try tasks.swap_remove(i)) is .Ok(t) { t.join_ok() }
+                        break
+                    }
+                }
+            }
+            let .Some(minute) = cursor.sample(std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000)) else { continue }
+            if !c.serving.load(.Acquire) { continue }
+            let task = fork {
+                c.due(run, minute)
+                let _ = done.try_send(minute)
+            }
+            minutes.push(minute)
+            tasks.push(move task)
+        }
+        for task in move tasks { task.cancel() }
+    }
+}

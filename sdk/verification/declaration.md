@@ -78,33 +78,33 @@ DELETE, HEAD and OPTIONS.
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| declaration-app-name | sdk/catalog.blood:115 | The application name must be an ordinary label. |
-| declaration-service-count | sdk/catalog.blood:115 | A catalog must contain 1–65535 services. |
-| declaration-service-name | sdk/catalog.blood:121 | Service names must be components. |
-| declaration-service-identity | sdk/catalog.blood:121 | No two services may have the same name, even in different domains or folders. |
-| declaration-route-capacity | sdk/catalog.blood:124 | A service may declare at most 65536 routes, preserving distinct packed route IDs. |
-| declaration-route-form | sdk/catalog.blood:127 | A declared route needs a supported HTTP method and an absolute path with no query, fragment, space or doubled slash. |
-| declaration-route-identity | sdk/catalog.blood:132 | The same service cannot repeat a method and path even at different visibility levels. |
-| declaration-public-identity | sdk/catalog.blood:136 | Public method and path pairs must be unique across services. |
-| declaration-public-reservations | sdk/catalog.blood:135 | Public declarations may not claim /healthz, /readyz, /dev or its descendants. |
-| declaration-public-patterns | sdk/catalog.blood:205 | Public routes must compile together without malformed patterns or ambiguous captures. |
-| declaration-call-target | sdk/catalog.blood:144 | A service may call only a different declared service. |
-| declaration-call-identity | sdk/catalog.blood:144 | Each caller may declare a target at most once. |
+| declaration-app-name | sdk/catalog.blood:117 | The application name must be an ordinary label. |
+| declaration-service-count | sdk/catalog.blood:117 | A catalog must contain 1–65535 services. |
+| declaration-service-name | sdk/catalog.blood:123 | Service names must be components. |
+| declaration-service-identity | sdk/catalog.blood:123 | No two services may have the same name, even in different domains or folders. |
+| declaration-route-capacity | sdk/catalog.blood:126 | A service may declare at most 65536 routes, preserving distinct packed route IDs. |
+| declaration-route-form | sdk/catalog.blood:129 | A declared route needs a supported HTTP method and an absolute path with no query, fragment, space or doubled slash. |
+| declaration-route-identity | sdk/catalog.blood:134 | The same service cannot repeat a method and path even at different visibility levels. |
+| declaration-public-identity | sdk/catalog.blood:138 | Public method and path pairs must be unique across services. |
+| declaration-public-reservations | sdk/catalog.blood:137 | Public declarations may not claim /healthz, /readyz, /dev or its descendants. |
+| declaration-public-patterns | sdk/catalog.blood:215 | Public routes must compile together without malformed patterns or ambiguous captures. |
+| declaration-call-target | sdk/catalog.blood:146 | A service may call only a different declared service. |
+| declaration-call-identity | sdk/catalog.blood:146 | Each caller may declare a target at most once. |
 | declaration-call-direction | sdk/catalog.blood:109 | Call permission requires a direct edge from the requested caller to the target, never its reverse or a transitive path. |
-| declaration-resource-kind | sdk/catalog.blood:181 | A resource must have a kind in the action matrix even if no service uses it. |
-| declaration-resource-name | sdk/catalog.blood:77 | Resource names use ordinary labels except for topics allowing interior dots, databases using interior underscores instead of hyphens and excluding the senketsu_ prefix, and secret or config using 1–63 character ASCII identifiers. |
-| declaration-resource-owner | sdk/catalog.blood:165 | Each resource names a declared service except explicitly shared and global secrets, which have no private owner. |
-| declaration-resource-identity | sdk/catalog.blood:166 | Resource keys must be unique; service-scoped secret and config names can recur across owners. |
-| declaration-owner-lookup | sdk/catalog.blood:102 | Catalog membership requires an exact owner, kind and name match, not merely a matching use. |
-| declaration-subscription-topic | sdk/catalog.blood:171 | A subscription must name an existing topic in its detail, regardless of owner or declaration order. |
-| declaration-subscription-identity | sdk/catalog.blood:162 | Different topics may use the same local name; no topic can repeat a name, even across services. |
+| declaration-resource-kind | sdk/catalog.blood:193 | A resource must have a kind in the action matrix even if no service uses it. |
+| declaration-resource-name | sdk/catalog.blood:79 | Resource names use ordinary labels except for topics allowing interior dots, databases using interior underscores instead of hyphens and excluding the senketsu_ prefix, and secret or config using 1–63 character ASCII identifiers. |
+| declaration-resource-owner | sdk/catalog.blood:170 | Each resource names a declared service except explicitly shared and global secrets, which have no private owner. |
+| declaration-resource-identity | sdk/catalog.blood:171 | Resource keys must be unique; service-scoped secret and config names can recur across owners. |
+| declaration-owner-lookup | sdk/catalog.blood:96 | Catalog membership requires an exact owner, kind and name match, not merely a matching use. |
+| declaration-subscription-topic | sdk/catalog.blood:176 | A subscription must name an existing topic in its detail, regardless of owner or declaration order. |
+| declaration-subscription-identity | sdk/catalog.blood:166 | Different topics may use the same local name; no topic can repeat a name, even across services. |
 | declaration-subscription-lookup | sdk/catalog.blood:97 | Membership requires the owning service and exact topic for a shared name. An unambiguous short lookup remains valid. |
-| declaration-subscription-consume | sdk/catalog.blood:186 | Consumption must name the owning service's exact declared queue and may not repeat the same grant. |
-| declaration-cron-schedule | sdk/catalog.blood:178 | A cron detail must pass job schedule validation before the catalog is accepted. |
-| declaration-use-service | sdk/catalog.blood:193 | A use must originate from a declared service. |
-| declaration-use-action | sdk/catalog.blood:49 | Each declared action must be valid for its resource kind under the action matrix. |
-| declaration-use-resolution | sdk/catalog.blood:190 | Uses must resolve a declared key; private secret and config uses are confined to their service. |
-| declaration-use-identity | sdk/catalog.blood:193 | No service may repeat a use of the same kind, name and action. |
+| declaration-subscription-consume | sdk/catalog.blood:198 | Consumption must name the owning service's exact declared queue and may not repeat the same grant. |
+| declaration-cron-schedule | sdk/catalog.blood:181 | A cron detail must pass job schedule validation before the catalog is accepted. |
+| declaration-use-service | sdk/catalog.blood:205 | A use must originate from a declared service. |
+| declaration-use-action | sdk/catalog.blood:50 | Each declared action must be valid for its resource kind under the action matrix. |
+| declaration-use-resolution | sdk/catalog.blood:202 | Uses must resolve a declared key; private secret and config uses are confined to their service. |
+| declaration-use-identity | sdk/catalog.blood:205 | No service may repeat a use of the same kind, name and action. |
 | declaration-source-isolation | bin/senketsu:222 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
 | declaration-source-package | bin/discover.mjs:90 | Discovery needs successful frozen checks, resolved symbols and at least one local production workspace member other than the SDK at or below the selected root. |
 | declaration-source-dependencies | bin/discover.mjs:93 | Analysis includes the transitive closure of local production dependencies, not unrelated workspace apps, downloaded packages, test-only members or the SDK. |
@@ -211,14 +211,14 @@ DELETE, HEAD and OPTIONS.
 | declaration-image-exposure | deploy/workloads/runtime.jq:24 | Only gateway workloads may publish an ephemeral loopback port; other workload host networks must be internal. |
 | declaration-image-peers | deploy/workloads/runtime.jq:23 | Local Compose sets port 9400, all-interface binding and development off, adding only declared remote peer URLs and, for mounted deployments, the runtime checksum. |
 | declaration-image-confinement | deploy/workloads/runtime.jq:18 | Local Compose uses only the indexed local image with no pulling, all capabilities dropped, no new privileges and a read-only root filesystem. |
-| declaration-signup-workspace | bin/discovery/manifest.blood:128 | Analyze only canonical local manifests for checked production workspace members. Each component must resolve to one non-overlapping service root. |
+| declaration-signup-workspace | bin/discovery/manifest.blood:162 | Analyze only canonical local manifests for checked production workspace members. Each component must resolve to one non-overlapping service root. |
 | declaration-signup-symbol | bin/discovery/compiler.blood:138 | Only compiler-attributed declarations, handlers and publish calls against canonical senketsu.pubsub identities in the application count. No test-file or same-spelled foreign method may grant access. |
-| declaration-signup-binding | bin/discovery/graph.blood:116 | Require a direct typed binding with a literal name. Resolve a subscription's topic by the actual compiler edge and the same payload, before per-topic duplicate checking. |
-| declaration-signup-identity | bin/discovery/graph.blood:142 | Reject duplicate normalized topic names and same-topic subscription names with both declaration locations. Resolve same-named subscriptions on separate topics independently. |
-| declaration-signup-grants | bin/discovery/graph.blood:153 | A subscription constructor grants its declaring service consume. Only a direct publish or publish_with grants publish to that caller. No implied database, cache or writer. |
-| declaration-signup-registration | bin/discovery/graph.blood:203 | Each subscription requires exactly one direct link from its package entry to the subscription and its typed handler in the owning service. |
-| declaration-signup-lifecycle | bin/discovery/graph.blood:20 | Registration metadata binds topic, subscription, handler and entry to the 30-second deadline, seven-day retention, 10–600-second backoff and 100 total attempts. No explicit concurrency or schema inferred. |
+| declaration-signup-binding | bin/discovery/graph.blood:118 | Require a direct typed binding with a literal name. Resolve a subscription's topic by the actual compiler edge and the same payload, before per-topic duplicate checking. |
+| declaration-signup-identity | bin/discovery/graph.blood:144 | Reject duplicate normalized topic names and same-topic subscription names with both declaration locations. Resolve same-named subscriptions on separate topics independently. |
+| declaration-signup-grants | bin/discovery/graph.blood:155 | A subscription constructor grants its declaring service consume. Only a direct publish or publish_with grants publish to that caller. No implied database, cache or writer. |
+| declaration-signup-registration | bin/discovery/graph.blood:206 | Each subscription requires exactly one direct link from its package entry to the subscription and its typed handler in the owning service. |
+| declaration-signup-lifecycle | bin/discovery/graph.blood:22 | Registration metadata binds topic, subscription, handler and entry to the 30-second deadline, seven-day retention, 10–600-second backoff and 100 total attempts. No explicit concurrency or schema inferred. |
 | declaration-signup-agreement | bin/discovery/main.blood:26 | Recheck the complete source projection on admission. Reject duplicate JSON fields, altered permissions, missing registration, changed lifecycle, wrong provenance and mismatched location evidence. |
-| declaration-signup-scope | bin/discovery/main.blood:38 | Check supplied checkout, source root and entrypoint scope; never trust an inherited catalog. Limit the serialized model to 120 KiB including the CLI newline. |
+| declaration-signup-scope | bin/discovery/main.blood:48 | Check supplied checkout, source root and entrypoint scope; never trust an inherited catalog. Limit the serialized model to 120 KiB including the CLI newline. |
 
 The native Pub/Sub discovery models cover finite compiler records, service paths, direct declarations, registration and model edits for the JSON signup flow. The grant and queue checks invoke the SDK's catalog validation and lookup. Compiler binding facts, tokenization, filesystem resolution and JSON comparison are modeled decisions, not a proof of the compiler, all source spellings or the operating system. [Native analyzer tests](../../bin/discovery/graph_tests.blood) exercise the production parser and comparison. A discovered handler is not evidence of execution, broker readiness or settlement.
