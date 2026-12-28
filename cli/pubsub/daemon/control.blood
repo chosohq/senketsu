@@ -1,0 +1,286 @@
+namespace pubsubd
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Request {
+    args: Vec<str>,
+    fingerprint: str,
+    grant: bool,
+    environment: Vec<str> = [], caller: str = "", identity: str = "",
+}
+
+@derive(std.Json)
+struct Reply {
+    text: str = "",
+    error: str = "",
+    stream: bool = false,
+    publisher: Option<senketsu.pubsub.Binding> = .None, address: Option<RunAddress> = .None,
+}
+
+struct Call {
+    socket: std.os.Fd,
+    cmd: Invocation,
+    fingerprint: str,
+    grant: bool,
+    environment: Vec<str>, caller: str, identity: str,
+}
+
+fn app_environment(root: str) -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<str> = ["SENKETSU_ROOT=$root"]
+    for pair in std.sys.Env.snapshot().entries_bytes() {
+        let key = pair.key.to_str() ?? continue
+        if key.starts_with("SENKETSU_") || key.starts_with("ENCORE_") || key == "PWD" || key == "OLDPWD" ||
+            key == "_" || key == "SHLVL" { continue }
+        let value = pair.value.to_str() ?? continue
+        vars.push("$key=$value")
+    }
+    vars.sort()
+    vars
+}
+
+fn control_socket(workspace: State, listen: bool) -> std.os.Fd needs { SocketHost } fails { Error } {
+    let dir = std.sys.Fs.open(workspace.path, .ReadNonBlockNoFollow) ?? fail problem("cannot open workspace")
+    defer std.sys.Fs.close_quiet(move dir)
+    let path = "/proc/self/fd/${dir.borrow().raw_fd()}/owner.sock"
+    if listen {
+        if (try std.sys.Fs.lstat(path)) is .Ok(info) {
+            if !(info.kind is .Other) { fail problem("unsafe daemon socket") }
+            std.sys.Fs.remove(path) ?? fail problem("cannot remove stale socket")
+        }
+        let socket = std.sys.Unix.listen_with_mode(path, 64, 0o600) ?? fail problem("cannot listen for local clients")
+        errdefer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.set_nonblocking(socket, true) ?? fail problem("cannot configure control socket")
+        return move socket
+    }
+    let socket = std.sys.Unix.connect(path) ?? fail problem("workspace daemon unavailable")
+    errdefer std.sys.Net.close_quiet(move socket)
+    local_peer(socket)?
+    move socket
+}
+
+priv fn local_peer(socket: std.os.Fd) needs { SocketHost } fails { Error } {
+    let peer = std.sys.Unix.peer(socket) ?? fail problem("cannot identify local peer")
+    if std.os.current_euid() != .Some(peer.uid()) { fail problem("foreign control peer") }
+    let pid = peer.pid() ?? fail problem("missing peer PID")
+    let exe = std.sys.Fs.read_link("/proc/self/exe") ?? fail problem("cannot identify executable")
+    let other = std.sys.Fs.read_link("/proc/$pid/exe") ?? fail problem("cannot identify peer executable")
+    if exe != other && exe != "$other (deleted)" && other != "$exe (deleted)" {
+        fail problem("wrong workspace executable")
+    }
+    std.sys.Net.set_nonblocking(socket, true) ?? fail problem("cannot configure peer socket")
+}
+
+fn transmit(socket: std.os.Fd, text: str) needs { SocketHost } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    bytes.push_byte(10)
+    let offset: u64 = 0
+    let deadline = std.sys.Clock.now() + 500_000_000
+    while offset < bytes.len() {
+        let written = std.sys.Net.send_from(socket, bytes, offset) catch {
+            e => {
+                if !(e.kind is .WouldBlock) || std.sys.Clock.now() >= deadline { fail problem("client disconnected") }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        if written == 0 { fail problem("closed control socket") }
+        offset += written
+    }
+}
+
+fn answer(socket: std.os.Fd, reply: Reply) needs { Host } fails { Error } {
+    transmit(socket, std.json.encode(reply))?
+}
+
+fn complete(move call: Call, result: Result<str, Error>) needs { Host } {
+    let reply = match result {
+        .Ok(text) => Reply { text: text.clone() },
+        .Err(e) => Reply { error: e.reason.clone() },
+    }
+    answer(call.socket, reply) ?? ()
+    std.sys.Net.close_quiet(move call.socket)
+}
+
+fn line(socket: std.os.Fd, mut bytes: std.bytes.Bytes) -> Option<str> needs { SocketHost } fails { Error } {
+    for i in 0..bytes.len() {
+        if bytes.view_of()[i] == 10 {
+            let text = std.bytes.to_str(bytes.view_range(0, i)) ?? fail problem("invalid control encoding")
+            bytes.consume(i + 1)
+            return .Some(text)
+        }
+    }
+    if bytes.len() > 16_777_216 { fail problem("oversized control message") }
+    let n = std.sys.Net.recv_upto(socket, mut bytes, 65536) catch {
+        e => {
+            if e.kind is .WouldBlock { return .None }
+            fail problem("daemon stream interrupted")
+        }
+    }
+    if n == 0 { fail problem("daemon stream ended unexpectedly") }
+    .None
+}
+
+priv fn receive(socket: std.os.Fd) -> Request needs { Host } fails { Error } {
+    local_peer(socket)?
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let before = bytes.len()
+        if line(socket, mut bytes)? is .Some(text) {
+            return std.json.decode<Request>(text) ?? fail problem("invalid client request")
+        }
+        if bytes.len() == before { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    fail problem("control request timed out")
+}
+
+fn accept(listener: std.os.Fd) -> Option<Call> needs { Host } fails { Error } {
+    let socket = std.sys.Unix.accept(listener) catch {
+        e => {
+            if e.kind is .WouldBlock { return .None }
+            fail problem("workspace listener unavailable")
+        }
+    }
+    let request = receive(socket) catch {
+        Error { reason } => {
+            std.sys.Net.close_quiet(move socket)
+            std.sys.Stdio.eprintln("refused workspace connection: $reason")
+            return .None
+        }
+    }
+    let cmd = parse(request.args) catch {
+        Error { reason } => {
+            answer(socket, Reply { error: reason }) ?? ()
+            std.sys.Net.close_quiet(move socket)
+            return .None
+        }
+    }
+    .Some(Call { socket: move socket, cmd, fingerprint: request.fingerprint, grant: request.grant,
+        environment: request.environment, caller: request.caller, identity: request.identity })
+}
+
+priv fn spawn_owner(plan: Plan) needs { Host } fails { Error } {
+    let exe = std.sys.Fs.read_link("/proc/self/exe") ?? fail problem("cannot locate workspace program")
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--workspace"]
+    cmd.cwd = plan.root.clone()
+    let vars = app_environment(plan.root)
+    vars.push("SENKETSU_SOURCES=${plan.source}")
+    vars.push("SENKETSU_ENTRY=${plan.registration.entry}")
+    for key in ["SENKETSU_SERVICE_IDLE_SECS", "SENKETSU_WORKSPACE_IDLE_SECS"] {
+        if std.sys.Env.var(key) is .Some(value) { vars.push("$key=$value") }
+    }
+    cmd.env = .Some(move vars)
+    let owner = std.sys.spawn_io(cmd, .{
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }) ?? fail problem("cannot start workspace daemon")
+    match move owner.detach() {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child, .. }) => { child.abort(); fail problem("cannot detach workspace daemon") },
+    }
+}
+
+fn connect(plan: Option<Plan>, workspace: State) -> Option<std.os.Fd> needs { Host } fails { Error } {
+    let lock = std.sys.Fs.lock_path_within("${workspace.path}/startup.lock", std.time.seconds(60)) ??
+        fail problem("workspace daemon startup busy")
+    defer lock.release()
+    let deadline = std.sys.Clock.now() + 60_000_000_000
+    let spawned = false
+    loop {
+        let check = std.sys.Fs.try_lock_path("${workspace.path}/owner.lock") ?? fail problem("cannot check daemon")
+        let idle = check.is_some()
+        if move check is .Some(lease) { lease.release() }
+        if idle && !spawned {
+            let .Some(selected) = plan else { return .None }
+            spawn_owner(selected)?
+            spawned = true
+        } else if !idle {
+            if move (try control_socket(workspace, false)) is .Ok(socket) { return .Some(move socket) }
+        }
+        if std.sys.Clock.now() >= deadline { fail problem("workspace daemon did not become ready") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn follow(socket: std.os.Fd)
+    -> u8 needs { Host } fails { Error } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) ?? fail problem("cannot watch client signals")
+    defer watcher.close() ?? ()
+    let bytes = std.bytes.Bytes.new()
+    let leaving = false
+    let deadline = std.sys.Clock.now() + 660_000_000_000
+    loop {
+        let before = bytes.len()
+        if line(socket, mut bytes)? is .Some(text) {
+            let reply = std.json.decode<Reply>(text) ?? fail problem("invalid workspace reply")
+            if !reply.error.is_empty() { fail problem(reply.error) }
+            if reply.publisher.is_some() { fail problem("unexpected publisher assignment") }
+            if !reply.text.is_empty() {
+                std.sys.Stdio.write_out_no_sigpipe(reply.text) ?? fail problem("cannot write workspace response")
+            }
+            if !reply.stream { return 0 }
+            if !leaving { deadline = std.u64.MAX }
+            continue
+        }
+        if std.sys.Clock.now() >= deadline { fail problem("workspace request timed out") }
+        let wait: u64 = if bytes.len() == before { 15_000_000 } else { 0 }
+        if (std.sys.Signals.wait(watcher, .Some(wait)) ?? fail problem("cannot watch client")).is_some() {
+            if leaving { return 130 }
+            std.sys.Net.shutdown_write(socket) ?? fail problem("cannot detach")
+            leaving = true
+            deadline = std.sys.Clock.now() + 15_000_000_000
+        }
+    }
+}
+
+fn Invocation.management(cmd: Invocation) -> bool {
+    cmd.command == "list" || cmd.command == "status" || cmd.command == "stop" || cmd.command == "shutdown"
+}
+
+fn management(cmd: Invocation, args: Vec<str>) -> u8 needs { Host } fails { Error } {
+    let workspace = workspace_state("")?
+    let .Some(socket) = move connect(.None, workspace)? else {
+        if !cmd.target.is_empty() { fail problem("unknown session reference") }
+        let text = match cmd.command {
+            "status" => "${std.json.encode(Status { app: std.sys.Env.var("SENKETSU_SOURCES") ?? "", r#namespace: cmd.namespace_name.clone(), owner: 0 })}\n",
+            "list" => "[]\n",
+            "stop" => "nothing to stop: no session is open for this app\n",
+            _ => "",
+        }
+        std.sys.Stdio.write_out_no_sigpipe(text) ?? fail problem("cannot write status")
+        return 0
+    }
+    defer std.sys.Net.close_quiet(move socket)
+    let request = Request { args: args.clone(), fingerprint: "", grant: false }
+    transmit(socket, std.json.encode(request))?
+    let result = follow(socket)?
+    if cmd.command == "shutdown" {
+        let wait = std.sys.Fs.lock_path_within("${workspace.path}/owner.lock", std.time.seconds(30)) ??
+            fail problem("workspace did not stop")
+        wait.release()
+    }
+    result
+}
+
+fn client(plan: Plan, cmd: Invocation, args: Vec<str>) -> u8 needs { Host } fails { Error } {
+    let state = plan.state(cmd.namespace_name)?
+    let workspace = workspace_state(state.fingerprint)?
+    let grant = std.sys.Env.var("SENKETSU_PUBSUB") == .Some("1")
+    if cmd.command == "pubsub" { state.authorize()? }
+    if grant { operator_environment()? }
+    if cmd.command == "exec" {
+        let lease = attach_publisher(plan, cmd.namespace_name)?
+        defer lease.release()
+        let .Some(binding) = lease.publisher else { fail problem("missing publisher assignment") }
+        return plan.exec(state, cmd.tail, binding)?
+    }
+    let .Some(socket) = move connect(.Some(plan.clone()), workspace)? else { fail problem("owner unavailable") }
+    defer std.sys.Net.close_quiet(move socket)
+    let request = Request { args: args.clone(), fingerprint: state.fingerprint.clone(), grant }
+    if cmd.command != "pubsub" {
+        request.environment = app_environment("${plan.root}/${plan.source}")
+    }
+    transmit(socket, std.json.encode(request))?
+    follow(socket)?
+}

@@ -1,8 +1,20 @@
 namespace signupcheck
 
-priv bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+priv bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net }
 
-priv struct Check { root: str, data: str }
+priv struct Check { root: str, data: str, short: bool = false }
+
+@derive(std.Json)
+priv struct Unit { state: str, pid: Option<u32>, port: Option<u16> }
+
+@derive(std.Json)
+priv struct Client { id: u64, services: Vec<str>, environment: bool }
+
+@derive(std.Json)
+priv struct Status {
+    open: bool, owner: u32, session: Option<str>, nsq: Option<str>, app_port: Option<str>,
+    clients: Vec<Client>, services: Vec<Unit>, r#namespace: str,
+}
 
 @derive(std.Json)
 priv struct Event {
@@ -36,6 +48,11 @@ priv fn Check.command(c: Check, args: Vec<str>, nested: bool) -> std.sys.Command
     let env: Vec<str> = ["BLOOD_TOOLCHAIN=local", "XDG_DATA_HOME=${c.data}", "DOCKER_HOST=unix:///dev/null",
         "SENKETSU_ROOT=/stale", "SENKETSU_CATALOG=stale", "SENKETSU_PUBSUB_BINDING=stale", "SENKETSU_PUBSUB=1"]
     if !nested { env.push("SENKETSU_SOURCES=examples/signups") }
+    env.push(if nested { "WORKSPACE_EXAMPLE=nested" } else { "WORKSPACE_EXAMPLE=root" })
+    if c.short {
+        env.push("SENKETSU_SERVICE_IDLE_SECS=3")
+        env.push("SENKETSU_WORKSPACE_IDLE_SECS=5")
+    }
     for key in ["HOME", "PATH", "XDG_CACHE_HOME", "BLOOD_DB", "BLOOD_CPU", "BLOOD_CC", "TMPDIR"] {
         if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
     }
@@ -54,22 +71,34 @@ priv fn Check.call(c: Check, args: Vec<str>, refusal: str = "") -> std.sys.Outpu
     move result
 }
 
-priv fn stop(move owner: std.sys.IoChild) -> std.sys.Output needs { Host } fails { std.sys.IoError } {
+priv fn stop(move owner: std.sys.IoChild, interrupt: bool = true, lost: bool = false)
+    -> std.sys.Output needs { Host } fails { std.sys.IoError } {
     {
         errdefer owner.abort()
-        require(owner.try_wait()?.is_none(), "owner exited before shutdown")?
-        std.sys.Process.kill(owner.pid().to_u64(), std.sys.Signal.Term.number()) ?? fail std.sys.io(.Invalid, "signal owner")
-        require(owner.wait_within(15_000_000_000)?.is_some(), "session did not stop")?
+        if interrupt {
+            require(owner.try_wait()?.is_none(), "client exited before detach")?
+            std.sys.Process.kill(owner.pid().to_u64(), std.sys.Signal.Int.number()) ?? fail std.sys.io(.Invalid, "signal client")
+        }
+        require(owner.wait_within(15_000_000_000)?.is_some(), "client did not exit")?
     }
     let output = owner.close()?
-    require(output.status is .Code { code: 0 }, "owner exit")?
+    if lost { require(output.status is .Code { code: 1 }, "daemon loss reported success")? }
+    else {
+        require(output.status is .Code { code: 0 }, "client exit")?
+        if interrupt { require(output.stdout.contains("detached:"), "no detach confirmation")? }
+    }
     move output
 }
 
-priv fn Check.start(c: Check, cold: bool) -> std.sys.IoChild needs { Host } fails { std.sys.IoError } {
-    let args: Vec<str> = ["run", "--observe", "-n", "check"]
+priv fn Check.start(c: Check, cold: bool, action: str = "", name: str = "check", port: str = "")
+    -> std.sys.IoChild needs { Host } fails { std.sys.IoError } {
+    let args: Vec<str> = ["run"]
+    if action != "" { args.push(action.clone()) }
+    for arg in ["--observe", "-n", name.clone()] { args.push(arg.clone()) }
+    if port != "" { args.push("--port"); args.push(port.clone()) }
     if cold { args.push("--services"); args.push("none()") }
-    let owner = std.sys.spawn_io(c.command(args, cold), .{
+    let nested = cold || action == "attach"
+    let owner = std.sys.spawn_io(c.command(args, nested), .{
         stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
     })?
     errdefer { let _ = try stop(move owner) }
@@ -81,13 +110,61 @@ priv fn Check.start(c: Check, cold: bool) -> std.sys.IoChild needs { Host } fail
         if !text.contains(ready) { continue }
         let pid = owner.pid()
         require(std.sys.Fs.read_link("/proc/$pid/exe")? == "${c.root}/.senketsu/bin/pubsubd", "owner PID changed")?
-        let cwd = if cold { "${c.root}/examples/signups/users" } else { c.root.clone() }
+        let cwd = if nested { "${c.root}/examples/signups/users" } else { c.root.clone() }
         require(std.sys.Fs.read_link("/proc/$pid/cwd")? == cwd, "session lost its working directory")?
-        std.sys.Stdio.write_out("Owner $pid: $ready\n")?
+        std.sys.Stdio.write_out("Client $pid: $ready\n")?
         return move owner
     }
     std.sys.Stdio.eprintln(data.to_str() ?? "invalid session output")
-    fail std.sys.io(.Invalid, "owner did not become ready")
+    fail std.sys.io(.Invalid, "client did not become ready")
+}
+
+priv fn Check.status(c: Check) -> Status needs { Host } fails { std.sys.IoError } {
+    let status = c.call(["status", "--json"])?
+    require(!status.stdout.contains("WORKSPACE_EXAMPLE") && !status.stdout.contains("nested"), "status exposed environment")?
+    let snapshot = std.json.decode<Status>(status.stdout) ?? fail std.sys.io(.Invalid, "session status")
+    require(std.sys.Fs.read_link("/proc/${snapshot.owner}/exe")? == "${c.root}/.senketsu/bin/pubsubd", "foreign owner")?
+    std.sys.Stdio.write_out(status.stdout)?
+    move snapshot
+}
+
+priv fn gone(pid: u32) needs { Host } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Fs.exists("/proc/$pid/exe") ?? false {
+        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "process $pid remained") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn Check.shutdown(c: Check) needs { Host } fails { std.sys.IoError } {
+    let status = c.status()?
+    let _ = c.call(["daemon", "stop"])?
+    gone(status.owner)?
+}
+
+priv fn bound(endpoint: str) -> bool needs { Host } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.parse(endpoint) ?? fail std.sys.io(.Invalid, "endpoint")
+    let fd = std.sys.Net.connect(address, .None) ?? return false
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+priv fn visit(url: str) needs { Host } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.parse(url[7..]) ?? fail std.sys.io(.Invalid, "app address")
+    let socket = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.send(socket, std.bytes.of_str("GET /users/hello/Ada HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))?
+    std.sys.Net.set_nonblocking(socket, true)?
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < deadline && bytes.len() < 32768 {
+        let n = std.sys.Net.recv(socket, mut bytes) catch {
+            e => { if !(e.kind is .WouldBlock) { fail e }; std.sys.Clock.sleep(std.time.millis(20)); continue }
+        }
+        if n == 0 { break }
+    }
+    let text = bytes.to_str() ?? fail std.sys.io(.Invalid, "app response")
+    require(text.starts_with("HTTP/1.1 200") && text.contains("Hello, Ada!"), "service route failed: $text")?
 }
 
 priv fn Check.publish(c: Check, user: str) -> Event needs { Host } fails { std.sys.IoError } {
@@ -159,25 +236,184 @@ priv fn handled(output: str, user: str, id: str, trace: Option<str>) fails { std
     require(count == 1 && greetings == 1, "missing or repeated handler for $user")?
 }
 
+priv fn Check.replace(c: Check) needs { Host } fails { std.sys.IoError } {
+    let old = c.start(true, "attach")?
+    let (other, previous) = {
+        errdefer old.abort()
+        let previous = c.status()?
+        let _ = c.call(["exec", "-n", "other", "--", "publish", "wrong"], "another namespace")?
+        let other = c.start(true, "new", "other", "0")?
+        (move other, previous)
+    }
+    {
+        errdefer other.abort()
+        let _ = stop(move old, false)?
+        let current = c.status()?
+        require(current.owner == previous.owner && current.session != previous.session && current.r#namespace == "other" &&
+            current.clients.len() == 1 && current.services[0].state == "cold", "run new did not replace the session")?
+        let empty = c.call(["pubsub", "history", "-n", "other"])?
+        require(empty.stdout.trim() == "[]", "cross namespace disclosure")?
+        let _ = c.call(["run", "stop", "-n", "other"])?
+    }
+    let _ = stop(move other, false)?
+    let _ = c.call(["exec", "-n", "check", "--", "publish", "auto-open"])?
+    let status = c.status()?
+    require(status.open && status.r#namespace == "check" && status.clients.is_empty(), "exec did not open a run")?
+    let history = c.call(["pubsub", "history", "-n", "check", "--limit", "1"])?
+    let rows = std.json.decode<Vec<Record>>(history.stdout) ?? fail std.sys.io(.Invalid, "history")
+    require(rows.len() == 1, "auto-open publish missing")?
+    c.acked(rows[0].id)?
+    let _ = c.call(["run", "stop"])?
+}
+
+priv fn hold(dir: str, id: str) needs { Host } fails { std.sys.IoError } {
+    let broker = nsq.Broker.manage(.{ dir: dir.clone() })?
+    defer nsq.Broker.close(move broker)
+    let wire = broker.resolve(id)? ?? fail std.sys.io(.Invalid, "missing publication")
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let item = broker.message(wire)? ?? fail std.sys.io(.Invalid, "missing delivery")
+        let flight = item.summary.deliveries[0]
+        if flight.state == .InFlight {
+            require(flight.attempt_log.len() == 1 && flight.attempt_log[0].attempt == 1 &&
+                flight.attempt_log[0].outcome.is_none(), "not held in flight")?
+            broker.pause("signups", .Some("send-welcome"))?
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail std.sys.io(.TimedOut, "subscriber did not receive the held message")
+}
+
+priv fn Check.interrupt(c: Check, daemon: bool) needs { Host } fails { std.sys.IoError } {
+    let client = c.start(false)?
+    let (event, status) = {
+        errdefer client.abort()
+        let active = c.status()?
+        let pid = active.services[0].pid ?? fail std.sys.io(.Invalid, "missing subscriber PID")
+        let exe = std.sys.Fs.read_link("/proc/$pid/exe")?
+        require(exe.starts_with("${c.data}/senketsu/pubsub/") && exe.ends_with("/check/service"), "foreign subscriber")?
+        std.sys.Process.kill(pid.to_u64(), 19) ?? fail std.sys.io(.Invalid, "cannot hold subscriber")
+        let event = c.publish(if daemon { "katherine" } else { "lin" })?
+        hold(std.path.parent(exe) ?? fail std.sys.io(.Invalid, "missing broker directory"), event.id)?
+        let target = if daemon { active.owner } else { pid }
+        std.sys.Process.kill(target.to_u64(), 9) ?? fail std.sys.io(.Invalid, "cannot interrupt test process")
+        gone(pid)?
+        if daemon { gone(active.owner)? }
+        else {
+            require(c.status()?.owner == active.owner, "service crash killed owner")?
+            let _ = c.call(["run", "stop"])?
+        }
+        (event, active)
+    }
+    let _ = stop(move client, false, daemon)?
+    let queued = c.detail(event.id)?
+    require(queued.state == "waiting" && queued.attempts == 0 && queued.log.len() == 1 &&
+        queued.log[0].outcome == "interrupted", "interruption charged an attempt")?
+    let offline = c.status()?
+    require(!offline.open && (offline.owner != status.owner) == daemon, "unexpected owner recovery")?
+    let _ = c.call(["pubsub", "resume", "signups", "send-welcome", "-n", "check", "--confirm"])?
+    let cold = c.start(true)?
+    {
+        errdefer cold.abort()
+        let deadline = std.sys.Clock.now() + 60_000_000_000
+        loop {
+            if c.detail(event.id)?.state == "acked" { break }
+            if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "cold wake after interruption") }
+        }
+        let _ = c.call(["run", "stop"])?
+    }
+    let _ = stop(move cold, false)?
+    c.shutdown()?
+    let item = c.detail(event.id)?
+    require(item.wire_id == queued.wire_id && item.state == "acked" && item.attempts == 1 && item.log.len() == 2 &&
+        item.log[0].outcome == "interrupted" && item.log[1].attempt == 1 && item.log[1].n == 2 &&
+        item.log[1].outcome == "acked", "missing recovered ACK")?
+    std.sys.Stdio.write_out("Interrupted daemon=$daemon ${event.id} wire=${item.wire_id} ACK 1 ordinal 2\n")?
+}
+
+priv fn Check.idle(c: Check) needs { Host } fails { std.sys.IoError } {
+    let client = c.start(true)?
+    let port = {
+        errdefer client.abort()
+        let a = c.status()?
+        let url = a.app_port ?? fail std.sys.io(.Invalid, "missing app address")
+        visit(url)?
+        let active = c.status()?
+        require(active.services[0].state == "active", "app request did not wake service")?
+        let deadline = std.sys.Clock.now() + 25_000_000_000
+        loop {
+            let snapshot = c.status()?
+            require(snapshot.session == a.session && snapshot.clients.len() == 1, "idle expired an attached session")?
+            if snapshot.services[0].state == "cold" { break }
+            if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "unselected service was not reaped") }
+            std.sys.Clock.sleep(std.time.millis(300))
+        }
+        url
+    }
+    let _ = stop(move client)?
+    let deadline = std.sys.Clock.now() + 25_000_000_000
+    while c.status()?.open {
+        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "session was not reaped") }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    require(!bound(port[7..])?, "idle listener remained")?
+}
+
 priv fn Check.exercise(c: Check) needs { Host } fails { std.sys.IoError } {
+    let _ = c.call(["run", "attach", "-n", "check"], "no session is open")?
     let first = c.start(false)?
     let pid = first.pid()
-    let ada = {
+    let (ada, initial) = {
         errdefer { let _ = try stop(move first) }
+        let initial = c.status()?
+        require(initial.owner != pid && initial.clients.len() == 1 && initial.services[0].state == "active",
+            "daemon and attached client must be separate")?
+        let peer = c.start(false, "attach")?
+        {
+            errdefer peer.abort()
+            let shared = c.status()?
+            require(shared.owner == initial.owner && initial.session == shared.session && shared.clients.len() == 2 &&
+                shared.services[0].pid == initial.services[0].pid && shared.clients[0].environment &&
+                !shared.clients[1].environment, "clients did not share the same service and environment")?
+        }
+        let _ = stop(move peer)?
+        let remaining = c.status()?
+        require(remaining.clients.len() == 1 && remaining.services[0].pid == initial.services[0].pid,
+            "a second client's disconnect stopped another pin")?
+        let _ = c.call(["run", "--listen", "127.0.0.1:1", "-n", "check"], "already running")?
+        let _ = c.call(["run", "--listen", "0.0.0.0:4123"], "only 127.0.0.1")?
         let _ = c.call(["pubsub", "pause", "signups", "send-welcome", "-n", "check"], "--confirm")?
         let _ = c.call(["pubsub", "pause", "signups", "send-welcome", "-n", "check", "--confirm"])?
-        c.publish("ada")?
+        (c.publish("ada")?, initial)
     }
     let prior = stop(move first)?
     require(!prior.stdout.contains("welcome,"), "paused delivery reached the handler")?
-    let _ = c.call(["exec", "-n", "check", "--", "publish", "offline"], "no running session")?
+    let detached = c.status()?
+    require(detached.open && detached.clients.is_empty() && detached.services[0].state == "cold" &&
+        detached.owner == initial.owner && detached.session == initial.session && detached.nsq == initial.nsq &&
+        detached.app_port == initial.app_port, "detach closed the session or retained the last pin")?
+    let endpoint = detached.nsq ?? fail std.sys.io(.Invalid, "missing broker")
+    let app = detached.app_port ?? fail std.sys.io(.Invalid, "missing app port")
+    require(bound(endpoint)? && bound(app[7..])?, "listeners lost on detach")?
+    let id = initial.session ?? fail std.sys.io(.Invalid, "missing session")
+    let list = c.call(["run", "list", "--json"])?
+    require(list.stdout.contains(id), "detached session not listed")?
+    let _ = c.call(["run", "stop", id.clone()])?
+    let closed = c.status()?
+    require(!closed.open && closed.owner == initial.owner && !bound(endpoint)? && !bound(app[7..])?, "run stop lifetime")?
+    let _ = c.call(["run", "attach", "-n", "check"], "no session is open")?
     let grace = c.operator(r#"{"user_id":"grace"}"#)?
     let backlog = c.waiting(ada.id, grace)?
     let _ = c.call(["pubsub", "show", ada.id.clone(), "-n", "other"], "no matching local session or grant")?
+    c.shutdown()?
     let second = c.start(true)?
     let recovered = {
         errdefer { let _ = try stop(move second) }
-        require(second.pid() != pid, "owner was not replaced")?
+        let replacement = c.status()?
+        require(second.pid() != pid && replacement.owner != initial.owner && replacement.session != .Some(id.clone()) &&
+            replacement.app_port == .Some(app.clone()) && replacement.clients[0].services.is_empty(), "owner was not replaced")?
+        let _ = c.call(["run", "stop", id.clone()], "unknown session reference")?
         let restored = c.waiting(ada.id, grace)?
         for item in backlog {
             require(restored.any({ r => r.id == item.id && r.wire_id == item.wire_id }), "reopened a different message")?
@@ -197,14 +433,29 @@ priv fn Check.exercise(c: Check) needs { Host } fails { std.sys.IoError } {
     handled(logs.stdout, "grace", grace, .None)?
     handled(logs.stdout, "back online", recovered.id, .Some(recovered.traceparent.clone()))?
     require(logs.stdout.contains("decode-error"), "no decode-error event")?
+    let unpinned = c.status()?
+    require(unpinned.open && unpinned.clients.is_empty() && unpinned.services[0].state == "active",
+        "on-demand service stopped on unpinned client detach")?
+    let detached_event = c.publish("no terminal")?
+    c.acked(detached_event.id)?
+    require(c.status()?.session == unpinned.session, "exec replaced the detached session")?
+    c.shutdown()?
     let reopened = c.start(true)?
     {
         errdefer { let _ = try stop(move reopened) }
         for item in backlog { c.acked(item.id, item.wire_id)? }
         c.acked(recovered.id)?
+        c.acked(detached_event.id)?
     }
     let final = stop(move reopened)?
     require(!final.stdout.contains("welcome,"), "unexpected redelivery after reopen")?
+    c.replace()?
+    c.interrupt(false)?
+    c.interrupt(true)?
+    c.shutdown()?
+    let short = Check { root: c.root.clone(), data: c.data.clone(), short: true }
+    short.idle()?
+    short.shutdown()?
     let tests = c.call(["test"])?
     require(tests.stderr.contains("service journal, explicit shared memory and temporary system session passed"),
         "selected suite did not complete all three test modes")?
@@ -218,7 +469,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
         std.sys.Fs.create_dir_mode(data, 0o700)?
         defer std.sys.Fs.remove_tree(data)?
         let check = Check { root: std.sys.Fs.resolve(".")?, data: data.clone() }
-        check.exercise()?
+        errdefer { let _ = try check.call(["daemon", "stop"]) }
+        check.exercise() catch { e => { std.sys.Stdio.eprintln("Signup check: ${e.path}"); fail e } }
         0
     }
 }

@@ -51,9 +51,17 @@ the publisher executable uses `senketsu.pubsub.Topic.publish` over NSQ V2
 TCP and waits for the broker's `OK`, not for the handler. The launcher
 reads the complete checked catalog again before binding. A stale catalog,
 different entry, wrong service assignment or unavailable broker fails
-closed. `run` owns the service and ephemeral loopback listener; Ctrl+C or
-TERM stops intake, drains the handler and stops the broker. This foreground
-owner doesn't implement Encore's interactive detach or machine-wide daemon.
+closed. `run` is an attached client, not the owner. Ctrl+C or TERM detaches
+it. The last client keeping `users` up releases that service; the session
+remains reachable. `run attach` rejoins, `run stop` closes both session
+listeners, and `daemon stop` releases the workspace's brokers. See the
+[session commands](../../sdk/cmd/launcher/README.md#what-stays-running).
+An `exec` without a session opens one with no pinned services.
+
+The same `users` process also serves the reference scaffold's
+`GET /hello/{name}`. Use `GET /users/hello/Ada` on the app port printed
+by `run` to wake it, even after detaching. No HTTP call is needed to
+publish, and there is no signup endpoint.
 
 The private `broker.db` under `$XDG_DATA_HOME/senketsu/pubsub` (default
 `~/.local/share/senketsu/pubsub`) survives replacement. The checkout,
@@ -65,7 +73,7 @@ Treat the loopback data plane as trusted local plaintext.
 
 ## Observe an actual delivery
 
-To also use private queue administration, opt in when starting the owner
+To also use private queue administration, opt in when opening the Run
 with `SENKETSU_PUBSUB=1`. `--observe` separately opts in to structural
 publisher and process events with the message ID, attempt, status and
 traceparent. Neither switch is necessary for delivery. No application
@@ -101,9 +109,10 @@ Use idempotent handlers.
 bodies. Mutations require `--confirm`. `release` accepts only retrying and
 dead deliveries; `discard` requires an explicit `--id`, `--state` or
 `--all`. `purge` removes only completed history. Namespaces are private;
-the last granted catalog must match, and a normal restart without the
-operator opt-in revokes the grant. An operator command never starts a
-database, service or management port.
+the last granted catalog must match, and a new `run` without the operator
+opt-in revokes the grant. An operator command can start the private owner
+without opening a Run, an application database, a service or a TCP
+management port.
 
 ## Test
 

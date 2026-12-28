@@ -1,0 +1,84 @@
+namespace pubsubd
+
+bundle SocketHost = { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Fs }
+
+@derive(std.Json)
+struct RunAddress { generation: str, service: str, port: u16 }
+
+struct OpenRun { workspace: State, generation: str, identity: str }
+
+struct RunLease {
+    socket: std.os.Fd,
+    address: RunAddress,
+    publisher: Option<senketsu.pubsub.Binding>,
+}
+
+fn RunLease.release(move lease: RunLease) needs { SocketHost } {
+    defer std.sys.Net.close_quiet(move lease.socket)
+    std.sys.Net.shutdown_write(lease.socket) ?? return
+    let deadline = std.sys.Clock.now() + 1_000_000_000
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline && !std.tasks.scope_cancelled() {
+        if (line(lease.socket, mut bytes) ?? return).is_some() { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+fn RunLease.request(lease: RunLease, method: http.Method, path: str) -> http.ClientRequest fails { Error } {
+    if !path.starts_with("/") { fail problem("expected a service-relative path") }
+    let a = lease.address
+    let url = "http://127.0.0.1:${a.port}/${a.service}$path"
+    http.ClientRequest.new(method, url).with_header("X-Senketsu-Run", a.generation) ?? fail problem("invalid run generation")
+}
+
+priv fn acquire(move socket: std.os.Fd, request: Request, expected: str, deadline: u64)
+    -> RunLease needs { SocketHost } fails { Error } {
+    errdefer std.sys.Net.close_quiet(move socket)
+    transmit(socket, std.json.encode(request))?
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline && !std.tasks.scope_cancelled() {
+        let before = bytes.len()
+        if line(socket, mut bytes)? is .Some(text) {
+            let reply = std.json.decode<Reply>(text) ?? fail problem("invalid attachment response")
+            if !reply.error.is_empty() { fail problem(reply.error) }
+            let address = reply.address ?? fail problem("missing Run address")
+            if !reply.stream || address.port == 0 || !expected.is_empty() && address.generation != expected {
+                fail problem("stale Run generation")
+            }
+            return RunLease { socket: move socket, address, publisher: reply.publisher }
+        }
+        if bytes.len() == before { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    fail problem("attachment cancelled or timed out")
+}
+
+fn attach_publisher(plan: Plan, name: str) -> RunLease needs { Host } fails { Error } {
+    let workspace = workspace_state(plan.state(name)?.fingerprint)?
+    let .Some(socket) = move connect(.Some(plan.clone()), workspace)? else { fail problem("workspace unavailable") }
+    let request = Request { args: ["exec", "-n", name.clone(), "--", "publish", "publisher"],
+        fingerprint: workspace.fingerprint.clone(), grant: false, caller: "senketsu exec",
+        environment: app_environment("${plan.root}/${plan.source}") }
+    acquire(move socket, request, "", std.sys.Clock.now() + 660_000_000_000)?
+}
+
+fn attach_caller(plan: Plan, name: str, caller: str, environment: Vec<str>, deadline: u64)
+    -> RunLease needs { Host } fails { Error } {
+    if caller.is_empty() { fail problem("missing Run caller") }
+    let workspace = workspace_state(std.enc.hex_str(std.crypto.sha256(plan.catalog)))?
+    let .Some(socket) = move connect(.Some(plan.clone()), workspace)? else { fail problem("workspace unavailable") }
+    let request = Request {
+        args: ["run", "-n", name.clone(), "--services", "none()"], identity: plan.identity(),
+        fingerprint: workspace.fingerprint.clone(), grant: false, caller: caller.clone(), environment: environment.clone(),
+    }
+    acquire(move socket, request, "", deadline)?
+}
+
+fn attach_open(run: OpenRun, caller: str, deadline: u64)
+    -> RunLease needs { SocketHost } fails { Error } {
+    if run.generation.is_empty() || caller.is_empty() { fail problem("missing generation or caller") }
+    let request = Request {
+        args: ["run", "attach", run.generation.clone(), "--services", "none()"], identity: run.identity.clone(),
+        fingerprint: run.workspace.fingerprint.clone(), grant: false, caller: caller.clone(),
+    }
+    acquire(control_socket(run.workspace, false)?, request, run.generation, deadline)?
+}
