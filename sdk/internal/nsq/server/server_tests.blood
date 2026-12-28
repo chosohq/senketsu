@@ -74,14 +74,14 @@ priv fn v2_eof(mut socket: http.Socket)
 }
 
 priv fn v2_quiet(mut socket: http.Socket, ms: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
     let bytes = std.bytes.Bytes.new()
     let timed_out = try {
         let _ = socket.read(mut bytes, 1, std.sys.Clock.now() + ms * 1_000_000)?
         false
     } catch {
         std.sys.IoError { kind: .TimedOut, .. } => true,
-        _ => false,
+        _ => fail invalid("Unexpected V2 read failure"),
     }
     assert timed_out
 }
@@ -159,7 +159,7 @@ test "V2 heartbeat continues through a fragmented command and disabled heartbeat
             let peer = v2_dial(port)?
             defer peer.close()
             v2_send(mut peer, b"  V")?
-            v2_quiet(mut peer, 30)
+            v2_quiet(mut peer, 30)?
             v2_with_body(mut peer, "2IDENTIFY", b"{\"feature_negotiation\":true,\"heartbeat_interval\":1000,\"msg_timeout\":500}")?
             let features = v2_read_frame(mut peer, 0)?
             let options = std.json.decode<V2Features>(features.to_str()?)?
@@ -170,7 +170,70 @@ test "V2 heartbeat continues through a fragmented command and disabled heartbeat
             v2_send(mut peer, b"\x00\x19{\"heartbeat_interval\":-1}")?
             v2_expect(mut peer, 0, "OK")?
             v2_send(mut peer, b"NOP\n")?
-            v2_quiet(mut peer, 1100)
+            v2_quiet(mut peer, 1100)?
         }?
+    }
+}
+
+test "raw peers observe duplicate PUB after reply loss, opaque frames, stale FIN and RDY" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Broker.open()?
+        defer Broker.close(move b)
+        b.create_channel("work", "welcome")?
+        let s = Server.bind(0)?
+        defer Server.close(move s)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let running = fork { try s.serve(b, stop, .Some(describe_signup)) }
+            defer { assert running.join_ok().is_ok() }
+            defer stop.store(true, .Release)
+            {
+                let peer = v2_dial(s.port)?
+                defer peer.close()
+                v2_with_body(mut peer, "  V2PUB work", ADA)?
+            }
+            await_publication(b)?
+            assert b.history()?.len() == 1
+            let publisher = v2_dial(s.port)?
+            defer publisher.close()
+            v2_with_body(mut publisher, "  V2PUB work", ADA)?
+            v2_expect(mut publisher, 0, "OK")?
+            assert b.resolve("dcp0e2bj42acjco5p4lg")? == .Some(2)
+            let left = v2_dial(s.port)?
+            defer left.close()
+            v2_sub(mut left, "welcome")?
+            let first = v2_delivery(mut left, 1, ADA)?
+            assert first == "0000000000000001"
+            v2_quiet(mut left, 80)?
+            let right = v2_dial(s.port)?
+            defer right.close()
+            v2_sub(mut right, "welcome")?
+            let second = v2_delivery(mut right, 1, ADA)?
+            assert second == "0000000000000002"
+            v2_send(mut left, "FIN $second\nTOUCH $second\nREQ $second 0\n")?
+            for code in ["E_FIN_FAILED", "E_TOUCH_FAILED", "E_REQ_FAILED"] { v2_expect(mut left, 1, code)? }
+            v2_send(mut left, "RDY 0\nFIN $first\nFIN $first\n")?
+            v2_expect(mut left, 1, "E_FIN_FAILED")?
+            v2_send(mut right, "REQ $second 50\n")?
+            assert v2_delivery(mut right, 2, ADA)? == second
+            v2_send(mut right, "FIN $second\n")?
+            v2_with_body(mut publisher, "PUB work", b"\xff\x00\nb")?
+            v2_expect(mut publisher, 0, "OK")?
+            let binary = v2_delivery(mut right, 1, b"\xff\x00\nb")?
+            v2_send(mut right, "FIN $binary\nCLS\n")?
+            v2_expect(mut right, 0, "CLOSE_WAIT")?
+            assert b.channels()?[0].in_flight == 0
+            assert status(b, 1)?.state == .Acked && status(b, 2)?.state == .Acked
+            assert status(b, 2)?.attempt_log[0].outcome == .Some(.Failed)
+            assert b.history()?.len() == 3
+        }
+    }
+}
+
+priv fn await_publication(b: Broker) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while b.history()?.is_empty() {
+        if std.sys.Clock.now() >= until { fail std.sys.io(.TimedOut, "unanswered publication was not stored") }
+        std.sys.Clock.sleep(std.time.millis(10))
     }
 }
