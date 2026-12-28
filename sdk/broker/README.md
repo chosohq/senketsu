@@ -105,7 +105,23 @@ let status = invoices.deliver(mut db) { mut conn, msg =>
 }?
 ```
 
-`deliver` handles at most one message. It returns `.Idle` (pause before polling again), `.Acked` or `.Stale`. A handler failure schedules a retry and propagates the original failure. If the worker disconnects, the lease expires on the database clock. The caller controls polling and concurrency; there is no automatic worker pool.
+`deliver` handles at most one message. It returns `.Idle` (pause before polling again), `.Acked` or `.Stale`. A handler failure schedules a retry and propagates the original failure. If the worker disconnects, the lease expires on the database clock.
+
+### Concurrency per instance
+
+```blood
+fn invoices() -> senketsu.Subscription<OrderPlaced> {
+    orders().subscription("issue-invoice").max_concurrency(4)
+}
+```
+
+Omit `max_concurrency` for **100** on the PostgreSQL broker. The [guide](https://encore.dev/docs/rs/primitives/pubsub#subscription-options) calls omission provider-specific; this is the [Rust SDK](https://encore.dev/docs/rs/runtime/pubsub#subscriptionmax_concurrency) and [v2.0.6 pull runtime](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_sdk_core/src/pubsub/mod.rs#L195-L228) default, not a promise about cloud push. Use one integer literal from 1 through 2,147,483,647. Zero is an error (`ENC0008`), not unlimited. For dynamic bindings set `sub.policy.max_concurrency = .Some(4)` before registration and polling. Replacing the entire policy also replaces that option.
+
+Each Blood process (runtime root) has a separate limit per database queue, shared across connections and separately constructed bindings. Drive polls concurrently on dedicated connections; a limit is a ceiling, not a request to start threads or open that many connections. A full `claim` returns `.None`; `deliver` and `deliver_renewing` return `.Idle` without starting a handler. No background queue, attempt or retry timer is created for the refused work. A live manual claim also occupies a place. Acknowledgement, retry, rollback or abandonment through expiry frees it. A nonempty ordering key still runs one head at a time across workers.
+
+Use `READ COMMITTED` and a stable, direct or session-pooled connection, **not** transaction pooling. A nonblocking transaction lock reserves a slot; a fresh snapshot checks for an existing lease before assigning it. Only occupied positions are probed before the first free one. Managed callbacks hold a session advisory lock on their receipt until they return, even after lease expiry. This prevents early resolution and overlapping recovery while the session survives, but **does not renew the lease**. Complete handler transactions before returning. Cancellation observed before a poll skips it; cancellation during a callback waits for return, releases the guard and attempts retry instead of acknowledging success. Bound I/O and discard failed connections. Session loss releases the guard, not the lease; a detached or disconnected handler's effects cannot be stopped by PostgreSQL. Keep effects idempotent.
+
+Drain old workers before upgrading or changing policy. Run `broker_schema`, re-register and reapply [worker grants](../../deploy/isolated/grants.sql) including `UPDATE (lease_slot)` before starting the new workers. The invoker-rights helpers require normal advisory-lock and `pg_locks` access. No subscription-update, pause or replay authority is needed to consume. The instance seed and hashed slot keys are for scheduling, not authentication. A collision can reduce concurrency.
 
 For manual control, `invoices.claim(mut db)?` returns an optional `Delivery<OrderPlaced>` with `id`, `data`, `raw_data`, `meta`, `published_ms` (Unix milliseconds), `attempt` (from 1) and `ordering_key` (empty if unordered). Call `msg.ack(mut db)?` or `msg.retry(mut db, "upstream-busy")?`. By default both return `false` for a stale or already resolved lease. Starting before expiry is not enough: the database checks the matching lease again after acquiring the row lock, including for a new confirmed acknowledgement. Pass only a non-sensitive reason code using the subscription naming rules; invalid codes become `handler-error`.
 

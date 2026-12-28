@@ -27,16 +27,22 @@ pub fn Subscription.claim<T>(sub: Subscription<T>, mut db: pg.Conn) -> Option<De
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let p = sub.policy
     broker_validate(sub)?
+    if std.tasks.scope_cancelled() { return .None }
+    let seed = std.rand.splitmix_mix(std.sync.wait_clock_ns() ^ (db.backend_pid().to_u64() << 32))
+    let instance = std.sync.latch_process_seed(seed).to_i64()
     let result = db.query(r"
         WITH binding AS MATERIALIZED (
             SELECT paused FROM senketsu_subscriptions WHERE topic = $1 AND name = $2
                 AND wire = $7 AND confirmed = $8::boolean AND policy = $9::jsonb
+        ), capacity AS MATERIALIZED (
+            SELECT senketsu_claim_slot($1, $2, $10::bigint, $11::integer) AS slot FROM binding WHERE NOT paused
         ), expired AS (
             DELETE FROM senketsu_deliveries WHERE ctid IN (
                 SELECT ctid FROM senketsu_deliveries
                 WHERE topic = $1 AND subscription = $2 AND dead_at IS NULL
                   AND expires_at <= statement_timestamp()
                   AND (lease_until IS NULL OR lease_until <= statement_timestamp())
+                  AND senketsu_handling(lease_token) IS NOT TRUE
                   AND EXISTS (SELECT FROM binding)
                 ORDER BY expires_at LIMIT 64 FOR UPDATE SKIP LOCKED
             )
@@ -44,17 +50,19 @@ pub fn Subscription.claim<T>(sub: Subscription<T>, mut db: pg.Conn) -> Option<De
             SELECT d.message_id, d.attempt + 1 AS attempt
             FROM senketsu_deliveries d
             WHERE d.topic = $1 AND d.subscription = $2
-              AND EXISTS (SELECT FROM binding WHERE NOT paused)
+              AND EXISTS (SELECT FROM capacity WHERE slot IS NOT NULL)
               AND d.dead_at IS NULL AND d.available_at <= statement_timestamp()
               AND (d.expires_at IS NULL OR d.expires_at > statement_timestamp())
+              AND senketsu_handling(d.lease_token) IS NOT TRUE
               AND (d.ordering_key = '' OR NOT EXISTS (
                   SELECT 1 FROM senketsu_deliveries earlier
                   WHERE earlier.topic = d.topic AND earlier.subscription = d.subscription
                     AND earlier.ordering_key <> '' AND earlier.ordering_key = d.ordering_key
                     AND earlier.position < d.position
-                    AND (earlier.dead_at IS NULL OR earlier.dead_at > statement_timestamp())
-                    AND (earlier.expires_at IS NULL OR earlier.expires_at > statement_timestamp()
-                         OR earlier.lease_until > statement_timestamp())
+                    AND (((earlier.dead_at IS NULL OR earlier.dead_at > statement_timestamp())
+                          AND (earlier.expires_at IS NULL OR earlier.expires_at > statement_timestamp()
+                               OR earlier.lease_until > statement_timestamp()))
+                         OR senketsu_handling(earlier.lease_token))
               ))
             ORDER BY d.available_at, d.position
             LIMIT 1 FOR UPDATE OF d SKIP LOCKED
@@ -67,6 +75,7 @@ pub fn Subscription.claim<T>(sub: Subscription<T>, mut db: pg.Conn) -> Option<De
         ), claimed AS (
             UPDATE senketsu_deliveries d SET
                 attempt = s.attempt, lease_token = nextval('senketsu_broker_seq'),
+                lease_slot = (SELECT slot FROM capacity),
                 lease_until = s.expires, available_at = s.expires + s.delay,
                 renew_until = greatest(s.expires, s.expires + interval '1 hour' - $3::bigint * interval '1 millisecond'),
                 dead_at = CASE WHEN s.attempt >= $4::integer THEN s.expires END,
@@ -81,7 +90,8 @@ pub fn Subscription.claim<T>(sub: Subscription<T>, mut db: pg.Conn) -> Option<De
             pg.Param.text(sub.topic.name), pg.Param.text(sub.name),
             pg.Param.text("${p.lease_ms}"), pg.Param.text("${p.max_attempts}"),
             pg.Param.text("${p.retry_ms}"), pg.Param.text("${p.max_retry_ms}"),
-            pg.Param.text(sub.topic.wire), pg.Param.text("${sub.topic.confirmed}"), pg.Param.text(std.json.encode(p))
+            pg.Param.text(sub.topic.wire), pg.Param.text("${sub.topic.confirmed}"), pg.Param.text(std.json.encode(p)),
+            pg.Param.text("$instance"), pg.Param.text("${broker_capacity(p)}")
         ], 0, .None
     )?
     if result.rows.is_empty() { fail .Config("missing or incompatible subscription registration") }
@@ -147,6 +157,7 @@ priv fn broker_extend(mut db: pg.Conn, r: BrokerReceipt) -> bool
     db.exec(r"
         WITH deadline AS MATERIALIZED (
             SELECT lease_until AS previous_until,
+                   lease_slot AS slot,
                    least(renew_until, clock_timestamp() + $5::bigint * interval '1 millisecond') AS until_at
             FROM senketsu_deliveries
             WHERE topic = $1 AND subscription = $2 AND message_id = $3 AND lease_token = $4
@@ -157,7 +168,8 @@ priv fn broker_extend(mut db: pg.Conn, r: BrokerReceipt) -> bool
             lease_until = until_at, dead_at = CASE WHEN dead_at IS NOT NULL THEN until_at END
         FROM deadline
         WHERE topic = $1 AND subscription = $2 AND message_id = $3 AND lease_token = $4
-          AND previous_until > clock_timestamp() AND until_at > previous_until",
+          AND previous_until > clock_timestamp() AND until_at > previous_until
+          AND (slot IS NULL OR pg_try_advisory_xact_lock(slot))",
         [
             pg.Param.text(r.topic), pg.Param.text(r.subscription), pg.Param.text("${r.id}"),
             pg.Param.text("${r.token}"), pg.Param.text("${r.lease_ms}")
@@ -173,6 +185,7 @@ priv fn broker_resolution() -> str {
             FOR UPDATE
         ), live AS (
             SELECT FROM locked WHERE lease_until > clock_timestamp()
+                AND NOT senketsu_handling($4)
         )"
 }
 
@@ -223,7 +236,7 @@ priv fn broker_retry(mut db: pg.Conn, r: BrokerReceipt, reason: str) -> bool
         UPDATE senketsu_deliveries SET
             available_at = clock_timestamp() + (available_at - lease_until),
             dead_at = CASE WHEN dead_at IS NOT NULL THEN clock_timestamp() END,
-            reason = $5, lease_token = NULL, lease_until = NULL
+            reason = $5, lease_token = NULL, lease_until = NULL, lease_slot = NULL
         WHERE topic = $1 AND subscription = $2 AND message_id = $3
           AND lease_token = $4 AND EXISTS (SELECT FROM live)")
     db.exec(sql,
@@ -232,6 +245,36 @@ priv fn broker_retry(mut db: pg.Conn, r: BrokerReceipt, reason: str) -> bool
             pg.Param.text("${r.token}"), pg.Param.text(code)
         ], 0, .None
     )? == 1
+}
+
+priv fn broker_enter_handler(mut db: pg.Conn, r: BrokerReceipt) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let result = db.query(r"
+        WITH locked AS MATERIALIZED (
+            SELECT lease_until FROM senketsu_deliveries
+            WHERE topic = $1 AND subscription = $2 AND message_id = $3 AND lease_token = $4
+            FOR UPDATE
+        ), guarded AS MATERIALIZED (
+            SELECT lease_until, pg_try_advisory_lock(senketsu_handler_key($4)) AS entered FROM locked
+        )
+        SELECT lease_until > clock_timestamp() FROM guarded WHERE entered",
+        [pg.Param.text(r.topic), pg.Param.text(r.subscription), pg.Param.text("${r.id}"), pg.Param.text("${r.token}")], 0, .None)?
+    if result.rows.is_empty() { return false }
+    if broker_column(result.rows[0], 0)? == "t" { return true }
+    broker_exit_handler(mut db, r, false)?
+    false
+}
+
+priv fn broker_exit_handler(mut db: pg.Conn, r: BrokerReceipt, idle: bool)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let unfinished = idle && db.tx_status() != .Idle
+    if unfinished { let _ = db.simple_query("ROLLBACK")? }
+    let aborted = !idle && db.tx_status() == .Failed
+    if aborted { let _ = db.simple_query("ROLLBACK TO SAVEPOINT senketsu_handler")? }
+    let result = db.query("SELECT pg_advisory_unlock(senketsu_handler_key($1))",
+        [pg.Param.text("${r.token}")], 0, .None)?
+    if broker_column(result.rows[0], 0)? != "t" { fail .Config("lost subscription handler guard") }
+    if unfinished || aborted { fail .Config("unfinished subscription handler transaction") }
 }
 
 @inline
@@ -245,7 +288,16 @@ pub fn Subscription.deliver<T>(
         errdefer {
             let _ = msg.retry(mut db, "handler-error") ?? false
         }
+        let idle = db.tx_status() == .Idle
+        if !idle { let _ = db.simple_query("SAVEPOINT senketsu_handler")? }
+        defer {
+            if !idle && db.tx_status() == .InTx { let _ = db.simple_query("RELEASE SAVEPOINT senketsu_handler")? }
+        }
+        if !broker_enter_handler(mut db, msg.receipt)? { return .Stale }
+        defer broker_exit_handler(mut db, msg.receipt, idle)?
+        if std.tasks.scope_cancelled() { fail pg.Error.Config("subscription delivery cancelled") }
         handle(mut db, msg)?
+        if std.tasks.scope_cancelled() { fail pg.Error.Config("subscription delivery cancelled") }
     }
     if msg.ack(mut db)? { .Acked } else { .Stale }
 }

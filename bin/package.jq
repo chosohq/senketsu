@@ -32,7 +32,7 @@ def validate_catalog:
   | require($names | all(component) and distinct; "invalid or duplicate service")
   | require(all(.services[]; .name as $caller | ({calls: []} + .).calls |
       type == "array" and distinct and index($caller) == null and (. - $names == [])); "invalid service call")
-  | require((.resources | secret_scopes_valid) and all(.resources[]; . as $r | resource_name and (actions | has($r.kind))
+  | require((.resources | secret_scopes_valid) and all(.resources[]; . as $r | resource_name and valid_concurrency and (actions | has($r.kind))
       and (app_secret or ((.service | component) and ($names | index($r.service) != null)))); "invalid resource")
   | (.resources | subscription_targets) as $targets
   | require([$targets[] | resource_key] | distinct; "duplicate resource")

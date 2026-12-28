@@ -1,0 +1,272 @@
+namespace senketsu
+
+test "broker concurrency rejects invalid declarations and stale policies without consuming attempts" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("network")
+            let sub = topic.subscription("sync").max_concurrency(2_147_483_647)
+            sub.register(mut db)?
+            let id = topic.publish(mut db, "ready")?
+            let limits: Vec<i64> = [-1, 0, 2_147_483_648]
+            for limit in limits {
+                let invalid = topic.subscription("sync").max_concurrency(limit)
+                assert (try invalid.register(mut db)) is .Err(.Config(reason)) && reason.contains("ENC0008")
+                assert (try invalid.claim(mut db)) is .Err(.Config(reason)) && reason.contains("ENC0008")
+            }
+            let repeated = topic.subscription("sync").max_concurrency(1).max_concurrency(2)
+            assert (try repeated.register(mut db)) is .Err(.Config(_))
+            assert (try topic.subscription("sync").claim(mut peer)) is .Err(.Config(_))
+            let first = broker_read(sub, mut peer)?
+            assert first.id == id && first.attempt == 1 && first.ack(mut db)?
+        }?
+    }
+}
+
+priv fn broker_hold_backlog(sub: Subscription<str>, mut db: pg.Conn, depth: i64) -> DeliveryStatus
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    sub.deliver(mut db) { mut tx, msg =>
+        if depth > 100 || msg.attempt != 1 { fail pg.Error.Config("over limit") }
+        let nested = broker_hold_backlog(sub, mut tx, depth + 1)?
+        if depth == 100 {
+            if nested != .Idle { fail pg.Error.Config("admitted extra handler") }
+            let check = tx.query(r"
+                SELECT 1 FROM senketsu_deliveries
+                HAVING count(DISTINCT lease_slot) = 100 AND count(*) FILTER (WHERE attempt = 0) = 1
+                   AND count(*) FILTER (WHERE senketsu_handling(lease_token)) = 100", [], 0, .None)?
+            if check.rows.len() != 1 { fail pg.Error.Config("invalid active handler count") }
+        } else if nested != .Acked { fail pg.Error.Config("handler lost its place") }
+    }?
+}
+
+test "broker concurrency defaults to 100 in-flight callbacks without advancing item 101" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("backlog")
+            let sub = topic.subscription("process")
+            sub.register(mut db)?
+            for _ in 0..101 { let _ = topic.publish(mut db, "event")? }
+            assert broker_hold_backlog(sub, mut db, 1)? == .Acked
+            let tail = broker_read(sub, mut peer)?
+            assert tail.attempt == 1 && tail.ack(mut db)?
+            assert sub.claim(mut db)?.is_none()
+        }?
+    }
+}
+
+test "broker concurrency keeps an uncommitted reservation across contenders and returns it on rollback" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("rollback")
+            let sub = topic.subscription("process").max_concurrency(1)
+            sub.register(mut db)?
+            let first = topic.publish(mut db, "one")?
+            let second = topic.publish(mut db, "two")?
+            let _ = db.simple_query("BEGIN")?
+            let abandoned = broker_read(sub, mut db)?
+            assert sub.claim(mut peer)?.is_none()
+            let _ = db.simple_query("ROLLBACK")?
+            let receipt = broker_read(sub, mut peer)?
+            assert receipt.id == first && receipt.attempt == 1 && !abandoned.ack(mut db)?
+            assert sub.claim(mut db)?.is_none()
+            assert receipt.ack(mut peer)? && !receipt.ack(mut db)?
+            let next = broker_read(sub, mut db)?
+            assert next.id == second && next.attempt == 1 && next.ack(mut peer)?
+        }?
+    }
+}
+
+priv fn broker_probe_capacity(sub: Subscription<str>, mut db: pg.Conn, mut peer: pg.Conn,
+    heartbeat: BrokerHeartbeat, b1: i64, c1: i64)
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { pg.Error } {
+    let alias = sub.topic.subscription("sync").max_concurrency(2)
+    alias.policy.retry_ms = 0
+    let status = alias.deliver_renewing(mut peer, heartbeat) { mut conn, msg =>
+        if msg.id != b1 { .Err(.Config("key overtook or worker serialized")) }
+        else if (try sub.claim(mut conn)) is .Ok(.None) { .Ok(()) }
+        else { .Err(.Config("manual claim escaped the cap")) }
+    }?
+    if status != .Acked { fail .Config("independent key not processed") }
+    let manual = broker_read(sub, mut db)?
+    if manual.id != c1 || manual.attempt != 1 { fail .Config("premature claim") }
+    let _ = sub.topic.publish(mut db, "overflow")?
+    let full = alias.deliver(mut peer) { _, _ => fail pg.Error.Config("cap bypassed") }?
+    if full != .Idle || !manual.ack(mut db)? { fail .Config("unexpected status") }
+    let freed = broker_read(sub, mut peer)?
+    if freed.data != "overflow" || freed.attempt != 1 || !freed.ack(mut db)? || sub.claim(mut peer)?.is_some() {
+        fail .Config("incorrect manual release or ordered head bypass")
+    }
+}
+
+priv fn broker_hold_first(sub: Subscription<str>, mut db: pg.Conn, id: i64, started: std.sync.Latch, finish: std.sync.Latch)
+    -> DeliveryStatus needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    sub.deliver(mut db) { mut conn, msg =>
+        if msg.id != id || msg.ack(mut conn)? { fail pg.Error.Config("early resolution") }
+        started.count_down()
+        if !finish.wait_timeout(std.time.millis(10_000)) { fail pg.Error.Config("no peer") }
+        fail pg.Error.Config("retry head")
+    }?
+}
+
+test "broker concurrency shares manual and both handler paths with independent ordered heads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("carts")
+            let sub = topic.subscription("sync").max_concurrency(2)
+            sub.policy.retry_ms = 0
+            sub.register(mut db)?
+            let a1 = topic.publish_ordered(mut db, "head", "A")?
+            let a2 = topic.publish_ordered(mut db, "tail", "A")?
+            let b1 = topic.publish_ordered(mut db, "independent", "B")?
+            let c1 = topic.publish_ordered(mut db, "waiting", "C")?
+            let worker = std.sync.Mutex.new(broker_test_connection(db)?)
+            defer pg.Conn.close(std.sync.Mutex.into_inner(move worker))
+            let heartbeat = BrokerHeartbeat.new(broker_test_connection(db)?)
+            defer heartbeat.close()
+            let started = std.sync.Latch.new(1)
+            let finish = std.sync.Latch.new(1)
+            let (started_ok, probe, result) = scope {
+                let task = fork {
+                    let held = Topic.utf8("carts").subscription("sync").max_concurrency(2)
+                    held.policy.retry_ms = 0
+                    worker.with { mut tx => try broker_hold_first(held, mut tx, a1, started, finish) }
+                }
+                let ok = started.wait_timeout(std.time.millis(10_000))
+                let checked = try broker_probe_capacity(sub, mut db, mut peer, heartbeat, b1, c1)
+                finish.count_down()
+                (ok, checked, task.join_ok())
+            }
+            assert started_ok
+            probe?
+            assert result is .Err(.Config(reason)) && reason == "retry head"
+            let retry = broker_read(sub, mut peer)?
+            assert retry.id == a1 && retry.attempt == 2 && sub.claim(mut db)?.is_none()
+            assert retry.ack(mut db)?
+            let tail = broker_read(sub, mut peer)?
+            assert tail.id == a2 && tail.attempt == 1 && tail.ack(mut db)?
+        }?
+    }
+}
+
+test "broker concurrency keeps the expired callback out of retry, cleanup and the next slot" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("overrun")
+            let sub = topic.subscription("process").max_concurrency(1)
+            sub.policy.retry_ms = 0
+            sub.register(mut db)?
+            let first = topic.publish_ordered(mut db, "stale", "A")?
+            let second = topic.publish_ordered(mut db, "next", "A")?
+            let _ = topic.publish_ordered(mut db, "independent", "B")?
+            let status = sub.deliver(mut db) { mut conn, msg =>
+                if msg.id != first { fail pg.Error.Config("wrong head") }
+                let _ = conn.simple_query(r"
+                    UPDATE senketsu_deliveries SET lease_until = now(), available_at = now(), expires_at = now()
+                    WHERE lease_token IS NOT NULL")?
+                if sub.claim(mut peer)?.is_some() || msg.retry(mut peer, "busy")? || msg.extend(mut peer)? {
+                    fail pg.Error.Config("active slot reused")
+                }
+                let held = peer.query("SELECT 1 FROM senketsu_deliveries WHERE lease_token IS NOT NULL", [], 0, .None)?
+                if held.rows.len() != 1 { fail pg.Error.Config("expired callback cleaned early") }
+            }?
+            assert status == .Stale
+            let recovered = broker_read(sub, mut peer)?
+            assert recovered.id == second && recovered.attempt == 1 && recovered.ack(mut db)?
+            assert broker_read(sub, mut peer)?.data == "independent"
+        }?
+    }
+}
+
+test "broker concurrency releases once on cancellation and refuses claims from a cancelled scope" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.utf8("cancel")
+            let sub = topic.subscription("process").max_concurrency(1)
+            sub.policy.retry_ms = 0
+            sub.register(mut db)?
+            let first = topic.publish_ordered(mut db, "first", "A")?
+            let before = scope {
+                std.tasks.scope_token().cancel()
+                try sub.claim(mut db)
+            }
+            assert before is .Ok(.None)
+            let cancelled = scope {
+                let token = std.tasks.scope_token()
+                try sub.deliver(mut db) { _, msg =>
+                    if msg.attempt != 1 { fail pg.Error.Config("attempt spent before claim") }
+                    token.cancel()
+                }
+            }
+            assert cancelled is .Err(.Config(reason)) && reason.contains("cancelled")
+            let _ = topic.publish(mut peer, "second")?
+            let retry = broker_read(sub, mut peer)?
+            assert retry.id == first && retry.attempt == 2 && sub.claim(mut db)?.is_none()
+            assert retry.ack(mut db)?
+            let next = broker_read(sub, mut peer)?
+            assert next.attempt == 1 && next.ack(mut db)?
+            let id = topic.publish(mut db, "renewing")?
+            let heartbeat = BrokerHeartbeat.new(broker_test_connection(db)?)
+            defer heartbeat.close()
+            let stopped = scope {
+                let token = std.tasks.scope_token()
+                try sub.deliver_renewing(mut db, heartbeat) { _, _ =>
+                    token.cancel()
+                    .Ok(())
+                }
+            }
+            assert stopped is .Err(.Config(reason)) && reason.contains("cancelled")
+            let again = broker_read(sub, mut peer)?
+            assert again.id == id && again.attempt == 2 && again.ack(mut db)?
+        }?
+    }
+}
+
+test "broker concurrency recovers from decode, callback transaction and acknowledgement failures" {
+    provide { std.sys.Host } {
+        broker_fixture { mut db, mut peer =>
+            let topic = Topic.new<str>("errors")
+            let sub = topic.subscription("process").max_concurrency(1)
+            sub.policy.retry_ms = 0
+            sub.policy.max_attempts = 1
+            sub.register(mut db)?
+            let _ = Topic.new<i64>("errors").publish(mut db, 123)?
+            assert (try sub.claim(mut db)) is .Err(.Codec(_))
+            let _ = topic.publish(mut db, "failure")?
+            let failed = try sub.deliver(mut db) { mut conn, _ =>
+                let _ = conn.simple_query("BEGIN; SELECT 1 / 0")?
+            }
+            assert failed is .Err(.Server(e)) && e.code == "22012" && db.tx_status() == .Idle
+            assert sub.dead_letters(mut peer, 10)?.len() == 2
+            let pending = topic.publish(mut db, "transaction")?
+            let _ = db.simple_query("BEGIN")?
+            let aborted = try sub.deliver(mut db) { mut conn, _ =>
+                let _ = conn.simple_query("SELECT 1 / 0")?
+            }
+            assert aborted is .Err(.Server(e)) && e.code == "22012" && db.tx_status() == .InTx
+            let _ = db.simple_query("ROLLBACK")?
+            assert db.query(r"
+                SELECT FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()", [], 0, .None)?.rows.is_empty()
+            let restored = broker_read(sub, mut peer)?
+            assert restored.id == pending && restored.attempt == 1 && restored.ack(mut db)?
+            let _ = peer.simple_query(r"
+                CREATE FUNCTION reject_ack() RETURNS trigger LANGUAGE plpgsql AS $body$
+                BEGIN RAISE EXCEPTION 'ack blocked'; END $body$;
+                CREATE TRIGGER reject_ack BEFORE DELETE ON senketsu_deliveries
+                    FOR EACH ROW EXECUTE FUNCTION reject_ack()")?
+            let id = topic.publish(mut peer, "lost-ack")?
+            let lost = try sub.deliver(mut db) { _, msg =>
+                if msg.id != id { fail pg.Error.Config("unexpected delivery") }
+            }
+            assert lost is .Err(.Server(e)) && e.code == "P0001"
+            let _ = topic.publish(mut peer, "last")?
+            assert sub.claim(mut peer)?.is_none()
+            let _ = peer.simple_query(r"
+                DROP TRIGGER reject_ack ON senketsu_deliveries;
+                UPDATE senketsu_deliveries SET lease_until = now(), dead_at = now() WHERE lease_token IS NOT NULL")?
+            let recovered = broker_read(sub, mut peer)?
+            assert recovered.data == "last" && recovered.ack(mut db)?
+            assert sub.release(mut db, id)? is .Requeued
+            let replay = broker_read(sub, mut peer)?
+            assert replay.id == id && replay.attempt == 1 && replay.ack(mut db)?
+        }?
+    }
+}

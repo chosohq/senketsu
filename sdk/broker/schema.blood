@@ -36,7 +36,10 @@ pub fn broker_schema(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails 
             ADD COLUMN IF NOT EXISTS context json,
             ADD COLUMN IF NOT EXISTS raw_payload bytea,
             ADD COLUMN IF NOT EXISTS renew_until timestamptz,
+            ADD COLUMN IF NOT EXISTS lease_slot bigint,
             ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+        CREATE INDEX IF NOT EXISTS senketsu_claim_slots
+            ON senketsu_deliveries(lease_slot) WHERE lease_token IS NOT NULL;
         CREATE INDEX IF NOT EXISTS senketsu_ready
             ON senketsu_deliveries(topic, subscription, available_at, position) WHERE dead_at IS NULL;
         CREATE INDEX IF NOT EXISTS senketsu_ordered
@@ -54,6 +57,41 @@ pub fn broker_schema(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails 
             PRIMARY KEY (topic, subscription, message_id)
         );
         CREATE INDEX IF NOT EXISTS senketsu_ack_expiry ON senketsu_confirmed_acks(expires_at);
+        CREATE OR REPLACE FUNCTION senketsu_handler_key(token bigint) RETURNS bigint
+        LANGUAGE sql STABLE STRICT SET search_path FROM CURRENT AS $key$
+            SELECT hashtextextended('handler:' || 'senketsu_deliveries'::regclass::oid::text, token)
+        $key$;
+        CREATE OR REPLACE FUNCTION senketsu_handling(token bigint) RETURNS boolean
+        LANGUAGE sql VOLATILE STRICT SET search_path FROM CURRENT AS $busy$
+            SELECT EXISTS (
+                SELECT FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                    AND (classid::bigint << 32 | objid::bigint) = senketsu_handler_key(token)
+            )
+        $busy$;
+        CREATE OR REPLACE FUNCTION senketsu_claim_slot(queue_topic text, queue_name text, instance bigint, capacity integer)
+        RETURNS bigint LANGUAGE plpgsql VOLATILE SET search_path FROM CURRENT AS $slot$
+        DECLARE
+            prefix text := 'slot:' || 'senketsu_deliveries'::regclass::oid::text || ':' || queue_topic || ':' || queue_name || ':';
+            slot bigint;
+        BEGIN
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'subscription claims require read committed isolation';
+            END IF;
+            FOR n IN 1..capacity LOOP
+                slot := hashtextextended(prefix || n::text, instance);
+                IF EXISTS (SELECT FROM senketsu_deliveries WHERE lease_slot = slot AND lease_token IS NOT NULL
+                           AND lease_until > statement_timestamp()) THEN CONTINUE; END IF;
+                IF pg_try_advisory_xact_lock(slot) THEN
+                    IF NOT EXISTS (SELECT FROM senketsu_deliveries WHERE lease_slot = slot AND lease_token IS NOT NULL
+                                   AND (lease_until > statement_timestamp() OR senketsu_handling(lease_token))) THEN
+                        RETURN slot;
+                    END IF;
+                END IF;
+            END LOOP;
+            RETURN NULL;
+        END;
+        $slot$;
     ")?
 }
 
