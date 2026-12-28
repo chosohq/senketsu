@@ -6,7 +6,7 @@ Declare services and infrastructure in Blood. Run them with local PostgreSQL, Re
 
 For a [database-free Pub/Sub application](examples/signups/README.md), run the native Blood signup service. It uses an embedded NSQ-compatible listener, not the PostgreSQL queue in the older storefront. It needs no Docker, installed `nsqd`, Redis, frontend build or cloud account.
 
-For [two services in the same Run](examples/onboarding/README.md), start users and leave mailer cold. A typed HTTP or CLI caller publishes to `signups`. The service that subscribes by name wakes when there is eligible work. The app also includes an opt-in cron job on users.
+For [two services in the same Run](examples/onboarding/README.md), start users and leave mailer cold. A typed HTTP or CLI caller publishes to `signups`. The service that subscribes by name wakes when there is eligible work. The app also includes an opt-in cron job on users and a [checked policy](examples/onboarding/README.md#follow-personal-data) about where personal data can flow.
 
 For [native local cron](examples/cron/README.md), declare `senketsu.cron.Job` constants and serve ordinary HTTP endpoints. The same CLI's Run session schedules opt-in jobs and sends real requests. It needs no application database. The storefront's `bin/senketsu cron` callback below is a separate, older example.
 

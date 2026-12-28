@@ -1,5 +1,9 @@
 # Check declared resource access
 
+For CEL rules evaluated against native applications by the installed
+`.senketsu/bin/senketsu`, see [local policies](../docs/local-policies.md).
+The file-based permission audit below is a different command.
+
 `bin/senketsu policy check` is a **local CI check**, not runtime authorization. It reads a compiled Blood catalog and a JSON policy. It never deploys, changes IAM, deletes data or starts services. `run` does not read the policy. For the storefront Compose release gate, [protect the deployment project](../deploy/changes.md). A successful check or `--confirm-remove` here is not a deployment approval.
 
 ```sh

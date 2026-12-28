@@ -1,0 +1,278 @@
+namespace apppolicy
+
+priv struct Var { name: str, ty: str }
+
+fn checked(text: str, subjects: Vec<str>, condition: bool) -> Expr fails { Issue } {
+    let vars: Vec<Var> = [Var { name: "app", ty: "App" }, Var { name: "domain", ty: "Domain" }]
+    if !subjects.is_empty() {
+        vars.push(Var { name: "self", ty: if subjects.len() == 1 { subject_type(subjects[0]) } else { "subject" } })
+    }
+    let expr = parse(text)?
+    expr.check(subjects, vars, 0)?
+    if condition && !boolean_type(expr.ty) { fail issue("must evaluate to a bool, got ${article(expr.ty)}") }
+    move expr
+}
+
+fn boolean_type(ty: str) -> bool { ty == "bool" || ty == "dyn" }
+
+priv fn article(ty: str) -> str {
+    if !ty.is_empty() && "aeioAEIO".contains(ty[..1]) { "an $ty" } else { "a $ty" }
+}
+
+priv fn joined(names: Vec<str>) -> str {
+    if names.len() <= 1 { return std.text.join(names, "") }
+    let first = names.clone()
+    let last = first.pop() ?? return ""
+    "${std.text.join(first, ", ")} and $last"
+}
+
+priv fn shared(subjects: Vec<str>) -> Vec<str> {
+    let common: Vec<str> = []
+    for (key, ty) in fields(subject_type(subjects[0])).entries() {
+        if subjects.all({ s => fields(subject_type(s)).lookup(key) == .Some(ty.clone()) }) { common.push(key.clone()) }
+    }
+    common.sort()
+    move common
+}
+
+fn iteration(name: str) -> bool {
+    match name {
+        "all" | "exists" | "existsOne" | "exists_one" | "map" | "filter" => true,
+        _ => false,
+    }
+}
+
+priv fn element(ty: str, at: u64) -> str fails { Issue } {
+    if ty == "dyn" { return "dyn" }
+    if ty.starts_with("list of ") { return ty[8..].clone() }
+    if ty.starts_with("map of ") {
+        let (key, _) = map_parts(ty)
+        return key
+    }
+    fail issue("cannot iterate over $ty; expected a list or map", at)
+}
+
+priv fn Expr.check(mut e: Expr, subjects: Vec<str>, vars: Vec<Var>, depth: u64) fails { Issue } {
+    if depth > 96 { fail issue("expression too deep", e.at) }
+    if e.form is .Literal { return }
+    if e.form is .Method && iteration(e.word) {
+        if e.args.len() != 3 && !(e.word == "map" && e.args.len() == 4) || !(e.args[1].form is .Name) {
+            fail issue("expected ${e.word}(variable, expression)", e.at)
+        }
+        e.args[0].check(subjects, vars, depth + 1)?
+        let item = element(e.args[0].ty, e.args[0].at)?
+        let scope = vars.clone()
+        scope.push(Var { name: e.args[1].word.clone(), ty: item.clone() })
+        for i in 2..e.args.len() {
+            e.args[i].check(subjects, scope, depth + 1)?
+            if (e.word != "map" || i + 1 < e.args.len()) && !boolean_type(e.args[i].ty) {
+                fail issue("`${e.word}` requires a bool predicate", e.args[i].at)
+            }
+        }
+        e.ty = match e.word {
+            "filter" | "map" => "list of dyn",
+            _ => "bool",
+        }
+        return
+    }
+    for i in 0..e.args.len() { e.args[i].check(subjects, vars, depth + 1)? }
+    e.ty = e.infer(subjects, vars)?
+}
+
+priv fn Expr.infer(e: Expr, subjects: Vec<str>, vars: Vec<Var>) -> str fails { Issue } {
+    let op = e.word
+    let args = e.args
+    match e.form {
+        .Name => {
+            let names = Vec.new<str>()
+            for i in 0..vars.len() {
+                let v = vars[vars.len() - i - 1]
+                if v.name == op { return v.ty.clone() }
+                names.push(v.name.clone())
+            }
+            if is_message(op) || !enum_names(op).is_empty() { return "type $op" }
+            if kinds().contains(op) {
+                let field = match op { "resource_link" => "resource", "service_link" => "caller",
+                    "subscription_link" => "topic", "exposure_link" => "gateway", _ => "name" }
+                fail issue("unknown name `$op`; use `self` to refer to the policy subject (e.g. `self.$field` instead of `$op.…`)", e.at)
+            }
+            names.sort()
+            let hint = closest(op, names)
+            if hint.is_empty() { hint = "; available variables are `${std.text.join(names, "`, `")}`" }
+            fail issue("unknown name `$op`$hint", e.at)
+        },
+        .Select => e.select_type(subjects)?,
+        .Index => {
+            let base = args[0].ty
+            let key = args[1].ty
+            if base == "dyn" { return "dyn" }
+            if base.starts_with("list of ") {
+                if key != "int" && key != "uint" && key != "dyn" { fail issue("list index must be an int", e.at) }
+                return base[8..].clone()
+            }
+            if base.starts_with("map of ") {
+                let (_, value) = map_parts(base)
+                return value
+            }
+            fail issue("cannot index into $base", e.at)
+        },
+        .List | .Map => {
+            let key = ""
+            let value = ""
+            for i in 0..args.len() {
+                if e.form is .Map && i % 2 == 0 { key = join_types(key, args[i].ty) }
+                else { value = join_types(value, args[i].ty) }
+            }
+            if key.is_empty() { key = "dyn" }
+            if value.is_empty() { value = "dyn" }
+            if e.form is .Map { "map of $key to $value" } else { "list of $value" }
+        },
+        .Choose => {
+            if !boolean_type(args[0].ty) { fail issue("`?:` requires a bool", args[0].at) }
+            join_types(args[1].ty, args[2].ty)
+        },
+        .Unary => {
+            if op == "!" && !boolean_type(args[0].ty) { fail issue("`!` requires a bool", e.at) }
+            if op == "!" { "bool" } else { args[0].ty.clone() }
+        },
+        .Binary => e.binary_type()?,
+        .Call | .Method => e.function_type()?,
+        .Literal => e.ty.clone(),
+    }
+}
+
+priv fn Expr.select_type(e: Expr, subjects: Vec<str>) -> str fails { Issue } {
+    let base = e.args[0].ty
+    let key = e.word
+    if base == "dyn" { return "dyn" }
+    if base.starts_with("map of ") {
+        let (k, v) = map_parts(base)
+        if k == "string" || k == "dyn" { return v }
+    }
+    if base.starts_with("type ") {
+        let parent = base[5..]
+        let values = enum_names(parent)
+        if values.contains(key) { return parent.clone() }
+        let path = "$parent.$key"
+        if !enum_names(path).is_empty() || is_message(path) { return "type $path" }
+        fail issue("$parent has no value `$key`${closest(key, values)}", e.at)
+    }
+    if base == "subject" {
+        let have: Vec<str> = []
+        let missing: Vec<str> = []
+        let ty = ""
+        for kind in subjects {
+            let set = fields(subject_type(kind))
+            if set.lookup(key) is .Some(found) {
+                if !ty.is_empty() && found != ty {
+                    fail issue("`$key` has different types across subjects (${article(ty)} for ${joined(have)} and ${article(found)} for $kind)", e.at)
+                }
+                ty = found.clone()
+                have.push(kind.clone())
+            } else { missing.push(kind.clone()) }
+        }
+        if !missing.is_empty() {
+            let common = shared(subjects)
+            let names = Vec.new<str>()
+            for name in common { names.push("`$name`") }
+            let hint = if common.is_empty() { "they share no fields" } else { "shared fields are ${joined(names)}" }
+            if have.is_empty() {
+                let correction = closest(key, common)
+                if correction.is_empty() { correction = "; $hint" }
+                fail issue("none of this policy's subjects have a field `$key`$correction", e.at)
+            }
+            let yes = if have.len() == 1 { "has" } else { "have" }
+            let no = if missing.len() == 1 { "doesn't" } else { "don't" }
+            fail issue("`$key` is not present on all subjects (${joined(have)} $yes it, ${joined(missing)} $no); $hint. To access `$key`, target only ${joined(have)}", e.at)
+        }
+        return ty
+    }
+    let options = fields(base)
+    if options.is_empty() { fail issue("${article(base)} has no fields (cannot access `$key`)", e.at) }
+    let keys = options.keys()
+    keys.sort()
+    if options.lookup(key) is .Some(found) { return found.clone() }
+    fail issue("$base has no field `$key`${closest(key, keys)}", e.at)
+}
+
+priv fn Expr.binary_type(e: Expr) -> str fails { Issue } {
+    let a = e.args[0].ty
+    let b = e.args[1].ty
+    match e.word {
+        "&&" | "||" => {
+            for arg in e.args {
+                if !boolean_type(arg.ty) { fail issue("`${e.word}` requires a bool, not ${article(arg.ty)}", arg.start) }
+            }
+            "bool"
+        },
+        "==" | "!=" => {
+            if !compatible(a, b) {
+                for i in 0..2u64 {
+                    let ty = e.args[i].ty
+                    let other = e.args[1 - i]
+                    let values = enum_names(ty)
+                    if other.form is .Literal && other.ty == "string" && !values.is_empty() {
+                        let hint = if values.contains(other.word) { "write $ty.${other.word}" }
+                            else { "write one of its values, like $ty.${values[1]}" }
+                        fail issue("cannot compare ${article(ty)} with string ${std.json.encode(other.word)}; $hint", e.at)
+                    }
+                }
+                fail issue("cannot compare ${article(a)} with ${article(b)}; values of these types are never equal", e.at)
+            }
+            "bool"
+        },
+        "<" | ">" | "<=" | ">=" => {
+            for arg in e.args {
+                let t = arg.ty
+                if !compatible(a, b) || !(numeric(t) || t == "dyn" || t == "string" || t == "bytes" ||
+                    t == "duration" || t == "timestamp" || !enum_names(t).is_empty()) {
+                    fail issue("cannot compare $a and $b for ordering", e.at)
+                }
+            }
+            "bool"
+        },
+        "in" => {
+            if !compatible(a, element(b, e.at)?) { fail issue("cannot search for $a in $b", e.at) }
+            "bool"
+        },
+        "+" if a == b && (a == "string" || a == "bytes" || a == "duration" || a.starts_with("list of ")) => a.clone(),
+        "+" if a.starts_with("list of ") && b.starts_with("list of ") => "list of dyn",
+        _ if a == b && numeric(a) => a.clone(),
+        _ => "dyn",
+    }
+}
+
+priv fn Expr.function_type(e: Expr) -> str fails { Issue } {
+    let method = e.form is .Method
+    let name = e.word
+    match name {
+        "has" if !method => {
+            if e.args.len() != 1 || !(e.args[0].form is .Select) || e.args[0].args[0].ty.starts_with("type ") {
+                fail issue("`has()` takes a field", e.at)
+            }
+            "bool"
+        },
+        "within" | "glob" | "reaches" if !method => {
+            let wanted: Vec<str> = match name {
+                "within" => ["string", "Domain"],
+                "glob" => ["string", "string"],
+                _ => ["Service"],
+            }
+            if e.args.len() != wanted.len() { fail issue("`$name` expects ${wanted.len()} arguments, got ${e.args.len()}", e.at) }
+            for i in 0..wanted.len() {
+                if !compatible(e.args[i].ty, wanted[i]) {
+                    fail issue("argument ${i + 1} of `$name` must be ${wanted[i]}, not ${e.args[i].ty}", e.at)
+                }
+            }
+            if name == "reaches" { "list of Resource" } else { "bool" }
+        },
+        "size" => "int",
+        "contains" | "startsWith" | "endsWith" | "matches" => "bool",
+        "int" | "uint" | "double" | "string" | "bool" | "bytes" | "duration" | "timestamp" if !method => name.clone(),
+        "dyn" | "type" if !method => "dyn",
+        "lowerAscii" | "upperAscii" | "trim" | "replace" | "substring" | "charAt" | "join" if method => "string",
+        "indexOf" | "lastIndexOf" if method => "int",
+        "split" if method => "list of string",
+        _ => fail issue("unknown ${if method { "method" } else { "function" }} `$name`", e.at),
+    }
+}

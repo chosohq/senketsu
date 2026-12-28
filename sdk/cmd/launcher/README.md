@@ -140,6 +140,10 @@ for the repeated compiler checks and process launches.
 
 ## Selection and process boundaries
 
+- [Architectural policies](../../../docs/local-policies.md) use `policy check`,
+  `policy list` and `policy eval` on the selected source graph. This is not
+  the repository adapter's offline permission audit. Run observes policy
+  changes without turning a denial into a process or broker decision.
 - Repeat `.senketsu/bin/senketsu setup` after changing the tool sources or
   their dependencies. Bootstrap locks setup, fetches locked dependencies
   and installs frozen native dev builds by rename. The launcher locates
