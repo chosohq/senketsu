@@ -1,0 +1,174 @@
+namespace openapi_gen
+
+priv const PLAN: str = r#"{"app":"shop","services":[{"name":"library","routes":[
+    {"method":"POST","path":"/save/{id}"},{"method":"GET","path":"/hidden"}
+]}],"gateways":[{"name":"api","expose":[{"service":"library","path":"/v1/{id}","rewrite":"/save/{id}"}]}]}"#
+
+priv const SPEC: str = r#"openapi: 3.1.0
+info: {title: Test, version: '1'}
+x-encore: {sensitive: true}
+paths:
+  /save/{id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+    post:
+      operationId: save
+      x-encore: {sensitive: false}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Message'}
+      responses:
+        201:
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Message'}
+  /hidden:
+    get:
+      operationId: hidden
+      responses:
+        200: {description: ok, content: {application/json: {schema: {type: integer}}}}
+components:
+  schemas:
+    Message:
+      type: object
+      properties:
+        nested: {type: array, items: {$ref: '#/components/schemas/Secret', x-encore: {sensitive: false}}}
+        pin: {$ref: '#/components/schemas/Secret'}
+        visible: {type: string, format: password, writeOnly: true}
+    Secret:
+      type: object
+      x-encore: {sensitive: true}
+      properties: {value: {type: string}}
+"#
+
+test "CLI arity, selectors and recovery across edits without retaining other service state" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("plan", PLAN)?
+        std.sys.write_text("api.yaml", SPEC)?
+        for mode in ["internal", "gateway", "recording", "routes"] {
+            let args: Vec<str> = [mode.clone(), "plan"]
+            if mode != "routes" { args.append_cloned(["library", "api.yaml", "shop.test_api"]) }
+            let .Some(cmd) = command(args) else { assert false; return }
+            let expected = generate(cmd)?.source
+            args.push("--gateway")
+            assert command(args).is_none()
+            args.push("")
+            assert command(args).is_none()
+            args[args.len() - 1] = "api"
+            if mode == "gateway" || mode == "routes" {
+                let .Some(selected) = command(args) else { assert false; return }
+                assert generate(selected)?.source == expected
+            } else { assert command(args).is_none() }
+            if mode == "routes" {
+                assert expected.contains("\"public_path\":\"/v1/{id}\"") && !expected.contains("operationId")
+                continue
+            }
+            if mode == "gateway" { assert !expected.contains("Client.hidden") && expected.contains("Client.save") }
+            if mode == "internal" { assert expected.contains("Client.hidden") }
+            if mode == "recording" { assert !expected.contains("Client.") && expected.contains("pub fn policy()") }
+            for broken in [SPEC.replace("operationId: hidden", "operationId: save"), "a: [", SPEC.replace("hidden\n", "bad-name\n")] {
+                std.sys.write_text("api.yaml", broken)?
+                assert (try generate(cmd)).is_err()
+                std.sys.write_text("api.yaml", SPEC)?
+                assert generate(cmd)?.source == expected
+            }
+        }
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        std.sys.write_text("plan", "x".repeat(1_048_577))?
+        assert (try read("plan", true)).is_err()
+        assert (try read("absent", false)).is_err()
+    }
+}
+
+priv fn compile_policy(spec: str) -> senketsu.RecordingPolicy fails { openapi_reader.Invalid } {
+    let plan = openapi_reader.document("plan", PLAN, true)?
+    let routes = openapi_reader.catalog(plan, "library")?
+    let api = openapi_reader.strict(openapi_reader.document("service.yaml", spec)?, routes, true)?
+    policy(api, "library")?
+}
+
+test "sensitive reuses, competing responses and invalid policy owners fail closed" {
+    let extra = "        default: {description: other, content: {application/json: {schema: {type: string}}}}\n"
+    let retained = compile_policy(SPEC.replace("  /hidden:", "${extra}  /hidden:"))?
+    let hidden = retained.endpoints[0]
+    assert hidden.sensitive && hidden.request.is_empty() && hidden.response.is_empty()
+    let rule = retained.endpoints[1]
+    assert !rule.sensitive && rule.response.is_empty() && rule.request.len() == 5
+    assert rule.request[2].path == "/nested/*" && rule.request[2].kind == "mask"
+    assert rule.request[3].path == "/pin" && rule.request[3].kind == "mask"
+    assert rule.request[4].path == "/visible" && rule.request[4].kind == "string"
+    let plan = std.json.decode<senketsu.Catalog>(PLAN)?
+    plan.services[0].recording = .Some(retained.clone())
+    plan.validate()?
+    retained.service = "other"
+    plan.services[0].recording = .Some(move retained)
+    assert (try plan.validate()).is_err()
+}
+
+priv layer Echo: senketsu.Application needs { std.sys.Clock } {
+    fn handle(service: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {
+        if service != "library" || req.pattern != "/save/{id}" || req.header("X-Pin") != .Some("canary-header") ||
+            (std.bytes.to_str(req.path()) ?? "") != "/save/canary-id" || (std.bytes.to_str(req.query()) ?? "") != "q=canary-query" {
+            return http.Response.status(400)
+        }
+        let body = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+        ctx.log_json(.Request, req.body_bytes())
+        ctx.log_json(.Response, body)
+        http.Response.ok(body.clone()).with_header("X-Pin", "canary-reply")
+    }
+}
+
+priv fn echo(port: u16, body: str) -> bool needs { http.Client } {
+    let req = http.ClientRequest.post("http://127.0.0.1:$port/v1/canary-id?q=canary-query")
+        .with_json_body(body).with_timeout(http.ClientTimeout { total_ms: 5000 })
+        .with_header("X-Pin", "canary-header") ?? return false
+    let reply = http.Client.execute(req) ?? return false
+    reply.status == 200 && reply.header("X-Pin") == .Some("canary-reply") && (reply.text() ?? "") == body
+}
+
+priv fn serve(plan: senketsu.Catalog, listener: std.os.Fd, stop: std.sync.Atomic<bool>) -> bool
+    needs { senketsu.Telemetry, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll } {
+    let gateway = plan.select_gateway("api") ?? return false
+    provide { Echo, senketsu.Gateway.Explicit(move gateway) } {
+        http.serve_on(listener, tick_ms: .Some(5), drain_ms: 100) { _ =>
+            if stop.load(.Acquire) { .Stop } else { .Continue }
+        } ?? return false
+        true
+    }
+}
+
+test "real rewritten service receives original data while safe copies withhold invalid payloads and recover" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, senketsu.Telemetry.Local,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let plan = std.json.decode<senketsu.Catalog>(PLAN)?
+        plan.services[0].recording = .Some(compile_policy(SPEC)?)
+        plan.validate()?
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let good = r#"{"pin":{"value":"canary-1"},"visible":"ok","nested":[{"value":"canary-2"},{"value":"canary-3"}]}"#
+        let ok = scope {
+            let worker = fork { serve(plan, listener, stop) }
+            let passed = echo(port, good) && echo(port, r#"{"pin":"canary-a","p\u0069n":"canary-b"}"#)
+                && echo(port, r#"{"extra":"canary-extra"}"#) && echo(port, "canary-broken") && echo(port, good)
+            stop.store(true, .Release)
+            worker.join_ok() && passed
+        }
+        assert ok
+        let journal = senketsu.Telemetry.recent()
+        assert !journal.contains("canary")
+        let rows = std.json.decode<Vec<senketsu.Trace>>(journal)?
+        assert rows.len() == 5
+        for i in 0..rows.len() {
+            let row = rows[i]
+            assert row.spans.len() == 3 && row.spans[0].name == "save" && row.service == "library"
+            let safe = r#"{"pin":"[REDACTED]","visible":"ok","nested":["[REDACTED]","[REDACTED]"]}"#
+            let expected = if i == 0 || i == 4 { safe } else { "[WITHHELD]" }
+            assert row.spans[1].detail == expected && row.spans[2].detail == expected
+        }
+    }
+}

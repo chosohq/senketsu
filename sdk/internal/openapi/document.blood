@@ -1,0 +1,112 @@
+namespace openapi_reader
+
+pub const MAX_BYTES: u64 = 1_048_576
+priv const MAX_DEPTH: u64 = 32
+
+pub struct Invalid {
+    pub reason: str,
+    pub location: str = "",
+}
+
+pub struct Document {
+    pub file: str,
+    pub source: str,
+    pub json: str,
+}
+
+priv fn bad(reason: str, at: str = "#") -> Invalid {
+    Invalid { reason: reason.clone(), location: at.clone() }
+}
+
+priv fn pointer(key: str) -> str {
+    std.text.replace(std.text.replace(key, "~", "~0"), "/", "~1")
+}
+
+priv fn nested(error: Invalid, key: str) -> Invalid {
+    let suffix = std.text.strip_prefix(error.location, "#") ?? ""
+    bad(error.reason, "#/${pointer(key)}$suffix")
+}
+
+priv struct JsonMember { key: str, value: std.json.DocNode }
+
+priv fn canonical(node: std.json.DocNode, depth: u64, mut out: std.bytes.Bytes) fails { Invalid } {
+    if depth > MAX_DEPTH { fail bad("JSON nesting limit exceeded") }
+    if node.is_object() {
+        let members: Vec<JsonMember> = Vec.with_capacity(node.len())
+        let fields = node.fields()
+        while fields.next(node) is .Some(f) {
+            members.push(JsonMember { key: f.key_str(), value: f.value })
+        }
+        members.sort_by { a, b => a.key.cmp(b.key) }
+        out.push_byte('{')
+        for i in 0..members.len() {
+            if i > 0 {
+                if members[i - 1].key == members[i].key {
+                    fail bad("duplicate JSON key or multiple documents", "#/${pointer(members[i].key)}")
+                }
+                out.push_byte(',')
+            }
+            std.json.push_str(mut out, members[i].key)
+            out.push_byte(':')
+            canonical(members[i].value, depth + 1, mut out) catch {
+                Invalid { reason, location } => fail nested(Invalid { reason, location }, members[i].key)
+            }
+        }
+        out.push_byte('}')
+    } else if node.is_array() {
+        let elems = node.elems()
+        out.push_byte('[')
+        let start = out.len()
+        let index: u64 = 0
+        while elems.next(node) is .Some(child) {
+            if out.len() != start { out.push_byte(',') }
+            canonical(child, depth + 1, mut out) catch {
+                Invalid { reason, location } => fail nested(Invalid { reason, location }, "$index")
+            }
+            index += 1
+        }
+        out.push_byte(']')
+    } else if node.is_number() {
+        out.push_bytes(node.raw_bytes())
+    } else {
+        node.encode_into(mut out)
+    }
+}
+
+priv fn json_text(input: [u8]) -> str fails { Invalid } {
+    let doc = std.json.Doc.parse_bytes_with(input, max_depth: MAX_DEPTH + 1, surrogates: .Reject) catch {
+        std.json.Bad { at, expected, .. } => {
+            let line: u64 = 1
+            let start: u64 = 0
+            let empty = at == input.len()
+            for i in 0..std.num.min(at, input.len()) {
+                if input[i] == 10 { line += 1; start = i + 1 }
+                if !std.text.is_ascii_space(input[i]) { empty = false }
+            }
+            let reason = if expected == "the end of the input" { "duplicate JSON key or multiple documents" }
+                else if expected.contains("nesting") { "JSON nesting limit exceeded" }
+                else if empty { "empty JSON input" }
+                else { "invalid JSON" }
+            fail bad(reason, ":$line:${at - start + 1}")
+        }
+    }
+    if !doc.root().is_object() { fail bad("expected a JSON object") }
+    let out = std.bytes.Bytes.new()
+    canonical(doc.root(), 0, mut out)?
+    out.to_str() ?? fail bad("invalid JSON encoding")
+}
+
+pub fn document(file: str, input: [u8], plan: bool = false) -> Document fails { Invalid } {
+    if input.len() > MAX_BYTES { fail bad("expected a local file of at most 1 MiB") }
+    let json = if plan || file.ends_with(".json") { json_text(input)? } else {
+        normalize(input) catch {
+            yaml.Error { line, col, msg, .. } => fail bad("invalid YAML at $line:$col: $msg", ":$line:$col")
+            Invalid { reason, location } => fail Invalid { reason, location }
+        }
+    }
+    Document { file: file.clone(), source: std.text.from_utf8_slice(input) ?? fail bad("invalid UTF-8"), json }
+}
+
+pub fn Document.parse(doc: Document) -> std.json.Doc fails { Invalid } {
+    std.json.Doc.parse(doc.json) ?? fail bad("invalid canonical JSON")
+}

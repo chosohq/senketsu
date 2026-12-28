@@ -1,0 +1,212 @@
+namespace openapi_reader
+
+pub struct Operation {
+    pub name: str,
+    pub path: str,
+    pub method: str,
+    pub params: Vec<Field> = [],
+    pub query: Vec<Field> = [],
+    pub request: Option<Wire> = .None,
+    pub response: Wire,
+    pub sensitive: bool,
+    pub ambiguous: bool,
+}
+
+priv struct Parameter { location: str, field: Field }
+
+priv fn header_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn parameters(parent: std.json.DocNode, at: str, recording: bool) -> Vec<Parameter> fails { Invalid } {
+    let list = parent.get("parameters") ?? return []
+    if !list.is_array() || list.len() > 32 { fail bad("expected at most 32 parameters", "$at/parameters") }
+    let result: Vec<Parameter> = []
+    let elems = list.elems()
+    while elems.next(list) is .Some(param) {
+        let path = "$at/parameters/${result.len()}"
+        object(param, ["name", "in", "schema", "required", "description", "x-encore"], "parameter", path)?
+        let name = text(param, "name")
+        let location = text(param, "in")
+        let required = if param.get("required") is .Some(value) {
+            value.as_bool() ?? fail bad("invalid path or query parameter", path)
+        } else { false }
+        if !(((location == "path" && required || location == "query") && identifier(name))
+            || (recording && location == "header" && header_name(name))) {
+            fail bad("invalid path or query parameter", path)
+        }
+        let node = param.get("schema") ?? fail bad("invalid or unsupported scalar schema", path)
+        let wire = scalar(node, "$path/schema")?
+        if wire.kind == "number" { fail bad("unsupported parameter type", path) }
+        result.push(Parameter { location, field: Field { name, wire, required } })
+    }
+    move result
+}
+
+priv fn bind(mut op: Operation, names: Vec<str>, shared: Vec<Parameter>, local: Vec<Parameter>, at: str) fails { Invalid } {
+    let seen = Set.new<str>()
+    let params = Map.new<str, Field>()
+    for list in [shared.view_of(), local.view_of()] {
+        for p in list {
+            if !seen.insert("${p.location}:${p.field.name}") { fail bad("duplicate parameter", at) }
+            if p.location == "query" { op.query.push(p.field.clone()) }
+            if p.location == "path" { params.insert(p.field.name.clone(), p.field.clone()) }
+        }
+    }
+    let message = "path parameters must match template segments exactly"
+    if names.len() > 16 || params.len() != names.len() { fail bad(message, at) }
+    for name in names {
+        let field = params.remove(name) ?? fail bad(message, at)
+        op.params.push(move field)
+    }
+    op.query.sort_by { a, b => a.name.cmp(b.name) }
+}
+
+priv fn json_body(parent: std.json.DocNode, at: str) -> (Wire, str) fails { Invalid } {
+    let content = parent.get("content") ?? fail bad("expected application/json content", at)
+    if content.len() != 1 { fail bad("expected application/json content", at) }
+    let media = content.get("application/json") ?? fail bad("expected application/json content", at)
+    object(media, ["schema"], "JSON media type", "$at/content/application~1json")?
+    let node = media.get("schema") ?? fail bad("expected a JSON schema", at)
+    (schema(node, "$at/content/application~1json/schema")?, node.encode())
+}
+
+priv fn headers(list: std.json.DocNode, at: str) fails { Invalid } {
+    if !list.is_object() || list.len() > 32 { fail bad("invalid response headers", at) }
+    let fields = list.fields()
+    while fields.next(list) is .Some(field) {
+        let key = field.key_str()
+        if !header_name(key) { fail bad("invalid header name", at) }
+        object(field.value, ["description", "schema", "x-encore"], "header", "$at/$key")?
+        let node = field.value.get("schema") ?? fail bad("invalid or unsupported scalar schema", "$at/$key")
+        let _ = scalar(node, "$at/$key/schema")?
+    }
+}
+
+priv fn status(key: str) -> bool {
+    key == "default" || (key.len() == 3 && key.byte(0) >= '1' && key.byte(0) <= '5'
+        && std.text.is_ascii_digit(key.byte(1)) && std.text.is_ascii_digit(key.byte(2)))
+}
+
+priv fn responses(op: std.json.DocNode, at: str, recording: bool) -> (Wire, bool) fails { Invalid } {
+    let list = op.get("responses") ?? fail bad("expected responses", at)
+    if !list.is_object() { fail bad("expected responses", at) }
+    let entries = list.fields()
+    let success: Option<Wire> = .None
+    let message = "expected one JSON success response (200..203)"
+    let first = ""
+    let ambiguous = false
+    while entries.next(list) is .Some(entry) {
+        let code = entry.key_str()
+        if !status(code) { fail bad("invalid response status", at) }
+        let path = "$at/responses/$code"
+        let response = entry.value
+        object(response, ["description", "content", "headers"], "response", path)?
+        if response.get("description").is_none() { fail bad("missing response description", path) }
+        if response.get("headers") is .Some(named) {
+            if !recording { fail bad("unsupported response headers", path) }
+            headers(named, "$path/headers")?
+        }
+        let body: Option<Wire> = .None
+        if response.get("content").is_some() {
+            let (wire, signature) = json_body(response, path)?
+            body = .Some(move wire)
+            if first.is_empty() { first = move signature }
+            else if signature != first { ambiguous = true }
+        }
+        if code.starts_with("2") {
+            if success.is_some() || body.is_none() || code.byte(1) != '0' || code.byte(2) > '3' { fail bad(message, path) }
+            success = move body
+        }
+    }
+    (success ?? fail bad(message, at), ambiguous)
+}
+
+priv fn path_parameters(path: str, at: str) -> Vec<str> fails { Invalid } {
+    let message = "invalid path; parameters must be whole segments"
+    if path == "/" { return [] }
+    if path.len() > 2048 || !path.starts_with("/") { fail bad(message, at) }
+    let result: Vec<str> = []
+    for part in path[1..].clone().split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail bad(message, at) }
+        if part.starts_with("{") && part.ends_with("}") {
+            let name = part[1..part.len() - 1]
+            if name.is_empty() || !std.text.is_ascii_alpha(name.byte(0)) { fail bad(message, at) }
+            for i in 1..name.len() {
+                let b = name.byte(i)
+                if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '_' { fail bad(message, at) }
+            }
+            result.push(name.clone())
+            continue
+        }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '.' && b != '-' && b != '_' && b != '~' {
+                fail bad(message, at)
+            }
+        }
+    }
+    move result
+}
+
+priv fn operation(node: std.json.DocNode, path: str, method: str, names: Vec<str>, shared: Vec<Parameter>,
+    inherited: bool, recording: bool, at: str) -> Operation fails { Invalid } {
+    object(node, ["operationId", "parameters", "requestBody", "responses", "description", "summary", "x-encore"], "operation", at)?
+    let name = text(node, "operationId")
+    if !identifier(name) || name == "resolve" || name == "copy" || name == "clone" {
+        fail bad("missing or invalid operationId", "$at/operationId")
+    }
+    let local = parameters(node, at, recording)?
+    let input = node.get("requestBody")
+    let request: Option<Wire> = .None
+    if method == "GET" {
+        if input.is_some() { fail bad("GET cannot take a body", at) }
+    } else {
+        let body = input ?? fail bad("invalid or unsupported requestBody", at)
+        object(body, ["required", "content", "description"], "requestBody", "$at/requestBody")?
+        let flag = body.get("required") ?? fail bad("expected a required JSON request body", at)
+        if !(flag.as_bool() ?? false) { fail bad("expected a required JSON request body", at) }
+        let (value, _) = json_body(body, "$at/requestBody")?
+        request = .Some(move value)
+    }
+    let (response, ambiguous) = responses(node, at, recording)?
+    let op = Operation {
+        name, path: path.clone(), method: method.clone(), request, response, sensitive: sensitive(node, inherited), ambiguous,
+    }
+    bind(mut op, names, shared, local, at)?
+    move op
+}
+
+priv fn operations(paths: std.json.DocNode, routes: Set<str>, root: bool, recording: bool) -> Vec<Operation> fails { Invalid } {
+    if !paths.is_object() { fail bad("expected OpenAPI paths", "#/paths") }
+    let entries = paths.fields()
+    let result: Vec<Operation> = []
+    let ids = Set.new<str>()
+    while entries.next(paths) is .Some(entry) {
+        let path = entry.key_str()
+        let at = "#/paths/${pointer(path)}"
+        let names = path_parameters(path, at)?
+        let item = entry.value
+        object(item, ["get", "post", "put", "patch", "delete", "parameters", "summary", "description", "x-encore"],
+            "path item or HTTP method", at)?
+        let shared = parameters(item, at, recording)?
+        for verb in ["get", "put", "post", "delete", "patch"] {
+            let node = item.get(verb) ?? continue
+            let method = std.text.ascii_upper_str(verb)
+            let key = "$method $path"
+            if !routes.contains(key) { fail bad("undeclared catalog route: $key", "$at/$verb") }
+            let op = operation(node, path, method, names, shared, sensitive(item, root), recording, "$at/$verb") catch {
+                Invalid { reason, location } => fail bad("$key: $reason", location)
+            }
+            if !ids.insert(op.name.clone()) { fail bad("duplicate operationId", "$at/$verb/operationId") }
+            result.push(move op)
+        }
+    }
+    result.sort_by { a, b => a.name.cmp(b.name) }
+    move result
+}
