@@ -1,0 +1,167 @@
+namespace discovery
+
+priv fn app_fixture() -> App {
+    App { name: "signups", root: "examples/signups",
+        packages: [Member { name: "signups", root: "examples/signups", entry: "signups.main" }],
+        components: [Component { name: "users", root: "examples/signups/users", at: "senketsu.app.json:services[0]" }] }
+}
+
+priv fn define(mut defs: Map<str, Definition>, name: str, line: u64, text: str, edges: [str],
+    file: str = "users/events.blood") {
+    let d = Definition { caller: Caller { name: "signups.$name", kind: "fn", file: "examples/signups/$file", line },
+        text: "namespace signups;\n$text" }
+    for edge in edges { let _ = d.edges.insert(edge.clone()) }
+    defs.insert(d.caller.name.clone(), move d)
+}
+
+priv fn signup_defs() -> Map<str, Definition> {
+    let defs = Map.new<str, Definition>()
+    define(mut defs, "signups", 8, "fn signups() -> senketsu.pubsub.Topic<SignupEvent> {\n    senketsu.pubsub.Topic.new<SignupEvent>(\"signups\")\n}",
+        ["senketsu.pubsub.Topic", "senketsu.pubsub.Topic.new"])
+    define(mut defs, "welcome", 12, "fn welcome() -> senketsu.pubsub.Subscription<SignupEvent> {\n    senketsu.pubsub.Subscription.new(signups(), \"send-welcome\")\n}",
+        ["senketsu.pubsub.Subscription", "senketsu.pubsub.Subscription.new", "signups.signups"])
+    define(mut defs, "send_welcome", 16, "fn send_welcome(msg: senketsu.pubsub.Message<SignupEvent>) {}",
+        ["senketsu.pubsub.Message"])
+    define(mut defs, "signed_up", 21, "fn signed_up(user_id: str) {\n    let _ = signups().publish(SignupEvent { user_id })?\n}",
+        ["senketsu.pubsub.Topic.publish", "signups.signups"])
+    define(mut defs, "main", 4, "pub fn main() {\n    senketsu.pubsub.run(\"users\", welcome(), send_welcome)?\n}",
+        ["senketsu.pubsub.run", "signups.welcome", "signups.send_welcome"], "main.blood")
+    defs
+}
+
+test "signup compiler facts project publication, declaration receive and startup separately" {
+    let model = analyze(app_fixture(), signup_defs(), true)?
+    let .Some(sites) = model.sites else { assert false; return }
+    assert sites.len() == 2 && model.resources.len() == 2 && model.uses.len() == 2
+    assert sites[0].at == "examples/signups/users/events.blood:13" && sites[0].topic == "signups"
+    assert sites[0].name == "send-welcome" && sites[0].action == "consume" && sites[0].caller == "signups.welcome"
+    assert sites[1].at == "examples/signups/users/events.blood:22" && sites[1].column == 13
+    assert sites[1].action == "publish" && sites[1].caller == "signups.signed_up"
+    assert model.source.registrations.len() == 1
+    let r = model.source.registrations[0]
+    assert r.handler == "signups.send_welcome" && r.entry == "signups.main" && r.service == "users"
+    assert r.payload == "signups.SignupEvent" && r.binding == "signups.welcome"
+    assert r.ack_deadline_ms == 30000 && r.message_retention_ms == 604800000 && r.max_attempts == 100
+    assert r.min_retry_backoff_ms == 10000 && r.max_retry_backoff_ms == 600000
+    let raw = std.json.encode(model)
+    assert !raw.contains("max_concurrency") && !raw.contains("database") && !raw.contains("cache")
+}
+
+test "only compiler-resolved production calls grant publish, never comments or test inspection" {
+    let defs = signup_defs()
+    let _ = defs.remove("signups.signed_up")
+    let inspection = analyze(app_fixture(), defs, false)?
+    assert inspection.uses.len() == 1 && inspection.uses[0].action == "consume"
+    let text = r##"fn post() {
+        // signups().publish()
+        let _ = "signups().publish()"
+        let _ = r#"signups().publish()"#
+        /* signups().publish() */
+        let _ = signups().publish(msg)?
+        let _ = signups.signups().publish_with(msg, attrs)?
+    }"##
+    define(mut defs, "post", 30, text,
+        ["senketsu.pubsub.Topic.publish", "senketsu.pubsub.Topic.publish_with", "signups.signups"])
+    let projected = analyze(app_fixture(), defs, true)?
+    let .Some(sites) = projected.sites else { assert false; return }
+    assert projected.uses.len() == 2 && sites.len() == 3
+    assert sites[1].at == "examples/signups/users/events.blood:35"
+    assert sites[2].at == "examples/signups/users/events.blood:36"
+    define(mut defs, "post", 30, text, ["senketsu.pubsub.Topic.publish", "senketsu.pubsub.Topic.publish_with"])
+    assert (try analyze(app_fixture(), defs, true)) is .Err(_)
+    let caller = Caller { kind: "fn", name: "signups.post", line: 9, file: "examples/signups/users/events_tests.blood" }
+    assert !caller.accept(app_fixture())
+    caller.file = "examples/signups/users/events.blood"
+    caller.kind = "test"
+    assert !caller.accept(app_fixture())
+}
+
+test "reject unresolved, computed, shadowed or foreign Pub/Sub declarations and recover" {
+    for i in 0..12 {
+        let defs = signup_defs()
+        let name = ["signups", "welcome", "welcome", "welcome", "main", "main", "main", "main", "send_welcome",
+            "signed_up", "signed_up", "signed_up"][i]
+        let symbol = "signups.$name"
+        let def = defs.remove(symbol) ?? fail problem(symbol, "missing fixture")
+        match i {
+            0 => def.text = def.text.replace("\"signups\"", "topic_name()"),
+            1 => def.text = def.text.replace("\"send-welcome\"", "queue_name()"),
+            2 => def.text = def.text.replace("signups()", "missing()"),
+            3 => def.text = def.text.replace("SignupEvent", "OtherEvent"),
+            4 => def.text = def.text.replace("\"users\"", "\"admin\""),
+            5 => def.text = def.text.replace("send_welcome", "missing"),
+            6 => def.text = def.text.replace("welcome()", "other()"),
+            7 => { let _ = def.edges.remove("signups.send_welcome") },
+            8 => def.caller.file = "examples/signups/elsewhere.blood",
+            9 => def.text = def.text.replace("signups().publish", "borrowed.publish"),
+            10 => def.text = def.text.replace("signups().publish", "other.signups().publish"),
+            _ => def.caller.file = "examples/signups/elsewhere.blood",
+        }
+        defs.insert(symbol, move def)
+        assert (try analyze(app_fixture(), defs, false)).is_err()
+    }
+    let defs = signup_defs()
+    let main = defs.remove("signups.main") ?? fail problem("main", "missing fixture")
+    assert (try analyze(app_fixture(), defs, false)).is_err()
+    defs.insert("signups.main", move main)
+    assert analyze(app_fixture(), defs, false)?.source.registrations.len() == 1
+}
+
+test "reject duplicate normalized declarations with both sites" {
+    let defs = signup_defs()
+    define(mut defs, "second", 1, "fn second() -> senketsu.pubsub.Subscription<SignupEvent> { senketsu.pubsub.Subscription.new(signups(), \"send_welcome\") }",
+        ["senketsu.pubsub.Subscription", "senketsu.pubsub.Subscription.new", "signups.signups"], "users/duplicate.blood")
+    let .Err(e) = try analyze(app_fixture(), defs, true) else { assert false; return }
+    assert e.message.contains("ENC0005") && e.message.contains("duplicate.blood:1:") && e.message.contains("events.blood:13:")
+    let _ = defs.remove("signups.second")
+    define(mut defs, "other", 7, "fn other() -> senketsu.pubsub.Topic<SignupEvent> { senketsu.pubsub.Topic.new<SignupEvent>(\"signups\") }",
+        ["senketsu.pubsub.Topic", "senketsu.pubsub.Topic.new"], "users/other.blood")
+    let .Err(duplicate) = try analyze(app_fixture(), defs, true) else { assert false; return }
+    assert duplicate.message.contains("ENC0005") && duplicate.message.contains("other.blood:7:") && duplicate.message.contains("events.blood:9:")
+}
+
+test "a checked graph refuses stale lifecycle, grant and handler data and duplicate JSON keys" {
+    let report = analyze(app_fixture(), signup_defs(), false)?
+    let raw = std.json.encode(report)
+    check_model(raw, raw, "examples/signups")?
+    for value in ["users", "publish", "send-welcome", "signups.send_welcome", "signups.main", "30000", "604800000", "10000"] {
+        let changed = raw.replace(value, "1")
+        assert changed != raw && (try check_model(raw, changed, "examples/signups")).is_err()
+    }
+    let extra = raw.replace("\"uses\":[", "\"uses\":[{\"service\":\"users\",\"kind\":\"database\",\"name\":\"signups\",\"action\":\"write\"},")
+    assert (try check_model(raw, extra, "examples/signups")).is_err()
+    assert (try check_model(raw, raw.replace("\"app\":", "\"app\":\"other\",\"app\":"), "examples/signups")).is_err()
+    check_model(raw, raw, "examples/signups")?
+}
+
+test "publisher placement changes only the publisher grant" {
+    let app = app_fixture()
+    app.components.push(Component { name: "accounts", root: "examples/signups/accounts", at: "manifest:1" })
+    let defs = signup_defs()
+    let original = analyze(app, defs, false)?
+    let publisher = defs.remove("signups.signed_up") ?? fail problem("publisher", "missing fixture")
+    publisher.caller.file = "examples/signups/accounts/events.blood"
+    defs.insert("signups.signed_up", move publisher)
+    let model = analyze(app, defs, false)?
+    assert model.uses.len() == 2 && model.uses.any({ u => u.action == "publish" && u.service == "accounts" })
+    assert model.uses.any({ u => u.action == "consume" && u.service == "users" })
+    assert std.json.encode(original.resources) == std.json.encode(model.resources)
+    assert std.json.encode(original.source) == std.json.encode(model.source)
+    assert (try check_model(std.json.encode(model), std.json.encode(original), app.root)).is_err()
+}
+
+test "compiler subprocess and catalog bounds are separate from the app environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_CATALOG", "stale")
+        std.sys.Env.Test.set("SENKETSU_DB_BOOKS", "not-in-compiler")
+        std.sys.Env.Test.set("SENKETSU_SECRET_KEY", "not-in-compiler")
+        let cmd = compiler_command("blood", ["check", "examples/signups"])
+        assert cmd.args == ["--frozen", "--json", "check", "examples/signups"]
+        let .Some(env) = cmd.env else { assert false; return }
+        assert env.all({ pair => !pair.starts_with("SENKETSU_") })
+    }
+    let exact = "{}"
+    exact.push(" ".repeat(MAX_CATALOG_BYTES - 2))
+    check_model("{}", exact, "root")?
+    assert (try check_model("{}", "$exact ", "root")).is_err()
+}

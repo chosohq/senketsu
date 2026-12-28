@@ -1,0 +1,179 @@
+namespace discovery
+
+@derive(std.Json)
+struct Caller {
+    name: str,
+    kind: str,
+    file: str,
+    line: u64,
+}
+
+fn Caller.at(c: Caller) -> str { "${c.file}:${c.line}" }
+
+fn Caller.accept(c: Caller, app: App) -> bool {
+    c.kind != "test" && !c.file.ends_with("/tests.blood") && !c.file.ends_with("_tests.blood") &&
+        !c.file.ends_with("_spec.blood") && app.packages.any({ p => within(c.file, p.root) })
+}
+
+struct Token {
+    text: str,
+    line: u64,
+    column: u64,
+}
+
+struct Source {
+    caller: Caller,
+    tokens: Vec<Token>,
+    pos: u64 = 0,
+}
+
+fn Source.at(s: Source) -> str {
+    let .Some(t) = s.tokens.get_view(s.pos) else { return s.caller.at() }
+    "${s.caller.file}:${t.line}"
+}
+
+fn Source.error(s: Source, reason: str) -> Error {
+    let .Some(t) = s.tokens.get_view(s.pos) else { return problem(s.caller.at(), reason) }
+    problem("${s.at()}:${t.column}", reason)
+}
+
+fn Source.is_next(s: Source, text: str) -> bool { s.pos < s.tokens.len() && s.tokens[s.pos].text == text }
+
+fn Source.take(mut s: Source, text: str) -> bool {
+    if !s.is_next(text) { return false }
+    s.pos += 1
+    true
+}
+
+fn Source.expect(mut s: Source, text: str) fails { Error } {
+    if !s.take(text) { fail s.error("expected '$text' in a direct Pub/Sub binding") }
+}
+
+priv fn ident(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+fn Source.word(mut s: Source) -> str fails { Error } {
+    let .Some(t) = s.tokens.get_view(s.pos) else { fail s.error("missing identifier") }
+    if !ident(t.text.byte(0)) || std.text.is_ascii_digit(t.text.byte(0)) { fail s.error("expected identifier") }
+    s.pos += 1
+    t.text.clone()
+}
+
+fn Source.path(mut s: Source) -> str fails { Error } {
+    let path = s.word()?
+    while s.take(".") {
+        path.push(".")
+        path.push(s.word()?)
+    }
+    path
+}
+
+fn Source.literal(mut s: Source) -> str fails { Error } {
+    let bad = s.error("ENC0003: expected a literal name")
+    let .Some(t) = s.tokens.get_view(s.pos) else { fail bad }
+    if !t.text.starts_with("\"") || t.text.contains("\\") || t.text.contains("$$") { fail bad }
+    let name = std.json.decode<str>(t.text) ?? fail bad
+    s.pos += 1
+    name
+}
+
+fn Source.qualified(s: Source, path: str) -> str fails { Error } {
+    if path.contains(".") { return path.clone() }
+    let pair = std.text.rsplit_once(s.caller.name, ".") ?? fail s.error("unqualified caller")
+    "${pair.before}.$path"
+}
+
+priv fn quoted(text: str, start: u64) -> u64 fails { Error } {
+    let pos = start
+    let raw = text.byte(start) == 'r'
+    if raw {
+        pos += 1
+        while pos < text.len() && text.byte(pos) == '#' { pos += 1 }
+        if pos == text.len() || text.byte(pos) != '"' { return start }
+    }
+    let quote = text.byte(pos)
+    let hashes = if raw { pos - start - 1 } else { 0 }
+    pos += 1
+    while pos < text.len() {
+        let ch = text.byte(pos)
+        pos += 1
+        if !raw && ch == '\\' { pos += 1; continue }
+        if ch == quote {
+            let end = pos + hashes
+            while pos < end && pos < text.len() && text.byte(pos) == '#' { pos += 1 }
+            if pos == end { return end }
+        }
+    }
+    fail problem("blood show", "unterminated literal")
+}
+
+priv fn comment_end(text: str, start: u64) -> u64 fails { Error } {
+    if text.byte(start + 1) == '/' {
+        return std.text.find_byte_in(text, start + 2, text.len(), 10)
+    }
+    let depth: u64 = 1
+    let pos = start + 2
+    while pos + 1 < text.len() {
+        let a = text.byte(pos)
+        let b = text.byte(pos + 1)
+        if a == '/' && b == '*' { depth += 1; pos += 2 }
+        else if a == '*' && b == '/' {
+            depth -= 1
+            pos += 2
+            if depth == 0 { return pos }
+        } else { pos += 1 }
+    }
+    fail problem("blood show", "unterminated comment")
+}
+
+fn source(caller: Caller, text: str) -> Source fails { Error } {
+    let pos = if text.starts_with("namespace ") {
+        (text.find("\n") ?? fail problem(caller.at(), "missing binding source")) + 1
+    } else { 0 }
+    let line = caller.line
+    let base = pos
+    let tokens = Vec.new<Token>()
+    while pos < text.len() {
+        let start = pos
+        let ch = text.byte(pos)
+        let comment = ch == '/' && pos + 1 < text.len() && (text.byte(pos + 1) == '/' || text.byte(pos + 1) == '*')
+        if comment { pos = comment_end(text, pos)? }
+        else {
+            if ch == '"' || ch == 39 || ch == 'r' { pos = quoted(text, start)? }
+            if pos == start {
+                pos += std.text.scalar_len(ch)
+                if ident(ch) { while pos < text.len() && ident(text.byte(pos)) { pos += 1 } }
+            }
+            if !std.text.is_ascii_space(ch) {
+                tokens.push(Token { text: text[start..pos].clone(), line, column: start - base + 1 })
+            }
+        }
+        for i in start..pos { if text.byte(i) == 10 { line += 1; base = i + 1 } }
+    }
+    Source { caller: caller.clone(), tokens }
+}
+
+fn Source.declaration(mut s: Source, kind: str) -> str fails { Error } {
+    let _ = s.take("pub") || s.take("priv")
+    let pair = std.text.rsplit_once(s.caller.name, ".") ?? fail s.error("missing namespace")
+    if s.caller.kind != "fn" || !s.take("fn") || !s.take(pair.after) || !s.take("(") || !s.take(")") ||
+        !s.take("-") || !s.take(">") || s.path()? != kind {
+        fail s.error("expected a typed, zero-argument Pub/Sub binding")
+    }
+    s.expect("<")?
+    let payload = s.path()?
+    s.expect(">")?
+    s.expect("{")?
+    if s.path()? != "$kind.new" { fail s.error("expected a direct $kind.new constructor") }
+    if s.take("<") {
+        if s.path()? != payload { fail s.error("inconsistent payload") }
+        s.expect(">")?
+    }
+    s.expect("(")?
+    s.qualified(payload)?
+}
+
+fn Source.finish(mut s: Source) fails { Error } {
+    let _ = s.take(",")
+    s.expect(")")?
+    if !s.take("}") || s.pos != s.tokens.len() { fail s.error("unsupported Pub/Sub declaration or option") }
+}

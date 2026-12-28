@@ -1,0 +1,299 @@
+namespace discovery
+
+@derive(std.Json)
+struct Resource {
+    kind: str,
+    name: str,
+    service: str,
+    detail: str,
+}
+
+@derive(std.Json)
+struct Grant {
+    service: str,
+    kind: str,
+    name: str,
+    action: str,
+}
+
+@derive(std.Json)
+struct Registration {
+    service: str,
+    topic: str,
+    subscription: str,
+    binding: str,
+    handler: str,
+    entry: str,
+    payload: str,
+    ack_deadline_ms: u64 = 30000,
+    message_retention_ms: u64 = 604800000,
+    min_retry_backoff_ms: u64 = 10000,
+    max_retry_backoff_ms: u64 = 600000,
+    max_attempts: u64 = 100,
+}
+
+@derive(std.Json)
+struct Provenance {
+    version: u64 = 1,
+    root: str,
+    registrations: Vec<Registration> = [],
+}
+
+@derive(std.Json)
+struct Service {
+    name: str,
+    calls: Vec<str>,
+}
+
+@derive(std.Json)
+struct Binding {
+    symbol: str,
+    at: str,
+    column: u64,
+    service: str,
+    payload: str,
+    resource: Resource,
+}
+
+@derive(std.Json)
+struct Site {
+    service: str,
+    kind: str,
+    name: str,
+    action: str,
+    binding: str,
+    operation: str,
+    at: str,
+    column: u64,
+    caller: str,
+    @std.Json(omit_empty)
+    topic: str = "",
+}
+
+@derive(std.Json)
+struct Start {
+    binding: str,
+    handler: str,
+    at: str,
+    column: u64,
+    handler_at: str,
+}
+
+@derive(std.Json)
+struct Report {
+    app: str,
+    services: Vec<Service> = [],
+    resources: Vec<Resource> = [],
+    uses: Vec<Grant> = [],
+    source: Provenance,
+    @std.Json(omit_empty)
+    packages: Option<Vec<Member>> = .None,
+    @std.Json(omit_empty)
+    components: Option<Vec<Component>> = .None,
+    @std.Json(omit_empty)
+    bindings: Option<Vec<Binding>> = .None,
+    @std.Json(omit_empty)
+    sites: Option<Vec<Site>> = .None,
+    @std.Json(omit_empty)
+    starts: Option<Vec<Start>> = .None,
+}
+
+struct Definition {
+    caller: Caller,
+    edges: Set<str> = Set.new(),
+    text: str = "",
+}
+
+struct Graph {
+    bindings: Map<str, Binding> = Map.new(),
+    declarations: Map<str, str> = Map.new(),
+    queues: Map<str, u64> = Map.new(),
+    starts: Vec<Start> = [],
+    sites: Vec<Site> = [],
+    registrations: Vec<Registration> = [],
+}
+
+fn Graph.declare(mut g: Graph, app: App, def: Definition, kind: str) fails { Error } {
+    let s = source(def.caller, def.text)?
+    let service = app.owner(def.caller.file)?
+    let topic = kind == "topic"
+    let identity = if topic { "senketsu.pubsub.Topic" } else { "senketsu.pubsub.Subscription" }
+    if !def.edges.contains(identity) || !def.edges.contains("$identity.new") {
+        fail s.error("ENC0003: expected a direct, typed $identity.new declaration")
+    }
+    let payload = s.declaration(identity)?
+    let detail = "json:standard"
+    if !topic {
+        let path = s.path()?
+        let target = s.qualified(path)?
+        let .Some(parent) = g.bindings.lookup(target) else { fail s.error("unknown topic binding: $target") }
+        if parent.resource.kind != "topic" || !def.edges.contains(target) || payload != parent.payload {
+            fail s.error("unknown or incompatible topic: $target")
+        }
+        detail = parent.resource.name.clone()
+        s.expect("(")?
+        s.expect(")")?
+        s.expect(",")?
+    }
+    let at = s.at()
+    let column = s.tokens.get(s.pos) ?? fail s.error("missing name")
+    let name = s.literal()?
+    s.finish()?
+    let key = "$kind:$detail:${name.replace("_", "-")}"
+    if g.declarations.lookup(key) is .Some(previous) {
+        fail problem("$at:${column.column}", "ENC0005: duplicate $kind '$name', first declared at $previous")
+    }
+    g.declarations.insert(key, "$at:${column.column}")
+    if !topic { g.queues.insert(name.clone(), (g.queues.lookup(name) ?? 0) + 1) }
+    let record = Resource { kind: kind.clone(), service: service.clone(), name, detail }
+    g.bindings.insert(def.caller.name.clone(), Binding { symbol: def.caller.name.clone(),
+        at, column: column.column, service, payload, resource: record })
+}
+
+fn Graph.consumers(mut g: Graph) fails { Error } {
+    for (_, binding) in g.bindings.entries() {
+        let r = binding.resource
+        if !label(r.name, r.kind == "topic") { fail problem(binding.at, "invalid ${r.kind} name: ${r.name}") }
+        if r.kind != "subscription" { continue }
+        let name = if g.queues.lookup(r.name) == .Some(1) { r.name.clone() } else { "${r.detail}.${r.name}" }
+        g.sites.push(Site { service: r.service.clone(), kind: "subscription", name, action: "consume",
+            binding: binding.symbol.clone(), operation: "new", at: binding.at.clone(), column: binding.column,
+            caller: binding.symbol.clone(), topic: r.detail.clone() })
+    }
+}
+
+fn Graph.publishers(mut g: Graph, app: App, def: Definition) fails { Error } {
+    let s = source(def.caller, def.text)?
+    let service = app.owner(def.caller.file)?
+    let operations = Set.new<str>()
+    for i in 0..s.tokens.len() {
+        if s.tokens[i].text != "publish" && s.tokens[i].text != "publish_with" { continue }
+        if i == 0 || s.tokens[i - 1].text != "." { continue }
+        s.pos = i
+        let method = s.tokens[i].text
+        let key = "senketsu.pubsub.Topic.$method"
+        if !def.edges.contains(key) { continue }
+        if i < 4 || s.tokens[i - 2].text != ")" || s.tokens[i - 3].text != "(" ||
+            i + 1 == s.tokens.len() || s.tokens[i + 1].text != "(" {
+            fail s.error("ENC0034: expected direct publication on a topic binding")
+        }
+        let first = i - 4
+        while first >= 2 && s.tokens[first - 1].text == "." { first -= 2 }
+        s.pos = first
+        let path = s.path()?
+        let symbol = s.qualified(path)?
+        let .Some(binding) = g.bindings.lookup(symbol) else { fail s.error("ENC0036: unresolved publisher: $symbol") }
+        if s.pos != i - 3 || binding.resource.kind != "topic" || !def.edges.contains(symbol) {
+            fail s.error("ENC0036: unverified publisher: $symbol")
+        }
+        let _ = operations.insert(key.clone())
+        let token = s.tokens[first]
+        g.sites.push(Site { service: service.clone(), kind: "topic", name: binding.resource.name.clone(),
+            action: "publish", binding: symbol, operation: method.clone(), at: "${def.caller.file}:${token.line}",
+            column: token.column, caller: def.caller.name.clone() })
+    }
+    for method in ["publish", "publish_with"] {
+        let key = "senketsu.pubsub.Topic.$method"
+        if def.edges.contains(key) && !operations.contains(key) {
+            fail problem(def.caller.at(), "ENC0035: unattributed Pub/Sub publication")
+        }
+    }
+}
+
+fn Graph.start(mut g: Graph, app: App, def: Definition, defs: Map<str, Definition>) fails { Error } {
+    let s = source(def.caller, def.text)?
+    let entry = def.caller.name
+    if !app.packages.any({ p => p.entry == entry && within(def.caller.file, p.root) }) {
+        fail s.error("subscription registration must be in the package entrypoint")
+    }
+    let count: u64 = 0
+    for i in 0..s.tokens.len() {
+        if s.tokens[i].text != "senketsu" { continue }
+        s.pos = i
+        if !s.take("senketsu") || !s.take(".") || !s.take("pubsub") || !s.take(".") || !s.take("run") { continue }
+        count += 1
+        let at = "${def.caller.file}:${s.tokens[i].line}"
+        s.expect("(")?
+        let service = s.literal()?
+        s.expect(",")?
+        let path = s.path()?
+        let symbol = s.qualified(path)?
+        let .Some(binding) = g.bindings.lookup(symbol) else { fail s.error("unresolved subscription: $symbol") }
+        if binding.resource.kind != "subscription" || binding.service != service || !def.edges.contains(symbol) {
+            fail s.error("foreign or unverified subscription: $symbol")
+        }
+        s.expect("(")?
+        s.expect(")")?
+        s.expect(",")?
+        let handler_path = s.path()?
+        let handler = s.qualified(handler_path)?
+        let _ = s.take(",")
+        s.expect(")")?
+        let .Some(callback) = defs.lookup(handler) else { fail s.error("unresolved handler: $handler") }
+        if !def.edges.contains(handler) || !callback.edges.contains("senketsu.pubsub.Message") ||
+            callback.caller.kind != "fn" || app.owner(callback.caller.file)? != service {
+            fail s.error("handler must resolve to a typed callback in $service")
+        }
+        for start in g.starts {
+            if start.binding == symbol { fail s.error("ENC0005: duplicate registration, first started at ${start.at}") }
+        }
+        g.registrations.push(Registration { service, topic: binding.resource.detail.clone(),
+            subscription: binding.resource.name.clone(), binding: symbol.clone(), handler: handler.clone(),
+            entry: entry.clone(), payload: binding.payload.clone() })
+        g.starts.push(Start { binding: symbol, handler, at, column: s.tokens[i].column, handler_at: callback.caller.at() })
+    }
+    if count == 0 { fail s.error("expected a direct, typed subscription registration") }
+}
+
+fn analyze(app: App, defs: Map<str, Definition>, locations: bool) -> Report fails { Error } {
+    let graph = Graph {}
+    let names = defs.keys()
+    names.sort()
+    for kind in ["topic", "subscription"] {
+        let identity = if kind == "topic" { "senketsu.pubsub.Topic" } else { "senketsu.pubsub.Subscription" }
+        for name in names {
+            let def = defs.lookup(name) ?? fail problem(name, "missing definition")
+            if def.edges.contains("$identity.new") || def.edges.contains(identity) {
+                graph.declare(app, def, kind)?
+            }
+        }
+    }
+    if graph.bindings.len() == 0 { fail problem(app.root, "missing Pub/Sub declarations") }
+    graph.consumers()?
+    for name in names {
+        let def = defs.lookup(name) ?? fail problem(name, "missing definition")
+        if def.edges.contains("senketsu.pubsub.Topic.publish") || def.edges.contains("senketsu.pubsub.Topic.publish_with") {
+            graph.publishers(app, def)?
+        }
+        if def.edges.contains("senketsu.pubsub.run") { graph.start(app, def, defs)? }
+    }
+    let report = Report { app: app.name.clone(), source: Provenance { root: app.root.clone(),
+        registrations: graph.registrations.clone() } }
+    for c in app.components { report.services.push(Service { name: c.name.clone(), calls: c.calls.clone() }) }
+    let bindings = Vec.new<Binding>()
+    for name in names {
+        let .Some(b) = graph.bindings.lookup(name) else { continue }
+        if b.resource.kind == "subscription" && !graph.starts.any({ start => start.binding == name }) {
+            fail problem(b.at, "subscription '$name' has no bound runtime handler")
+        }
+        report.resources.push(b.resource.clone())
+        if locations { bindings.push(b.clone()) }
+    }
+    let seen = Set.new<str>()
+    for site in graph.sites {
+        if seen.insert("${site.service}:${site.kind}:${site.name}:${site.action}") {
+            report.uses.push(Grant { service: site.service.clone(), kind: site.kind.clone(),
+                name: site.name.clone(), action: site.action.clone() })
+        }
+    }
+    report.resources.sort_by_key({ r => "${r.kind}:${r.name}:${r.detail}" })
+    report.uses.sort_by_key({ u => "${u.service}:${u.kind}:${u.name}:${u.action}" })
+    if locations {
+        report.packages = .Some(app.packages.clone())
+        report.components = .Some(app.components.clone())
+        report.bindings = .Some(move bindings)
+        report.sites = .Some(graph.sites.clone())
+        report.starts = .Some(graph.starts.clone())
+    }
+    move report
+}
