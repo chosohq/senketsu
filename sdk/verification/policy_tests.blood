@@ -1,0 +1,433 @@
+namespace senketsu
+
+priv fn policy_at(file: str, line: u64 = 1, column: u64 = 1) -> apppolicy.Location {
+    apppolicy.Location { file: file.clone(), line, column }
+}
+
+priv fn policy_decl(name: str, domain: str, file: str, data: str = "-") -> apppolicy.Declaration {
+    let d = apppolicy.Declaration { name: name.clone(), domain: domain.clone(), at: policy_at(file) }
+    if data != "-" { d.tags.push(apppolicy.Tag { key: "data", value: data.clone(), at: policy_at(file, 2, 13) }) }
+    move d
+}
+
+priv fn policy_graph(mask: u64) -> apppolicy.Graph {
+    let g = apppolicy.Graph {
+        domains: [policy_decl("shop", "", "root", "public"), policy_decl("identity", "shop", "users/group", "pii"),
+            policy_decl("notifications", "shop", "mailer/group", "analytics")],
+        services: [
+            apppolicy.Component { declaration: policy_decl("front", "", "front"), root: "front" },
+            apppolicy.Component { declaration: policy_decl("mailer", "shop/notifications", "mailer", "operational"), root: "mailer" },
+            apppolicy.Component { declaration: policy_decl("users", "shop/identity", "users", if mask & 16 != 0 { "public" } else { "-" }),
+                root: "users", workers: ["jobs"] },
+        ],
+        resources: [
+            apppolicy.Resource { declaration: policy_decl("events.new", "shop/identity", "topic"), kind: "pubsub_topic", service: "users" },
+            apppolicy.Resource { declaration: policy_decl("send", "shop/notifications", "sub", if mask & 32 != 0 { "" } else { "-" }),
+                kind: "pubsub_subscription", service: "mailer", topic: "events.new" },
+        ],
+        uses: [apppolicy.Use { service: "mailer", id: "pubsub_subscription:events.new.send", at: policy_at("sub", 3, 51) }],
+    }
+    if mask & 1 != 0 {
+        g.uses.push(apppolicy.Use { service: "users", id: "pubsub_topic:events.new", at: policy_at("publish", 8, 5) })
+    }
+    if mask & 2 != 0 { g.services[0].calls.push("users") }
+    if mask & 4 != 0 { g.services[1].calls.push("front") }
+    if mask & 8 != 0 {
+        g.resources.push(apppolicy.Resource { declaration: policy_decl("also", "shop/notifications", "second"),
+            kind: "pubsub_subscription", service: "mailer", topic: "events.new" })
+        g.uses.push(apppolicy.Use { service: "mailer", id: "pubsub_subscription:events.new.also", at: policy_at("second") })
+    }
+    move g
+}
+
+priv fn policy_eval(mask: u64, expr: str, subject: str = "", domain: str = "") -> str fails { apppolicy.Issue } {
+    let model = apppolicy.build(policy_graph(mask))?
+    model.evaluate(expr, subject, domain)?.value.clone()
+}
+
+priv fn policy_rules(text: str, scope: str = "") -> apppolicy.Policies fails { apppolicy.Issue } {
+    let doc = apppolicy.document("{\"policies\":[$text]}", "policy.json")?
+    let rules = apppolicy.Policies {}
+    rules.read(doc, scope)
+    move rules
+}
+
+priv fn policy_result(mask: u64, text: str, scope: str = "") -> apppolicy.ResultSet fails { apppolicy.Issue } {
+    let model = apppolicy.build(policy_graph(mask))?
+    model.judge(policy_rules(text, scope)?)?
+}
+
+priv const PII_RULE: str = r#"{"name":"privacy","subjects":["service"],"match":"self.effective_tags.data == 'pii'","require":"!reaches(self).exists(r, r.effective_tags.data == 'analytics')"}"#
+priv const READER_RULE: str = r#"{"name":"reader","subjects":["resource_link"],"require":"self.access == Access.READ"}"#
+
+priv fn policy_dispatch(i: u64) -> Observation {
+    let name = ["policy", "policies", "police"][i % 3]
+    let result: Option<appcli.Action> = try appcli.action([name.clone(), "check"], i < 3)
+    observe((result == .Some(.Policy)) == (i < 2), i >= 2)
+}
+
+priv fn policy_document(i: u64) -> Observation {
+    let raw = ["{\"a\":1}", "{/* a */\n\"a\":1,}", "{\"a\":1,\"a\":2}", "{\"a\":1", "[]"][i % 5]
+    let doc = apppolicy.document(raw, "app", i < 5) ?? return observe(i != 0 && i != 1 && i != 5, true)
+    let at = doc.place("/a")
+    observe((i == 0 || i == 1 || i == 5) && at.column == (if i == 1 { 5 } else { 6 }) &&
+        at.line == (if i == 1 { 2 } else { 1 }), false)
+}
+
+priv fn policy_tags(i: u64) -> Observation {
+    let tags = Map.new<str, str>()
+    let key = ["data", "team-x_1", "encore", "encore-env", "1", "Data", ""][i % 7]
+    let value = ["", "2", "-ok", "X"][i / 7]
+    tags.insert(key.clone(), value.clone())
+    if i == 1 || i == 8 {
+        for j in 0..(if i == 1 { 31u64 } else { 32u64 }) { tags.insert("key$j", "x") }
+    }
+    let valid = i % 7 < 2 && i < 21 && i != 8
+    observe(cronplan.valid_tags(tags) == valid, !valid)
+}
+
+priv fn policy_domain(i: u64) -> Observation {
+    let graph = policy_graph(0)
+    if i == 1 { graph.domains[2].name = "identity" }
+    if i == 2 { graph.domains[2].domain = "shopx" }
+    let model = apppolicy.build(graph) ?? return observe(i == 1 || i == 2, true)
+    let ancestry = model.evaluate("domain.ancestry", "", "shop/identity") ?? return .Violation
+    observe(i == 0 && ancestry.value == r#"["","shop","shop/identity"]"#, false)
+}
+
+priv fn policy_inheritance(i: u64) -> Observation {
+    let mask = i * 16
+    let values = policy_eval(mask, "[self.effective_tags.data,self.domain.effective_tags.data,app.resources['pubsub_topic:events.new'].effective_tags.data,self.workers[0]]",
+        "service:users") ?? return .Violation
+    observe(values == (if i == 0 { r#"["pii","pii","pii","jobs"]"# } else { r#"["public","pii","pii","jobs"]"# }), i == 1)
+}
+
+priv fn policy_override(i: u64) -> Observation {
+    let data = policy_eval(i * 32, "[self.effective_tags.data,has(self.tags.data),app.services.mailer.effective_tags.data]",
+        "resource:pubsub_subscription:events.new.send") ?? return .Violation
+    observe(data == (if i == 0 { r#"["analytics",false,"operational"]"# } else { r#"["",true,"operational"]"# }), i == 1)
+}
+
+priv fn policy_presence(i: u64) -> Observation {
+    let expr = ["self.tags.absent", "self.effective_tags['absent']", "has(self.tags.absent)", "app.services.absent", "app.services['absent']"][i]
+    let value = policy_eval(0, expr, "service:users") ?? return observe(i >= 3, true)
+    observe(i < 3 && value == (if i == 2 { "false" } else { "\"\"" }), false)
+}
+
+priv fn policy_sites(i: u64) -> Observation {
+    let g = policy_graph(1)
+    if i >= 2 { g.uses.push(apppolicy.Use { service: "users", id: "pubsub_topic:events.new", at: policy_at("extra") }) }
+    let model = apppolicy.build(g) ?? return .Violation
+    let receiver = i % 2 == 0
+    let key = if receiver { "mailer->pubsub_subscription:events.new.send" } else { "users->pubsub_topic:events.new" }
+    let found = model.evaluate("[self.operations,self.access,size(self.locations),self.locations[0].column]", "resource_link:$key") ?? return .Violation
+    let expected = if receiver { r#"[["SUBSCRIPTION_RECEIVE"],"READ",1,51]"# }
+        else if i == 1 { r#"[["TOPIC_PUBLISH"],"WRITE",1,5]"# } else { r#"[["TOPIC_PUBLISH"],"WRITE",2,5]"# }
+    observe(found.value == expected, receiver)
+}
+
+priv fn policy_names(i: u64) -> Observation {
+    let name = ["service:users", "domain:", "resource:pubsub_topic:events.new", "resource:events.new", "service:missing", "", "service:users"][i]
+    let result = try policy_eval(1, "self.name", name, if i == 6 { "shop/other" } else { "" })
+    observe(result.is_ok() == (i < 3), i >= 3)
+}
+
+priv fn policy_references(i: u64) -> Observation {
+    let graph = policy_graph(i & 2)
+    if i & 1 != 0 {
+        graph.references.push(apppolicy.Reference { caller: "front", callee: "users", at: policy_at("lookup", 6, 12) })
+    }
+    let model = apppolicy.build(graph) ?? return .Violation
+    let count = model.evaluate("self.locations.size()", "service_link:front->users") ?? return observe(i == 0, true)
+    observe(i != 0 && count.value == (if i == 3 { "2" } else { "1" }) &&
+        graph.services[0].calls.contains("users") == (i & 2 != 0), i == 1)
+}
+
+priv fn policy_workers(i: u64) -> Observation {
+    let g = policy_graph(if i == 1 { 9 } else { 1 })
+    g.services[1].traffic = false
+    g.services[1].workers = ["fulfillment", "reconciler"]
+    if i != 2 { g.resources[1].worker = .Some(if i == 3 { "jobs" } else { "fulfillment" }) }
+    if i == 1 {
+        g.services[1].workers = ["fulfillment", "fulfilment", "reconciler"]
+        g.resources[2].worker = .Some("fulfilment")
+        g.resources[2].declaration.name = "welcome"
+        g.uses[2].id = "pubsub_subscription:events.new.welcome"
+        g.resources[2].attempts = 3
+    }
+    let _ = g.services.swap_remove(0) ?? return .Violation
+    let model = apppolicy.build(g) ?? return observe(i >= 2, true)
+    let core = model.evaluate("[app.services.size(),self.serves_traffic,self.workers,app.service_links.size(),app.resource_links.size()]",
+        "service:mailer") ?? return .Violation
+    let expected = if i == 1 { r#"[2,false,["fulfillment","fulfilment","reconciler"],0,3]"# }
+        else { r#"[2,false,["fulfillment","reconciler"],0,2]"# }
+    let roles = model.evaluate("app.subscription_links.map(l,l.subscription.pubsub_subscription.worker)") ?? return .Violation
+    let owner = model.evaluate("app.subscription_links.all(l,l.service.name == 'mailer')") ?? return .Violation
+    observe(i < 2 && core.value == expected && owner.value == "true" &&
+        roles.value == (if i == 1 { r#"["fulfillment","fulfilment"]"# } else { r#"["fulfillment"]"# }), false)
+}
+
+priv fn policy_reach(i: u64) -> Observation {
+    let start = ["users", "front", "mailer"][i / 16]
+    let reached = policy_eval(i % 16, "reaches(self).map(v, v.id)", "service:$start") ?? return .Violation
+    let write = i & 1 != 0 && (start == "users" || i & 2 != 0 && (start == "front" || i & 4 != 0))
+    let expected: Vec<str> = []
+    if start == "mailer" || write {
+        if i & 8 != 0 { expected.push("pubsub_subscription:events.new.also") }
+        expected.push("pubsub_subscription:events.new.send")
+    }
+    if write { expected.push("pubsub_topic:events.new") }
+    observe(reached == std.json.encode(expected), !write)
+}
+
+priv fn policy_crossing(i: u64) -> Observation {
+    let key = ["subscription_link:mailer->pubsub_topic:events.new", "service_link:front->users", "service_link:mailer->front",
+        "resource_link:users->pubsub_topic:events.new"][i]
+    let v = policy_eval(7, "[self.crossing.common.id,self.crossing.exits.map(d,d.id),self.crossing.enters.map(d,d.id)]", key) ?? return .Violation
+    let expect = [r#"["shop",["shop/notifications"],["shop/identity"]]"#, r#"["",[],["shop","shop/identity"]]"#,
+        r#"["",["shop/notifications","shop"],[]]"#, r#"["shop/identity",[],[]]"#][i]
+    observe(v == expect, i != 3)
+}
+
+priv fn policy_scope(i: u64) -> Observation {
+    let scope = ["shop", "shop/identity", "shop/notifications"][i % 3]
+    let kind = ["service", "service_link", "subscription_link"][i / 3]
+    let text = "{\"name\":\"local\",\"subjects\":[\"$kind\"],\"require\":\"false\"}"
+    let result = policy_result(15, text, scope) ?? return .Violation
+    let n = result.report.findings.len()
+    let valid = if i >= 6 { n == 2 && result.report.findings.all({ f => f.subject == "subscription_link:mailer->pubsub_topic:events.new" }) }
+        else { n == (if i % 3 == 0 { 2 } else { 1 }) }
+    observe(valid, n == 1)
+}
+
+test "proof policy-dispatch" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("policy-dispatch", 6, policy_dispatch)
+        assert_inputs("policy-document", 10, policy_document)
+        assert_inputs("policy-tags", 28, policy_tags)
+        assert_inputs("policy-domain", 3, policy_domain)
+        assert_inputs("policy-inheritance", 2, policy_inheritance)
+        assert_inputs("policy-override", 2, policy_override)
+        assert_inputs("policy-presence", 5, policy_presence)
+        assert_inputs("policy-sites", 4, policy_sites)
+        assert_inputs("policy-references", 4, policy_references)
+        assert_inputs("policy-workers", 4, policy_workers)
+        assert_inputs("policy-names", 7, policy_names)
+        assert_inputs("policy-reach", 48, policy_reach)
+        assert_inputs("policy-crossing", 4, policy_crossing)
+        assert_inputs("policy-scope", 9, policy_scope)
+    }
+}
+
+priv fn policy_declare(i: u64) -> Observation {
+    let text = match i {
+        0 => PII_RULE.clone(),
+        1 => PII_RULE.replace("privacy", "Privacy"),
+        2 => PII_RULE.replace("privacy", "trailing-"),
+        3 => PII_RULE.replace("[\"service\"]", "[]"),
+        4 => PII_RULE.replace("[\"service\"]", "[\"service\",\"service\"]"),
+        5 => PII_RULE.replace("service", "services"),
+        6 => PII_RULE.replace("\"require\"", "\"effect\":\"stop\",\"require\""),
+        7 => PII_RULE.replace("\"require\"", "\"please\""),
+        8 => "{\"name\":\"rule\",\"subjects\":[\"domain\"]}",
+        _ => PII_RULE.replace("privacy", "p--1"),
+    }
+    let result = policy_result(0, text) ?? return .Violation
+    let invalid = i > 0 && i < 9
+    observe((result.listing.policies.len() == 1) != invalid &&
+        (result.report.blocking() == 1 && result.report.findings[0].kind == "INVALID") == invalid, invalid)
+}
+
+priv fn policy_duplicate(i: u64) -> Observation {
+    let first = if i == 0 { PII_RULE.replace("self.effective_tags", "self.unknown") } else { PII_RULE.clone() }
+    let rules = policy_rules(if i < 2 { "$first,$PII_RULE" } else { first.clone() }) ?? return .Violation
+    if i == 2 {
+        let local = apppolicy.document("{\"policies\":[$PII_RULE]}", "group") ?? return .Violation
+        rules.read(local, "shop")
+    }
+    let model = apppolicy.build(policy_graph(0)) ?? return .Violation
+    let result = model.judge(rules) ?? return .Violation
+    observe(result.listing.policies.len() == i && result.report.blocking() == 2 - i, i != 2)
+}
+
+priv fn policy_check(i: u64) -> Observation {
+    let expr = ["self.name == 'users'", "self.location.line >= 0", "self.name", "self.domain.depth == 2",
+        "self.kind == Resource.Kind.BUCKET", "self.domian", "reaches('x') == []", "self.name.bad()",
+        "self.domain.depth && true", "self.language == 'BLOOD'", "true &&", "self.name == false"][i]
+    let kinds = if i == 9 { "\"service\"" } else { "\"service\",\"resource\"" }
+    let policy = "{\"name\":\"p\",\"subjects\":[$kinds],\"require\":\"$expr\"}"
+    let found = policy_result(0, policy) ?? return .Violation
+    let valid = i < 2 || i == 3
+    observe((found.listing.policies.len() == 1) == valid, !valid)
+}
+
+priv fn policy_operators(i: u64) -> Observation {
+    let text = ["false || 2+3*4 == 14", "false && 1/0 == 0", "true ? false : app.services.missing.name == ''",
+        "true || app.services.missing.name == ''", "1/0", "9223372036854775807 + 1", "[1][2]", "0u - 1u",
+        "{'k':1,'k':2}", "1/0 == 0 || false", "1/0 == 0 && true", "1/0 == 0 || true", "1/0 == 0 && false"][i]
+    let rejected = i >= 4 && i <= 10
+    let result = policy_eval(0, text) ?? return observe(rejected, true)
+    observe(!rejected && result == (if i == 1 || i == 2 || i == 12 { "false" } else { "true" }), false)
+}
+
+priv fn policy_macros(i: u64) -> Observation {
+    if i >= 16 {
+        let text = ["[2,0].exists(e,6/(2-e)==3)", "[2,3].all(e,6/(2-e)==6)", "[2,3].exists(e,6/(2-e)==3)",
+            "[2,1].all(e,6/(2-e)==6)"][i - 16]
+        let result = policy_eval(0, text) ?? return observe(i >= 18, true)
+        return observe(i < 18 && result == (if i == 16 { "true" } else { "false" }), i == 17)
+    }
+    let quantifier = ["exists", "all", "exists_one", "existsOne"][i % 4]
+    let input = ["[]", "[1]", "[0,1]", "[1,1]"][i / 4]
+    let result = policy_eval(0, "$input.$quantifier(x, [2].all(y, x < y) && x == 1)") ?? return .Violation
+    let yes = match i % 4 { 0 => i >= 4, 1 => i / 4 != 2, _ => i >= 4 && i < 12 }
+    observe(result == "$yes", !yes)
+}
+
+priv fn policy_functions(i: u64) -> Observation {
+    let text = ["within('shop', self.domain)", "glob('u?e*',self.name)", "duration('1h') == duration('3600s')",
+        "'éa'.substring(1) == 'a'", "self.name.matches('^us.*')", "within('sho',self.domain)", "glob('u?', self.name)",
+        "self.name.matches('[')", "duration('1x') == duration('1m')", "'x'.substring(-1) == ''"][i]
+    let result = policy_eval(0, text, "service:users") ?? return observe(i >= 7, true)
+    observe(i < 7 && result == (if i < 5 { "true" } else { "false" }), i >= 5)
+}
+
+priv fn policy_template(i: u64) -> Observation {
+    let template = ["{{{self.service.name}}}: {self.access} {self.operations}", "{app.services.missing.name}", "{self}", "}", "{"][i]
+    let rule = READER_RULE.replace("\"require\"", "\"message\":${std.json.encode(template)},\"require\"")
+    let result = policy_result(1, rule) ?? return .Violation
+    if result.report.findings.len() != 1 { return .Violation }
+    let finding = result.report.findings[0]
+    let ok = if i >= 2 { finding.kind == "INVALID" } else { finding.kind == "VIOLATION" &&
+        finding.message == (if i == 0 { "{users}: WRITE TOPIC_PUBLISH" } else { template.clone() }) }
+    observe(ok, i != 0)
+}
+
+priv fn policy_errors(i: u64) -> Observation {
+    let expr = ["true", "app.services.nope.name == 'x'", "dyn('not-a-bool')", "'nope' in app.services && app.services.nope.name == 'x'"][i % 4]
+    let key = if i < 4 { "\"match\":\"$expr\",\"require\":\"true\"" } else { "\"require\":\"$expr\"" }
+    let result = policy_result(0, "{\"name\":\"runtime\",\"subjects\":[\"service\"],$key}") ?? return .Violation
+    let error = i % 4 == 1 || i % 4 == 2
+    let violate = error || i == 7
+    observe(result.report.blocking() == (if violate { 3 } else { 0 }) &&
+        result.report.findings.all({ f => f.kind == "VIOLATION" && f.message.contains("failed to evaluate") == error }), violate)
+}
+
+priv fn policy_verdict(i: u64) -> Observation {
+    let rule = if i & 2 != 0 { PII_RULE.replace("\"require\"", "\"effect\":\"warn\",\"require\"") } else { PII_RULE.clone() }
+    if i & 4 != 0 { rule = "$rule,{\"name\":\"invalid\",\"effect\":\"warn\"}" }
+    let result = policy_result(i & 1, rule) ?? return .Violation
+    let count: u64 = if i & 4 == 0 { 0 } else { 1 }
+    let blocking = count + (if i % 4 == 1 { 1 } else { 0 })
+    observe(result.report.findings.len() == count + i % 2 && result.report.blocking() == blocking &&
+        result.listing.policies.len() == 1 && (result.listing.policies[0].violations ?? 0) == i % 2 &&
+        (count == 0 || result.report.findings[0].kind == "INVALID"), blocking > 0)
+}
+
+priv fn policy_origin(i: u64) -> Observation {
+    let rule = if i == 0 { PII_RULE.clone() } else { PII_RULE.replace("!reaches", "\\u0021reaches") }
+    let result = policy_result(1, rule) ?? return .Violation
+    if result.report.findings.len() != 1 { return .Violation }
+    let f = result.report.findings[0]
+    let raw = "{\"policies\":[$rule]}"
+    let column = (raw.find("r.effective_tags") ?? return .Violation) + 1
+    observe(f.file == "users" && f.related.len() == 2 && f.related[0].column == column &&
+        f.related[1].file == "mailer/group" && f.related[1].line == 2 && f.related[1].column == 13, i == 1)
+}
+
+priv fn policy_operation(i: u64) -> Observation {
+    let result = policy_result(i, READER_RULE) ?? return .Violation
+    let published = i & 1 != 0
+    let findings = result.report.findings
+    observe(findings.len() == i % 2 && findings.all({ f => f.file == "publish" && f.line == 8 &&
+        f.column == 5 && f.label == "users writes events.new here" }), published)
+}
+
+priv fn policy_replay(i: u64) -> Observation {
+    let rules = policy_rules(PII_RULE) ?? return .Violation
+    let model = apppolicy.build(policy_graph(i)) ?? return .Violation
+    let first = model.judge(rules) ?? return .Violation
+    let edited = policy_result(i ^ 1, PII_RULE) ?? return .Violation
+    let again = model.judge(rules) ?? return .Violation
+    observe(std.json.encode(first.report) == std.json.encode(again.report) && first.report.blocking() == i % 2 &&
+        edited.report.blocking() == 1 - i % 2, i % 2 == 1)
+}
+
+test "proof policy-declare" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("policy-declare", 10, policy_declare)
+        assert_inputs("policy-duplicate", 3, policy_duplicate)
+        assert_inputs("policy-check", 12, policy_check)
+        assert_inputs("policy-operators", 13, policy_operators)
+        assert_inputs("policy-macros", 20, policy_macros)
+        assert_inputs("policy-functions", 10, policy_functions)
+        assert_inputs("policy-template", 5, policy_template)
+        assert_inputs("policy-errors", 8, policy_errors)
+        assert_inputs("policy-verdict", 8, policy_verdict)
+        assert_inputs("policy-origin", 2, policy_origin)
+        assert_inputs("policy-operation", 4, policy_operation)
+        assert_inputs("policy-replay", 4, policy_replay)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PolicyRunState {
+    revision: bool = false, checked: bool = false, reading: Option<bool> = .None,
+    valid: bool = true, authorized: bool = false, installed: bool = false,
+    blocked: bool = false, invalid: bool = false, serving: bool = false, ack: bool = false,
+    lost: bool = false, stale: bool = false,
+}
+
+@derive(Copy)
+priv struct PolicyRun { delivery: bool }
+
+impl SafetyRule<PolicyRunState, u8> for PolicyRun {
+    fn init(_m: Self, mut out: Vec<PolicyRunState>) { out.push(PolicyRunState {}) }
+    fn actions(_m: Self, _s: PolicyRunState, mut out: Vec<u8>) { for i in 0..8u8 { out.push(i) } }
+    fn step(_m: Self, s: PolicyRunState, action: u8) -> Option<PolicyRunState> {
+        let n = s
+        match action {
+            0 | 1 => { n.revision = !s.revision; n.valid = action == 0; n.stale = s.reading.is_some() },
+            2 if s.reading.is_none() => { n.reading = .Some(s.revision); n.stale = false },
+            3 | 4 if s.reading.is_some() => {
+                n.reading = .None
+                if !s.stale && s.reading == .Some(s.revision) {
+                    n.invalid = !s.valid
+                    if s.valid {
+                        n.installed = true
+                        n.checked = s.revision
+                        n.blocked = action == 4
+                        n.serving = true
+                    }
+                }
+                if (!s.valid || s.stale) && (s.checked != n.checked || n.blocked != s.blocked) { n.lost = true }
+            },
+            5 if !s.installed => n.authorized = true,
+            6 if s.serving && s.authorized => n.ack = true,
+            7 if s.serving => n.ack = false,
+            _ => return .None,
+        }
+        if s.serving && !n.serving || action != 5 && n.authorized != s.authorized { n.lost = true }
+        .Some(n)
+    }
+    fn audit(m: Self, s: PolicyRunState) -> Observation {
+        if s.lost || s.serving != s.installed || s.ack && (!s.serving || !s.authorized) || s.blocked && !s.serving {
+            return .Violation
+        }
+        if m.delivery {
+            if s.blocked && s.ack { return .Normal }
+            if s.serving && !s.authorized && !s.blocked { return .Adverse }
+        } else {
+            if s.serving && !s.invalid && !s.blocked && s.checked { return .Normal }
+            if s.serving && s.invalid && s.blocked { return .Adverse }
+        }
+        .Pending
+    }
+}
+
+test "proof policy-reload" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<PolicyRun, PolicyRunState, u8>("policy-reload", PolicyRun { delivery: false })
+        assert_rule<PolicyRun, PolicyRunState, u8>("policy-delivery", PolicyRun { delivery: true })
+    }
+}

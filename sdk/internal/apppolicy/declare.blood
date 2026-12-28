@@ -1,0 +1,179 @@
+namespace apppolicy
+
+@derive(std.Json)
+pub struct Entry {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub domain: str,
+    pub subjects: Vec<str>,
+    pub effect: str,
+    @std.Json(rename: "match", omit_empty)
+    pub matches: str = "",
+    pub require: str,
+    @std.Json(omit_empty)
+    pub message: str = "",
+    pub file: str,
+    pub line: u64,
+    @std.Json(omit_empty)
+    pub violations: Option<u64> = .None,
+}
+
+struct Piece { text: str, program: Option<Expr> = .None }
+
+struct Rule {
+    entry: Entry,
+    at: Location,
+    matches: Option<Expr>,
+    require: Expr,
+    pieces: Vec<Piece>,
+    offsets: Vec<u64>,
+}
+
+pub struct Policies {
+    rules: Vec<Rule> = [],
+    invalid: Vec<Finding> = [],
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 || name.ends_with("-") || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if b != '-' && !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+priv fn writable(ty: str) -> bool {
+    if ty.starts_with("list of ") { return writable(ty[8..]) }
+    numeric(ty) || ty == "dyn" || ty == "bool" || ty == "string" || ty == "duration" || ty == "timestamp" || !enum_names(ty).is_empty()
+}
+
+priv fn template(text: str, subjects: Vec<str>) -> Vec<Piece> fails { Issue } {
+    let pieces: Vec<Piece> = []
+    let literal = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != '{' && c != '}' {
+            let end = i + std.text.scalar_len(c)
+            literal.push(text[i..end])
+            i = end
+            continue
+        }
+        if i + 1 < text.len() && text.byte(i + 1) == c {
+            literal.push(text[i..i + 1])
+            i += 2
+            continue
+        }
+        if c == '}' { fail issue("unmatched `}`; write `}}` for a literal brace", i) }
+        if !literal.is_empty() { pieces.push(Piece { text: move literal }); literal = "" }
+        let start = i + 1
+        i = start
+        let depth: u64 = 0
+        let quote: u8 = 0
+        while i < text.len() {
+            let b = text.byte(i)
+            if quote != 0 {
+                if b == '\\' { i += 1 } else if b == quote { quote = 0 }
+            } else if b == 39 || b == '"' { quote = b }
+            else if b == '{' { depth += 1 }
+            else if b == '}' { if depth == 0 { break }; depth -= 1 }
+            i += 1
+        }
+        if i >= text.len() { fail issue("unclosed placeholder; missing `}`", start - 1) }
+        let source = text[start..i].clone()
+        if source.trim().is_empty() { fail issue("empty placeholder", start - 1) }
+        let program = checked(source, subjects, false) catch { e => fail issue(e.message, start + e.offset) }
+        if !writable(program.ty) { fail issue("cannot format ${program.ty} in a message; use one of its fields", start) }
+        pieces.push(Piece { text: source, program: .Some(move program) })
+        i += 1
+    }
+    if !literal.is_empty() { pieces.push(Piece { text: move literal }) }
+    move pieces
+}
+
+priv fn read_field(item: std.json.Value, field: str, fallback: str, at: u64) -> str fails { Issue } {
+    let .Some(v) = item.get_view(field) else { return fallback.clone() }
+    if v is .Null { return fallback.clone() }
+    let message = issue("\"$field\" must be a non-empty string", at)
+    let text = v.as_str() ?? fail message
+    if text.trim().is_empty() { fail message }
+    text
+}
+
+priv fn compile_error(field: str, text: str, offset: u64, e: Issue) -> Issue {
+    if e.message.starts_with("must evaluate to a bool") { return issue("\"$field\" ${e.message}", offset) }
+    let i: u64 = 0
+    let column: u64 = 1
+    while i < e.offset && i < text.len() {
+        i += std.text.scalar_len(text.byte(i))
+        column += 1
+    }
+    issue("in \"$field\" at column $column: ${e.message}", offset)
+}
+
+priv fn Document.rule(doc: Document, item: std.json.Value, domain: str, prefix: str, mut names: Set<str>) -> Rule fails { Issue } {
+    let whole = doc.offsets.lookup(prefix) ?? 0
+    let .Object { keys, .. } = item else { fail issue("invalid policy: expected an object", whole) }
+    let fields = Set.new<str>()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !fields.insert(key.clone()) { fail issue("invalid policy: duplicate field `$key`", whole) }
+        match key {
+            "name" | "subjects" | "match" | "require" | "message" | "effect" => (),
+            _ => fail issue("invalid policy: unknown field `$key`", whole),
+        }
+    }
+    let name_at = doc.offsets.lookup("$prefix/name") ?? whole
+    let name = read_field(item, "name", "", name_at)?
+    if name.is_empty() { fail issue("policy is missing required \"name\"", whole) }
+    if !valid_name(name) { fail issue("invalid policy name ${std.json.encode(name)}", name_at) }
+    if !names.insert(name.clone()) { fail issue("policy `$name` is already declared", name_at) }
+    let at = doc.offsets.lookup("$prefix/subjects") ?? whole
+    let .Some(values) = item.get_view("subjects") else { fail issue("policy is missing required \"subjects\"", whole) }
+    let subjects = std.json.decode<Vec<str>>(values.encode()) ?? fail issue("\"subjects\" must be a list of strings", at)
+    if subjects.is_empty() { fail issue("\"subjects\" must list at least one subject", at) }
+    let seen = Set.new<str>()
+    for kind in subjects {
+        if !kinds().contains(kind) { fail issue("unknown subject \"$kind\"", at) }
+        if !seen.insert(kind.clone()) { fail issue("duplicate subject \"$kind\"", at) }
+    }
+    let effect_at = doc.offsets.lookup("$prefix/effect") ?? whole
+    let effect = read_field(item, "effect", "deny", effect_at)?
+    if effect != "deny" && effect != "warn" { fail issue("\"effect\" must be \"deny\" or \"warn\"", effect_at) }
+    let match_at = doc.offsets.lookup("$prefix/match") ?? whole
+    let require_at = doc.offsets.lookup("$prefix/require") ?? whole
+    let message_at = doc.offsets.lookup("$prefix/message") ?? whole
+    let when = read_field(item, "match", "", match_at)?
+    let condition = read_field(item, "require", "", require_at)?
+    if condition.is_empty() { fail issue("policy is missing required \"require\"", whole) }
+    let message = read_field(item, "message", "", message_at)?
+    let matches: Option<Expr> = if when.is_empty() { .None } else {
+        .Some(checked(when, subjects, true) catch { e => fail compile_error("match", when, match_at, e) })
+    }
+    let require = checked(condition, subjects, true) catch { e => fail compile_error("require", condition, require_at, e) }
+    let pieces = template(message, subjects) catch { e => fail compile_error("message", message, message_at, e) }
+    let at = doc.position(whole)
+    let entry = Entry { name, domain: domain.clone(), subjects, effect, matches: when, require: condition, message,
+        file: doc.file.clone(), line: at.line }
+    let offsets = doc.string_offsets("$prefix/require")
+    let begin = doc.lines[doc.position(require_at).line - 1]
+    for i in 0..offsets.len() { offsets[i] -= begin }
+    Rule { entry, at: doc.position(require_at), matches, require, pieces, offsets }
+}
+
+pub fn Policies.read(mut p: Policies, doc: Document, domain: str) {
+    let .Some(value) = doc.value.get_view("policies") else { return }
+    let .List { items } = value else {
+        p.invalid.push(invalid(domain, "`policies` must be a list", doc.place("/policies")))
+        return
+    }
+    let names = Set.new<str>()
+    for i in 0..items.len() {
+        let rule = doc.rule(items[i], domain, "/policies/$i", mut names) catch { e => {
+            p.invalid.push(invalid(domain, e.message, doc.position(e.offset)))
+            continue
+        } }
+        p.rules.push(move rule)
+    }
+}

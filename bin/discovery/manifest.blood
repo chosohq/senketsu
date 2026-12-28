@@ -33,6 +33,9 @@ struct App {
     name: str,
     packages: Vec<Member>,
     components: Vec<Component>,
+    groups: Map<str, str> = Map.new(),
+    policy: apppolicy.Graph = apppolicy.Graph {},
+    rules: apppolicy.Policies = apppolicy.Policies {},
 }
 
 fn within(path: str, root: str) -> bool {
@@ -108,13 +111,94 @@ fn read_document(path: str) -> str needs { std.sys.Fs } fails { Error } {
     bytes.to_str() ?? fail error
 }
 
-priv fn add_component(mut app: App, doc: std.json.Value, folder: str, at: str, local: bool)
+priv fn manifest_file(root: str, path: str, code: str, app: bool = false) -> apppolicy.Document
     needs { std.sys.Fs } fails { Error } {
+    let file = std.path.relative(root, path)
+    let text = read_document(path)?
+    apppolicy.document(text, file, app) catch { e => fail problem(path, "$code: ${e.message}") }
+}
+
+priv fn tags(root: str, file: apppolicy.Document, doc: std.json.Value, prefix: str, code: str)
+    -> Vec<apppolicy.Tag> fails { Error } {
+    let path = std.path.normalize("$root/${file.file}")
+    let tags = file.tags(doc, prefix) catch { e => fail problem(path, "$code: ${e.message}") }
+    let entries = Map.new<str, str>()
+    for t in tags {
+        entries.insert(t.key.clone(), t.value.clone())
+        if !cronplan.valid_tags(entries) { fail problem("$path:${t.at.line}:${t.at.column}", "$code: invalid tags") }
+    }
+    move tags
+}
+
+fn App.domain(app: App, folder: str) -> str {
+    let current = folder.clone()
+    loop {
+        if app.groups.lookup(current) is .Some(id) { return id.clone() }
+        if current == app.root || current == "." || current.is_empty() { break }
+        current = std.path.parent(current) ?? break
+    }
+    ""
+}
+
+priv struct Group { id: str, document: apppolicy.Document }
+
+fn App.domains(mut app: App) needs { std.sys.Fs } fails { Error } {
+    let pending: Vec<str> = [app.root.clone()]
+    let directories: Vec<str> = []
+    while !pending.is_empty() {
+        let directory = pending.pop() ?? break
+        for entry in std.sys.Fs.list(directory) ?? fail problem(directory, "cannot inspect domain directories") {
+            if entry.name.starts_with(".") || entry.name == "node_modules" || entry.name == "target" ||
+                entry.name == "vendor" || entry.name == "dist" { continue }
+            let path = std.path.normalize("$directory/${entry.name}")
+            if entry.name == "senketsu.domain.json" {
+                if !(entry.kind is .File) { fail problem(path, "ENC0057: expected a regular domain file") }
+                directories.push(directory.clone())
+            } else if entry.kind is .Dir { pending.push(move path) }
+        }
+    }
+    directories.sort()
+    let previous = Map.new<str, str>()
+    let groups: Vec<Group> = []
+    for folder in directories {
+        let file = std.path.normalize("$folder/senketsu.domain.json")
+        let doc = manifest_file(app.root, file, "ENC0057")?
+        let bad = problem(file, "ENC0057: invalid domain")
+        let .Object { keys, values } = doc.value else { fail bad }
+        for i in 0..keys.len() {
+            match keys[i] {
+                "name" | "tags" | "policies" => (),
+                "description" | "$$schema" if values[i] is .Str { .. } => (),
+                _ => fail bad,
+            }
+        }
+        let name = field(doc.value, "name") ?? fail bad
+        if !label(name) { fail bad }
+        let parent = app.domain(folder)
+        let id = if parent.is_empty() { name.clone() } else { "$parent/$name" }
+        if previous.lookup(id) is .Some(first) {
+            fail problem("$file:1:1", "ENC0058: duplicate domain '$id', first declared at $first")
+        }
+        previous.insert(id.clone(), file)
+        app.groups.insert(folder.clone(), id.clone())
+        app.policy.domains.push(apppolicy.Declaration { name, domain: parent, at: doc.place("/name"),
+            location: .Some(apppolicy.Location { file: doc.file.clone() }),
+            tags: tags(app.root, doc, doc.value, "", "ENC0057")?, doc: field(doc.value, "description") ?? "" })
+        groups.push(Group { id, document: move doc })
+    }
+    groups.sort_by_key({ d => d.id.clone() })
+    for group in groups { app.rules.read(group.document, group.id) }
+}
+
+priv fn add_component(mut app: App, file: apppolicy.Document, doc: std.json.Value, folder: str, at: str, prefix: str)
+    needs { std.sys.Fs } fails { Error } {
+    let local = prefix.is_empty()
     let bad = problem(at, "ENC0010: invalid service manifest")
     let .Object { keys, .. } = doc else { fail bad }
     for i in 0..keys.len() {
         match keys[i] {
-            "name" | "calls" => (),
+            "name" | "calls" | "clients" | "tags" => (),
+            "description" | "$$schema" if doc.get_view(keys[i]) is .Some(.Str { .. }) => (),
             "root" if !local => (),
             "gateway" | "workers" if doc.get_view(keys[i]) is .Some(.Object { .. }) => (),
             "api" if doc.get_view("api") is .Some(.Bool { .. }) => (),
@@ -123,7 +207,9 @@ priv fn add_component(mut app: App, doc: std.json.Value, folder: str, at: str, l
     }
     let name = field(doc, "name") ?? fail bad
     if !label(name) || name == "all" || name == "shared" { fail bad }
-    let calls = if doc.get_view("calls") is .Some(list) { decode<Vec<str>>(list, at)? } else { [] }
+    if doc.get_view("calls").is_some() && doc.get_view("clients").is_some() { fail bad }
+    let call_key = if doc.get_view("clients").is_some() { "clients" } else { "calls" }
+    let calls = if doc.get_view(call_key) is .Some(list) { decode<Vec<str>>(list, at)? } else { [] }
     calls.sort()
     let cwd = std.sys.Fs.resolve(".") ?? fail bad
     let path = std.sys.Fs.resolve(folder) ?? fail bad
@@ -140,29 +226,24 @@ priv fn add_component(mut app: App, doc: std.json.Value, folder: str, at: str, l
     }
     let role = if doc.get_view("gateway").is_some() { "gateway" }
         else if doc.get_view("api") is .Some(.Bool { value: false }) { "worker" } else { "" }
-    app.components.push(Component { name, root: folder.clone(), at: at.clone(), calls,
-        domain: domain(app.root, folder)?, role })
-}
-
-priv fn domain(root: str, folder: str) -> str needs { std.sys.Fs } fails { Error } {
-    let path = folder.clone()
-    let id = ""
-    loop {
-        let file = std.path.normalize("$path/senketsu.domain.json")
-        if std.sys.Fs.exists(file) ?? fail problem(file, "cannot inspect domain") {
-            if folder == path { fail problem(file, "domain inside a service") }
-            let doc = object(read_document(file)?, file)?
-            let name = field(doc, "name")?
-            if !label(name) { fail problem(file, "invalid domain") }
-            if doc.get_view("tags") is .Some(tags) && !cronplan.valid_tags(decode<Map<str, str>>(tags, file)?) {
-                fail problem(file, "ENC0059: invalid domain tags")
-            }
-            id = if id.is_empty() { name } else { "$name/$id" }
-        }
-        if path == root || path == "." || path.is_empty() { break }
-        path = std.path.parent(path) ?? "."
+    for (dir, _) in app.groups.entries() {
+        if dir != folder && within(dir, folder) { fail problem("$dir/senketsu.domain.json:1:1", "ENC0057: domain inside a service") }
     }
-    id
+    let domain = app.domain(folder)
+    let declaration = apppolicy.Declaration { name: name.clone(), domain: domain.clone(), at: file.place("$prefix/name"),
+        location: .Some(if local { apppolicy.Location { file: file.file.clone() } } else { file.place(prefix) }),
+        tags: tags(app.root, file, doc, prefix, "ENC0010")?, doc: field(doc, "description") ?? "" }
+    let workers: Vec<str> = []
+    if doc.get_view("workers") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if !label(keys[i]) || !values[i].is_object() { fail bad }
+            workers.push(keys[i].clone())
+        }
+        workers.sort()
+    }
+    app.policy.services.push(apppolicy.Component { declaration, root: std.path.relative(app.root, folder),
+        calls: calls.clone(), workers, traffic: role != "worker", gateway: role == "gateway" })
+    app.components.push(Component { name, root: folder.clone(), at: at.clone(), calls, domain, role })
 }
 
 fn workspace(compiler: str, path: str) -> App needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
@@ -172,11 +253,21 @@ fn workspace(compiler: str, path: str) -> App needs { std.sys.Process, std.sys.E
     let root = if real == base { "." } else { std.path.relative(base, real) }
     if root != "." && !local_path(root) { fail invalid }
     let manifest = std.path.normalize(std.path.join(root, "senketsu.app.json"))
-    let doc = object(read_document(manifest)?, manifest)?
+    let file = manifest_file(root, manifest, "invalid app manifest", true)?
+    let doc = file.value
     let name = field(doc, "app") ?? fail problem(manifest, "missing app name")
-    let has_services = doc.get_view("services").is_some()
-    if !label(name) || doc.len() != (if has_services { 2 } else { 1 }) { fail problem(manifest, "expected app and services") }
+    let .Object { keys, .. } = doc else { fail invalid }
+    if !label(name) { fail problem(manifest, "invalid app name") }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "app" | "services" | "policies" => (),
+            "$$schema" if doc.get_view(keys[i]) is .Some(.Str { .. }) => (),
+            _ => fail problem(manifest, "unknown field '${keys[i]}'"),
+        }
+    }
     let app = App { root: root.clone(), name, components: [], packages: [] }
+    app.rules.read(file, "")
+    app.domains()?
     let declarations = query(compiler, ["map", "--sig", root.clone()])?
     let .Some(.List { items }) = declarations.get_view("sigs") else { fail invalid }
     let names = Set.new<str>()
@@ -213,17 +304,19 @@ fn workspace(compiler: str, path: str) -> App needs { std.sys.Process, std.sys.E
             let at = "$manifest:services[$i]"
             let dir = field(items[i], "root") ?? fail problem(at, "missing service root")
             if !local_path(dir) { fail problem(at, "invalid service directory") }
-            add_component(mut app, items[i], std.path.normalize(std.path.join(root, dir)), at, false)?
+            add_component(mut app, file, items[i], std.path.normalize(std.path.join(root, dir)), at, "/services/$i")?
         }
     }
     for pkg in app.packages.clone() {
         let at = "${pkg.root}/senketsu.service.json"
         if std.sys.Fs.exists(at) ?? fail problem(at, "unreadable service manifest") {
-            add_component(mut app, object(read_document(at)?, at)?, pkg.root, at, true)?
+            let service_file = manifest_file(root, at, "ENC0010")?
+            add_component(mut app, service_file, service_file.value, pkg.root, at, "")?
         }
     }
     if app.components.is_empty() { fail problem(manifest, "expected at least one service") }
     app.components.sort_by_key({ c => c.name.clone() })
+    app.policy.services.sort_by_key({ c => c.declaration.name.clone() })
     for i in 0..app.components.len() {
         let c = app.components[i].clone()
         for pkg in app.packages.clone() {

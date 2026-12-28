@@ -1,0 +1,233 @@
+namespace apppolicy
+
+struct Reason {
+    start: u64,
+    end: u64,
+    display: str,
+    origin: Origin,
+    path: str = "",
+}
+
+struct Variable { name: str, value: Value, path: str = "" }
+
+struct Frame {
+    locals: Vec<Variable> = [],
+    reasons: Vec<Reason> = [],
+    steps: u64 = 0,
+    cells: u64 = 0,
+}
+
+fn context(domain: Value, subject: Value) -> Frame {
+    Frame { locals: [Variable { name: "domain", value: domain.clone() }, Variable { name: "self", value: subject.clone() }] }
+}
+
+priv fn display(value: Value) -> str {
+    match value.ty {
+        "Domain" => if value.attr("id").is_empty() { "no domain" } else { "domain ${value.attr("id")}" },
+        "Service" => "service ${value.attr("name")}",
+        "Resource" => resource_label(value.attr("kind"), value.attr("name")),
+        "string" => std.json.encode(value.text),
+        _ if value.ty.starts_with("list of ") => "[${value.write()}]",
+        _ => value.write(),
+    }
+}
+
+priv fn Frame.note(mut f: Frame, e: Expr, v: Value, shown: str = "", path: str = "") {
+    if f.reasons.len() >= 6 || v.ty.starts_with("type ") { return }
+    let text = if shown.is_empty() { display(v) } else { shown.clone() }
+    if text.is_empty() { return }
+    f.reasons.push(Reason { start: e.start, end: e.end, display: text, origin: v.origin.clone(), path: path.clone() })
+}
+
+priv fn Frame.undo(mut f: Frame, count: u64) {
+    while f.reasons.len() > count { let _ = f.reasons.pop() ?? break }
+}
+
+priv fn Frame.read(mut f: Frame, e: Expr, model: Model, presence: bool) -> Value fails { Issue } {
+    if e.ty.starts_with("type ") { return scalar(e.ty, e.ty[5..].clone()) }
+    if e.args[0].ty.starts_with("type ") { return scalar(e.ty, e.word) }
+    let mark = f.reasons.len()
+    let v = f.eval(e.args[0], model)?
+    let key = if e.form is .Index { f.eval(e.args[1], model)? } else { string_value(e.word) }
+    f.undo(mark)
+    if v.ty.starts_with("list of ") {
+        if key.ty != "int" && key.ty != "uint" { fail issue("list index must be an int") }
+        let i = std.num.parse_u64(key.text) ?? fail issue("list index out of bounds")
+        let item = v.items.get_view(i) ?? fail issue("list index out of bounds")
+        f.note(e, item)
+        return item.to_owned()
+    }
+    if v.ty.starts_with("map of ") {
+        let (kt, _) = map_parts(v.ty)
+        if kt != "dyn" && kt != key.ty { fail issue("incorrect map key type") }
+    }
+    let found = v.keys.contains(key.text)
+    if presence {
+        let result = truth(found)
+        if found { result.origin = v.get(key.text)?.origin.clone() }
+        f.note(e, result, if found { "set" } else { "not set" })
+        return move result
+    }
+    if !found && e.args[0].ty == "map of string to string" {
+        let missing = string_value("")
+        f.note(e, missing, "no ${std.json.encode(key.text)} tag")
+        return move missing
+    }
+    let value = v.get(key.text)?
+    if value.origin.at.file.is_empty() && !v.origin.at.file.is_empty() && !v.ty.starts_with("map of ") {
+        value.origin = v.origin.clone()
+    }
+    f.note(e, value)
+    move value
+}
+
+priv fn Frame.iterate(mut f: Frame, e: Expr, model: Model) -> Value fails { Issue } {
+    let mark = f.reasons.len()
+    let range = f.eval(e.args[0], model)?
+    let map = range.ty.starts_with("map of ")
+    if !map && !range.ty.starts_with("list of ") { fail issue("expected list or map") }
+    if !range.items.is_empty() { f.undo(mark) }
+    let (key_type, _) = map_parts(range.ty)
+    let hits: u64 = 0
+    let out = list("dyn")
+    let pending: Option<Issue> = .None
+    let examples = Vec.new<Reason>()
+    for i in 0..range.items.len() {
+        let item = if map { scalar(key_type, range.keys[i]) } else { range.items[i].clone() }
+        f.undo(mark)
+        let path = if e.args[0].form is .Select && e.args[0].args[0].form is .Name {
+            "${e.args[0].args[0].word}.${e.args[0].word}[$i]"
+        } else { "" }
+        f.locals.push(Variable { name: e.args[1].word.clone(), value: item.clone(), path })
+        let predicate = e.word != "map" || e.args.len() == 4
+        let yes = if !predicate { true } else {
+            f.test_bool(e.args[2], model) catch { err => {
+                if e.word != "exists" && e.word != "all" { fail err }
+                let _ = f.locals.pop() ?? fail issue("unbalanced comprehension")
+                pending = .Some(err)
+                continue
+            } }
+        }
+        if yes {
+            hits += 1
+            if e.word == "map" { out.items.push(f.eval(e.args[e.args.len() - 1], model)?) }
+            else if e.word == "filter" { out.items.push(move item) }
+        }
+        let _ = f.locals.pop() ?? fail issue("unbalanced comprehension")
+        if e.word == "exists" && yes || e.word == "all" && !yes {
+            return truth(yes)
+        }
+        if i < 3 && (e.word == "exists" || e.word == "all") {
+            for j in mark..f.reasons.len() { examples.push(f.reasons[j].clone()) }
+        }
+    }
+    if pending is .Some(err) { fail err }
+    if !range.items.is_empty() { f.undo(mark) }
+    for reason in examples { if f.reasons.len() < 6 { f.reasons.push(reason.clone()) } }
+    match e.word {
+        "map" | "filter" => move out,
+        "all" => truth(true),
+        "exists" => truth(false),
+        _ => truth(hits == 1),
+    }
+}
+
+fn Frame.eval(mut f: Frame, e: Expr, model: Model) -> Value fails { Issue } {
+    f.steps += 1
+    if f.steps > 100000 || f.cells > 16777216 { fail issue("evaluation budget exceeded") }
+    let depth = f.locals.len()
+    let mark = f.reasons.len()
+    let result = f.evaluate(e, model) catch { err => {
+        while f.locals.len() > depth { let _ = f.locals.pop() ?? break }
+        f.undo(mark)
+        fail err
+    } }
+    f.cells += result.text.len() + 64 * result.items.len()
+    move result
+}
+
+priv fn Frame.test_bool(mut f: Frame, e: Expr, model: Model) -> bool fails { Issue } {
+    f.eval(e, model)?.as_bool()?
+}
+
+priv fn Frame.logical(mut f: Frame, e: Expr, model: Model) -> Value fails { Issue } {
+    let decisive = e.word == "||"
+    let mark = f.reasons.len()
+    let left = try f.test_bool(e.args[0], model)
+    if left is .Ok(value) && value == decisive { return truth(value) }
+    let first = f.reasons.clone()
+    f.undo(mark)
+    let right = f.test_bool(e.args[1], model)?
+    if right == decisive { return truth(right) }
+    if left is .Err(err) { fail err }
+    let second = f.reasons.clone()
+    f.reasons = move first
+    for i in mark..second.len() { if f.reasons.len() < 6 { f.reasons.push(second[i].clone()) } }
+    truth(right)
+}
+
+priv fn Frame.evaluate(mut f: Frame, e: Expr, model: Model) -> Value fails { Issue } {
+    let args = e.args
+    match e.form {
+        .Literal => {
+            if e.ty == "double" {
+                let n = std.num.parse_f64(e.word) ?? fail issue("invalid number")
+                if !n.is_finite() { fail issue("invalid number") }
+                return scalar("double", std.json.encode(n))
+            }
+            scalar(e.ty, e.word)
+        },
+        .Name => {
+            if e.ty.starts_with("type ") { return scalar(e.ty, e.ty[5..].clone()) }
+            for i in 0..f.locals.len() {
+                let variable = f.locals[f.locals.len() - 1 - i]
+                if variable.name == e.word {
+                    let item = variable.value.clone()
+                    if e.word != "self" && e.word != "domain" { f.note(e, item, "", variable.path.clone()) }
+                    return move item
+                }
+            }
+            if e.word == "app" { return model.app.clone() }
+            fail issue("unknown name `${e.word}`")
+        },
+        .Select | .Index => f.read(e, model, false)?,
+        .Unary => {
+            let value = f.eval(args[0], model)?
+            if e.word == "!" { truth(!value.as_bool()?) }
+            else { binary("-", scalar(value.ty, "0"), value)? }
+        },
+        .Binary => {
+            if e.word == "&&" || e.word == "||" { return f.logical(e, model)? }
+            let a = f.eval(args[0], model)?
+            let b = f.eval(args[1], model)?
+            binary(e.word, a, b)?
+        },
+        .Choose => {
+            let i: u64 = if f.eval(args[0], model)?.as_bool()? { 1 } else { 2 }
+            f.eval(args[i], model)?
+        },
+        .List => {
+            let out = Value { ty: e.ty.clone() }
+            for arg in args { out.items.push(f.eval(arg, model)?) }
+            move out
+        },
+        .Map => {
+            let out = Value { ty: e.ty.clone() }
+            for i in 0..(args.len() / 2) {
+                let key = f.eval(args[2 * i], model)?
+                if key.ty != "int" && key.ty != "uint" && key.ty != "bool" && key.ty != "string" { fail issue("invalid key") }
+                if out.keys.contains(key.text) { fail issue("repeated map key `${key.text}`") }
+                let item = f.eval(args[2 * i + 1], model)?
+                out.put(key.text, move item)
+            }
+            move out
+        },
+        .Call if e.word == "has" => f.read(args[0], model, true)?,
+        .Method if iteration(e.word) => f.iterate(e, model)?,
+        .Call | .Method => {
+            let values: Vec<Value> = []
+            for arg in args { values.push(f.eval(arg, model)?) }
+            invoke(model, e.word, values)?
+        },
+    }
+}

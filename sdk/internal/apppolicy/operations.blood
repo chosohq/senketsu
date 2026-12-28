@@ -1,0 +1,369 @@
+namespace apppolicy
+
+fn Value.as_bool(v: Value) -> bool fails { Issue } {
+    if v.ty != "bool" { fail issue("expected bool, got ${v.ty}") }
+    v.text == "true"
+}
+
+priv fn number(n: f64) -> Value fails { Issue } {
+    if !n.is_finite() { fail issue("non-finite number") }
+    scalar("double", std.json.encode(n))
+}
+
+priv fn index(v: Value) -> i64 fails { Issue } {
+    if v.ty != "int" && v.ty != "uint" { fail issue("expected integer") }
+    std.num.parse_i64(v.text) ?? fail issue("integer out of range")
+}
+
+priv fn duration(text: str) -> i64 fails { Issue } {
+    let bad = issue("invalid duration")
+    let i: u64 = if text.starts_with("-") { 1 } else { 0 }
+    if i == text.len() { fail bad }
+    let ns: i64 = 0
+    while i < text.len() {
+        let start = i
+        while i < text.len() && (std.text.is_ascii_digit(text.byte(i)) || text.byte(i) == '.') { i += 1 }
+        let n = std.num.parse_f64(text[start..i]) ?? fail bad
+        let unit = ""
+        for suffix in ["ns", "us", "ms", "s", "m", "h"] {
+            if text[i..].starts_with(suffix) { unit = suffix.clone(); break }
+        }
+        let scale: f64 = match unit {
+            "ns" => 1.0,
+            "us" => 1000.0,
+            "ms" => 1000000.0,
+            "s" => 1000000000.0,
+            "m" => 60000000000.0,
+            "h" => 3600000000000.0,
+            _ => fail bad,
+        }
+        if !n.is_finite() || n * scale >= std.i64.MAX.to_f64() { fail bad }
+        ns = ns.checked_add((n * scale).to_i64()) ?? fail bad
+        i += unit.len()
+    }
+    if text.starts_with("-") { -ns } else { ns }
+}
+
+priv fn elapsed(ns: i64) -> Value {
+    if ns % 1000000000 == 0 { return scalar("duration", "${ns / 1000000000}s") }
+    let frac = ns % 1000000000
+    if frac < 0 { frac = -frac }
+    let digits = "${1000000000 + frac}"
+    let end = digits.len()
+    while end > 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    let sign = if ns < 0 && ns > -1000000000 { "-" } else { "" }
+    scalar("duration", "$sign${ns / 1000000000}.${digits[1..end]}s")
+}
+
+priv fn nanos(v: Value) -> i64 fails { Issue } {
+    if v.ty == "duration" { return duration(v.text)? }
+    let timestamp = std.time.parse_rfc3339(v.text) ?? fail issue("invalid timestamp")
+    timestamp.ns
+}
+
+priv fn compare(a: Value, b: Value) -> i64 fails { Issue } {
+    let err = issue("cannot order ${a.ty} and ${b.ty}")
+    if numeric(a.ty) && numeric(b.ty) {
+        if a.ty == "double" || b.ty == "double" {
+            let x = std.num.parse_f64(a.text) ?? fail err
+            let y = std.num.parse_f64(b.text) ?? fail err
+            return if x < y { -1 } else if x > y { 1 } else { 0 }
+        }
+        if a.text.starts_with("-") || b.text.starts_with("-") {
+            if !a.text.starts_with("-") { return 1 }
+            if !b.text.starts_with("-") { return -1 }
+            let x = index(a)?
+            let y = index(b)?
+            return if x < y { -1 } else if x > y { 1 } else { 0 }
+        }
+        let x = std.num.parse_u64(a.text) ?? fail err
+        let y = std.num.parse_u64(b.text) ?? fail err
+        return if x < y { -1 } else if x > y { 1 } else { 0 }
+    }
+    if a.ty != b.ty { fail err }
+    if a.ty == "timestamp" || a.ty == "duration" {
+        let x = nanos(a)?
+        let y = nanos(b)?
+        return if x < y { -1 } else if x > y { 1 } else { 0 }
+    }
+    if a.ty == "string" || a.ty == "bytes" {
+        return if a.text < b.text { -1 } else if a.text > b.text { 1 } else { 0 }
+    }
+    if a.text == b.text { return 0 }
+    for variant in enum_names(a.ty) {
+        if variant == a.text { return -1 }
+        if variant == b.text { return 1 }
+    }
+    fail err
+}
+
+fn equal(a: Value, b: Value) -> bool {
+    if numeric(a.ty) && numeric(b.ty) || a.ty == b.ty && (a.ty == "timestamp" || a.ty == "duration") {
+        return (compare(a, b) ?? 1) == 0
+    }
+    if !compatible(a.ty, b.ty) || a.items.len() != b.items.len() || a.text != b.text || a.keys.len() != b.keys.len() {
+        return false
+    }
+    if a.ty == "null" || b.ty == "null" { return a.ty == b.ty }
+    for i in 0..a.items.len() {
+        if a.keys.is_empty() {
+            if !equal(a.items[i], b.items[i]) { return false }
+        } else if !equal(a.items[i], b.get(a.keys[i]) ?? return false) { return false }
+    }
+    true
+}
+
+fn binary(op: str, a: Value, b: Value) -> Value fails { Issue } {
+    let bad = issue("invalid `${op}` on ${a.ty} and ${b.ty}")
+    match op {
+        "==" => return truth(equal(a, b)),
+        "!=" => return truth(!equal(a, b)),
+        "<" => return truth(compare(a, b)? < 0),
+        "<=" => return truth(compare(a, b)? <= 0),
+        ">" => return truth(compare(a, b)? > 0),
+        ">=" => return truth(compare(a, b)? >= 0),
+        "in" if b.ty.starts_with("map of ") => return truth(b.keys.contains(a.text)),
+        "in" if b.ty.starts_with("list of ") => return truth(b.items.any({ v => equal(a, v) })),
+        "+" if a.ty.starts_with("list of ") && b.ty.starts_with("list of ") => {
+            if a.items.len() + b.items.len() > 16384 { fail issue("list too large") }
+            let items = a.clone()
+            for x in b.items { items.items.push(x.clone()) }
+            return move items
+        },
+        "+" if a.ty == b.ty && (a.ty == "string" || a.ty == "bytes") => {
+            if a.text.len() + b.text.len() > 1048576 { fail issue("string too large") }
+            return scalar(a.ty, "${a.text}${b.text}")
+        },
+        "+" | "-" if (a.ty == "duration" || a.ty == "timestamp") && (b.ty == "duration" || b.ty == "timestamp") => {
+            let x = nanos(a)?
+            let y = nanos(b)?
+            let ns = if op == "+" { x.checked_add(y) ?? fail bad } else { x.checked_sub(y) ?? fail bad }
+            if a.ty == b.ty {
+                if a.ty == "timestamp" && op == "+" { fail bad }
+                return elapsed(ns)
+            }
+            if op == "-" && b.ty == "timestamp" { fail bad }
+            return scalar("timestamp", std.time.format_rfc3339(std.time.Timestamp { ns }))
+        },
+        _ => (),
+    }
+    if a.ty != b.ty { fail bad }
+    if a.ty == "int" {
+        let x = index(a)?
+        let y = index(b)?
+        let n = match op {
+            "+" => x.checked_add(y) ?? fail bad,
+            "-" => x.checked_sub(y) ?? fail bad,
+            "*" => x.checked_mul(y) ?? fail bad,
+            "/" => x.checked_div(y) ?? fail bad,
+            "%" => x.checked_rem(y) ?? fail bad,
+            _ => fail bad,
+        }
+        return scalar("int", "$n")
+    }
+    if a.ty == "uint" {
+        let x = std.num.parse_u64(a.text) ?? fail bad
+        let y = std.num.parse_u64(b.text) ?? fail bad
+        let n = match op {
+            "+" => x.checked_add(y) ?? fail bad,
+            "-" => x.checked_sub(y) ?? fail bad,
+            "*" => x.checked_mul(y) ?? fail bad,
+            "/" => x.checked_div(y) ?? fail bad,
+            "%" => x.checked_rem(y) ?? fail bad,
+            _ => fail bad,
+        }
+        return scalar("uint", "$n")
+    }
+    if a.ty == "double" {
+        let x = std.num.parse_f64(a.text) ?? fail bad
+        let y = std.num.parse_f64(b.text) ?? fail bad
+        return number(match op {
+            "+" => x + y,
+            "-" => x - y,
+            "*" => x * y,
+            "/" if y != 0.0 => x / y,
+            _ => fail bad,
+        })?
+    }
+    fail bad
+}
+
+priv fn offsets(s: str) -> Vec<u64> {
+    let pos: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < s.len() { i += std.text.scalar_len(s.byte(i)); pos.push(i) }
+    move pos
+}
+
+priv fn glob(pattern: str, text: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: u64 = 0
+    let resume: u64 = 0
+    while j < text.len() {
+        let width = std.text.scalar_len(text.byte(j))
+        if i < pattern.len() && pattern.byte(i) == '*' {
+            i += 1
+            star = i
+            resume = j
+        } else if i < pattern.len() && pattern.byte(i) == '?' {
+            i += 1
+            j += width
+        } else if pattern[i..].starts_with(text[j..j + width]) {
+            i += width
+            j += width
+        } else if star > 0 && resume < text.len() {
+            i = star
+            resume += std.text.scalar_len(text.byte(resume))
+            j = resume
+        } else { return false }
+    }
+    while i < pattern.len() && pattern.byte(i) == '*' { i += 1 }
+    i == pattern.len()
+}
+
+priv fn split(text: str, sep: str, limit: i64, replace: bool) -> Vec<str> fails { Issue } {
+    let parts: Vec<str> = []
+    if limit == 0 { return parts }
+    let start: u64 = 0
+    let at: u64 = 0
+    if sep.is_empty() && !replace && text.is_empty() { return parts }
+    while at <= text.len() && (limit < 0 || parts.len() + 1 < limit.to_u64()) {
+        if parts.len() >= 16384 { fail issue("too many pieces") }
+        if text[at..].starts_with(sep) && (!sep.is_empty() || replace || at > 0 && at < text.len()) {
+            parts.push(text[start..at].clone())
+            at += sep.len()
+            start = at
+            if !sep.is_empty() { continue }
+        }
+        if at == text.len() { break }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    parts.push(text[start..].clone())
+    move parts
+}
+
+priv fn convert(name: str, value: Value) -> Value fails { Issue } {
+    let text = value.text
+    let bad = issue("cannot convert ${value.ty} to $name")
+    if name == value.ty || name == "dyn" { return value.clone() }
+    match name {
+        "type" => string_value(value.ty),
+        "string" if numeric(value.ty) || value.ty == "bytes" || value.ty == "bool" || value.ty == "duration" ||
+            value.ty == "timestamp" => string_value(text),
+        "bytes" if value.ty == "string" => scalar("bytes", text),
+        "bool" if value.ty == "string" => truth(std.num.parse_bool(text) ?? fail bad),
+        "int" if value.ty == "timestamp" => scalar("int", "${nanos(value)? / 1000000000}"),
+        "int" | "uint" | "double" if numeric(value.ty) || value.ty == "string" => {
+            if name == "double" { return number(std.num.parse_f64(text) ?? fail bad)? }
+            if value.ty == "double" {
+                let n = std.num.parse_f64(text) ?? fail bad
+                if name == "int" && n >= std.i64.MIN.to_f64() && n < std.i64.MAX.to_f64() { return scalar(name, "${n.to_i64()}") }
+                if name == "uint" && n >= 0.0 && n < std.u64.MAX.to_f64() { return scalar(name, "${n.to_u64()}") }
+                fail bad
+            }
+            if name == "int" { scalar(name, "${std.num.parse_i64(text) ?? fail bad}") }
+            else { scalar(name, "${std.num.parse_u64(text) ?? fail bad}") }
+        },
+        "duration" if value.ty == "string" => elapsed(duration(text)?),
+        "timestamp" if value.ty == "string" => scalar(name, std.time.format_rfc3339(std.time.parse_rfc3339(text) ?? fail bad)),
+        "timestamp" if value.ty == "int" => {
+            let ns = index(value)?.checked_mul(1000000000) ?? fail bad
+            scalar(name, std.time.format_rfc3339(std.time.Timestamp { ns }))
+        },
+        _ => fail bad,
+    }
+}
+
+fn invoke(model: Model, name: str, args: Vec<Value>) -> Value fails { Issue } {
+    let bad = issue("invalid arguments to `$name`")
+    let n = args.len()
+    if n == 0 { fail bad }
+    let v = args[0]
+    let s = v.text
+    if name == "reaches" && n == 1 && v.ty == "Service" {
+        let result = list("Resource")
+        let resources = model.app.get("resources")?
+        let ids = model.reach.lookup(v.attr("name")) ?? fail bad
+        for id in ids { result.items.push(resources.get(id)?) }
+        return move result
+    }
+    if name == "within" && n == 2 && v.ty == "string" && args[1].ty == "Domain" {
+        return truth(args[1].get("ancestry")?.items.any({ a => a.text == s }))
+    }
+    if name == "size" && n == 1 {
+        let len = if v.ty == "bytes" { s.len() } else if v.ty == "string" { offsets(s).len() - 1 }
+            else if v.ty.starts_with("list of ") || v.ty.starts_with("map of ") { v.items.len() } else { fail bad }
+        return scalar("int", "$len")
+    }
+    if name == "join" && n <= 2 && v.ty.starts_with("list of ") {
+        let sep = if n == 1 { "" } else if args[1].ty == "string" { args[1].text.clone() } else { fail bad }
+        let values: Vec<str> = []
+        for item in v.items {
+            if item.ty != "string" { fail bad }
+            values.push(item.text.clone())
+        }
+        if sep.len() * values.len() > 1048576 { fail issue("string too large") }
+        return string_value(std.text.join(values, sep))
+    }
+    if n == 1 {
+        if v.ty == "string" {
+            match name {
+                "trim" => return string_value(s.trim()),
+                "lowerAscii" => return string_value(std.text.ascii_lower_str(s)),
+                "upperAscii" => return string_value(std.text.ascii_upper_str(s)),
+                _ => (),
+            }
+        }
+        return convert(name, v)?
+    }
+    if v.ty != "string" { fail bad }
+    if name == "substring" || name == "charAt" {
+        let pos = offsets(s)
+        let start = index(args[1])?
+        let len = (pos.len() - 1).to_i64()
+        let end = if name == "charAt" && n == 2 { if start < len { start + 1 } else { len } }
+            else if name == "substring" && n == 3 { index(args[2])? }
+            else if n == 2 { len } else { fail bad }
+        if start < 0 || start > end || end > len { fail bad }
+        return string_value(s[pos[start.to_u64()]..pos[end.to_u64()]].clone())
+    }
+    if args[1].ty != "string" { fail bad }
+    let t = args[1].text
+    match name {
+        "startsWith" if n == 2 => truth(s.starts_with(t)),
+        "endsWith" if n == 2 => truth(s.ends_with(t)),
+        "contains" if n == 2 => truth(s.contains(t)),
+        "glob" if n == 2 => truth(glob(s, t)),
+        "matches" if n == 2 => {
+            let matcher = regex.Matcher.compile(t, regex.CompileOptions {}) ?? fail issue("invalid regular expression")
+            truth(regex.is_match(matcher, s))
+        },
+        "indexOf" | "lastIndexOf" if n <= 3 => {
+            let pos = offsets(s)
+            let reverse = name == "lastIndexOf"
+            let offset = if n == 3 { index(args[2])? } else if reverse { pos.len().to_i64() - 1 } else { 0 }
+            if offset < 0 || offset >= pos.len().to_i64() { fail bad }
+            for j in 0..pos.len() {
+                let k = if reverse { pos.len() - 1 - j } else { j }
+                if (if reverse { k <= offset.to_u64() } else { k >= offset.to_u64() }) && s[pos[k]..].starts_with(t) {
+                    return scalar("int", "$k")
+                }
+            }
+            scalar("int", "-1")
+        },
+        "split" if n <= 3 => {
+            let parts = split(s, t, if n == 3 { index(args[2])? } else { -1 }, false)?
+            let result = list("string")
+            for item in parts { result.items.push(string_value(item)) }
+            move result
+        },
+        "replace" if (n == 3 || n == 4) && args[2].ty == "string" => {
+            let limit = if n == 4 { index(args[3])? } else { -1 }
+            let parts = split(s, t, if limit < 0 { -1 } else { limit.saturating_add(1) }, true)?
+            if parts.len() * args[2].text.len() > 1048576 { fail issue("string too large") }
+            string_value(std.text.join(parts, args[2].text))
+        },
+        _ => fail bad,
+    }
+}

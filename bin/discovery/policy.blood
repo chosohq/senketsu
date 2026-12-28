@@ -1,0 +1,158 @@
+namespace discovery
+
+priv fn location(root: str, at: str, column: u64) -> apppolicy.Location fails { Error } {
+    let source = std.text.rsplit_once(at, ":") ?? fail problem(at, "missing source location")
+    let line = std.num.parse_u64(source.after) ?? fail problem(at, "invalid source line")
+    apppolicy.Location { file: std.path.relative(root, source.before), line, column }
+}
+
+fn projection(app: App, report: Report) -> apppolicy.Model fails { Error } {
+    let missing = problem(app.root, "missing positioned graph")
+    let graph = app.policy.clone()
+    graph.references = report.references.clone()
+    let .Some(bindings) = report.bindings else { fail missing }
+    let .Some(sites) = report.sites else { fail missing }
+    for binding in bindings {
+        if !binding.target.is_empty() { continue }
+        let r = binding.resource
+        let at = location(app.root, binding.at, binding.column)?
+        let folder = std.path.parent(std.path.join(app.root, at.file)) ?? fail missing
+        let d = apppolicy.Declaration { name: r.name.clone(), at, domain: app.domain(folder),
+            tags: binding.tags.clone(), doc: binding.doc.clone() }
+        let resource = apppolicy.Resource { declaration: d, kind: "", service: r.service.clone() }
+        match r.kind {
+            "topic" => resource.kind = "pubsub_topic",
+            "subscription" => {
+                resource.kind = "pubsub_subscription"
+                resource.topic = r.detail.clone()
+                let found = false
+                for registration in report.source.registrations {
+                    if registration.binding != binding.symbol { continue }
+                    if registration.service != r.service || registration.topic != r.detail || registration.subscription != r.name {
+                        fail problem(binding.at, "inconsistent subscription registration")
+                    }
+                    resource.retention_ms = registration.message_retention_ms
+                    resource.attempts = registration.max_attempts
+                    resource.worker = registration.worker.clone()
+                    found = true
+                }
+                if !found { fail missing }
+            },
+            "cron" => {
+                let .Some(job) = r.cron else { fail missing }
+                resource.kind = "cron_job"
+                resource.schedule = job.schedule.clone()
+                resource.path = job.target_path.clone()
+                resource.declaration.doc = job.doc.clone() ?? ""
+            },
+            _ => fail missing,
+        }
+        graph.resources.push(move resource)
+    }
+    for site in sites {
+        let id = match site.kind {
+            "topic" if site.action == "publish" => "pubsub_topic:${site.name}",
+            "subscription" if site.action == "consume" => "pubsub_subscription:${site.topic}.${site.subscription}",
+            _ => fail missing,
+        }
+        graph.uses.push(apppolicy.Use { service: site.service.clone(), id, at: location(app.root, site.at, site.column)? })
+    }
+    apppolicy.build(graph) catch { e => fail problem(app.root, e.message) }
+}
+
+fn references(app: App, def: Definition, mut out: Vec<apppolicy.Reference>) fails { Error } {
+    for method in ["client", "resolve"] {
+        if !def.edges.contains("senketsu.Catalog.$method") { continue }
+        let actor = app.owner(def.caller.file)?
+        let s = source(def.caller, def.text)?
+        let found = false
+        for i in 2..s.tokens.len() {
+            if s.tokens[i].text != method || s.tokens[i - 1].text != "." { continue }
+            s.pos = i + 1
+            if !s.take("(") { continue }
+            let caller = s.literal()?
+            s.expect(",")?
+            let target = s.literal()?
+            if !s.is_next(")") && !s.is_next(",") || caller != actor ||
+                !app.components.any({ c => c.name == target }) {
+                fail s.error("expected an exact service reference from $actor")
+            }
+            found = true
+            if target == actor { continue }
+            let start = s.tokens[i - 2]
+            out.push(apppolicy.Reference { caller: actor.clone(), callee: target, at: apppolicy.Location {
+                file: std.path.relative(app.root, def.caller.file), line: start.line, column: start.column } })
+        }
+        if !found { fail problem(def.caller.at(), "unattributed service reference") }
+    }
+}
+
+pub fn reviewed(compiler: str, root: str, supplied: Option<str> = .None) -> (str, apppolicy.Report)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let (app, report) = compile_graph(compiler, root, .Located)?
+    let catalog = std.json.encode(report)
+    if catalog.len() >= MAX_CATALOG_BYTES { fail problem(root, "catalog exceeds 120 KiB") }
+    if supplied is .Some(expected) { check_model(catalog, expected, root)? }
+    let model = projection(app, report)?
+    let result = model.judge(app.rules) catch { e => fail problem(root, e.message) }
+    (catalog, result.report)
+}
+
+struct Options {
+    command: str,
+    json: bool = false,
+    expression: Option<str> = .None,
+    domain: Option<str> = .None,
+    subject: Option<str> = .None,
+}
+
+fn options(args: [str]) -> Options fails { Error } {
+    let usage = problem("usage", "policy check|list [--json] or policy eval EXPR [--subject ID] [--domain ID] [--json]")
+    if args.is_empty() { fail usage }
+    let eval = args[0] == "eval"
+    if !eval && args[0] != "check" && args[0] != "list" && args[0] != "ls" { fail usage }
+    let out = Options { command: args[0].clone() }
+    let i: u64 = 1
+    let positional = false
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if !positional && flag == "--json" && !out.json { out.json = true; continue }
+        if !eval { fail usage }
+        if !positional && flag == "--" { positional = true; continue }
+        if !positional && (flag == "--domain" || flag == "--subject") && i < args.len() {
+            if flag == "--domain" && out.domain.is_none() { out.domain = .Some(args[i].clone()) }
+            else if flag == "--subject" && out.subject.is_none() { out.subject = .Some(args[i].clone()) }
+            else { fail usage }
+            i += 1
+        } else if (positional || !flag.starts_with("--")) && out.expression.is_none() { out.expression = .Some(flag.clone()) }
+        else { fail usage }
+    }
+    if eval && out.expression.is_none() { fail usage }
+    move out
+}
+
+fn policy_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let opts = options(args[3..]) catch { e => { std.sys.Stdio.eprintln(e.message); return 2 } }
+    if opts.expression is .Some(text) && text.trim().is_empty() { fail problem("eval", "expression is empty") }
+    let (app, report) = compile_graph(args[0], args[1], .Located)?
+    let model = projection(app, report)?
+    let code: u8 = 0
+    let output = if opts.expression is .Some(expression) {
+        let result = model.evaluate(expression, opts.subject ?? "", opts.domain ?? "") catch { e => {
+            if !opts.json { fail problem("eval", e.message) }
+            code = 1
+            apppolicy.Evaluation { error: e.message.clone() }
+        } }
+        if opts.json { std.json.encode(result) }
+        else { std.sys.Stdio.eprintln("(${result.ty})"); result.value.clone() }
+    } else {
+        let result = model.judge(app.rules) catch { e => fail problem("policy", e.message) }
+        if opts.command == "check" {
+            if result.report.blocking() > 0 { code = 1 }
+            if opts.json { std.json.encode(result.report) } else { result.report.plain() }
+        } else if opts.json { std.json.encode(result.listing) } else { result.listing.plain() }
+    }
+    std.sys.Stdio.write_out_no_sigpipe("$output\n") ?? fail problem("policy", "cannot write result")
+    code
+}

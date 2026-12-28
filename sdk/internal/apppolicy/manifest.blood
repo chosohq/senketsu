@@ -1,0 +1,153 @@
+namespace apppolicy
+
+pub struct Document {
+    pub file: str,
+    pub value: std.json.Value,
+    text: str,
+    offsets: Map<str, u64> = Map.new(),
+    lines: Vec<u64> = [0],
+}
+
+priv fn end_string(t: str, start: u64) -> u64 fails { Issue } {
+    let i = start + 1
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '"' { return i + 1 }
+        if c == '\\' { i += 1 }
+        i += 1
+    }
+    fail issue("unterminated JSON string", start)
+}
+
+priv fn standard(t: str) -> str fails { Issue } {
+    let bytes = Vec.new<u8>()
+    for i in 0..t.len() { bytes.push(t.byte(i)) }
+    let comma: Option<u64> = .None
+    let previous: u8 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if std.text.is_ascii_space(c) { i += 1; continue }
+        if c == '/' && i + 1 < t.len() {
+            let start = i
+            if t.byte(i + 1) == '/' { i = std.text.find_byte_in(t, i + 2, t.len(), 10) }
+            else if t.byte(i + 1) == '*' {
+                i += 2
+                while i + 1 < t.len() && !(t.byte(i) == '*' && t.byte(i + 1) == '/') { i += 1 }
+                if i + 1 >= t.len() { fail issue("unterminated comment", start) }
+                i += 2
+            } else { fail issue("invalid comment", start) }
+            for j in start..i { if bytes[j] != 10 && bytes[j] != 13 { bytes[j] = 32 } }
+            continue
+        }
+        if (c == ']' || c == '}') && comma is .Some(pos) { bytes[pos] = 32 }
+        comma = if c == ',' && previous != ',' && previous != '[' && previous != '{' { .Some(i) } else { .None }
+        previous = c
+        i = if c == '"' { end_string(t, i)? } else { i + 1 }
+    }
+    std.text.from_utf8(bytes) ?? fail issue("invalid UTF-8")
+}
+
+priv fn Document.skip(doc: Document, pos: u64) -> u64 {
+    let i = pos
+    while i < doc.text.len() {
+        let c = doc.text.byte(i)
+        if !std.text.is_ascii_space(c) && c != ':' && c != ',' { break }
+        i += 1
+    }
+    i
+}
+
+priv fn Document.locate(mut doc: Document, v: std.json.Value, path: str, pos: u64) -> u64 fails { Issue } {
+    let start = doc.skip(pos)
+    if start >= doc.text.len() { fail issue("missing JSON value", start) }
+    doc.offsets.insert(path.clone(), start)
+    let i = start + 1
+    match v {
+        .Object { keys, values } => {
+            let seen = Set.new<str>()
+            for j in 0..keys.len() {
+                let key = keys[j]
+                let at = doc.skip(i)
+                if !seen.insert(key.clone()) && !path.starts_with("/policies/") {
+                    fail issue("duplicate key `$key` at ${doc.position(at).text()}", at)
+                }
+                let next = end_string(doc.text, at)?
+                i = doc.locate(values[j], "$path/$key", next)?
+            }
+            doc.skip(i) + 1
+        },
+        .List { items } => {
+            for j in 0..items.len() { i = doc.locate(items[j], "$path/$j", i)? }
+            doc.skip(i) + 1
+        },
+        _ if doc.text.byte(start) == '"' => end_string(doc.text, start)?,
+        _ => {
+            while i < doc.text.len() {
+                let c = doc.text.byte(i)
+                if c == ']' || c == '}' || c == ',' || std.text.is_ascii_space(c) { break }
+                i += 1
+            }
+            i
+        },
+    }
+}
+
+pub fn document(text: str, file: str, app: bool = false) -> Document fails { Issue } {
+    let normalized = if app { standard(text)? } else { text.clone() }
+    let value = std.json.Value.parse(normalized) ?? fail issue("expected valid JSON")
+    if !value.is_object() { fail issue("expected a JSON object") }
+    let doc = Document { text: normalized, file: file.clone(), value: .Null }
+    for i in 0..text.len() { if text.byte(i) == 10 { doc.lines.push(i + 1) } }
+    let _ = doc.locate(value, "", 0)?
+    doc.value = move value
+    move doc
+}
+
+fn Document.position(doc: Document, offset: u64) -> Location {
+    let lo: u64 = 0
+    let hi = doc.lines.len()
+    while hi > lo + 1 {
+        let mid = (lo + hi) / 2
+        if doc.lines[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    Location { file: doc.file.clone(), line: lo + 1, column: offset - doc.lines[lo] + 1 }
+}
+
+pub fn Document.place(doc: Document, path: str) -> Location {
+    doc.position(doc.offsets.lookup(path) ?? 0)
+}
+
+fn Document.string_offsets(doc: Document, path: str) -> Vec<u64> {
+    let start = doc.offsets.lookup(path) ?? return []
+    let end = end_string(doc.text, start) ?? return []
+    let positions: Vec<u64> = []
+    let i = start + 1
+    while i + 1 < end {
+        let at = i
+        if doc.text.byte(i) == '\\' {
+            i += if doc.text.byte(i + 1) == 'u' { 6 } else { 2 }
+            if i + 6 < end && doc.text[at..i].starts_with("\\u") && doc.text[i..].starts_with("\\u") {
+                let first = std.num.parse_u64_radix(doc.text[at + 2..i], 16) ?? 0
+                if first >= 0xd800 && first <= 0xdbff { i += 6 }
+            }
+            let decoded = std.json.decode<str>("\"${doc.text[at..i]}\"") ?? return []
+            for _ in 0..decoded.len() { positions.push(at) }
+        } else { positions.push(i); i += 1 }
+    }
+    positions.push(end - 1)
+    move positions
+}
+
+pub fn Document.tags(doc: Document, v: std.json.Value, prefix: str = "") -> Vec<Tag> fails { Issue } {
+    let .Some(tags) = v.get_view("tags") else { return [] }
+    let .Object { keys, values } = tags else { fail issue("tags must be an object") }
+    let result: Vec<Tag> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let at = doc.place("$prefix/tags/$key")
+        let value = values[i].as_str() ?? fail issue("tag `$key` at ${at.text()} must be a string")
+        result.push(Tag { key: key.clone(), value, at })
+    }
+    move result
+}

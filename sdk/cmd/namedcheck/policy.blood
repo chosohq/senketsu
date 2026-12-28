@@ -1,0 +1,212 @@
+namespace namedcheck
+
+@derive(std.Json)
+priv struct Finding {
+    kind: str, blocking: bool = false, subject: str = "", message: str, plain: str, file: str, line: u64, column: u64,
+}
+
+@derive(std.Json)
+priv struct Report { findings: Vec<Finding> = [], policies: u64 = 0 }
+
+@derive(std.Json)
+priv struct Review { policy: Report, structural_error: str = "" }
+
+@derive(std.Json)
+priv struct PolicyEvent { ev: str, blocking: u64 = 0, findings: Vec<Finding> = [] }
+
+@derive(std.Json)
+priv struct Evaluation {
+    @std.Json(rename: "type")
+    ty: str, value: str,
+}
+
+priv fn Check.review(c: Check, status: u8) -> Report needs { Host } fails { std.sys.IoError } {
+    let output = std.sys.Process.run_status(c.cmd(["policy", "check", "--json"]))?
+    std.sys.Stdio.eprintln("policy check $status ${output.stdout.trim()} ${output.stderr.trim()}")
+    require(output.status is .Code { code } && code == status && !output.timed_out, "policy check exit")?
+    std.json.decode<Report>(output.stdout) ?? fail std.sys.io(.Invalid, "policy report")
+}
+
+priv fn Check.eval(c: Check, expression: str, id: str, result: (str, str)) needs { Host } fails { std.sys.IoError } {
+    let (ty, expected) = result
+    let args: Vec<str> = ["policies", "eval", expression.clone(), "--json"]
+    if !id.is_empty() { args.push("--subject"); args.push(id.clone()) }
+    let value = std.json.decode<Evaluation>(c.call(args)?.stdout) ?? fail std.sys.io(.Invalid, "eval reply")
+    require(value.ty == ty && value.value == expected, "expression $expression on $id")?
+}
+
+priv fn Check.await_policy(c: Check, first: Status, kind: str) needs { Host } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 180_000_000_000
+    loop {
+        let output = std.sys.Process.run_status(c.cmd(["status", "--json"]))?
+        require(output.status is .Code { code: 0 }, "status failed")?
+        let current = std.json.decode<Status>(output.stdout) ?? fail std.sys.io(.Invalid, "invalid live status")
+        require(first.session.is_some() && current.session == first.session && current.owner == first.owner &&
+            current.unit("users")?.pid == first.unit("users")?.pid && current.unit("mailer")?.pid == first.unit("mailer")?.pid,
+            "policy review restarted a service")?
+        let live = std.json.decode<Review>(output.stdout) ?? fail std.sys.io(.Invalid, "missing live policy")
+        let findings = live.policy.findings
+        let matches = if kind == "structure" { live.structural_error.contains("ENC0057") }
+            else if !live.structural_error.is_empty() { false }
+            else if kind == "" { findings.is_empty() && live.policy.policies == 1 }
+            else { findings.len() == 1 && findings[0].kind == kind && findings[0].blocking }
+        if matches { std.sys.Stdio.eprintln("live ${output.stdout.trim()}"); return }
+        require(std.sys.Clock.now() < deadline, "no live policy '$kind': ${output.stdout}")?
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+priv fn Check.live_policy(c: Check, tags: (str, str), rules: (str, str)) needs { Host } fails { std.sys.IoError } {
+    let (safe, deny) = tags
+    let (rule, broken) = rules
+    let file = "${c.app()}/mailer/senketsu.domain.json"
+    let app = "${c.app()}/senketsu.app.json"
+    let original = c.start("all()")?
+    let (sent, stream) = {
+        errdefer original.abort()
+        let first = c.status()?
+        require(first.unit("users")?.pid.is_some() && first.unit("mailer")?.pid.is_some(), "both services must serve")?
+        c.await_policy(first, "VIOLATION")?
+        let json = std.sys.spawn_io(c.cmd(["run", "attach", "--json"]), .{
+            stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+        })?
+        errdefer json.abort()
+        let sent = c.send("denied")?
+        c.show(sent.id, "signups", "acked")?
+        write(file, safe)?
+        c.await_policy(first, "")?
+        write(file, deny)?
+        c.await_policy(first, "VIOLATION")?
+        write(app, broken)?
+        c.await_policy(first, "INVALID")?
+        write(app, rule)?
+        c.await_policy(first, "VIOLATION")?
+        write(file, deny.replace("\"data\"", "\"encore-data\""))?
+        c.await_policy(first, "structure")?
+        let _ = c.discover("ENC0057")?
+        write(file, safe)?
+        c.await_policy(first, "")?
+        let _ = c.call(["cron", "trigger", "review-signups", "--execution-id", "policy-live"])?
+        c.await_policy(first, "")?
+        (move sent, move json)
+    }
+    let text = {
+        errdefer stream.abort()
+        let logs = c.stop(move original)?
+        require(stream.wait_within(30_000_000_000)?.is_some(), "JSON client did not stop")?
+        logs
+    }
+    let events = stream.close()?
+    require(events.status is .Code { code: 0 }, "JSON client exit")?
+    let history: Vec<str> = []
+    for line in events.stdout.lines() {
+        if line.is_empty() { continue }
+        let event = std.json.decode<PolicyEvent>(line) ?? fail std.sys.io(.Invalid, "invalid Run event: $line")
+        if event.ev != "policy" { continue }
+        std.sys.Stdio.eprintln(line)
+        require(event.blocking == event.findings.len(), "policy event count")?
+        history.push(if event.findings.is_empty() { "clear" } else { event.findings[0].kind.clone() })
+    }
+    require(history == ["violation", "clear", "violation", "invalid", "violation", "clear"], "policy event history")?
+    handled(text, sent.id, Expected { user: "denied", trace: sent.traceparent.clone() })?
+    require(text.contains("ENC0060") && text.contains("ENC0061") && text.contains("the app's policy holds"),
+        "missing policy change stream")?
+    let _ = c.call(["daemon", "stop"])?
+    c.show(sent.id, "signups", "acked")?
+}
+
+priv fn Check.policy_links(c: Check) needs { Host } fails { std.sys.IoError } {
+    let root = c.app()
+    let domain = "$root/users/senketsu.domain.json"
+    let original = read(domain)?
+    let scoped = r#"{"name":"identity","tags":{"data":"pii"},"policies":[{"name":"kept-inside","subjects":["subscription_link"],"require":"within(domain.id, self.service.domain)","effect":"warn","message":"{self.service.name} reaches into {domain.id}"}]}"#
+    write(domain, scoped)?
+    let result = c.review(1)?
+    require(result.findings.len() == 2 && result.findings[1].subject == "subscription_link:mailer->pubsub_topic:signups" &&
+        !result.findings[1].blocking && result.findings[1].message == "mailer reaches into shop/identity", "incoming edge scope")?
+    write(domain, original)?
+    let manifest = "$root/mailer/senketsu.service.json"
+    let mailer = read(manifest)?
+    write(manifest, mailer.replace("\"tags\"", "\"clients\":[\"users\"],\"workers\":{\"dispatch\":{}},\"tags\""))?
+    let lookup = "$root/mailer/lookup.blood"
+    write(lookup, r#"namespace mailer
+
+fn user_service(catalog: senketsu.Catalog) -> senketsu.Client needs { std.sys.Env } fails { senketsu.CallError } {
+    catalog.resolve("mailer", "users")?
+}
+"#)?
+    c.eval("self.locations", "service_link:mailer->users", ("list of Location",
+        r#"[{"column":1,"file":"mailer/senketsu.service.json","line":1},{"column":5,"file":"mailer/lookup.blood","line":4}]"#))?
+    c.eval("self.workers", "service:mailer", ("list of string", "[\"dispatch\"]"))?
+    write(manifest, mailer)?
+    c.eval("reaches(self).map(r,r.id)", "service:mailer", ("list of dyn",
+        r#"["pubsub_subscription:signups.send-welcome","pubsub_topic:signups"]"#))?
+    std.sys.Fs.remove(lookup)?
+    c.eval("reaches(self).map(r,r.id)", "service:mailer", ("list of dyn", r#"["pubsub_subscription:signups.send-welcome"]"#))?
+}
+
+fn Check.policy(c: Check) needs { Host } fails { std.sys.IoError } {
+    let root = c.app()
+    let file = "$root/mailer/senketsu.domain.json"
+    let app = "$root/senketsu.app.json"
+    let safe = read(file)?
+    let deny = safe.replace("operational", "analytics")
+    let rule = read(app)?
+    let warn = rule.replace("\"subjects\"", "\"effect\":\"warn\",\"subjects\"")
+    let broken = warn.replace("self.effective_tags", "self.domian")
+    require(c.review(0)?.findings.is_empty(), "safe graph")?
+    write(file, deny)?
+    let denied = c.review(1)?
+    require(denied.findings.len() == 1 && denied.policies == 1, "denial count")?
+    let f = denied.findings[0]
+    require(f.subject == "service:users" && f.kind == "VIOLATION" && f.blocking && f.file == "users/senketsu.service.json" &&
+        f.line == 1 && f.column == 9 && f.plain.contains("senketsu.app.json:7:44") &&
+        f.plain.contains("mailer/senketsu.domain.json:1:40"), "wrong policy source")?
+    let listing = c.call(["policies", "ls", "--json"])?
+    require(listing.stdout.contains("\"violations\":1"), "violation count")?
+    c.eval("reaches(self).map(r,r.id)", "service:users", ("list of dyn",
+        r#"["pubsub_subscription:signups.send-welcome","pubsub_topic:signups"]"#))?
+    c.eval("self.effective_tags.data == 'pii'", "service:mailer", ("bool", "false"))?
+    c.eval("self.access", "resource_link:users->pubsub_topic:signups", ("Access", "\"WRITE\""))?
+    c.eval("self.locations", "resource_link:users->pubsub_topic:signups", ("list of Location",
+        r#"[{"column":5,"file":"users/events.blood","line":8}]"#))?
+    c.eval("self.locations", "resource_link:mailer->pubsub_subscription:signups.send-welcome", ("list of Location",
+        r#"[{"column":51,"file":"mailer/events.blood","line":8}]"#))?
+    c.eval("self.pubsub_subscription.message_retention", "resource:pubsub_subscription:signups.send-welcome",
+        ("duration", "\"604800s\""))?
+    write(app, warn)?
+    let warning = c.review(0)?
+    require(warning.findings.len() == 1 && !warning.findings[0].blocking, "warning was blocking")?
+    write(app, broken)?
+    let failed = c.review(1)?
+    require(failed.findings.len() == 1 && failed.findings[0].kind == "INVALID" && failed.findings[0].blocking &&
+        failed.findings[0].message.contains("did you mean `domain`") && failed.policies == 0, "bad expression")?
+    require(!c.call(["policy", "list", "--json"])?.stdout.contains("pii-stays-out"), "unreadable rule listed")?
+    write(app, rule)?
+    let source = "$root/users/events.blood"
+    let body = read(source)?
+    let off = body.replace("signups().publish(onboarding.SignupEvent { user_id: user.clone() })?",
+        "fail senketsu.pubsub.Error.Unavailable(user.clone())")
+    require(body != off, "missing publish call")?
+    write(source, off)?
+    require(c.review(0)?.findings.is_empty(), "a handle is not an edge")?
+    c.eval("reaches(self)", "service:users", ("list of Resource", "[]"))?
+    write(source, body)?
+    let recipient = "$root/mailer/events.blood"
+    let mail = read(recipient)?
+    write(recipient, mail.replace("\"send-welcome\")", "\"send-welcome\").tag(\"data\", \"public\")"))?
+    require(c.review(0)?.findings.is_empty(), "subscription override")?
+    write(recipient, mail.replace("\"signups\"", "\"missing\""))?
+    let _ = c.call(["policy", "check"], "ENC0036")?
+    write(recipient, mail)?
+    let nested = "$root/users/probe/senketsu.domain.json"
+    write(nested, "{\"name\":\"nested\"}")?
+    let _ = c.discover("ENC0057")?
+    std.sys.Fs.remove(nested)?
+    write(file, "{\"name\":\"identity\"}")?
+    let _ = c.discover("ENC0058")?
+    write(file, deny)?
+    c.policy_links()?
+    require(std.json.encode(c.review(1)?) == std.json.encode(denied), "restoration must be deterministic")?
+    c.live_policy((safe, deny), (rule, broken))?
+}

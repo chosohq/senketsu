@@ -1,0 +1,442 @@
+namespace apppolicy
+
+@derive(std.Json)
+pub struct Location {
+    pub file: str = "",
+    pub line: u64 = 1,
+    pub column: u64 = 1,
+}
+
+pub fn Location.text(at: Location) -> str { "${at.file}:${at.line}:${at.column}" }
+
+@derive(std.Json)
+pub struct Tag { pub key: str, pub value: str, pub at: Location }
+
+pub struct Declaration {
+    pub name: str,
+    pub domain: str,
+    pub at: Location,
+    pub location: Option<Location> = .None,
+    pub tags: Vec<Tag> = [],
+    pub doc: str = "",
+}
+
+pub struct Component {
+    pub declaration: Declaration,
+    pub root: str,
+    pub workers: Vec<str> = [],
+    pub traffic: bool = true,
+    pub gateway: bool = false,
+    pub calls: Vec<str> = [],
+}
+
+pub struct Resource {
+    pub declaration: Declaration,
+    pub kind: str,
+    pub service: str,
+    pub worker: Option<str> = .None,
+    pub topic: str = "",
+    pub schedule: str = "",
+    pub path: str = "",
+    pub attempts: u64 = 100,
+    pub retention_ms: u64 = 604800000,
+}
+
+pub struct Use { pub service: str, pub id: str, pub at: Location }
+
+@derive(std.Json)
+pub struct Reference { pub caller: str, pub callee: str, pub at: Location }
+
+pub struct Graph {
+    pub domains: Vec<Declaration> = [],
+    pub services: Vec<Component> = [],
+    pub resources: Vec<Resource> = [],
+    pub uses: Vec<Use> = [],
+    pub references: Vec<Reference> = [],
+}
+
+struct Origin {
+    at: Location = Location {},
+    label: str = "",
+    operation: bool = false,
+    also: Vec<Location> = [],
+}
+
+struct Value {
+    ty: str,
+    text: str = "",
+    keys: Vec<str> = [],
+    items: Vec<Value> = [],
+    origin: Origin = Origin {},
+}
+
+fn scalar(ty: str, text: str) -> Value { Value { ty: ty.clone(), text: text.clone() } }
+fn string_value(text: str) -> Value { scalar("string", text) }
+fn truth(value: bool) -> Value { scalar("bool", if value { "true" } else { "false" }) }
+fn list(ty: str) -> Value { Value { ty: "list of $ty" } }
+
+fn Value.put(mut v: Value, key: str, move item: Value) {
+    for i in 0..v.keys.len() {
+        if v.keys[i] == key { v.items[i] = move item; return }
+    }
+    v.keys.push(key.clone())
+    v.items.push(move item)
+}
+
+fn Value.get(v: Value, key: str) -> Value fails { Issue } {
+    for i in 0..v.keys.len() {
+        if v.keys[i] == key { return v.items[i].clone() }
+    }
+    fail Issue { message: "missing key `$key`", missing: key.clone() }
+}
+
+fn Value.attr(v: Value, key: str) -> str {
+    for i in 0..v.keys.len() {
+        if v.keys[i] == key { return v.items[i].text.clone() }
+    }
+    ""
+}
+
+fn Value.encode(v: Value) -> str {
+    if v.ty.starts_with("list of ") {
+        let values: Vec<str> = []
+        for item in v.items { values.push(item.encode()) }
+        return "[${std.text.join(values, ",")}]"
+    }
+    if !v.keys.is_empty() || v.ty.starts_with("map of ") || is_message(v.ty) {
+        let entries: Vec<str> = []
+        for i in 0..v.keys.len() { entries.push("${std.json.encode(v.keys[i])}:${v.items[i].encode()}") }
+        entries.sort()
+        return "{${std.text.join(entries, ",")}}"
+    }
+    if v.ty == "null" || v.ty == "bool" || numeric(v.ty) { return v.text.clone() }
+    std.json.encode(v.text)
+}
+
+fn Value.write(v: Value) -> str {
+    if !v.ty.starts_with("list of ") { return v.text.clone() }
+    let parts: Vec<str> = []
+    for item in v.items { parts.push(item.write()) }
+    std.text.join(parts, ", ")
+}
+
+priv fn strings(values: Vec<str>) -> Value {
+    let out = list("string")
+    for value in values { out.items.push(string_value(value)) }
+    move out
+}
+
+priv fn location(at: Location) -> Value {
+    let v = Value { ty: "Location" }
+    v.put("file", string_value(at.file))
+    v.put("line", scalar("uint", "${at.line}"))
+    v.put("column", scalar("uint", "${at.column}"))
+    move v
+}
+
+fn inside(id: str, scope: str) -> bool { scope.is_empty() || id == scope || id.starts_with("$scope/") }
+
+priv fn Value.metadata(mut v: Value, d: Declaration, parent: Value, label: str) {
+    let own = Value { ty: "map of string to string" }
+    let effective = parent.get("effective_tags") ?? own.clone()
+    v.origin = Origin { at: d.at.clone(), label: "$label is declared here" }
+    for tag in d.tags {
+        let value = string_value(tag.value)
+        let owner = if v.ty == "Domain" { "$label " } else { "" }
+        value.origin = Origin { at: tag.at.clone(), label: "${owner}sets tag `${tag.key}` to ${std.json.encode(tag.value)}" }
+        own.put(tag.key, value.clone())
+        effective.put(tag.key, move value)
+    }
+    v.put("name", string_value(d.name))
+    v.put("tags", move own)
+    v.put("effective_tags", move effective)
+    if !d.at.file.is_empty() { v.put("location", location(d.location.clone() ?? d.at.clone())) }
+    if !d.doc.is_empty() { v.put("doc", string_value(d.doc)) }
+    if v.ty != "Domain" {
+        let domain = parent.clone()
+        let desc = if d.domain.is_empty() { "in no domain" } else { "in domain ${d.domain}" }
+        domain.origin = Origin { at: d.at.clone(), label: "${if v.ty == "Service" { d.name.clone() } else { label.clone() }} is $desc" }
+        v.put("domain", move domain)
+    }
+}
+
+priv fn domains(declarations: Vec<Declaration>) -> Value fails { Issue } {
+    let result = Value { ty: "map of string to Domain" }
+    let root = Value { ty: "Domain" }
+    root.put("id", string_value(""))
+    root.put("depth", scalar("uint", "0"))
+    root.put("ancestry", strings([""]))
+    root.metadata(Declaration { name: "", domain: "", at: Location {} }, Value { ty: "Domain" }, "the app")
+    result.put("", move root)
+    for d in declarations {
+        let parent = result.get(d.domain)?
+        let id = if d.domain.is_empty() { d.name.clone() } else { "${d.domain}/${d.name}" }
+        if result.keys.contains(id) { fail issue("duplicate domain $id") }
+        let value = Value { ty: "Domain" }
+        let ancestry = parent.get("ancestry")?
+        value.put("depth", scalar("uint", "${ancestry.items.len()}"))
+        ancestry.items.push(string_value(id))
+        value.put("ancestry", move ancestry)
+        value.put("parent", string_value(d.domain))
+        value.put("id", string_value(id))
+        value.metadata(d, parent, "domain $id")
+        result.put(id, move value)
+    }
+    move result
+}
+
+priv fn service(c: Component, domains: Value) -> Value fails { Issue } {
+    let d = c.declaration
+    let v = Value { ty: "Service" }
+    v.metadata(d, domains.get(d.domain)?, "service ${d.name}")
+    v.put("language", scalar("Service.Language", "BLOOD"))
+    v.put("root_dir", string_value(c.root))
+    v.put("serves_traffic", truth(c.traffic))
+    v.put("workers", strings(c.workers))
+    v.put("hosts_frontend", truth(false))
+    v.put("hosts_gateway", truth(c.gateway))
+    for key in ["gateways", "frontend_urls", "gateway_urls"] { v.put(key, list("string")) }
+    move v
+}
+
+fn resource_label(kind: str, name: str) -> str {
+    let noun = match kind {
+        "PUBSUB_TOPIC" => "topic",
+        "PUBSUB_SUBSCRIPTION" => "subscription",
+        "CRON_JOB" => "cron job",
+        _ => "resource",
+    }
+    "$noun $name"
+}
+
+priv fn resource(r: Resource, domains: Value) -> Value fails { Issue } {
+    let v = Value { ty: "Resource" }
+    let d = r.declaration
+    let name = d.name
+    let kind = std.text.ascii_upper_str(r.kind)
+    let id = if r.kind == "pubsub_subscription" { "pubsub_subscription:${r.topic}.$name" } else { "${r.kind}:$name" }
+    v.metadata(d, domains.get(d.domain)?, resource_label(kind, name))
+    v.put("id", string_value(id))
+    v.put("kind", scalar("Resource.Kind", kind))
+    let detail = match r.kind {
+        "pubsub_topic" => {
+            let t = Value { ty: "Resource.PubSubTopic" }
+            t.put("ordered", truth(false))
+            t.put("exactly_once", truth(false))
+            move t
+        },
+        "pubsub_subscription" => {
+            let sub = Value { ty: "Resource.PubSubSubscription" }
+            sub.put("topic", string_value("pubsub_topic:${r.topic}"))
+            sub.put("service", string_value(r.service))
+            if r.worker is .Some(worker) { sub.put("worker", string_value(worker)) }
+            sub.put("filtered", truth(false))
+            sub.put("max_attempts", scalar("int", "${r.attempts}"))
+            sub.put("message_retention", scalar("duration", "${r.retention_ms / 1000}s"))
+            move sub
+        },
+        "cron_job" => {
+            let job = Value { ty: "Resource.CronJob" }
+            job.put("service", string_value(r.service))
+            job.put("schedule", string_value(r.schedule))
+            job.put("path", string_value(r.path))
+            move job
+        },
+        _ => fail issue("unknown resource kind ${r.kind}"),
+    }
+    for i in 0..detail.items.len() { detail.items[i].origin = v.origin.clone() }
+    v.put(r.kind, move detail)
+    move v
+}
+
+priv fn crossing(domains: Value, from: Value, target: Value) -> Value fails { Issue } {
+    let a = from.get("domain")?.get("ancestry")?
+    let b = target.get("domain")?.get("ancestry")?
+    let common: u64 = 0
+    while common < a.items.len() && common < b.items.len() && a.items[common].text == b.items[common].text { common += 1 }
+    if common == 0 { fail issue("missing root domain") }
+    let result = Value { ty: "Crossing" }
+    result.put("common", domains.get(a.items[common - 1].text)?)
+    let exits = list("Domain")
+    let enters = list("Domain")
+    for i in common..a.items.len() { exits.items.push(domains.get(a.items[a.items.len() - 1 - (i - common)].text)?) }
+    for i in common..b.items.len() { enters.items.push(domains.get(b.items[i].text)?) }
+    result.put("exits", move exits)
+    result.put("enters", move enters)
+    move result
+}
+
+priv fn use_link(sites: Vec<Use>, domains: Value, actor: Value, target: Value) -> Value fails { Issue } {
+    let locations = list("Location")
+    let writer = target.attr("kind") == "PUBSUB_TOPIC"
+    let verb = if writer { "writes" } else { "reads" }
+    let name = actor.attr("name")
+    let label = "$name $verb ${target.attr("name")} here"
+    let origin = Origin { at: sites[0].at.clone(), label, operation: true }
+    for i in 1..std.num.min(sites.len(), 3u64) { origin.also.push(sites[i].at.clone()) }
+    let operations = list("Operation")
+    operations.origin = origin.clone()
+    operations.origin.label = "$name uses ${target.attr("name")} here"
+    let operation = scalar("Operation", if writer { "TOPIC_PUBLISH" } else { "SUBSCRIPTION_RECEIVE" })
+    operation.origin = origin.clone()
+    operation.origin.label = "${operation.text} on ${target.attr("name")} here"
+    operations.items.push(move operation)
+    let access = scalar("Access", if writer { "WRITE" } else { "READ" })
+    access.origin = origin.clone()
+    let link = Value { ty: "ResourceLink", origin }
+    for site in sites {
+        let place = location(site.at)
+        place.origin = Origin { at: site.at.clone(), operation: true, label: operations.origin.label.clone() }
+        locations.items.push(move place)
+    }
+    link.put("locations", move locations)
+    link.put("operations", move operations)
+    link.put("access", move access)
+    link.put("service", actor.clone())
+    link.put("resource", target.clone())
+    link.put("crossing", crossing(domains, actor, target)?)
+    move link
+}
+
+pub struct Model {
+    app: Value,
+    reach: Map<str, Vec<str>> = Map.new(),
+}
+
+priv fn reached(start: str, calls: Value, links: Value, subscriptions: Value) -> Vec<str> fails { Issue } {
+    let pending: Vec<str> = [start.clone()]
+    let visited = Set.new<str>()
+    let seen = Set.new<str>()
+    let result: Vec<str> = []
+    while !pending.is_empty() {
+        let name = pending.pop() ?? break
+        if !visited.insert(name.clone()) { continue }
+        for edge in calls.items {
+            if edge.get("caller")?.attr("name") == name { pending.push(edge.get("callee")?.attr("name")) }
+        }
+        for edge in links.items {
+            if edge.get("service")?.attr("name") != name { continue }
+            let id = edge.get("resource")?.attr("id")
+            if !seen.insert(id.clone()) { continue }
+            result.push(id.clone())
+            if !edge.get("operations")?.items.any({ op => op.text == "TOPIC_PUBLISH" }) { continue }
+            for sub in subscriptions.items {
+                if sub.get("topic")?.attr("id") == id { pending.push(sub.get("service")?.attr("name")) }
+            }
+        }
+    }
+    result.sort()
+    move result
+}
+
+pub fn build(graph: Graph) -> Model fails { Issue } {
+    let ds = graph.domains.clone()
+    ds.sort_by_key({ d => "${d.domain}/${d.name}" })
+    let groups = domains(ds)?
+    let services = Value { ty: "map of string to Service" }
+    let resources = Value { ty: "map of string to Resource" }
+    let calls = list("ServiceLink")
+    let links = list("ResourceLink")
+    let subscriptions = list("SubscriptionLink")
+    for component in graph.services {
+        services.put(component.declaration.name, service(component, groups)?)
+    }
+    for r in graph.resources {
+        if r.worker is .Some(role) && (r.kind != "pubsub_subscription" || role.is_empty() ||
+            !graph.services.any({ component => component.declaration.name == r.service && component.workers.contains(role) })) {
+            fail issue("ENC0052: unknown worker ${r.service}.$role")
+        }
+        if r.kind == "pubsub_subscription" && r.worker.is_none() &&
+            graph.services.any({ component => component.declaration.name == r.service && !component.traffic }) {
+            fail issue("ENC0053: subscription requires a worker in ${r.service}")
+        }
+        let value = resource(r, groups)?
+        let id = value.attr("id")
+        if resources.keys.contains(id) { fail issue("duplicate resource $id") }
+        resources.put(id, move value)
+    }
+    let refs = Map.new<str, Vec<Location>>()
+    for component in graph.services {
+        let d = component.declaration
+        for name in component.calls {
+            refs.insert("${d.name}:$name", [Location { file: d.at.file.clone() }])
+        }
+    }
+    for r in graph.references {
+        let key = "${r.caller}:${r.callee}"
+        let locations = refs.remove(key) ?? []
+        locations.push(r.at.clone())
+        refs.insert(key, move locations)
+    }
+    let routes = refs.keys()
+    routes.sort()
+    for route in routes {
+        let names = std.text.split_once(route, ":") ?? fail issue("invalid service reference")
+        let caller = services.get(names.before)?
+        let callee = services.get(names.after)?
+        let places = refs.remove(route) ?? continue
+        let origin = Origin { at: places[0].clone(), operation: true, label: "${names.before} calls ${names.after} here" }
+        for i in 1..std.num.min(places.len(), 3u64) { origin.also.push(places[i].clone()) }
+        let edge = Value { ty: "ServiceLink", origin }
+        let locations = list("Location")
+        locations.origin = edge.origin.clone()
+        for at in places {
+            let place = location(at)
+            place.origin = Origin { at: at.clone(), operation: true, label: edge.origin.label.clone() }
+            locations.items.push(move place)
+        }
+        edge.put("crossing", crossing(groups, caller, callee)?)
+        edge.put("caller", move caller)
+        edge.put("callee", move callee)
+        edge.put("locations", move locations)
+        calls.items.push(move edge)
+    }
+    let by_pair = Map.new<str, Vec<Use>>()
+    for site in graph.uses {
+        let key = "${site.service}:${site.id}"
+        let sites = by_pair.remove(key) ?? []
+        sites.push(site.clone())
+        by_pair.insert(key, move sites)
+    }
+    let pairs = by_pair.keys()
+    pairs.sort()
+    for key in pairs {
+        let sites = by_pair.remove(key) ?? continue
+        let actor = services.get(sites[0].service)?
+        let target = resources.get(sites[0].id)?
+        links.items.push(use_link(sites, groups, actor, target)?)
+        if target.attr("kind") == "PUBSUB_SUBSCRIPTION" && target.get("pubsub_subscription")?.attr("service") != sites[0].service {
+            fail issue("foreign subscription")
+        }
+    }
+    let ids = resources.keys.clone()
+    ids.sort()
+    for id in ids {
+        let target = resources.get(id)?
+        if target.attr("kind") != "PUBSUB_SUBSCRIPTION" { continue }
+        let sub = target.get("pubsub_subscription")?
+        let topic = resources.get(sub.attr("topic"))?
+        let actor = services.get(sub.attr("service"))?
+        let edge = Value { ty: "SubscriptionLink", origin: Origin { at: target.origin.at.clone(), operation: true,
+            label: "${actor.attr("name")} subscribes to ${topic.attr("name")} here" } }
+        edge.put("service", actor.clone())
+        edge.put("subscription", target.clone())
+        edge.put("topic", topic.clone())
+        edge.put("crossing", crossing(groups, actor, topic)?)
+        subscriptions.items.push(move edge)
+    }
+    let model = Model { app: Value { ty: "App" } }
+    for name in services.keys { model.reach.insert(name.clone(), reached(name, calls, links, subscriptions)?) }
+    model.app.put("domains", move groups)
+    model.app.put("services", move services)
+    model.app.put("resources", move resources)
+    model.app.put("resource_links", move links)
+    model.app.put("service_links", move calls)
+    model.app.put("subscription_links", move subscriptions)
+    model.app.put("gateways", Value { ty: "map of string to Gateway" })
+    model.app.put("frontends", Value { ty: "map of string to Frontend" })
+    model.app.put("endpoints", list("Endpoint"))
+    model.app.put("exposure_links", list("ExposureLink"))
+    model.app.put("features", list("string"))
+    move model
+}

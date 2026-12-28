@@ -61,6 +61,37 @@ and `daemon stop` closes the workspace owner. Opening a new Run without
 `-n NAME` consistently for an isolated namespace. Existing single-service
 keys and legacy queues are not migrated.
 
+## Follow personal data
+
+From `examples/onboarding`, inspect the same application without starting it:
+
+```text
+../../.senketsu/bin/senketsu policy list
+../../.senketsu/bin/senketsu policy check --json
+../../.senketsu/bin/senketsu policy eval 'reaches(self).map(r, r.id)' --subject service:users
+../../.senketsu/bin/senketsu policy eval 'self.locations' --subject 'resource_link:users->pubsub_topic:signups'
+../../.senketsu/bin/senketsu policy eval 'self.crossing' --subject 'subscription_link:mailer->pubsub_topic:signups'
+```
+
+The rule in [senketsu.app.json](senketsu.app.json) matches `users` because
+[its domain](users/senketsu.domain.json) sets `data=pii`. Users reaches
+`pubsub_topic:signups` and `pubsub_subscription:signups.send-welcome`.
+The publisher is the call at `users/events.blood:8:5`. A named handle is not
+a publish. The receiving declaration at `mailer/events.blood:8:51` belongs
+to `shop/notifications` even though it references a topic in `shop/identity`.
+
+Change `operational` to `analytics` in
+[mailer/senketsu.domain.json](mailer/senketsu.domain.json), not in the service.
+`policy check` will now exit 1 and show `ENC0061` on `service:users`, the
+deciding subexpression and the inherited tag. The service's own
+`data=operational` does **not** override its subscription. Try `exec` and
+`pubsub show` as above: local delivery continues. Changing the rule to
+`"effect": "warn"` keeps the finding but makes check succeed. Misspell a
+field and check reports `ENC0060` even on a warning. Undo the edits;
+`status --json` and the attached Run clear the report without restarting
+the services. See [local policies](../../docs/local-policies.md) for scope,
+syntax, command results and safety limits.
+
 ## Contract
 
 * `users/events.blood` declares the app-wide `signups` topic once. The
@@ -103,6 +134,7 @@ After bootstrap, from the checkout root:
 
 ```text
 blood --frozen run --dev namedcheck.main
+blood --frozen run --dev namedcheck.main -- policy
 ```
 
 The native driver copies the installed programs and sources into a private

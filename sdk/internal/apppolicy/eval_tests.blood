@@ -1,0 +1,101 @@
+namespace apppolicy
+
+test "the checked CEL functions run against a service" {
+    let at = Location { file: "service.json" }
+    let model = build(Graph { services: [Component { declaration: Declaration { name: "users", domain: "", at }, root: "users" }] })?
+    let service = model.app.get("services")?.get("users")?
+    for source in [
+        "size(self.name) >= 0 && self.name.contains('') && self.name.startsWith('') && self.name.endsWith('')",
+        "self.name.matches('^us.*s$$') && self.name in ['users','mailer']",
+        "int('1') == 1 && uint('1') == 1u && double('1') == 1.0 && string(1) == '1'",
+        "bool('true') && bytes('a') == b'a' && dyn(1) == 1",
+        "duration('72h') > duration('0s') && timestamp('2026-01-01T00:00:00Z') > timestamp('2025-01-01T00:00:00Z')",
+        "self.name.lowerAscii() == self.name && 'a'.upperAscii() == 'A'",
+        "' a '.trim() == 'a' && 'ab'.replace('a', 'c') == 'cb' && 'abc'.substring(1) == 'bc'",
+        "'abc'.charAt(0) == 'a' && 'abc'.indexOf('b') == 1 && 'abca'.lastIndexOf('a') == 3",
+        "'a,b'.split(',').size() == 2 && ['a', 'b'].join(',') == 'a,b'",
+        "within('', self.domain) && glob('us?*', self.name) && reaches(self).size() == 0",
+        "!has(self.tags.data) && self.tags.data == '' && self.effective_tags['data'] == ''",
+        "!('missing' in app.services) || app.services['missing'].name == ''",
+        "app.services.missing.name == 'x' || true",
+        "!(app.services.missing.name == 'x' && false)",
+        "[2,0].exists(e,6/(2-e) == 3) && ![2,3].all(e,6/(2-e) == 6)",
+        "app.services.exists(s, app.services[s].name == 'users') && [1,2,3].all(n,n > 0)",
+        "[1,2,3].filter(n,n > 1).map(n,n * 2) == [4,6] && [1,2].exists_one(n,n == 2)",
+        "{'x': 1}.x == (false ? 1/0 : 7%2) && 1 + 2*3 == 7 && (0x11u - 1u) / 2u == 8u",
+    ] {
+        let program = checked(source, ["service"], true)?
+        let frame = context(service.get("domain")?, service)
+        let value = frame.eval(program, model)?
+        assert value.as_bool()?
+    }
+}
+
+test "typed selection and diagnostics cover the policy schema, not just currently populated subjects" {
+    for source in [
+        "self.resource.effective_tags.data == 'pci'",
+        "'billing/payments' in self.service.domain.ancestry",
+        "self.access >= Access.WRITE",
+        "self.resource.kind == Resource.Kind.POSTGRES_DATABASE",
+        "self.operations.all(op, op == Operation.POSTGRES_READ)",
+        "has(self.resource.pubsub_subscription) && self.resource.pubsub_subscription.message_retention <= duration('72h')",
+        "!self.crossing.enters.exists(d, d.tags.sealed == 'true')",
+        "within(domain.id, self.service.domain)",
+        "reaches(self.service).exists(r, has(r.tags.data))",
+        "size(app.services) > 0 && app.services['billing'].serves_traffic",
+    ] {
+        assert checked(source, ["resource_link"], true)?.ty == "bool"
+    }
+    for (source, want) in [
+        ("self.resource.domian.id == 'billing'", "Resource has no field `domian`; did you mean `domain`?"),
+        ("slef.access == Access.READ", "unknown name `slef`; did you mean `self`?"),
+        ("resource_link.access == Access.READ", "use `self` to refer to the policy subject"),
+        ("self.resource.kind == 'POSTGRES_DATABASE'", "write Resource.Kind.POSTGRES_DATABASE"),
+        ("self.access == Access.WRTE", "Access has no value `WRTE`; did you mean `WRITE`?"),
+        ("self.service.name == 1", "cannot compare a string with an int"),
+        ("self.service.name && true", "`&&` requires a bool, not a string"),
+        ("shout(self.service.name)", "unknown function `shout`"),
+        ("self.service.name.id == ''", "a string has no fields"),
+        ("within(self.service.domain)", "`within` expects 2 arguments, got 1"),
+    ] {
+        let .Err(e) = try checked(source, ["resource_link"], true) else { assert false; return }
+        assert e.message.contains(want)
+    }
+    let .Err(e) = try checked("self.resource.lables == {}", ["resource_link"], true) else { assert false; return }
+    assert e.offset == 14
+    let things: Vec<str> = ["service", "frontend", "resource"]
+    let .Err(mixed) = try checked("self.kind == Resource.Kind.BUCKET", things, true) else { assert false; return }
+    assert mixed.message.contains("shared fields are `doc`, `domain`, `effective_tags`, `location`, `name` and `tags`")
+    let .Err(collision) = try checked("has(self.service)", ["endpoint", "frontend"], true) else { assert false; return }
+    assert collision.message.contains("a Service for endpoint and a string for frontend")
+    assert checked("self.crossing.common.id", ["resource_link", "service_link"], false)?.ty == "string"
+    assert checked("!self.bucket.public", ["resource"], true)?.ty == "bool"
+    assert checked("self.gateway.name == 'api'", ["exposure_link"], true)?.ty == "bool"
+    assert checked("self.protocol == Endpoint.Protocol.HTTP", ["endpoint"], true)?.ty == "bool"
+}
+
+test "invalid declarations are listed as errors before violations and cannot shadow readable rules" {
+    let doc = document(r#"{
+        "policies": [
+            {"name":"Bad Name","subjects":["service"],"require":"true"},
+            {"name":"unknown-subject","subjects":["services"],"require":"true"},
+            {"name":"typo","subjects":["service"],"require":"self.nmae == 'x'"},
+            {"name":"not-bool","subjects":["service"],"require":"self.name"},
+            {"name":"bad-message","subjects":["service"],"require":"true","message":"{self}"},
+            {"name":"typo","subjects":["service"],"require":"true"},
+            {"name":"extra","subjects":["service"],"require":"true","deny":"x"},
+            {"name":"no-require","subjects":["domain"]},
+            {"name":"fine","subjects":["domain"],"require":"self.depth > 4","effect":"warn"},
+        ],
+    }"#, "senketsu.app.json", true)?
+    let p = Policies {}
+    p.read(doc, "")
+    let model = build(Graph {})?
+    let result = model.judge(p)?
+    assert result.listing.policies.len() == 1 && result.listing.policies[0].name == "fine"
+    assert result.report.findings.len() == 9 && result.report.blocking() == 8
+    assert result.report.findings[2].message == "in \"require\" at column 6: Service has no field `nmae`; did you mean `name`?"
+    assert result.report.findings[3].message == "\"require\" must evaluate to a bool, got a string"
+    assert result.report.findings[8].subject == "domain:" && result.report.findings[8].message == "the app"
+    assert std.json.encode(Report {}) == "{}" && std.json.encode(Listing {}) == "{}"
+}
