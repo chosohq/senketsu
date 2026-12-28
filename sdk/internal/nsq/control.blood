@@ -1,0 +1,111 @@
+namespace nsq
+
+priv fn ensure_target(mut db: bsqlite.Database, topic: str, channel: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = if channel is .Some(name) {
+        scalar(mut db, "SELECT count(*) FROM channels WHERE topic=? AND channel=?", [text(topic), text(name)])?
+    } else {
+        scalar(mut db, "SELECT count(*) FROM topics WHERE topic=?", [text(topic)])?
+    }
+    if n != 1 { fail missing() }
+}
+
+priv fn set_pause(mut db: bsqlite.Database, topic: str, channel: Option<str>, value: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_target(mut db, topic, channel)?
+    if channel is .Some(name) {
+        exec(mut db, "UPDATE channels SET paused=? WHERE topic=? AND channel=?", [.Int(value), text(topic), text(name)])?
+    } else {
+        exec(mut db, "UPDATE topics SET paused=? WHERE topic=?", [.Int(value), text(topic)])?
+    }
+}
+
+pub fn Broker.topic_paused(b: Broker, topic: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let value = transaction<i64>(b) { mut db, _now => try scalar(mut db, "SELECT paused FROM topics WHERE topic=?", [text(topic)]) }?
+    value != 0
+}
+
+pub fn Broker.pause(b: Broker, topic: str, channel: Option<str> = .None)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<()>(b) { mut db, _now => try set_pause(mut db, topic, channel, 1) }?
+}
+
+pub fn Broker.resume(b: Broker, topic: str, channel: Option<str> = .None)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<()>(b) { mut db, _now => try set_pause(mut db, topic, channel, 0) }?
+}
+
+priv fn selected(rows: Vec<DeliveryState>, state: DeliveryState, ids: Vec<i64>, id: i64) -> bool {
+    (rows.is_empty() || rows.contains(state)) && (ids.is_empty() || ids.contains(id))
+}
+
+priv fn pick(mut db: bsqlite.Database, topic: str, channel: Option<str>, selection: Selection, now: i64)
+    -> Vec<Slot> needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_target(mut db, topic, channel)?
+    for id in selection.ids {
+        if scalar(mut db, "SELECT count(*) FROM messages WHERE id=?", [.Int(id)])? != 1 { fail missing() }
+    }
+    advance(mut db, now)?
+    expire(mut db, now)?
+    let rows = query(mut db, "${SLOTS}WHERE topic=?1 AND (?2 IS NULL OR channel=?2) AND state<=3 ORDER BY message,channel",
+        [text(topic), optional(channel)])?
+    let chosen: Vec<Slot> = []
+    for row in rows.rows {
+        let item = slot(row)?
+        if selected(selection.states, item.state, selection.ids, item.id) { chosen.push(move item) }
+    }
+    chosen
+}
+
+priv fn discard_selected(mut db: bsqlite.Database, topic: str, channel: Option<str>, selection: Selection, now: i64)
+    -> Discarded needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items = pick(mut db, topic, channel, selection, now)?
+    let counts = Discarded {}
+    for item in items {
+        if item.state == .InFlight {
+            exec(mut db, "UPDATE deliveries SET discarding=1 WHERE message=? AND channel=?",
+                [.Int(item.id), text(item.channel)])?
+            counts.deferred += 1
+        } else {
+            transition(mut db, item, .Discarded, item.attempts, .None, now, "discarded")?
+            counts.removed += 1
+        }
+    }
+    counts
+}
+
+pub fn Broker.discard_details(b: Broker, topic: str, channel: Option<str>, selection: Selection) -> Discarded
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<Discarded>(b) { mut db, now => try discard_selected(mut db, topic, channel, selection, now) }?
+}
+
+pub fn Broker.discard(b: Broker, topic: str, channel: Option<str>, selection: Selection) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let counts = b.discard_details(topic, channel, selection)?
+    counts.removed + counts.deferred
+}
+
+priv fn release_selected(mut db: bsqlite.Database, topic: str, channel: Option<str>, selection: Selection, now: i64)
+    -> Released needs { std.sys.Fs } fails { std.sys.IoError } {
+    for state in selection.states {
+        if !(state is .Dead | .Retrying) { fail invalid("Only retrying or dead messages may be released") }
+    }
+    let items = pick(mut db, topic, channel, selection, now)?
+    let counts = Released {}
+    for item in items {
+        if !(item.state is .Dead | .Retrying) { continue }
+        let cfg = policy(mut db, item.topic, item.channel)?
+        if !included(mut db, cfg, expression(cfg)?, item.id)? {
+            transition(mut db, item, .Discarded, item.attempts, .None, now, "discarded")?
+            counts.discarded += 1
+        } else {
+            transition(mut db, item, .Waiting, 0, .None, now, "released")?
+            if item.state == .Dead { counts.requeued += 1 } else { counts.retried += 1 }
+        }
+    }
+    counts
+}
+
+pub fn Broker.release(b: Broker, topic: str, channel: Option<str>, selection: Selection) -> Released
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<Released>(b) { mut db, now => try release_selected(mut db, topic, channel, selection, now) }?
+}

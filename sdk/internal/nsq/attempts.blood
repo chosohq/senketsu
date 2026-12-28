@@ -1,0 +1,121 @@
+namespace nsq
+
+priv fn attach(mut db: bsqlite.Database, topic: str, channel: str, timeout: i64) -> i64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    channel_row(mut db, topic, channel)?
+    exec(mut db, "INSERT INTO consumers(topic,channel,timeout) VALUES(?,?,?)",
+        [text(topic), text(channel), .Int(timeout)])?
+    db.last_insert_rowid()
+}
+
+priv fn subscribe_session(b: Broker, topic: str, channel: str, timeout: i64) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if b.control { fail std.sys.io(.Denied, "Cannot consume from management") }
+    transaction<i64>(b) { mut db, _now => try attach(mut db, topic, channel, timeout) }?
+}
+
+priv fn ready_session(b: Broker, session: i64, count: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<()>(b) { mut db, _now =>
+        try exec(mut db, "UPDATE consumers SET ready=? WHERE session=?",
+            [.Int(std.num.clamp(count, 0, MAX_RDY_COUNT)), .Int(session)])
+    }?
+}
+
+priv fn disconnect_session(b: Broker, session: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<()>(b) { mut db, now => try interrupt(mut db, .Some(session), now) }?
+}
+
+priv fn stored_body(mut db: bsqlite.Database, id: i64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = query(mut db, "SELECT body FROM bodies WHERE id=?", [.Int(id)])?
+    if rows.is_empty() { fail missing() }
+    let data = rows.rows[0].vals[0].as_blob() ?? fail invalid("NSQ body missing")
+    v2_body(data)
+}
+
+priv fn claim(mut db: bsqlite.Database, session: i64, now: i64) -> Option<Packet>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    advance(mut db, now)?
+    let consumer = query(mut db, r"SELECT c.topic,c.channel,c.timeout,c.ready,h.config FROM consumers c
+        JOIN topics t ON t.topic=c.topic JOIN channels h ON h.topic=c.topic AND h.channel=c.channel
+        WHERE c.session=? AND t.paused=0 AND h.paused=0 AND c.ready>0", [.Int(session)])?
+    if consumer.is_empty() { return .None }
+    let c = consumer.rows[0]
+    let ready = int_at(c, 3)?
+    if scalar(mut db, "SELECT count(*) FROM deliveries WHERE session=?", [.Int(session)])? >= ready { return .None }
+    let topic = str_at(c, 0)?
+    let channel = str_at(c, 1)?
+    let timeout = int_at(c, 2)?
+    let cfg = decode_config(str_at(c, 4)?)?
+    let filter = expression(cfg)?
+    loop {
+        let head = query(mut db, r"SELECT message,topic,channel,state,attempts,lane,discarding,expires,size,n
+            FROM deliveries WHERE topic=? AND channel=? AND state=0 AND turn>0 ORDER BY turn LIMIT 1",
+            [text(topic), text(channel)])?
+        if head.is_empty() { return .None }
+        let row = head.rows[0]
+        let item = slot(row)?
+        if int_at(row, 7)? < now {
+            transition(mut db, item, .Expired, item.attempts, .None, now, "expired")?
+            continue
+        }
+        if !included(mut db, cfg, filter, item.id)? {
+            transition(mut db, item, .Discarded, item.attempts, .None, now, "discarded")?
+            continue
+        }
+        let used = scalar(mut db, r"SELECT coalesce(sum(size),0) FROM deliveries
+            WHERE topic=? AND channel=? AND state=2", [text(topic), text(channel)])?
+        if used + int_at(row, 8)? > 268_435_456 { return .None }
+        let n = int_at(row, 9)?.checked_add(1) ?? fail invalid("NSQ attempt overflow")
+        let attempts = if item.attempts == std.u16.MAX { item.attempts } else { item.attempts + 1 }
+        let body = stored_body(mut db, item.id)?
+        let stamp = scalar(mut db, "SELECT published FROM messages WHERE id=?", [.Int(item.id)])?
+        exec(mut db, r"UPDATE deliveries SET state=2,turn=0,attempts=?,n=?,deadline=?,updated=?,session=?
+            WHERE message=? AND channel=?", [.Int(attempts.to_i64()), .Int(n), .Int(due(now, timeout)?),
+            .Int(now), .Int(session), .Int(item.id), text(channel)])?
+        exec(mut db, "INSERT INTO attempts(message,channel,n,attempt,started) VALUES(?,?,?,?,?)",
+            [.Int(item.id), text(channel), .Int(n), .Int(attempts.to_i64()), .Int(now)])?
+        journal(mut db, item.id, channel, "claimed", now)?
+        return .Some(Packet { id: wire_id(item.id), timestamp_ns: stamp, attempts, body })
+    }
+}
+
+priv fn receive_packet(b: Broker, session: i64) -> Option<Packet>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<Option<Packet>>(b) { mut db, now => try claim(mut db, session, now) }?
+}
+
+priv fn resolve_action(mut db: bsqlite.Database, session: i64, key: str, action: Option<Outcome>, delay: i64,
+    now: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = sequence(key) ?? return false
+    advance(mut db, now)?
+    let rows = query(mut db, "${SLOTS}WHERE session=? AND message=? AND state=2", [.Int(session), .Int(id)])?
+    if rows.is_empty() { return false }
+    let item = slot(rows.rows[0])?
+    if action is .Some(outcome) {
+        complete(mut db, item, outcome, delay, now)?
+    } else {
+        let timeout = scalar(mut db, "SELECT timeout FROM consumers WHERE session=?", [.Int(session)])?
+        exec(mut db, "UPDATE deliveries SET deadline=? WHERE session=? AND message=?",
+            [.Int(due(now, timeout)?), .Int(session), .Int(id)])?
+    }
+    true
+}
+
+priv fn finish_packet(b: Broker, session: i64, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<bool>(b) { mut db, now => try resolve_action(mut db, session, id, .Some(.Acked), 0, now) }?
+}
+
+priv fn requeue_packet(b: Broker, session: i64, id: str, delay: i64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<bool>(b) { mut db, now => try resolve_action(mut db, session, id, .Some(.Failed), delay, now) }?
+}
+
+priv fn touch_packet(b: Broker, session: i64, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<bool>(b) { mut db, now => try resolve_action(mut db, session, id, .None, 0, now) }?
+}
+
+pub fn Broker.maintain(b: Broker) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<()>(b) { mut db, now => try housekeeping(mut db, b.options, now) }?
+}

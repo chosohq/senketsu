@@ -1,0 +1,157 @@
+namespace nsq
+
+@derive(std.Json)
+priv struct TestHeader { id: str, attrs: Map<str, str> }
+
+priv fn describe_signup(bytes: [u8]) -> Description {
+    let header = std.json.decode_bytes<TestHeader>(bytes) ?? return Description {}
+    Description { key: .Some(header.id.clone()), attrs: header.attrs.clone(), scope: header.attrs.lookup("encore_ctx_encore-test") }
+}
+
+priv const ADA: str = r#"{"id":"dcp0e2bj42acjco5p4lg","attrs":{"encore_content_type":"application/json","region":"eu","encore_ctx_encore-test":"alpha"},"body":{"user_id":"ada"}}"#
+priv const GRACE: str = r#"{"id":"b07675414c1656b758a69d96","attrs":{"source":"cli","region":"us"},"body":{"user_id":"grace"}}"#
+
+priv fn status(b: Broker, id: i64) -> DeliveryRecord needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let m = b.message(id)? ?? fail missing()
+    if m.summary.deliveries.len() != 1 { fail invalid("Expected one delivery") }
+    m.summary.deliveries[0].clone()
+}
+
+priv fn wait_for_state(b: Broker, id: i64, state: DeliveryState) -> DeliveryRecord
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let row = status(b, id)?
+        if row.state == state { return row }
+        if std.sys.Clock.now() >= until { fail std.sys.io(.TimedOut, "NSQ wanted $state, got ${row.state}") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn signup_config(b: Broker) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = b.configure("signups", "send-welcome", .{ wire: "json", max_attempts: .Some(100) })?
+}
+
+test "live SDK wire and direct operator publications survive a cold paused restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("signups")?
+        defer std.r#test.TempDir.close(move dir)?
+        let opts = Options { dir: dir.join("default")? }
+        {
+            let b = Broker.open(opts)?
+            defer Broker.close(move b)
+            signup_config(b)?
+            b.pause("signups", .Some("send-welcome"))?
+            let server = Server.bind(0)?
+            defer Server.close(move server)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let serving = fork { try server.serve(b, stop, .Some(describe_signup)) }
+                defer { assert serving.join_ok().is_ok() }
+                defer stop.store(true, .Release)
+                let p = Publisher.new([server.endpoint()])?
+                defer Publisher.close(move p)
+                p.publish("signups", std.bytes.of_str(ADA))?
+                let c = Consumer.new([server.endpoint()], "signups", "send-welcome", 1)?
+                defer Consumer.close(move c)
+                assert c.poll(250)?.is_none()
+                let page = b.queue("signups", "send-welcome")?
+                assert page.total == 1 && page.messages[0].attempts == 0
+                assert page.messages[0].key == .Some("dcp0e2bj42acjco5p4lg")
+                assert b.pending()?.is_empty()
+            }
+        }
+        {
+            let offline = Broker.manage(opts)?
+            defer Broker.close(move offline)
+            assert offline.resolve("dcp0e2bj42acjco5p4lg")? == .Some(1)
+            let read: fn([u8]) -> Description = describe_signup
+            let grace = offline.publish("signups", GRACE, .Some(read))?
+            assert grace.id == 2 && grace.channels.len() == 1
+            assert offline.channels()?[0].paused
+            let other = Broker.open(.{ dir: dir.join("other")? })?
+            defer Broker.close(move other)
+            assert other.history()?.is_empty()
+            assert other.message(1)?.is_none()
+        }
+        {
+            let b = Broker.open(opts)?
+            defer Broker.close(move b)
+            assert b.channels()?[0].waiting == 2
+            b.resume("signups", .Some("send-welcome"))?
+            assert b.pending(.Some("alpha"))?[0].waiting == 1
+            assert b.pending(.Some("beta"))?.is_empty()
+            assert b.pending()?[0].waiting == 2
+            let s = Server.bind(0)?
+            defer Server.close(move s)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let serving = fork { try s.serve(b, stop) }
+                defer { assert serving.join_ok().is_ok() }
+                defer stop.store(true, .Release)
+                let c = Consumer.new([s.endpoint()], "signups", "send-welcome", 1)?
+                defer Consumer.close(move c)
+                let seen: Vec<str> = []
+                for _ in 0..2 {
+                    let msg = c.poll(5000)? ?? fail missing()
+                    assert msg.attempts == 1 && msg.timestamp > 0
+                    assert c.poll(100)?.is_none()
+                    let id = sequence(msg.id) ?? fail missing()
+                    let d = b.message(id)? ?? fail missing()
+                    let key = describe_signup(msg.body).key ?? fail missing()
+                    assert d.summary.key == .Some(key.clone()) && d.body == msg.body
+                    assert d.summary.deliveries[0].state == .InFlight
+                    assert c.touch(msg.receipt)? == .Sent
+                    assert c.finish(msg.receipt)? == .Sent
+                    assert c.finish(msg.receipt)? == .Stale
+                    let row = wait_for_state(b, id, .Acked)?
+                    assert row.attempt_log.len() == 1 && row.attempt_log[0].outcome == .Some(.Acked)
+                    seen.push(key)
+                }
+                assert seen.contains("dcp0e2bj42acjco5p4lg") && seen.contains("b07675414c1656b758a69d96")
+            }
+        }
+        let reopened = Broker.open(opts)?
+        defer Broker.close(move reopened)
+        assert reopened.queue("signups", "send-welcome")?.total == 0
+        assert reopened.history()?.len() == 2
+        assert status(reopened, 1)?.state == .Acked && status(reopened, 2)?.state == .Acked
+    }
+}
+
+test "explicit test infrastructure precreates only requested channels on one memory endpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let b = Broker.open()?
+        defer Broker.close(move b)
+        assert b.channels()?.is_empty()
+        b.create_channel("signups__alpha", "send-welcome__alpha")?
+        let server = Server.bind(0)?
+        defer Server.close(move server)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let serving = fork { try server.serve(b, stop) }
+            defer { assert serving.join_ok().is_ok() }
+            defer stop.store(true, .Release)
+            let publisher = Publisher.new([server.endpoint()])?
+            defer Publisher.close(move publisher)
+            publisher.publish("signups__beta", std.bytes.of_str(GRACE))?
+            publisher.publish("signups__alpha", std.bytes.of_str(ADA))?
+            assert b.history()?[1].deliveries.is_empty()
+            let alpha = Consumer.new([server.endpoint()], "signups__alpha", "send-welcome__alpha", 1)?
+            defer Consumer.close(move alpha)
+            let msg = alpha.poll(5000)? ?? fail missing()
+            assert msg.id == "0000000000000002" && msg.attempts == 1 && msg.body == std.bytes.of_str(ADA)
+            let beta = Consumer.new([server.endpoint()], "signups__beta", "send-welcome__beta", 1)?
+            defer Consumer.close(move beta)
+            assert beta.finish(msg.receipt)? == .Stale
+            assert beta.poll(250)?.is_none()
+            alpha.abandon(msg.receipt)
+            let waiting = wait_for_state(b, 2, .Waiting)?
+            assert waiting.attempts == 0 && waiting.attempt_log[0].outcome == .Some(.Interrupted)
+            let again = alpha.poll(5000)? ?? fail missing()
+            assert again.id == msg.id && again.attempts == 1
+            assert alpha.finish(again.receipt)? == .Sent
+            assert wait_for_state(b, 2, .Acked)?.attempt_log[1].n == 2
+        }
+    }
+}

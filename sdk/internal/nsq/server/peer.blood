@@ -1,0 +1,141 @@
+namespace nsq
+
+priv linear struct V2Peer {
+    fd: std.os.Fd,
+    token: std.sys.Token,
+    session: V2Session = .{},
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    last_write: u64,
+    last_claim: u64 = 0,
+    handshake: bool = false,
+    closing: bool = false,
+    failed: bool = false,
+    readable: bool = false,
+    writable: bool = false,
+    blocked: bool = false,
+    buffered: bool = false,
+}
+
+priv fn v2_receive(mut peer: V2Peer) needs { std.sys.Net } {
+    if !peer.readable { return }
+    peer.readable = false
+    match try std.sys.Net.recv_upto(peer.fd, mut peer.rx, 65_536) {
+        .Ok(n) => {
+            peer.failed = n == 0
+            peer.buffered = n != 0
+        }
+        .Err(err) => peer.failed = !(err.kind is .WouldBlock),
+    }
+}
+
+priv fn v2_process(mut peer: V2Peer, broker: Broker, now: u64, describe: Option<fn([u8]) -> Description>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let pos: u64 = 0
+    peer.buffered = false
+    if !peer.handshake {
+        if peer.rx.len() < 4 { return false }
+        if peer.rx.view_range(0, 4) != b"  V2" {
+            peer.failed = true
+            return false
+        }
+        peer.handshake = true
+        peer.last_write = now
+        pos = 4
+    }
+    let notify = false
+    for _ in 0..64 {
+        if pos == peer.rx.len() { break }
+        let result = match v2_read(peer.rx.view_range(pos, peer.rx.len())) {
+            .Incomplete => break,
+            .Fatal(code) => V2Result.Fatal(move code),
+            .Complete(cmd, body, end) => {
+                let start = pos
+                pos += end
+                let reply = v2_dispatch(mut peer.session, broker, cmd, peer.rx.view_range(start + body, pos), describe)
+                match cmd {
+                    .Publish(_, _) | .Batch(_) | .Finish(_) | .Requeue(_, _) | .Ready(_) => notify = true,
+                    _ => {},
+                }
+                reply
+            }
+        }
+        match result {
+            .Response(text) => v2_reply(mut peer.tx, 0, text),
+            .Error(code) => v2_reply(mut peer.tx, 1, code),
+            .Silent => {},
+            .Fatal(code) => {
+                v2_reply(mut peer.tx, 1, code)
+                peer.closing = true
+                break
+            }
+            .Close => {
+                v2_reply(mut peer.tx, 0, "CLOSE_WAIT")
+                peer.closing = true
+                break
+            }
+        }
+    } else {
+        peer.buffered = pos < peer.rx.len()
+    }
+    if pos > 0 {
+        let left = peer.rx.len() - pos
+        if peer.rx.cap() > 262_144 && left < 65_536 {
+            let remaining = std.bytes.Bytes.new()
+            remaining.push_bytes(peer.rx.view_range(pos, peer.rx.len()))
+            peer.rx = move remaining
+        } else {
+            peer.rx.copy_within(0, pos, left)
+            peer.rx.truncate(left)
+        }
+    }
+    notify
+}
+
+priv fn v2_claim(mut peer: V2Peer, broker: Broker, turn: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let id = peer.session.consumer ?? return false
+    let next = receive_packet(broker, id) ?? {
+        peer.failed = true
+        return false
+    }
+    let .Some(packet) = next else { return false }
+    v2_message(mut peer.tx, packet)
+    peer.last_claim = turn
+    true
+}
+
+priv fn v2_flush(mut peer: V2Peer, mut poll: std.sys.Poller, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if peer.blocked && !peer.writable { return }
+    peer.writable = false
+    if peer.tx.is_empty() && peer.handshake && peer.session.settings.heartbeat_due(now.saturating_sub(peer.last_write)) {
+        v2_reply(mut peer.tx, 0, "_heartbeat_")
+    }
+    if peer.tx.is_empty() { return }
+    match try std.sys.Net.send_from(peer.fd, peer.tx, peer.sent) {
+        .Ok(n) => {
+            if n == 0 { peer.failed = true; return }
+            peer.sent += n
+            peer.last_write = now
+        }
+        .Err(err) => if !(err.kind is .WouldBlock) { peer.failed = true; return },
+    }
+    let pending = peer.sent < peer.tx.len()
+    if !pending {
+        peer.sent = 0
+        if peer.tx.cap() > 262_144 { peer.tx = std.bytes.Bytes.new() } else { peer.tx.clear() }
+        if peer.closing { peer.failed = true; return }
+    }
+    if peer.blocked != pending {
+        peer.blocked = pending
+        let interest = if pending { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.modify_fd(mut poll, peer.fd.borrow(), peer.token, interest)?
+    }
+}
+
+priv fn v2_close_peer(move peer: V2Peer, broker: Broker) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let V2Peer { fd, session, .. } = move peer
+    std.sys.Net.close(move fd) ?? ()
+    if session.consumer is .Some(id) { disconnect_session(broker, id)? }
+}

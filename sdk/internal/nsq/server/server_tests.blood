@@ -1,0 +1,176 @@
+namespace nsq
+
+@inline
+priv fn v2_fixture(run: (u16) -> () from { run } fails E)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.r#test.Asserts }
+    fails { std.sys.IoError, E } {
+    let broker = Broker.open(.{})?
+    defer Broker.close(move broker)
+    let server = Server.bind(0)?
+    defer Server.close(move server)
+    let stop = std.sync.Atomic.new(false)
+    assert server.endpoint() == "127.0.0.1:${server.port}"
+    scope {
+        let task = fork { (try server.serve(broker, stop)).is_ok() }
+        defer { assert task.join_ok() }
+        defer stop.store(true, .Release)
+        run(server.port)?
+    }
+    assert (try server.serve(broker, stop)).is_err()
+    let replacement = Server.bind(server.port)?
+    Server.close(move replacement)
+}
+
+priv fn v2_dial(port: u16) -> http.Socket needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    http.Socket.from_fd(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)?
+}
+
+priv fn v2_send(mut socket: http.Socket, data: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    socket.write_all(data, std.sys.Clock.now() + 10_000_000_000) ?? fail std.sys.io(.BrokenPipe, "NSQ write")
+}
+
+priv fn v2_with_body(mut socket: http.Socket, line: str, body: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(line)
+    bytes.push_byte('\n')
+    bytes.push_u32_be(body.len().to_u32())
+    v2_send(mut socket, bytes.view_of())?
+    v2_send(mut socket, body)?
+}
+
+priv fn v2_exact(mut socket: http.Socket, n: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(n)
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while bytes.len() < n {
+        let got = socket.read(mut bytes, n - bytes.len(), until) ?? fail std.sys.io(.TimedOut, "NSQ read")
+        if got == 0 { fail std.sys.io(.UnexpectedEof, "NSQ read") }
+    }
+    bytes
+}
+
+priv fn v2_read_frame(mut socket: http.Socket, kind: u32) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let header = v2_exact(mut socket, 8)?
+    let size = std.bytes.load_u32_be(header.view_of(), 0).to_u64()
+    assert std.bytes.load_u32_be(header.view_of(), 4) == kind
+    assert size >= 4 && size <= MAX_BODY_SIZE
+    v2_exact(mut socket, size - 4)?
+}
+
+priv fn v2_expect(mut socket: http.Socket, kind: u32, response: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let frame = v2_read_frame(mut socket, kind)?
+    assert std.bytes.eq(frame.view_of(), response)
+}
+
+priv fn v2_eof(mut socket: http.Socket)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let count = socket.read(mut bytes, 1, std.sys.Clock.now() + 2_000_000_000) ?? fail std.sys.io(.TimedOut, "expected EOF")
+    assert count == 0
+}
+
+priv fn v2_quiet(mut socket: http.Socket, ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } {
+    let bytes = std.bytes.Bytes.new()
+    let timed_out = try {
+        let _ = socket.read(mut bytes, 1, std.sys.Clock.now() + ms * 1_000_000)?
+        false
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => true,
+        _ => false,
+    }
+    assert timed_out
+}
+
+priv fn v2_sub(mut socket: http.Socket, channel: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    v2_send(mut socket, "  V2SUB work $channel\nRDY 1\n")?
+    v2_expect(mut socket, 0, "OK")?
+}
+
+priv fn v2_delivery(mut socket: http.Socket, attempt: u16, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError } {
+    let data = v2_read_frame(mut socket, 2)?
+    assert data.len() == 26 + body.len()
+    assert std.bytes.load_i64_be(data.view_of(), 0) > 0
+    assert std.bytes.load_u16_be(data.view_of(), 8) == attempt
+    assert std.bytes.eq(data.view_range(26, data.len()), body)
+    data.to_str_range(10, 26) ?? fail std.sys.io(.Invalid, "message ID")
+}
+
+test "V2 closes invalid magic and fatal protocol faults without losing the listener" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        v2_fixture { port =>
+            let wrong = v2_dial(port)?
+            defer wrong.close()
+            v2_send(mut wrong, b"  V1")?
+            v2_eof(mut wrong)?
+            for (line, code) in [
+                ("BOGUS\n", "E_INVALID"),
+                ("PUB extra arg\n", "E_INVALID"),
+                ("FIN short\n", "E_INVALID"),
+                ("REQ 0000000000000001 -2\n", "E_INVALID"),
+                ("RDY 9223372036854775808\n", "E_INVALID"),
+                ("PUB events\n\x04\x00\x00\x01", "E_BAD_MESSAGE"),
+                ("MPUB work\n\x00\x00\x00\x04\x00\x00\x00\x01", "E_BAD_BODY"),
+            ] {
+                let peer = v2_dial(port)?
+                defer peer.close()
+                v2_send(mut peer, "  V2${line}CLS\n")?
+                v2_expect(mut peer, 1, code)?
+                v2_eof(mut peer)?
+            }
+        }?
+    }
+}
+
+test "V2 recoverable errors preserve pipelined commands and CLS drains its reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        v2_fixture { port =>
+            let peer = v2_dial(port)?
+            defer peer.close()
+            v2_send(mut peer, "  V2RDY 1\nFIN 0000000000000001\nSUB @bad work\nSUB work @bad\n")?
+            v2_with_body(mut peer, "AUTH", b"ignored")?
+            v2_with_body(mut peer, "IDENTIFY", b"{")?
+            v2_with_body(mut peer, "PUB @bad", b"x\n\x00y")?
+            for error in ["E_INVALID", "E_INVALID", "E_BAD_TOPIC", "E_BAD_CHANNEL", "E_AUTH_DISABLED", "E_BAD_BODY", "E_BAD_TOPIC"] {
+                v2_expect(mut peer, 1, error)?
+            }
+            v2_send(mut peer, "SUB work queue\r\nSUB work queue\nFIN zzzzzzzzzzzzzzzz\nTOUCH 0000000000000001\nREQ 0000000000000001 0\n")?
+            v2_expect(mut peer, 0, "OK")?
+            for code in ["E_INVALID", "E_FIN_FAILED", "E_TOUCH_FAILED", "E_REQ_FAILED"] { v2_expect(mut peer, 1, code)? }
+            let burst = ""
+            for _ in 0..140 { burst.push("NOP\n") }
+            burst.push("CLS\n")
+            v2_send(mut peer, burst)?
+            v2_expect(mut peer, 0, "CLOSE_WAIT")?
+            v2_eof(mut peer)?
+        }?
+    }
+}
+
+test "V2 heartbeat continues through a fragmented command and disabled heartbeats stay quiet" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        v2_fixture { port =>
+            let peer = v2_dial(port)?
+            defer peer.close()
+            v2_send(mut peer, b"  V")?
+            v2_quiet(mut peer, 30)
+            v2_with_body(mut peer, "2IDENTIFY", b"{\"feature_negotiation\":true,\"heartbeat_interval\":1000,\"msg_timeout\":500}")?
+            let features = v2_read_frame(mut peer, 0)?
+            let options = std.json.decode<V2Features>(features.to_str()?)?
+            assert options.heartbeat_interval == 1000 && options.msg_timeout == 1000 && options.max_rdy_count == 2500
+            assert !options.auth_required && !options.tls_v1 && !options.deflate && !options.snappy
+            v2_send(mut peer, b"IDENTIFY\n\x00\x00")?
+            v2_expect(mut peer, 0, "_heartbeat_")?
+            v2_send(mut peer, b"\x00\x19{\"heartbeat_interval\":-1}")?
+            v2_expect(mut peer, 0, "OK")?
+            v2_send(mut peer, b"NOP\n")?
+            v2_quiet(mut peer, 1100)
+        }?
+    }
+}

@@ -1,0 +1,139 @@
+namespace nsq
+
+@derive(std.Json)
+priv struct V2Identify {
+    feature_negotiation: bool = false,
+    msg_timeout: Option<i64>,
+    heartbeat_interval: Option<i64>,
+}
+
+@derive(Copy)
+pub struct V2Settings {
+    negotiate: bool = false,
+    timeout_ms: i64 = 60_000,
+    heartbeat_ms: i64 = 30_000,
+}
+
+@derive(std.Json)
+priv struct V2Features {
+    max_rdy_count: i64 = MAX_RDY_COUNT,
+    version: str = "1.2.1",
+    max_msg_timeout: i64 = 900_000,
+    msg_timeout: i64,
+    tls_v1: bool = false,
+    deflate: bool = false,
+    deflate_level: i64 = 0,
+    max_deflate_level: i64 = 6,
+    snappy: bool = false,
+    sample_rate: i64 = 0,
+    auth_required: bool = false,
+    output_buffer_size: i64 = 16_384,
+    output_buffer_timeout: i64 = 250,
+    heartbeat_interval: i64,
+}
+
+pub fn V2Settings.identify(previous: V2Settings, body: [u8]) -> Option<V2Settings> {
+    let text = std.bytes.to_str(body) ?? return .None
+    let request = std.json.decode<V2Identify>(text) ?? return .None
+    let timeout = request.msg_timeout ?? 0
+    let hb = request.heartbeat_interval ?? 0
+    .Some(.{
+        negotiate: request.feature_negotiation,
+        timeout_ms: if timeout > 0 { std.num.clamp(timeout, 1_000, 900_000) } else { previous.timeout_ms },
+        heartbeat_ms: if hb == -1 || hb >= 1000 { hb } else { 30_000 },
+    })
+}
+
+pub fn V2Settings.response(settings: V2Settings) -> str {
+    if !settings.negotiate { return "OK" }
+    std.json.encode(V2Features { msg_timeout: settings.timeout_ms, heartbeat_interval: settings.heartbeat_ms })
+}
+
+pub fn V2Settings.heartbeat_due(settings: V2Settings, idle_ms: u64) -> bool {
+    settings.heartbeat_ms > 0 && idle_ms >= settings.heartbeat_ms.to_u64()
+}
+
+pub fn V2Command.rejection(cmd: V2Command, subscribed: bool) -> Option<str> {
+    match cmd {
+        .Subscribe(topic, channel) => {
+            if subscribed { return .Some("E_INVALID") }
+            if !valid_name(topic) { return .Some("E_BAD_TOPIC") }
+            if !valid_name(channel) { return .Some("E_BAD_CHANNEL") }
+        }
+        .Ready(_) | .Finish(_) | .Requeue(_, _) | .Touch(_) => {
+            if !subscribed { return .Some("E_INVALID") }
+        }
+        .Auth => return .Some("E_AUTH_DISABLED"),
+        _ => {},
+    }
+    .None
+}
+
+priv struct V2Session {
+    settings: V2Settings = .{},
+    consumer: Option<i64> = .None,
+    enabled: bool = false,
+}
+
+priv enum V2Result {
+    Silent,
+    Response(str),
+    Error(str),
+    Fatal(str),
+    Close,
+}
+
+priv fn v2_publish(broker: Broker, topic: str, bodies: [Vec<u8>], delay_ms: i64, describe: Option<fn([u8]) -> Description>) -> V2Result
+    needs { std.sys.Fs, std.sys.Clock } {
+    if !valid_name(topic) { return .Error("E_BAD_TOPIC") }
+    for body in bodies {
+        if body.len() > MAX_MESSAGE_SIZE { return .Error("E_BAD_MESSAGE") }
+    }
+    let stored = broker.publish_many(topic, bodies, delay_ms, describe) ?? return .Error("E_PUB_FAILED")
+    if stored.len() != bodies.len() { return .Error("E_PUB_FAILED") }
+    .Response("OK")
+}
+
+priv fn v2_dispatch(mut s: V2Session, broker: Broker, cmd: V2Command, body: [u8],
+    describe: Option<fn([u8]) -> Description>) -> V2Result
+    needs { std.sys.Fs, std.sys.Clock } {
+    if cmd.rejection(s.consumer.is_some()) is .Some(code) { return .Error(move code) }
+    match cmd {
+        .Identify => {
+            s.settings = s.settings.identify(body) ?? return .Error("E_BAD_BODY")
+            .Response(s.settings.response())
+        }
+        .Subscribe(topic, channel) => {
+            let id = subscribe_session(broker, topic, channel, s.settings.timeout_ms) ?? return .Error("E_INVALID")
+            s.consumer = .Some(id)
+            .Response("OK")
+        }
+        .Publish(topic, delay) => v2_publish(broker, topic, [v2_body(body)], delay, describe),
+        .Batch(topic) => {
+            let messages = v2_batch(body) ?? return .Fatal("E_BAD_BODY")
+            v2_publish(broker, topic, messages, 0, describe)
+        }
+        .Close => .Close,
+        .Nop => .Silent,
+        _ => {
+            let id = s.consumer ?? return .Error("E_INVALID")
+            match cmd {
+                .Ready(count) => {
+                    ready_session(broker, id, count) ?? return .Error("E_INVALID")
+                    s.enabled = count > 0
+                }
+                .Finish(key) => {
+                    if !(finish_packet(broker, id, key) ?? false) { return .Error("E_FIN_FAILED") }
+                }
+                .Requeue(key, delay) => {
+                    if !(requeue_packet(broker, id, key, delay) ?? false) { return .Error("E_REQ_FAILED") }
+                }
+                .Touch(key) => {
+                    if !(touch_packet(broker, id, key) ?? false) { return .Error("E_TOUCH_FAILED") }
+                }
+                _ => return .Error("E_INVALID"),
+            }
+            .Silent
+        }
+    }
+}

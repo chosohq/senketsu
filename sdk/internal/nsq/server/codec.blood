@@ -1,0 +1,106 @@
+namespace nsq
+
+pub enum V2Command {
+    Identify,
+    Auth,
+    Subscribe(str, str),
+    Publish(str, i64),
+    Batch(str),
+    Ready(i64),
+    Finish(str),
+    Requeue(str, i64),
+    Touch(str),
+    Close,
+    Nop,
+}
+
+pub enum V2Read {
+    Incomplete,
+    Fatal(str),
+    Complete(V2Command, u64, u64),
+}
+
+priv fn v2_delay(s: str) -> Option<i64> {
+    let ms = std.num.parse_u64(s) ?? return .None
+    .Some(std.num.min(ms, 9_223_372_036_854_775_807u64).to_i64())
+}
+
+priv fn v2_parse(line: str) -> Option<V2Command> {
+    let words = std.text.split_whitespace(line)
+    if words.is_empty() { return .None }
+    match words[0] {
+        "IDENTIFY" => .Some(.Identify),
+        "AUTH" => .Some(.Auth),
+        "NOP" => .Some(.Nop),
+        "CLS" => .Some(.Close),
+        "SUB" if words.len() == 3 => .Some(.Subscribe(words[1].clone(), words[2].clone())),
+        "PUB" if words.len() == 2 => .Some(.Publish(words[1].clone(), 0)),
+        "MPUB" if words.len() == 2 => .Some(.Batch(words[1].clone())),
+        "DPUB" if words.len() == 3 => .Some(.Publish(words[1].clone(), v2_delay(words[2]) ?? return .None)),
+        "RDY" if words.len() == 2 => {
+            let n = std.num.parse_i64(words[1]) ?? return .None
+            .Some(.Ready(std.num.max(0i64, std.num.min(n, MAX_RDY_COUNT))))
+        }
+        "FIN" if words.len() == 2 && words[1].len() == 16 => .Some(.Finish(words[1].clone())),
+        "TOUCH" if words.len() == 2 && words[1].len() == 16 => .Some(.Touch(words[1].clone())),
+        "REQ" if words.len() == 3 && words[1].len() == 16 => .Some(.Requeue(words[1].clone(), v2_delay(words[2]) ?? return .None)),
+        _ => .None,
+    }
+}
+
+pub fn v2_read(bytes: [u8]) -> V2Read {
+    let nl = std.bytes.find_byte(bytes, 0, std.num.min(bytes.len(), 4097u64), '\n')
+    if nl > 4096 { return .Fatal("E_INVALID") }
+    if nl == bytes.len() { return .Incomplete }
+    let line = std.bytes.to_str(bytes[0..nl]) ?? return .Fatal("E_INVALID")
+    let command = v2_parse(line) ?? return .Fatal("E_INVALID")
+    let pos = nl + 1
+    match command {
+        .Identify | .Auth | .Publish(_, _) | .Batch(_) => {
+            if bytes.len() < pos + 4 { return .Incomplete }
+            let size = std.bytes.load_u32_be(bytes, pos).to_u64()
+            if size > MAX_BODY_SIZE { return .Fatal("E_BAD_MESSAGE") }
+            if bytes.len() < pos + 4 + size { return .Incomplete }
+            .Complete(move command, pos + 4, pos + 4 + size)
+        }
+        _ => .Complete(move command, pos, pos),
+    }
+}
+
+priv fn v2_body(body: [u8]) -> Vec<u8> {
+    let copy: Vec<u8> = Vec.with_capacity(body.len())
+    copy.push_bytes(body)
+    copy
+}
+
+pub fn v2_batch(body: [u8]) -> Option<Vec<Vec<u8>>> {
+    if body.len() < 4 { return .None }
+    let count = std.bytes.load_u32_be(body, 0).to_u64()
+    if count > (body.len() - 4) / 4 { return .None }
+    let messages: Vec<Vec<u8>> = []
+    let pos: u64 = 4
+    for _ in 0..count {
+        if body.len() - pos < 4 { return .None }
+        let len = std.bytes.load_u32_be(body, pos).to_u64()
+        pos += 4
+        if len > body.len() - pos { return .None }
+        messages.push(v2_body(body[pos..pos + len]))
+        pos += len
+    }
+    .Some(move messages)
+}
+
+priv fn v2_reply(mut tx: std.bytes.Bytes, kind: u32, text: str) {
+    tx.push_u32_be(4 + text.len().to_u32())
+    tx.push_u32_be(kind)
+    tx.push_str(text)
+}
+
+priv fn v2_message(mut tx: std.bytes.Bytes, packet: Packet) {
+    tx.push_u32_be(30 + packet.body.len().to_u32())
+    tx.push_u32_be(2)
+    tx.push_u64_be(packet.timestamp_ns.to_u64())
+    tx.push_u16_be(packet.attempts)
+    tx.push_str(packet.id)
+    tx.push_bytes(packet.body)
+}
