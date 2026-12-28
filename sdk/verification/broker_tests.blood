@@ -1022,3 +1022,304 @@ test "proof broker-release-atomic" {
         assert_rule<BrokerReleaseProof, BrokerReleaseState, BrokerRelease>("broker-release-retry-reset", BrokerReleaseProof.Reset)
     }
 }
+
+priv fn broker_limit_policy(i: u64) -> Observation {
+    let raw: Vec<i64> = [100, 1, 2, 100, 2_147_483_647, 0, -1, 2_147_483_648, 1]
+    let topic = Topic.utf8("events")
+    let sub = if i == 0 { topic.subscription("sync") }
+        else if i == 8 { topic.subscription("sync").max_concurrency(2).max_concurrency(raw[i]) }
+        else { topic.subscription("sync").max_concurrency(raw[i]) }
+    let checked = try broker_validate(sub)
+    if i >= 5 { return observe(checked is .Err(.Config(e)) && e.contains("ENC0008"), true) }
+    let wire = std.json.encode(sub.policy)
+    let p = std.json.decode<DeliveryPolicy>(wire) ?? return .Violation
+    observe(checked.is_ok() && broker_capacity(p) == raw[i] &&
+        p.max_concurrency.is_none() == (i == 0) && wire.contains("max_concurrency") == (i != 0), false)
+}
+
+priv fn broker_limit_catalog(i: u64) -> Observation {
+    let options: Vec<Option<i64>> = [.None, .Some(1), .Some(2_147_483_647), .Some(0), .Some(-1), .Some(2_147_483_648)]
+    let c = queue_pair(true, false)
+    let owner = i % 2 == 0
+    let field: u64 = if owner { 2 } else { 0 }
+    c.uses.push(queue_use("store", "orders.created.notify"))
+    c.resources[field].max_concurrency = options[i / 2]
+    let decoded = std.json.decode<Catalog>(std.json.encode(c)) ?? return .Violation
+    let valid = i / 2 == 0 || (owner && i / 2 < 3)
+    observe(decoded.resources[field].max_concurrency == options[i / 2] &&
+        (try decoded.validate()).is_ok() == valid &&
+        decoded.has("store", "subscription", "orders.created.notify") &&
+        !decoded.has("store", "subscription", "orders.paid.notify"), !valid)
+}
+
+priv fn broker_limit_source(i: u64) -> Observation {
+    let token = ["", "1", "100", "2_147_483_647", "0", "-1", "2147483648", "1 + 1", "n", "1).max_concurrency(1"][i / 4]
+    let catalog: Vec<Option<i64>> = [.None, .Some(1), .Some(100), .Some(2_147_483_647)]
+    let value: Option<i64> = if token.is_empty() { .None } else {
+        let digits = token.replace("_", "")
+        let n = std.num.parse_i64(digits) ?? return observe(i / 4 >= 4, true)
+        if !valid_concurrency(n) { return observe(i / 4 >= 4, true) }
+        .Some(n)
+    }
+    let agrees = value == catalog[i % 4]
+    observe(agrees == (i / 4 == i % 4), !agrees)
+}
+
+priv fn broker_limit_handle(sub: Subscription<str>, mut conn: pg.Conn, stage: u64, mut handled: bool)
+    -> DeliveryStatus needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    sub.deliver(mut conn) { _, msg =>
+        handled = msg.data == "a"
+        if stage >= 4 { fail pg.Error.Config("original error") }
+    }?
+}
+
+priv fn broker_limit_dispatch(i: u64, wire_only: bool) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let stage = i / 2
+        let reply: Vec<u8> = []
+        if stage == 0 {
+            sql_rows(mut reply, "id", pg.TEXT, .None, 1, 'I')
+        } else {
+            broker_claim_row(mut reply, ["31", "9876", "1", "key", "null", std.json.encode(MessageContext {}), "7", r"\x61"])
+            sql_rows(mut reply, "entered", pg.TEXT, .Some("t"), if stage == 1 { 0 } else { 1 }, 'I')
+            if stage >= 2 {
+                sql_rows(mut reply, "released", pg.TEXT, .Some("t"), 1, 'I')
+                sql_exec_reply(mut reply, match stage { 2 => "DELETE 1", 3 => "DELETE 0", 4 => "UPDATE 1", _ => "UPDATE 0" })
+            }
+        }
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = sql_sent(server) ?? return .Violation
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let sub = Topic.utf8("events").subscription("sync")
+        if i % 2 == 1 { sub.policy.max_concurrency = .Some(2) }
+        let handled = false
+        let result = try broker_limit_handle(sub, mut conn, stage, mut handled)
+        let wire = sql_sent(server) ?? return .Violation
+        if wire_only {
+            let cap = if i % 2 == 0 { "\x03100\0\0" } else { "\x012\0\0" }
+            return observe(wire.contains(r"senketsu_claim_slot($1, $2, $10::bigint, $11::integer)") &&
+                wire.contains("FROM capacity WHERE slot IS NOT NULL") && wire.contains("lease_slot = (SELECT slot FROM capacity)") &&
+                wire.contains(std.json.encode(sub.policy)) && wire.contains(cap) && handled == (stage >= 2) &&
+                wire.contains("pg_try_advisory_lock(") == (stage > 0) &&
+                wire.contains("pg_advisory_unlock(") == (stage >= 2), stage < 2)
+        }
+        let unlocked = wire.find("pg_advisory_unlock(") ?? return .Violation
+        let resolved = wire.find("AND NOT senketsu_handling(") ?? return .Violation
+        let retry = stage >= 4
+        observe(handled && unlocked < resolved && wire.contains("handler-error") == retry &&
+            wire.contains("AND NOT senketsu_handling(") &&
+            (if retry { result is .Err(.Config(e)) && e == "original error" }
+             else if stage == 2 { result is .Ok(.Acked) } else { result is .Ok(.Stale) }), stage != 2)
+    }
+}
+
+priv fn broker_limit_wire(i: u64) -> Observation { broker_limit_dispatch(i, true) }
+priv fn broker_limit_resolution(i: u64) -> Observation { broker_limit_dispatch(i + 4, false) }
+
+priv fn broker_limit_unwind(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let entered_idle = i / 2 < 3
+        let statuses: Vec<u8> = ['I', 'T', 'E', 'T', 'E']
+        let rollback = i / 2 == 1 || i / 2 == 2
+        let savepoint = i / 2 == 4
+        let missing = i % 2 != 0
+        let reply: Vec<u8> = []
+        sql_done(mut reply, "SELECT 1", statuses[i / 2])
+        if rollback || savepoint { sql_done(mut reply, "ROLLBACK", if savepoint { 'T' } else { 'I' }) }
+        sql_rows(mut reply, "released", pg.TEXT, .Some(if missing { "f" } else { "t" }), 1, 'I')
+        let (conn, server) = sql_connect(reply) ?? return .Violation
+        defer conn.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = conn.simple_query("SELECT 1") ?? return .Violation
+        let _ = sql_sent(server) ?? return .Violation
+        std.sys.Net.shutdown_write(server) ?? return .Violation
+        let r = BrokerReceipt { topic: "events", subscription: "sync", id: 1, token: 42, lease_ms: 1000, confirmed: false }
+        let result = try broker_exit_handler(mut conn, r, entered_idle)
+        let wire = sql_sent(server) ?? return .Violation
+        let at = wire.find("pg_advisory_unlock(") ?? return .Violation
+        let failed = missing || rollback || savepoint
+        observe(result.is_err() == failed && wire.contains("ROLLBACK\0") == rollback &&
+            wire.contains("ROLLBACK TO SAVEPOINT senketsu_handler") == savepoint &&
+            (!(rollback || savepoint) || (wire.find("ROLLBACK") ?? at) < at) &&
+            wire.split("pg_advisory_unlock(").len() == 2 && wire.contains("42"), failed)
+    }
+}
+
+test "proof broker-concurrency-policy" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("broker-concurrency-policy", 9, broker_limit_policy)
+        assert_inputs("broker-concurrency-catalog", 12, broker_limit_catalog)
+        assert_inputs("broker-concurrency-source", 40, broker_limit_source)
+        assert_inputs("broker-concurrency-wire", 12, broker_limit_wire)
+        assert_inputs("broker-concurrency-resolution", 8, broker_limit_resolution)
+        assert_inputs("broker-concurrency-unwind", 10, broker_limit_unwind)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum SlotPhase { Waiting, Observed, Reserved, Leased, Running, Overrun, Finished, Failed, RolledBack }
+
+@derive(Copy, Eq, Hash)
+priv struct SlotPoll {
+    phase: SlotPhase = .Waiting,
+    slot: u64 = 0,
+    attempts: u64 = 0,
+    acknowledged: bool = false,
+    expired: bool = false,
+}
+
+@derive(Eq, Hash)
+priv struct SlotState {
+    cap: u64,
+    separate: bool,
+    polls: Vec<SlotPoll> = [SlotPoll {}, SlotPoll {}, SlotPoll {}],
+    owners: Vec<u64> = [0, 0, 0, 0],
+    rejected: bool = false,
+    repeated: bool = false,
+}
+
+@derive(Copy)
+priv enum SlotMove { Observe, Reserve, Commit, Rollback, Start, Cancel, Succeed, Fail, Expire, Late }
+
+@derive(Copy)
+priv struct SlotAction { caller: u64, op: SlotMove }
+
+@derive(Copy)
+priv enum SlotRule { Reservation, Scope, Order, Overrun, Recovery }
+
+priv fn slot_taken(p: SlotPoll) -> bool {
+    p.phase is .Reserved | .Leased | .Running | .Overrun
+}
+
+priv fn slot_group(s: SlotState, caller: u64) -> u64 {
+    if s.separate && caller == 2 { 2 } else { 0 }
+}
+
+impl SafetyRule<SlotState, SlotAction> for SlotRule {
+    fn init(m: Self, mut out: Vec<SlotState>) {
+        for cap in 1..=2 {
+            out.push(SlotState { cap, separate: false })
+            if m is .Scope { out.push(SlotState { cap, separate: true }) }
+        }
+    }
+    fn actions(m: Self, s: SlotState, mut out: Vec<SlotAction>) {
+        for caller in 0..s.polls.len() {
+            let enabled: Vec<SlotMove> = match s.polls[caller].phase {
+                .Waiting => [.Observe, .Cancel],
+                .Observed => [.Reserve, .Cancel],
+                .Reserved => [.Commit, .Rollback],
+                .Leased => [.Start, .Expire, .Succeed, .Fail],
+                .Running => [.Expire, .Cancel, .Succeed, .Fail],
+                .Overrun => [.Cancel, .Succeed, .Fail],
+                .Finished | .Failed => if m is .Recovery && !s.repeated { [.Late] } else { [] },
+                .RolledBack => [],
+            }
+            for op in enabled { out.push(SlotAction { caller, op }) }
+        }
+    }
+    fn step(m: Self, s: SlotState, a: SlotAction) -> Option<SlotState> {
+        let next = s.clone()
+        let i = a.caller
+        let p = s.polls[i]
+        let token = i + 1
+        match a.op {
+            .Observe => next.polls[i].phase = .Observed,
+            .Reserve => {
+                let base = slot_group(s, i)
+                let allowed = !(m is .Order || m is .Overrun) || i != 1 || s.polls[0].phase is .Finished
+                if allowed {
+                    for slot in base..base + s.cap {
+                        if s.owners[slot] != 0 { continue }
+                        next.owners[slot] = token
+                        next.polls[i].phase = .Reserved
+                        next.polls[i].slot = slot
+                        return .Some(move next)
+                    }
+                }
+                if s.rejected { return .None }
+                next.rejected = true
+            },
+            .Commit => {
+                next.polls[i].attempts += 1
+                next.polls[i].phase = .Leased
+            },
+            .Start => next.polls[i].phase = .Running,
+            .Expire if p.phase is .Running => {
+                next.polls[i].expired = true
+                next.polls[i].phase = .Overrun
+            },
+            .Late => {
+                if next.owners[p.slot] == 0 { return .None }
+                if next.owners[p.slot] == token { next.owners[p.slot] = 0 }
+                next.repeated = true
+            },
+            .Expire | .Rollback | .Succeed | .Fail | .Cancel => {
+                if next.owners[p.slot] == token { next.owners[p.slot] = 0 }
+                if p.attempts == 0 { next.polls[i].phase = .RolledBack }
+                else if a.op is .Succeed && !p.expired {
+                    next.polls[i].phase = .Finished
+                    next.polls[i].acknowledged = true
+                } else { next.polls[i].phase = .Failed }
+            },
+        }
+        .Some(move next)
+    }
+    fn audit(m: Self, s: SlotState) -> Observation {
+        let active: u64 = 0
+        for i in 0..s.polls.len() {
+            let p = s.polls[i]
+            let holding = slot_taken(p)
+            if holding {
+                active += 1
+                if s.owners[p.slot] != i + 1 || (p.slot >= 2) != (s.separate && i == 2) { return .Violation }
+            }
+            let unclaimed = p.phase is .Waiting | .Observed | .Reserved | .RolledBack
+            if p.attempts != (if unclaimed { 0 } else { 1 }) || (p.expired && p.acknowledged) { return .Violation }
+        }
+        let occupied: u64 = 0
+        for owner in s.owners { if owner != 0 { occupied += 1 } }
+        let separate = s.separate && slot_taken(s.polls[2])
+        if occupied != active || active > s.cap + (if separate { 1 } else { 0 }) { return .Violation }
+        let head = s.polls[0]
+        let tail = s.polls[1]
+        let independent = s.polls[2]
+        match m {
+            .Reservation => {
+                if s.rejected { return .Adverse }
+                if active == 2 && head.attempts == 1 { .Normal } else { .Pending }
+            },
+            .Scope => {
+                if !s.separate && s.rejected { return .Adverse }
+                if active > s.cap && separate { .Normal } else { .Pending }
+            },
+            .Order => {
+                if (slot_taken(tail) || tail.attempts > 0) && !head.acknowledged { return .Violation }
+                if head.phase is .Running && independent.phase is .Running { return .Normal }
+                if head.phase is .Failed && tail.phase is .Observed && s.rejected { .Adverse } else { .Pending }
+            },
+            .Overrun => {
+                if head.phase is .Overrun && slot_taken(tail) { return .Violation }
+                if head.expired && head.phase is .Failed && slot_taken(independent) { return .Adverse }
+                if head.acknowledged && slot_taken(tail) { .Normal } else { .Pending }
+            },
+            .Recovery => {
+                if s.repeated && active > 0 { return .Adverse }
+                if head.phase is .RolledBack && tail.acknowledged && active == 0 { .Normal } else { .Pending }
+            },
+        }
+    }
+}
+
+test "proof broker-concurrency-reservation" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SlotRule, SlotState, SlotAction>("broker-concurrency-reservation", SlotRule.Reservation)
+        assert_rule<SlotRule, SlotState, SlotAction>("broker-concurrency-scope", SlotRule.Scope)
+        assert_rule<SlotRule, SlotState, SlotAction>("broker-concurrency-order", SlotRule.Order)
+        assert_rule<SlotRule, SlotState, SlotAction>("broker-concurrency-overrun", SlotRule.Overrun)
+        assert_rule<SlotRule, SlotState, SlotAction>("broker-concurrency-recovery", SlotRule.Recovery)
+    }
+}

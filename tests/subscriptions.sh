@@ -3,12 +3,15 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-pg='' pid=''
+pg='' pid='' first='' second=''
 stop() {
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; pid=''; fi
 }
 cleanup() {
     stop
+    for child in "$first" "$second"; do
+        if [[ -n $child ]]; then kill "$child" 2>/dev/null || true; wait "$child" || true; fi
+    done
     if [[ -n $pg ]]; then docker rm -f "$pg" >/dev/null; fi
     rm -rf -- "$tmp"
 }
@@ -30,6 +33,10 @@ plan() { bin/senketsu package plan "$1" "$2" development "${@:3}"; }
 policy() { bin/senketsu policy check policy.json --catalog "$@"; }
 
 discover --locations >locations
+jq -e '
+  any(.resources[]; .detail=="orders.created" and .max_concurrency==2)
+  and any(.resources[]; .detail=="orders.paid" and (has("max_concurrency")|not))
+' locations >/dev/null
 jq -e '
   [.resources[] | select(.kind == "subscription") | [.name, .detail]] | sort ==
     [["notify","orders.created"],["notify","orders.paid"]]' locations >/dev/null
@@ -76,6 +83,18 @@ for target in aws gcp; do
     reject bin/senketsu package permissions compiled split development "$target" bindings ambiguous
 done
 cp catalog.json original
+for edit in '(.resources[]|select(.detail=="orders.created")).max_concurrency=0' \
+    '(.resources[]|select(.detail=="orders.created")).max_concurrency=2147483648' \
+    '(.resources[]|select(.kind=="topic")).max_concurrency=1'; do
+    jq "$edit" original >catalog.json
+    reject ./alerts plan
+    reject plan catalog.json split
+    reject policy catalog.json
+done
+jq '(.resources[]|select(.detail=="orders.created")).max_concurrency=1' original >catalog.json
+./alerts plan >drift
+reject bun --no-env-file --no-install bin/discover.mjs "$blood" "$root" --check drift
+grep -Fq 'reports/events.blood:3' diag
 for edit in '(.resources[]|select(.detail=="orders.created")).detail="orders.paid"' \
     '(.resources[]|select(.detail=="orders.created")).detail="missing"' \
     '(.uses[]|select(.name=="orders.created.notify")).name="notify"' \
@@ -104,6 +123,17 @@ mv original catalog.json
 file=$root/reports/events.blood
 cp "$file" saved
 source=$(<saved)
+for number in 1 2_147_483_647; do
+    printf '%s\n' "${source/max_concurrency(2)/max_concurrency($number)}" >"$file"
+    discover | jq -e --argjson limit "${number//_/}" 'any(.resources[]; .detail=="orders.created" and .max_concurrency==$limit)' >/dev/null
+done
+for invalid in 'max_concurrency(0)' 'max_concurrency(-1)' 'max_concurrency(2147483648)' \
+    'max_concurrency(1 + 1)' 'max_concurrency(1).max_concurrency(2)'; do
+    printf '%s\n' "${source/max_concurrency(2)/$invalid}" >"$file"
+    reject discover
+    grep -Fq 'ENC0008' diag
+    grep -Fq 'reports/events.blood:3' diag
+done
 printf '%s\n' "${source/created().subscription/paid().subscription}" >"$file"
 reject discover
 grep -Fq 'orders.paid.notify' diag
@@ -160,4 +190,28 @@ for key in orders.created orders.paid; do
       and [.entries[:6][].state]==["acknowledged","claimed","released","failed","claimed","retried"]
       and ([.entries[].id]|unique|length)==1' >/dev/null
 done
+stop
+sql() { docker exec "$pg" psql -v ON_ERROR_STOP=1 -U postgres -Atqc "$1"; }
+sql 'CREATE TABLE alerts(instance text NOT NULL, message_id bigint UNIQUE);
+     CREATE TABLE paused_alerts (paused boolean); INSERT INTO paused_alerts VALUES (true)'
+run_case 'queue independent orders'
+CONSUME_ALERTS=first ./alerts &
+first=$!
+CONSUME_ALERTS=second ./alerts &
+second=$!
+for _ in {1..100}; do
+    [[ $(sql 'SELECT count(*) FROM alerts') == 6 ]] && break
+    sleep .05
+done
+[[ $(sql 'SELECT instance, count(message_id), count(*) FROM alerts GROUP BY instance ORDER BY instance') == $'first|2|3\nsecond|2|3' ]]
+[[ $(sql 'SELECT count(*), count(DISTINCT lease_slot), sum(attempt) FROM senketsu_deliveries') == '6|4|4' ]]
+sql 'DELETE FROM paused_alerts'
+wait "$first"
+first=''
+wait "$second"
+second=''
+[[ $(sql 'SELECT count(*), sum(attempt) FROM senketsu_deliveries') == '2|0' ]]
+CONSUME_ALERTS=recovery ./alerts
+[[ $(sql 'SELECT count(*) FROM senketsu_deliveries') == 0 ]]
+printf 'Per-instance cap: two processes each handled two orders and deferred a third without claiming it\n'
 printf 'Topic-scoped subscriptions: discovery, plans, permissions, control, delivery and replay passed\n'

@@ -91,7 +91,7 @@ IAM or cloud-provider enforcement. See docs/release.md:17 and deploy/isolated/RE
 | workloads-worker-entry | examples/storefront/worker/main.blood:7 | After security validation, only a lone health command probes; normal execution requires no arguments and chooses the local worker only for self-hosting. |
 | workloads-database-identity | examples/storefront/runtime.blood:123 | Startup requires verified provider access, exactly one matching subscription, no database or public schema creation privilege and the correct API, worker or shared SQL user. |
 | workloads-worker-sql | examples/storefront/isolation.blood:44 | Worker startup rejects table access to orders, reports or cron, subscription mutation, delivery insertion or truncation and delivery payload updates. |
-| workloads-worker-queue | examples/storefront/isolation.blood:49 | Worker startup requires delivery read, delete, lease-token update and broker-sequence usage. |
+| workloads-worker-queue | examples/storefront/isolation.blood:49 | Worker startup requires delivery read, delete, lease-token and lease-slot update and broker-sequence usage. |
 | workloads-api-sql | examples/storefront/runtime.blood:126 | API startup requires orders and reports select and insert, queue insert and broker-sequence usage, but rejects delivery read, update, delete or truncate and subscription mutations. |
 | workloads-shared-sql | examples/storefront/runtime.blood:132 | The shared runtime still requires delivery select, update and delete in addition to enqueue access, including for a nonisolated cloud worker. |
 | workloads-cron-sql | examples/storefront/runtime.blood:136 | Runtime startup requires matching cron registration, sequence usage, read and all six cursor updates but prohibits cron row creation or removal and name or schedule changes. |
@@ -100,8 +100,8 @@ IAM or cloud-provider enforcement. See docs/release.md:17 and deploy/isolated/RE
 | workloads-progress-start | examples/storefront/progress.blood:13 | Only an isolated worker with checks explicitly enabled clears prior progress at startup, failing startup if cleanup fails. |
 | workloads-progress-write | examples/storefront/progress.blood:21 | Enabled completion writes the monotonic marker atomically at first completion and after at least five seconds or a clock regression, advancing last-write state only on success. |
 | workloads-health-fence | examples/storefront/progress.blood:32 | Health requires an enabled check and a readable unsigned marker no later than now and at most 45 seconds old, inclusive. |
-| workloads-local-poll | examples/storefront/isolation.blood:83 | Local progress follows a nonthrowing receipt poll including idle, never a signal, claim or resolution failure; failed readiness I/O terminates the worker. |
+| workloads-local-poll | examples/storefront/isolation.blood:84 | Local progress follows a nonthrowing receipt poll including idle, never a signal, claim or resolution failure; failed readiness I/O terminates the worker. |
 | workloads-cloud-poll | examples/storefront/cloud.blood:102 | Cloud progress requires both forward and pull to return without errors, counting idle as progress and suppressing a write on either error. |
 | workloads-stop-fence | examples/storefront/cloud.blood:96 | A split worker stopping before polling cannot advance progress, and a stop after forwarding prevents the next pull and progress update. |
-| workloads-progress-stop | examples/storefront/isolation.blood:85 | A stop observed after a receipt poll suppresses the next progress write in both local and cloud workers. |
+| workloads-progress-stop | examples/storefront/isolation.blood:86 | A stop observed after a receipt poll suppresses the next progress write in both local and cloud workers. |
 | workloads-poll-delay | examples/storefront/cloud.blood:103 | Isolated workers poll immediately after work and delay when idle, 250 ms locally or 500 ms in cloud mode if neither stage handled work. |

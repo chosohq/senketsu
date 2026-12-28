@@ -1,6 +1,6 @@
 namespace alerts
 
-fn created_alerts() -> senketsu.Subscription<str> { created().subscription("notify") }
+fn created_alerts() -> senketsu.Subscription<str> { created().subscription("notify").max_concurrency(2) }
 
 fn register_created(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     created_alerts().register(mut db)?
@@ -9,4 +9,51 @@ fn register_created(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails {
 fn inspect_created(mut db: pg.Conn, body: str, control: bool) -> http.Response
     needs { std.sys.Env, std.sys.Net, std.sys.Poll } {
     created_alerts().inspect(mut db, body, control)
+}
+
+fn record_alert(mut conn: pg.Conn, instance: str, id: Option<i64>)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let .Some(value) = id else {
+        let _ = conn.exec("INSERT INTO alerts(instance) VALUES ($1)", [pg.Param.text(instance)], 0, .None)?
+        return
+    }
+    let _ = conn.exec("INSERT INTO alerts(instance, message_id) VALUES ($1, $2)",
+        [pg.Param.text(instance), pg.Param.text("$value")], 0, .None)?
+    let _ = conn.simple_query(r"
+        DO $wait$ BEGIN
+            WHILE EXISTS (SELECT FROM paused_alerts) LOOP PERFORM pg_sleep(0.02); END LOOP;
+        END $wait$")?
+}
+
+fn consume_created(instance: str, mut db: pg.Conn) -> senketsu.DeliveryStatus
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = db.simple_query("SET statement_timeout = '20s'")?
+    let status = created_alerts().deliver(mut db) { mut conn, msg =>
+        record_alert(mut conn, instance, .Some(msg.id))?
+    }?
+    if status == .Idle { record_alert(mut db, instance, .None)? }
+    status
+}
+
+fn poll_created(instance: str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Dns, std.sys.TlsRoots }
+    fails { pg.Error } {
+    let left = std.sync.Mutex.new(database()?)
+    defer pg.Conn.close(std.sync.Mutex.into_inner(move left))
+    let right = std.sync.Mutex.new(database()?)
+    defer pg.Conn.close(std.sync.Mutex.into_inner(move right))
+    let db = database()?
+    defer db.close()
+    let (one, two, three) = scope {
+        let a = fork { left.with { mut conn => try consume_created(instance, mut conn) } }
+        let b = fork { right.with { mut conn => try consume_created(instance, mut conn) } }
+        let c = try consume_created(instance, mut db)
+        (a.join_ok(), b.join_ok(), c)
+    }
+    let completed: u64 = 0
+    for result in [one?, two?, three?] {
+        if result == .Stale { fail .Config("stale callback") }
+        if result == .Acked { completed += 1 }
+    }
+    if completed != 2 { fail .Config("expected two completed callbacks") }
 }

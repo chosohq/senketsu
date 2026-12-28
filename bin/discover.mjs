@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { readFileSync, realpathSync, statSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
-import { queueNames } from "./subscriptions.mjs"
+import { queueNames, subscriptionDeclaration } from "./subscriptions.mjs"
 import { select } from "./envset.mjs"
 
 const [compiler, directory, mode, compiled] = process.argv.slice(2)
@@ -218,9 +218,7 @@ function declaration(item, type, source, service, root) {
       resource.detail = `${wire}:${topic[3] ? "confirmed" : "standard"}`
     }
   } else if (type === "Subscription") {
-    const sub = body.match(/^([\w.]+)\(\)\.subscription\("([\w-]+)"\)$/)
-    resource.name = sub?.[2]
-    binding.topic = sub?.[1]
+    subscriptionDeclaration(body, binding, fail)
   } else {
     const fields = body.match(/^senketsu\.(\w+)\s*\{([\s\S]*)\}$/)
     if (!fields || fields[1] !== type) fail(at, "expected a direct literal constructor")
@@ -275,7 +273,7 @@ function analyze() {
     .flatMap(result => result.callers.filter(production).map(c => ({...c, target:result.target})))
   const refs = callers(Object.keys(types).map(t => `senketsu.${t}`), "types")
   const methods = callers([...actions.keys(), "senketsu.Database.named", "senketsu.Topic.new", "senketsu.Topic.utf8",
-    "senketsu.Topic.raw", "senketsu.Topic.protobuf", "senketsu.Topic.exactly_once", "senketsu.Topic.subscription",
+    "senketsu.Topic.raw", "senketsu.Topic.protobuf", "senketsu.Topic.exactly_once", "senketsu.Topic.subscription", "senketsu.Subscription.max_concurrency",
     "senketsu.Catalog.resolve", "senketsu.Catalog.client", "senketsu.Catalog.resolve_peer"], "all")
   const invoked = new Set(methods.map(m => `${m.name}:${m.target}`))
   const sources = names => new Map(symbols(names).map(x => [x.name, x.text]))
@@ -393,8 +391,9 @@ function analyze() {
       if (other[field].length !== catalog[field].length) mismatch(path)
     }
     check("services", ({name, calls = []}) => ({name, calls:calls.sort()}), s => roots.get(s.name).at)
-    check("resources", ({kind, name, service, detail, secret_scope, required_in, secret_tags}) => ({
+    check("resources", ({kind, name, service, detail, secret_scope, required_in, secret_tags, max_concurrency}) => ({
       kind, name, service, detail:["subscription","topic","cron"].includes(kind) ? detail : "",
+      max_concurrency:max_concurrency ?? null,
       secret_scope:secret_scope ?? "", required_in:required_in ?? null, secret_tags:secret_tags ?? [],
     }), r => resources.get(key(r)).at)
     const use = ({service, kind, name, action}) => ({service, kind, name, action})

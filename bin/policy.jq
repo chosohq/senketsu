@@ -107,7 +107,7 @@ def model($catalog; $policy):
   | ($services | INDEX(.name)) as $names
   | (.resources
       | require(secret_scopes_valid; "invalid or conflicting app secret scope")
-      | map(require(type == "object" and valid_kind and valid_name and (app_secret or (.service | known($names)));
+      | map(require(type == "object" and valid_kind and valid_name and valid_concurrency and (app_secret or (.service | known($names)));
             "invalid resource kind, name or owner")
           | if .kind == "subscription" then {kind, name, service, detail}
             elif app_secret then {kind, name, service, secret_scope} else {kind, name, service} end)
