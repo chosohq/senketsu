@@ -27,6 +27,131 @@ test "native signup admission rejects a changed catalog or missing startup grant
     assert invocation.namespace_name == "other" && invocation.tail == ["--", "publish", "-n"]
 }
 
+test "workspace choices distinguish open-only joins, replacements and control without publisher authority" {
+    let join = parse(["run", "attach", "s-held", "-s", "none()", "-n", "other"])?
+    assert join.target == "s-held" && join.cold && join.explicit && join.namespace_name == "other"
+    let replace = parse(["run", "new", "-p", "4100", "--listen", "127.0.0.1:4200", "--services", "users"])?
+    assert replace.command == "new" && !replace.cold && replace.port == .Some(4200)
+    assert parse(["run", "--port", "0"])?.port == .Some(0)
+    assert parse(["run", "stop", "s-held"])?.management()
+    assert parse(["status", "--json"])?.management()
+    assert parse(["daemon", "stop"])?.management()
+    assert !parse(["exec", "--", "publish", "ada"])?.management()
+    let rejected: Vec<Vec<str>> = [
+        ["run", "attach", "--port", "1"], ["run", "--listen", "0.0.0.0"], ["run", "--port", "65536"],
+        ["run", "--listen", "localhost:4000"], ["run", "-p", "2", "--port", "3"],
+        ["run", "--services", "users", "-s", "none()"], ["run", "stop", "one", "two"],
+        ["run", "-d"], ["run", "stop", "--observe"], ["status", "publish"], ["daemon", "start"],
+        ["exec", "--", "publish", ""], ["shutdown"], ["--workspace"],
+    ]
+    for invalid in rejected { assert (try parse(invalid)).is_err() }
+}
+
+test "app port refuses an explicit conflict and skips a busy remembered port" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let state = State { path: dir.path(), fingerprint: "active" }
+        let initial = app_listener(state, .Some(0))?
+        let port = {
+            defer std.sys.Net.close_quiet(move initial)
+            let port = std.sys.Net.local_port(initial)?
+            state.put("last-port", "$port")?
+            if move (try app_listener(state, .Some(port))) is .Ok(other) {
+                std.sys.Net.close_quiet(move other)
+                assert false
+            }
+            let fallback = app_listener(state, .None)?
+            defer std.sys.Net.close_quiet(move fallback)
+            assert std.sys.Net.local_port(fallback)? != port
+            port
+        }
+        let reused = app_listener(state, .None)?
+        defer std.sys.Net.close_quiet(move reused)
+        assert std.sys.Net.local_port(reused)? == port
+    }
+}
+
+priv fn exercise_caller(run: OpenRun) -> bool needs { SocketHost } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    for generation in ["s-previous", run.generation.clone()] {
+        let ref = OpenRun { workspace: run.workspace.clone(), generation: generation.clone(),
+            identity: if generation == run.generation { "different checkout" } else { run.identity.clone() } }
+        if move (try attach_open(ref, "probe", deadline)) is .Ok(wrong) {
+            wrong.release()
+            return false
+        }
+    }
+    let lease = attach_open(run, "probe", deadline) ?? return false
+    defer lease.release()
+    let req = service_request(lease, .Get, "/hello/Ada") ?? return false
+    lease.publisher.is_none() && lease.address.generation == run.generation &&
+        req.url == "http://127.0.0.1:4100/users/hello/Ada" && req.headers.get("X-Senketsu-Run") == .Some(run.generation.clone()) &&
+        (try service_request(lease, .Get, "no slash")).is_err()
+}
+
+test "generation bound calls keep an unpinned client until release without taking a publish grant" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let r = registration()
+        let root = State { path: dir.path(), fingerprint: "current catalog" }
+        let plan = Plan { root: dir.path(), source: "app", app: "example", registration: r.clone(), compiler: "", catalog: "" }
+        let run = OpenRun { workspace: State { path: dir.path(), fingerprint: "prior catalog" },
+            generation: "s-active", identity: plan.identity() }
+        let store = Store { state: root.clone(), broker: nsq.Broker.open()? }
+        defer nsq.Broker.close(move store.broker)
+        let watcher = std.sys.Signals.open([.Term])?
+        let listener = control_socket(root, true) catch { e => { watcher.close() ?? (); fail e } }
+        let w = Workspace { plan, root, stores: Vec.new_linear<Store>(), watcher: move watcher, listener: move listener }
+        defer {
+            let Workspace { watcher: signals, listener: socket, stores, .. } = move w
+            for cached in move stores { nsq.Broker.close(move cached.broker) }
+            signals.close() ?? ()
+            std.sys.Net.close_quiet(move socket)
+        }
+        let session = Session { id: run.generation.clone(), name: "default", port: 4100,
+            binding: r.assign("127.0.0.1:4150", true), clients: Vec.new_linear<Client>(),
+            environment: ["OBSOLETE=1"], app_root: dir.path(), last_needed: 0, idle: 1, expiry: 1 }
+        defer {
+            let Session { worker, clients, .. } = move session
+            if move worker is .Some(unexpected) {
+                let Service { guard: child, .. } = move unexpected
+                child.abort()
+            }
+            for client in move clients { std.sys.Net.close_quiet(move client.socket) }
+        }
+        let route_state = route()
+        let finished = std.sync.Latch.new(1)
+        let joined = false
+        let ok = scope {
+            let probe = fork {
+                defer finished.count_down()
+                exercise_caller(run)
+            }
+            let limit = std.sys.Clock.now() + 8_000_000_000
+            while std.sys.Clock.now() < limit {
+                let next = accept(w.listener) ?? break
+                if move next is .Some(incoming) {
+                    if move Session.request(mut session, mut w, store, route_state, move incoming) is .Some(unexpected) {
+                        complete(move unexpected, .Err(problem("unexpected teardown")))
+                        break
+                    }
+                    if session.clients.len() == 1 {
+                        let info = session.clients[0].info
+                        joined = info.name == "probe" && info.services.is_empty() && session.worker.is_none() &&
+                            !session.environment.contains("OBSOLETE=1") && session.environment.contains("SENKETSU_ROOT=${dir.path()}")
+                    }
+                }
+                Session.detach(mut session, route_state) ?? break
+                if finished.wait_timeout(std.time.millis(5)) && session.clients.is_empty() { break }
+            }
+            probe.join_ok()
+        }
+        assert ok && joined && session.clients.is_empty()
+    }
+}
+
 test "native signup operators require a local private opt-in and the same namespace and catalog" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?

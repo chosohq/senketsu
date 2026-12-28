@@ -1,0 +1,85 @@
+namespace pubsubd
+
+fn app_listener(workspace: State, wanted: Option<u16>) -> std.os.Fd needs { Host } fails { Error } {
+    if wanted is .Some(port) {
+        return http.listen(port) ?? fail problem("could not listen on 127.0.0.1:$port for the app")
+    }
+    let last = std.num.parse_u64(workspace.read("last-port") ?? "") ?? 0
+    if last > 0 && last <= 65535 {
+        if move (try http.listen(last.to_u16())) is .Ok(fd) { return move fd }
+    }
+    for port in 4000..5001 {
+        if move (try http.listen(port.to_u16())) is .Ok(fd) { return move fd }
+    }
+    http.listen(0) ?? fail problem("cannot bind the app port")
+}
+
+struct Route {
+    port: std.sync.Atomic<u64>,
+    requests: std.sync.Atomic<u64>,
+    last: std.sync.Atomic<u64>,
+    closing: std.sync.Atomic<bool>,
+}
+
+fn route() -> Route {
+    Route { port: std.sync.Atomic.new<u64>(0), requests: std.sync.Atomic.new<u64>(0),
+        last: std.sync.Atomic.new<u64>(0), closing: std.sync.Atomic.new(false) }
+}
+
+priv fn destination(req: http.Request, service: str) -> Option<str> {
+    let path = std.bytes.to_str(req.path()) ?? return .None
+    let host = (req.header("Host") ?? "").split(":")[0]
+    if host == "$service.localhost" { return .Some(path) }
+    if host.ends_with(".localhost") { return .None }
+    if path == "/$service" { return .Some("/") }
+    if path.starts_with("/$service/") { return .Some(path[service.len() + 1..].clone()) }
+    .None
+}
+
+priv layer AppPort(service: str, port: u16, generation: str, state: Route): http.App needs { std.sys.Clock, http.Client } {
+    fn routes(mut _b: http.RouterBuilder) {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if state.closing.load(.Acquire) { return http.Response.status(503) }
+        if req.header("X-Senketsu-Run") is .Some(expected) && expected != generation { return http.Response.status(409) }
+        let .Some(path) = destination(req, service) else {
+            if (std.bytes.to_str(req.path()) ?? "") != "/" ||
+                (req.header("Host") ?? "").split(":")[0].ends_with(".localhost") { return http.Response.status(404) }
+            let label = if state.port.load(.Acquire) == 0 { "not running" } else { "running" }
+            return http.Response.ok("<!doctype html><title>Services</title><a href=\"http://$service.localhost:$port/\">$service</a> $label <a href=\"http://localhost:$port/$service/\">/$service</a>")
+                .with_content_type("text/html; charset=utf-8")
+        }
+        let _ = state.requests.fetch_add(1, .AcqRel)
+        defer {
+            state.last.store(std.sys.Clock.now(), .Release)
+            let _ = state.requests.fetch_sub(1, .AcqRel)
+        }
+        let deadline = std.sys.Clock.now() + 60_000_000_000
+        while state.port.load(.Acquire) == 0 {
+            if state.closing.load(.Acquire) || std.sys.Clock.now() >= deadline { return http.Response.status(503) }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let upstream = state.port.load(.Acquire)
+        let query = std.bytes.to_str(req.query()) ?? return http.Response.status(400)
+        let suffix = if query.is_empty() { "" } else { "?$query" }
+        let call = http.ClientRequest.new(req.method(), "http://127.0.0.1:$upstream$path$suffix")
+            .with_timeout(http.ClientTimeout { total_ms: 5000 })
+        if req.body_bytes().len() != 0 { call.body = .Bytes { data: std.slice.to_vec(req.body_bytes()) } }
+        for name in ["Content-Type", "Accept", "X-Request-Id", "traceparent"] {
+            if req.header(name) is .Some(value) { call.headers.set(name, value) ?? return http.Response.status(400) }
+        }
+        let response = http.Client.execute(call) ?? return http.Response.status(502)
+        let content = response.header("Content-Type") ?? "application/octet-stream"
+        http.Response.bytes(response.status, move response.body).with_content_type(content)
+    }
+}
+
+fn serve_app(listener: std.os.Fd, port: u16, service: str, generation: str, state: Route)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.LiteralLookup, http.ClientFetch(local), AppPort(service, port, generation, state) } {
+        http.serve_on(listener, tick_ms: .Some(20), drain_ms: 5000) { _ =>
+            if state.closing.load(.Acquire) { .Stop } else { .Continue }
+        } ?? fail problem("app listener stopped")
+    }
+}
