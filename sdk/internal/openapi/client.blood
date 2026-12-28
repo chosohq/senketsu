@@ -1,0 +1,167 @@
+namespace openapi_reader
+
+pub struct Placement {
+    pub path: str,
+    pub omitted: bool,
+}
+
+pub struct Gateway {
+    pub name: str,
+    pub routes: Map<str, Placement> = Map.new(),
+}
+
+pub struct Output {
+    pub source: str,
+    pub warnings: Vec<str> = [],
+}
+
+priv fn fields(mut out: str, name: str, members: Vec<Field>, derive: str) {
+    let copy = members.all({ f => f.wire.arrays == 0 && f.wire.model.is_empty() && f.wire.kind != "string" })
+    out.push("\n\n@derive(")
+    if copy { out.push("Copy, ") }
+    out.push("$derive)\npub struct $name {\n")
+    for field in members {
+        if field.required { out.push("    pub ${field.name}: ${field.wire.blood},\n") }
+        else {
+            if derive == "std.Json" { out.push("    @std.Json(omit_empty)\n") }
+            out.push("    pub ${field.name}: Option<${field.wire.blood}> = .None,\n")
+        }
+    }
+    out.push("}")
+}
+
+priv fn resolver(mut out: str, service: str, gateway: bool) {
+    out.push(r#"
+
+pub struct Client {
+    priv peer: senketsu.Client,
+}
+
+pub fn Client.resolve(plan: senketsu.Catalog, caller: str, redirects: Option<Vec<str>> = .None) -> Client
+    needs { std.sys.Env } fails { senketsu.CallError } {
+"#)
+    if gateway {
+        out.push(r#"    senketsu.validate_security() ?? fail .Configuration
+    if senketsu.external_security() { fail .Configuration }
+    let origin = std.sys.Env.var("SENKETSU_GATEWAY") ?? fail .Configuration
+"#)
+        out.push("    let service = plan.client(caller, \"$service\", origin)?\n")
+    } else {
+        out.push("    let service = plan.resolve(caller, \"$service\")?\n")
+    }
+    out.push(r#"    let peer = if redirects is .Some(allowed) { service.with_redirects(allowed)? } else { move service }
+    Client { peer }
+}"#)
+}
+
+priv const SEGMENT: str = r#"
+
+priv fn segment(mut path: str, value: str) fails { senketsu.CallError } {
+    if value.is_empty() || value == "." || value == ".." || value.len() > 2048 { fail .Configuration }
+    for i in 0..value.len() {
+        let ch = value.byte(i)
+        if ch < 32 || ch == 127 || ch == '/' || ch == '\\' { fail .Configuration }
+    }
+    std.url.encode_component(mut path, value)
+}"#
+
+priv fn literal(part: str) -> str fails { Invalid } {
+    if part.contains("#") || part.contains("\\") || part.contains("?") || part.contains("}") {
+        fail bad("invalid public path bindings")
+    }
+    for i in 0..part.len() {
+        if part.byte(i) <= 32 || part.byte(i) >= 127 { fail bad("invalid public path bindings") }
+    }
+    if part.contains("\"") || part.contains("$") { return "r#\"$part\"#" }
+    "\"$part\""
+}
+
+priv fn target(mut out: str, op: Operation) fails { Invalid } {
+    let path = op.path
+    let start: u64 = 0
+    let seen = Set.new<str>()
+    let message = "invalid public path bindings"
+    if !path.starts_with("/") || path.len() > 8192 { fail bad(message) }
+    loop {
+        let i = std.text.find_byte_in(path, start, path.len(), '{')
+        let part = path[start..i]
+        if start == 0 { out.push("    let path = ${literal(part)?}\n") }
+        else if !part.is_empty() { out.push("    path.push(${literal(part)?})\n") }
+        if i == path.len() { break }
+        let end = std.text.find_byte_in(path, i + 1, path.len(), '}')
+        if i == 0 || path.byte(i - 1) != '/' || end == path.len() ||
+            (end + 1 < path.len() && path.byte(end + 1) != '/') { fail bad(message) }
+        let name = path[i + 1..end]
+        if !seen.insert(name.clone()) { fail bad(message) }
+        let found = false
+        for param in op.params {
+            if param.name != name { continue }
+            found = true
+            if param.wire.kind == "string" { out.push("    segment(mut path, path_$name)?\n") }
+            else { out.push("    path.push(http.format_param(path_$name))\n") }
+        }
+        if !found { fail bad(message) }
+        start = end + 1
+    }
+    if seen.len() != op.params.len() { fail bad(message) }
+    if !op.query.is_empty() {
+        for field in op.query {
+            if field.wire.kind != "string" { continue }
+            let check = if field.required { "query.${field.name}" } else { "query.${field.name} is .Some(value) && value" }
+            out.push("    if $check.len() > 8192 { fail .Configuration }\n")
+        }
+        out.push(r#"    let suffix = http.format_query(query)
+    if !suffix.is_empty() {
+        path.push("?")
+        path.push(suffix)
+    }
+"#)
+    }
+    if !op.params.is_empty() || !op.query.is_empty() { out.push("    if path.len() > 8192 { fail .Configuration }\n") }
+}
+
+priv fn method(mut out: str, op: Operation) fails { Invalid } {
+    let query = "Query_${op.name}"
+    if !op.query.is_empty() { fields(mut out, query, op.query, "http.Query") }
+    out.push("\n\npub fn Client.${op.name}(client: Client, mut ctx: senketsu.Context")
+    for p in op.params { out.push(", path_${p.name}: ${p.wire.blood}") }
+    if !op.query.is_empty() { out.push(", query: $query") }
+    let input = "str"
+    let value = "\"\""
+    if op.request is .Some(body) {
+        input = body.blood.clone()
+        value = "body"
+        out.push(", body: $input")
+    }
+    out.push(") -> ${op.response.blood}\n    needs { http.Client, std.sys.Clock } fails { senketsu.CallError } {\n")
+    target(mut out, op)?
+    out.push("    client.peer.call<$input, ${op.response.blood}>(mut ctx, \"${op.method}\", path, $value)?\n}")
+}
+
+pub fn client(move api: Api, service: str, module: str, gateway: Option<Gateway> = .None) -> Output fails { Invalid } {
+    check_namespace(module)?
+    if !service_name(service) { fail bad("invalid service name") }
+    let result = Output { source: "namespace $module" }
+    let selected: Vec<Operation> = []
+    for op in move api.operations {
+        if gateway is .Some(surface) {
+            let row = surface.routes.get("${op.method} ${op.path}") ?? fail bad("missing route projection")
+            if row.omitted {
+                result.warnings.push("warning: omitted $service.${op.name} on ${surface.name}: no complete public path for ${op.method} ${op.path}")
+                continue
+            }
+            if row.path.is_empty() { continue }
+            op.path = row.path.clone()
+        }
+        selected.push(move op)
+    }
+    let used = reachable(api.models, selected)
+    for m in api.models {
+        if used.contains(m.name) { fields(mut result.source, m.name, m.fields, "std.Json") }
+    }
+    if !selected.is_empty() { resolver(mut result.source, service, gateway.is_some()) }
+    if selected.any({ op => op.params.any({ p => p.wire.kind == "string" }) }) { result.source.push(SEGMENT) }
+    for op in selected { method(mut result.source, op)? }
+    result.source.push("\n")
+    move result
+}

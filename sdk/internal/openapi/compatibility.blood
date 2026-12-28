@@ -1,0 +1,172 @@
+namespace openapi_reader
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if b != '_' && !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    match name {
+        "namespace" | "priv" | "pub" | "fn" | "struct" | "enum" | "const" | "test" | "requires" | "ensures"
+        | "view" | "mut" | "move" | "let" | "if" | "else" | "match" | "loop" | "for" | "recur" | "continue"
+        | "while" | "return" | "break" | "region" | "self" | "Self" | "true" | "false" => false,
+        _ => true,
+    }
+}
+
+pub fn check_namespace(name: str) fails { Invalid } {
+    let parts = name.split(".")
+    if parts.is_empty() || parts.len() > 8 || parts.any({ p => !identifier(p) || !std.text.is_ascii_lower(p.byte(0)) }) {
+        fail bad("invalid Blood namespace")
+    }
+}
+
+priv fn service_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 || !std.text.is_ascii_lower(name.byte(0)) || name.ends_with("-")
+        || name.contains("--") || name == "all" || name == "shared" { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '-' { return false }
+    }
+    true
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> str {
+    let child = node.get(key) ?? return ""
+    child.as_str() ?? ""
+}
+
+priv fn bool_field(node: std.json.DocNode, key: str) -> bool {
+    let child = node.get(key) ?? return true
+    child.is_bool()
+}
+
+priv fn object(node: std.json.DocNode, allowed: Vec<str>, what: str, at: str) fails { Invalid } {
+    if !node.is_object() { fail bad("invalid or unsupported $what", at) }
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        let key = f.key_str()
+        if !allowed.contains(key) || ((key == "description" || key == "summary") && !f.value.is_str()) {
+            fail bad("invalid or unsupported $what", "$at/${pointer(key)}")
+        }
+    }
+}
+
+pub fn catalog(plan: Document, service: str) -> Set<str> fails { Invalid } {
+    if !service_name(service) { fail bad("invalid service name") }
+    let parsed = plan.parse()?
+    let services = parsed.root().get("services") ?? fail bad("expected a catalog plan")
+    if !services.is_array() { fail bad("expected a catalog plan", "#/services") }
+    let entries = services.elems()
+    let selected: Option<std.json.DocNode> = .None
+    while entries.next(services) is .Some(s) {
+        if text(s, "name") != service { continue }
+        if selected.is_some() { fail bad("unknown or duplicate service: $service", "#/services") }
+        selected = .Some(s)
+    }
+    let owner = selected ?? fail bad("unknown or duplicate service: $service", "#/services")
+    let routes = owner.get("routes") ?? fail bad("expected catalog routes")
+    if !routes.is_array() { fail bad("expected catalog routes") }
+    let result = Set.new<str>()
+    let items = routes.elems()
+    while items.next(routes) is .Some(route) {
+        let method = route.get("method") ?? fail bad("invalid catalog route")
+        let path = route.get("path") ?? fail bad("invalid catalog route")
+        if !method.is_str() || !path.is_str() || !bool_field(route, "public") { fail bad("invalid catalog route") }
+        let key = "${text(route, "method")} ${text(route, "path")}"
+        if !result.insert(key.clone()) { fail bad("duplicate catalog route: $key") }
+    }
+    move result
+}
+
+priv fn sensitive(node: std.json.DocNode, fallback: bool = false) -> bool {
+    let extension = node.get("x-encore") ?? return fallback
+    let mark = extension.get("sensitive") ?? return fallback
+    mark.as_bool() ?? fallback
+}
+
+priv const SCHEMA_PREFIX: str = "#/components/schemas/"
+
+priv fn annotations(node: std.json.DocNode, schemas: Set<str>, mut path: Vec<str>) fails { Invalid } {
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let key = field.key_str()
+        path.push(pointer(key))
+        let child = field.value
+        if key == "x-encore" {
+            if path[0] == "info" || !child.is_object() || (child.len() > 0 && (child.len() != 1
+                || child.get("sensitive").is_none() || !bool_field(child, "sensitive"))) {
+                let at = "#/${std.text.join(path, "/")}"
+                fail bad("invalid x-encore at $at: expected only boolean sensitive", at)
+            }
+        } else if key == r#"$ref"# {
+            let target = child.as_str() ?? ""
+            if (node.len() != 1 && !(node.len() == 2 && node.get("x-encore").is_some()))
+                || !target.starts_with(SCHEMA_PREFIX) || !schemas.contains(target[SCHEMA_PREFIX.len()..]) {
+                fail bad("invalid local reference", "#/${std.text.join(path, "/")}")
+            }
+        }
+        annotations(child, schemas, mut path)?
+        let _ = path.pop() ?? fail bad("invalid object path")
+    }
+    let elems = node.elems()
+    let index: u64 = 0
+    while elems.next(node) is .Some(item) {
+        path.push("$index")
+        annotations(item, schemas, mut path)?
+        let _ = path.pop() ?? fail bad("invalid array path")
+        index += 1
+    }
+}
+
+priv fn version(value: str) -> bool {
+    if value.len() < 5 || !(value.starts_with("3.0.") || value.starts_with("3.1.")) { return false }
+    for i in 4..value.len() { if !std.text.is_ascii_digit(value.byte(i)) { return false } }
+    true
+}
+
+pub struct Api {
+    pub models: Vec<Model> = [],
+    pub operations: Vec<Operation> = [],
+}
+
+pub fn strict(spec: Document, routes: Set<str>, recording: bool) -> Api fails { Invalid } {
+    let doc = spec.parse()?
+    let root = doc.root()
+    let names = Set.new<str>()
+    let api = Api {}
+    let schemas: Option<std.json.DocNode> = .None
+    if root.get("components") is .Some(components) {
+        object(components, ["schemas"], "components", "#/components")?
+        schemas = components.get("schemas")
+        if schemas is .Some(types) {
+            if !types.is_object() || types.len() > 128 { fail bad("expected at most 128 component schemas", "#/components/schemas") }
+            let entries = types.fields()
+            while entries.next(types) is .Some(entry) {
+                let name = entry.key_str()
+                if !identifier(name) || !std.text.is_ascii_upper(name.byte(0)) || name.starts_with("Query_")
+                    || name == "Client" || name == "Vec" || name == "Option" || name == "String" || name == "Substring" {
+                    fail bad("invalid schema name", "#/components/schemas/${pointer(name)}")
+                }
+                let _ = names.insert(move name)
+            }
+        }
+    }
+    let path: Vec<str> = []
+    annotations(root, names, mut path)?
+    object(root, ["openapi", "info", "paths", "components", "x-encore"], "OpenAPI document", "#")?
+    let info = root.get("info") ?? fail bad("expected OpenAPI 3.0 or 3.1 and info.title/version")
+    if !version(text(root, "openapi")) || text(info, "title").is_empty() || text(info, "version").is_empty() {
+        fail bad("expected OpenAPI 3.0 or 3.1 and info.title/version")
+    }
+    if schemas is .Some(types) {
+        let entries = types.fields()
+        while entries.next(types) is .Some(entry) {
+            api.models.push(model(entry.key_str(), entry.value)?)
+        }
+        acyclic(api.models)?
+    }
+    let paths = root.get("paths") ?? fail bad("expected OpenAPI paths")
+    api.operations = operations(paths, routes, sensitive(root), recording)?
+    move api
+}

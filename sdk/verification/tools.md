@@ -23,9 +23,9 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| tools-install-integrity | bin/senketsu:201 | Setup may install a downloaded toolchain only after its pinned archive checksum passes. |
+| tools-install-integrity | bin/senketsu:200 | Setup may install a downloaded toolchain only after its pinned archive checksum passes. |
 | tools-locked-build | bin/README.md:21 | Workspace checks, builds and tests must use frozen dependencies, not resolve new versions. |
-| tools-run-alias | bin/senketsu:129 | Run forwards attach, list, stop and status to the same session actions and options after optional redaction; only detach requests a new session. |
+| tools-run-alias | bin/senketsu:128 | Run forwards attach, list, stop and status to the same session actions and options after optional redaction; only detach requests a new session. |
 | tools-scaffold-dispatch | bin/scaffold:14 | Dispatch only app new, app init and service new with their exact operand counts and required app option, never a runner launch. |
 | tools-scaffold-name | bin/scaffold:7 | App and service names must be lowercase ASCII slugs of 1–63 characters with an initial letter, single internal hyphens and no all or shared. |
 | tools-scaffold-path | bin/scaffold:11 | Adoption and service addition require canonical relative package members with regular nonlinked manifests; adopted directories must resolve inside the member and generated apps must be under examples. |
@@ -37,11 +37,11 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-scaffold-identity | bin/README.md:26 | Normalize hyphens only in Blood symbols and entry names; emitted source roots, registry services and their public GET routes must retain the original identities. |
 | tools-scaffold-routing | bin/scaffold:71 | Generated dispatch must select the route's service and reject unknown services; the generated entry must configure a valid catalog before running. |
 | tools-dev-target | bin/senketsu:140 | Run, inspect, cron and MCP require the local self-hosted profile and a valid TCP port. |
-| tools-cron-request | bin/senketsu:156 | Manual cron sends an empty loopback dashboard POST to one literal job and only attaches a validated explicit replay ID. |
+| tools-cron-request | bin/senketsu:155 | Manual cron sends an empty loopback dashboard POST to one literal job and only attaches a validated explicit replay ID. |
 | tools-plan-effects | bin/senketsu:397 | Printing a plan must not provision services or start the app listener. |
 | tools-run-ownership | bin/senketsu:429 | Only one run may hold a checkout, entry and app namespace and no run may enter a fork in progress or a pending fork. |
 | tools-managed-resources | bin/README.md:58 | Development preserves explicit bindings and otherwise assigns persistent resources by checkout, entry, app and logical name, never declaration order. |
-| tools-run-cleanup | bin/senketsu:179 | Runner cleanup stops its own app before its managed containers and retains development volumes. |
+| tools-run-cleanup | bin/senketsu:180 | Runner cleanup stops its own app before its managed containers and retains development volumes. |
 | tools-watch-replacement | bin/senketsu:523 | A failed build leaves the previous app running and a rebuilt app may replace it only under an unchanged managed manifest. |
 | tools-dashboard-build | bin/senketsu:325 | Reuse a dashboard only with a nonempty index and either an explicit prebuilt root or matching input and output stamps in run mode. |
 | tools-build-environment | bin/senketsu:341 | Dashboard builds, GraphQL generation and MCP startup discard inherited database, cache and secret bindings. |
@@ -89,28 +89,28 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-mcp-tools | cli/mcp/observer/main.blood:82 | Only catalog, counters and trace reads may issue fixed loopback GETs; accept no arguments except a nonzero lower-hex trace ID for trace_get. |
 | tools-mcp-projection | cli/mcp/README.md:9 | Project only catalog structure, built-in integer counters, at most 20 recent summaries or matching structural trace links, never payloads or resource values. |
 | tools-mcp-bounds | cli/mcp/observer/main.blood:154 | Bound messages to 64 KiB, fetches to 3 seconds and 4 MiB and replies to 512 KiB, using generic errors for unavailable data. |
-| tools-openapi-document | bin/generate:34 | Require one local unique-key document per input within 1 MiB and depth 32; validate both JSON and normalized YAML against the same OpenAPI 3.0 or 3.1 subset without server directives. |
-| tools-openapi-format | bin/generate:39 | Read plans and specs ending in literal .json as JSON only. Other spec names require the frozen Blood YAML reader; never retry a rejected document as another format. |
-| tools-openapi-yaml-bounds | codegen/openapi/reader/main.blood:80 | Cap YAML source and decoded storage at 1 MiB each, the parse at 131072 nodes, paths at depth 32 and normalized output at 4 MiB. |
-| tools-openapi-yaml-tree | codegen/openapi/reader/main.blood:9 | Normalize only a single well-formed UTF-8 mapping; reject anchors, aliases, explicit tags and plain merge keys without expanding a graph. |
-| tools-openapi-yaml-keys | codegen/openapi/reader/main.blood:67 | Require string keys or plain decimal status keys 100–599; reject duplicates both by YAML equality and by decoded JSON key, including quoted and plain forms of one status. |
-| tools-openapi-yaml-normalization | codegen/openapi/reader/main.blood:31 | Emit sorted JSON objects, preserving sequence order and distinguishing strings, nulls, booleans and finite numbers before shared validation. Reject non-finite numbers. |
-| tools-openapi-schema | bin/generate.jq:284 | Only supported bounded object models with valid required fields, known acyclic literal local references and supported wire types may generate. |
-| tools-openapi-identifiers | bin/generate.jq:125 | Reject invalid or reserved generated identifiers and ambiguous operation IDs or parameter bindings. |
-| tools-openapi-signature | bin/generate.jq:131 | Generate only supported methods with bodyless GET or required JSON input, one JSON success response in 200–203 and exact whole-segment path parameters. |
-| tools-openapi-catalog | bin/generate.jq:159 | Every operation must exactly match a unique method and path of the selected catalog service before filtering, with no extra typed passthrough routes. |
-| tools-openapi-exposure | bin/generate.jq:165 | Internal clients contain all documented operations, gateway clients only complete public mappings from the selected surface, and both include only the transitive signature models. |
-| tools-openapi-gateway-map | bin/generate:66 | A public client requires a successful projection of the same plan; no selected service, method or original path can borrow a different mapping. |
-| tools-openapi-order | bin/generate.jq:239 | Resolve placeholders by name in public URL order without changing service argument order, losing a binding or confusing a literal with code. |
-| tools-openapi-resolution | bin/generate.jq:214 | Resolve only declared edges using service settings internally or a validated local-profile gateway origin, never an operation-supplied origin. |
+| tools-openapi-document | codegen/openapi/generate/main.blood:37 | Require one local unique-key document per input within 1 MiB and depth 32; validate both JSON and normalized YAML against the same OpenAPI 3.0 or 3.1 subset without server directives. |
+| tools-openapi-format | sdk/internal/openapi/document.blood:101 | Read plans and specs ending in literal .json as JSON only. Other spec names require the frozen Blood YAML reader; never retry a rejected document as another format. |
+| tools-openapi-yaml-bounds | sdk/internal/openapi/yaml.blood:82 | Cap YAML source and decoded storage at 1 MiB each, the parse at 131072 nodes, paths at depth 32 and normalized output at 4 MiB. |
+| tools-openapi-yaml-tree | sdk/internal/openapi/yaml.blood:5 | Normalize only a single well-formed UTF-8 mapping; reject anchors, aliases, explicit tags and plain merge keys without expanding a graph. |
+| tools-openapi-yaml-keys | sdk/internal/openapi/yaml.blood:66 | Require string keys or plain decimal status keys 100–599; reject duplicates both by YAML equality and by decoded JSON key, including quoted and plain forms of one status. |
+| tools-openapi-yaml-normalization | sdk/internal/openapi/yaml.blood:27 | Emit sorted JSON objects, preserving sequence order and distinguishing strings, nulls, booleans and finite numbers before shared validation. Reject non-finite numbers. |
+| tools-openapi-schema | sdk/internal/openapi/models.blood:65 | Only supported bounded object models with valid required fields, known acyclic literal local references and supported wire types may generate. |
+| tools-openapi-identifiers | sdk/internal/openapi/operations.blood:161 | Reject invalid or reserved generated identifiers and ambiguous operation IDs or parameter bindings. |
+| tools-openapi-signature | sdk/internal/openapi/operations.blood:167 | Generate only supported methods with bodyless GET or required JSON input, one JSON success response in 200–203 and exact whole-segment path parameters. |
+| tools-openapi-catalog | sdk/internal/openapi/operations.blood:202 | Every operation must exactly match a unique method and path of the selected catalog service before filtering, with no extra typed passthrough routes. |
+| tools-openapi-exposure | sdk/internal/openapi/client.blood:141 | Internal clients contain all documented operations, gateway clients only complete public mappings from the selected surface, and both include only the transitive signature models. |
+| tools-openapi-gateway-map | codegen/openapi/generate/main.blood:73 | A public client requires a successful projection of the same plan; no selected service, method or original path can borrow a different mapping. |
+| tools-openapi-order | sdk/internal/openapi/client.blood:79 | Resolve placeholders by name in public URL order without changing service argument order, losing a binding or confusing a literal with code. |
+| tools-openapi-resolution | sdk/internal/openapi/client.blood:40 | Resolve only declared edges using service settings internally or a validated local-profile gateway origin, never an operation-supplied origin. |
 | tools-openapi-context | codegen/testdata/main.blood:6 | Both client forms propagate trace context but only internal calls forward request fields. |
-| tools-openapi-target | bin/generate.jq:226 | Reject empty, dot, separator, control or oversized string segments; percent-encode path and query values and reject targets over 8192 bytes before sending. |
+| tools-openapi-target | sdk/internal/openapi/client.blood:59 | Reject empty, dot, separator, control or oversized string segments; percent-encode path and query values and reject targets over 8192 bytes before sending. |
 | tools-openapi-response | codegen/testdata/main.blood:134 | Only successfully decoded 2xx data returns a typed result; terminal redirects and other non-2xx statuses remain errors. |
-| tools-openapi-redirect | bin/generate.jq:222 | Both generated forms default to one hop. Operator opt-in uses the same service redirect policy without adding grants or granting the gateway request fields. |
-| tools-openapi-annotations | bin/generate.jq:15 | At supported locations admit only empty x-encore objects (unmarked) or one boolean sensitive key, even in unused schemas or hidden operations. |
-| tools-openapi-sensitivity | bin/generate.jq:155 | Resolve endpoint sensitivity from operation, path, then document, preserving explicit false and defaulting to false. |
-| tools-openapi-projection | bin/generate.jq:175 | Record each occurrence of a schema through object and array edges, masking entire marked nodes without inferring from password or writeOnly; omit sensitive endpoints' shapes and conflicting response shapes. |
-| tools-openapi-policy-bounds | bin/generate.jq:192 | Reject recording generation above 128 endpoints, 128 KiB compact policy, 256 fields per side, depth 16 or 256 bytes per field path. |
+| tools-openapi-redirect | sdk/internal/openapi/client.blood:52 | Both generated forms default to one hop. Operator opt-in uses the same service redirect policy without adding grants or granting the gateway request fields. |
+| tools-openapi-annotations | sdk/internal/openapi/compatibility.blood:90 | At supported locations admit only empty x-encore objects (unmarked) or one boolean sensitive key, even in unused schemas or hidden operations. |
+| tools-openapi-sensitivity | sdk/internal/openapi/operations.blood:179 | Resolve endpoint sensitivity from operation, path, then document, preserving explicit false and defaulting to false. |
+| tools-openapi-projection | codegen/openapi/generate/recording.blood:3 | Record each occurrence of a schema through object and array edges, masking entire marked nodes without inferring from password or writeOnly; omit sensitive endpoints' shapes and conflicting response shapes. |
+| tools-openapi-policy-bounds | codegen/openapi/generate/recording.blood:35 | Reject recording generation above 128 endpoints, 128 KiB compact policy, 256 fields per side, depth 16 or 256 bytes per field path. |
 | tools-graphql-documents | codegen/graphql/generate.mjs:391 | Validate bounded local SDL independently without executable definitions and validate the separate operation and fragment documents together against it. |
 | tools-graphql-subset | codegen/graphql/generate.mjs:143 | Admit named queries, mutations and subscriptions, optional skip/include and typename, not other executable directives, introspection or one-of inputs. |
 | tools-graphql-shape | codegen/graphql/generate.mjs:168 | Reject invalid or colliding mapped symbols and records, enums, lists, selections or operation counts beyond the documented generation limits. |

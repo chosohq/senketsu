@@ -1,0 +1,122 @@
+namespace openapi_reader
+
+pub struct Wire {
+    pub blood: str,
+    pub kind: str,
+    pub model: str = "",
+    pub arrays: u64 = 0,
+    pub mask: Option<u64> = .None,
+}
+
+pub struct Field {
+    pub name: str,
+    pub wire: Wire,
+    pub required: bool,
+}
+
+pub struct Model {
+    pub name: str,
+    pub fields: Vec<Field> = [],
+    pub sensitive: bool,
+}
+
+priv fn scalar(node: std.json.DocNode, at: str) -> Wire fails { Invalid } {
+    object(node, ["type", "format", "description", "x-encore", "writeOnly"], "scalar schema", at)?
+    if !bool_field(node, "writeOnly") { fail bad("invalid writeOnly", at) }
+    let kind = text(node, "type")
+    let format = text(node, "format")
+    let plain = node.get("format").is_none()
+    let blood = match kind {
+        "string" if plain || format == "password" => "str",
+        "boolean" if plain => "bool",
+        "integer" if plain || format == "int64" => "i64",
+        "integer" if format == "int32" => "i32",
+        "number" if plain || format == "double" => "f64",
+        "number" if format == "float" => "f32",
+        _ => fail bad("unsupported scalar type or format", at),
+    }
+    Wire { blood, kind }
+}
+
+priv fn schema(node: std.json.DocNode, at: str) -> Wire fails { Invalid } {
+    let item = node
+    let depth: u64 = 0
+    let mask: Option<u64> = .None
+    let path = at.clone()
+    loop {
+        if mask.is_none() && sensitive(item) { mask = .Some(depth) }
+        if text(item, "type") != "array" { break }
+        object(item, ["type", "items", "description", "x-encore"], "array schema", path)?
+        path.push("/items")
+        item = item.get("items") ?? fail bad("invalid or unsupported array schema", path)
+        depth += 1
+    }
+    let wire = if item.get(r#"$ref"#) is .Some(reference) {
+        let target = reference.as_str() ?? fail bad("invalid local reference", path)
+        let name = target[SCHEMA_PREFIX.len()..].clone()
+        Wire { blood: name.clone(), model: name, kind: "object" }
+    } else { scalar(item, path)? }
+    wire.arrays = depth
+    wire.mask = mask
+    if depth > 0 { wire.blood = "${"Vec<".repeat(depth)}${wire.blood}${">".repeat(depth)}" }
+    move wire
+}
+
+priv fn model(name: str, node: std.json.DocNode) -> Model fails { Invalid } {
+    let at = "#/components/schemas/$name"
+    object(node, ["type", "required", "properties", "description", "x-encore"], "object schema", at)?
+    let properties = node.get("properties") ?? fail bad("expected an object schema with 1..128 properties", at)
+    if text(node, "type") != "object" || !properties.is_object() || properties.len() < 1 || properties.len() > 128 {
+        fail bad("expected an object schema with 1..128 properties", at)
+    }
+    let required = Set.new<str>()
+    if node.get("required") is .Some(list) {
+        if !list.is_array() || list.len() > properties.len() { fail bad("invalid required properties", at) }
+        let elems = list.elems()
+        while elems.next(list) is .Some(value) {
+            let key = value.as_str() ?? fail bad("invalid required properties", at)
+            if properties.get(key).is_none() || !required.insert(move key) { fail bad("invalid required properties", at) }
+        }
+    }
+    let result = Model { name: name.clone(), sensitive: sensitive(node) }
+    let entries = properties.fields()
+    while entries.next(properties) is .Some(entry) {
+        let key = entry.key_str()
+        if !identifier(key) { fail bad("invalid property name", "$at/properties/${pointer(key)}") }
+        let wire = schema(entry.value, "$at/properties/$key")?
+        result.fields.push(Field { required: required.contains(key), name: key, wire })
+    }
+    move result
+}
+
+priv fn acyclic(models: Vec<Model>) fails { Invalid } {
+    let done = Set.new<str>()
+    while done.len() < models.len() {
+        let before = done.len()
+        for m in models {
+            if !done.contains(m.name) && m.fields.all({ f => f.wire.model.is_empty() || done.contains(f.wire.model) }) {
+                let _ = done.insert(m.name.clone())
+            }
+        }
+        if done.len() == before { fail bad("recursive schema references are unsupported", "#/components/schemas") }
+    }
+}
+
+pub fn reachable(models: Vec<Model>, operations: Vec<Operation>) -> Set<str> {
+    let used = Set.new<str>()
+    for op in operations {
+        if op.request is .Some(body) && !body.model.is_empty() { let _ = used.insert(body.model.clone()) }
+        if !op.response.model.is_empty() { let _ = used.insert(op.response.model.clone()) }
+    }
+    loop {
+        let before = used.len()
+        for m in models {
+            if !used.contains(m.name) { continue }
+            for field in m.fields {
+                if !field.wire.model.is_empty() { let _ = used.insert(field.wire.model.clone()) }
+            }
+        }
+        if before == used.len() { break }
+    }
+    move used
+}
