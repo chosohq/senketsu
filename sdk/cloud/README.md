@@ -155,6 +155,8 @@ guarantee, or implicit retry of an ambiguous write.
 
 For trace continuity across workers, `topic.publish_with_context(event, ctx.message())?` wraps the payload in a JSON object with `senketsu_context` and `data`. The **entire envelope** must fit 256 KiB. Deploy consumers using `sub.pull(true)?` first: they accept either the new envelope or a plain legacy payload without the reserved `senketsu_context` field. Plain `publish`/`pull` do not opt in. The returned `msg.meta` has the same [field and attribute contract](../broker/README.md#filters-and-context) as the local broker. Attributes inside this envelope do not configure provider-side subscription filters.
 
+For [scoped message telemetry](../export/README.md#topic-recording), `publish_traced` sends the same context envelope. `pull_traced` accepts both formats and returns the message with a protected delivery context. Set the subscription's `topic` explicitly and use matching qualified provider bindings to enable a delivery projection. Neither operation records payloads by default.
+
 ## Signed links
 
 `bucket.signed_download_url(key)` and `bucket.signed_upload_url(key, ttl_seconds)` return `std.Redacted<str>` for an HTTPS GET or PUT. The default is 3,600 seconds; permitted lifetimes are 1–604,800 seconds. Credentials can expire sooner. The URL itself conveys access, including the right to replace an object on PUT if the signer can do so. Expose it only to the intended recipient; never include it in logs or telemetry. Direct transfers do not pass through the bridge or inherit its body limit or conditional writes.

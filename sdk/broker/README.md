@@ -160,6 +160,10 @@ Both successful returns to the queue reset the attempt count and clear stale lea
 
 Use a queue administrator connection, not a split worker. Release and replay lock the binding `FOR SHARE` (PostgreSQL requires `UPDATE` privilege on at least one subscription column), lock the delivery, and serialize dead-letter tail insertion with same-key publishers. They need delivery `SELECT`, `UPDATE`, `DELETE` and broker sequence usage. The caller's transaction, if any, owns locks and the decision until commit or rollback. Keep it short.
 
+## Tracing messages
+
+Use `publish_traced` or `publish_batch_traced` with the caller's `Context` and `claim_traced` or `deliver_traced` on each consumer. These operations keep payload collection off unless given an explicit [topic recording policy](../export/README.md#topic-recording). Publish and delivery policies are independent. A retry or replay uses the receiving subscription's current rule, never a copy from the sender. Broker inspection and operator history do not receive projected payloads.
+
 ## Tests
 
 Set `SENKETSU_TEST_DATABASE_URL` to a disposable PostgreSQL URL with schema creation rights and run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test sdk/broker`. Without that variable, integration cases report as skipped.

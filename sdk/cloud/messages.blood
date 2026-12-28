@@ -49,6 +49,12 @@ priv fn cloud_publish(name: str, json: str) -> str needs { http.Client } fails {
 
 pub fn CloudSubscription.pull<T: std.Json>(sub: CloudSubscription<T>, with_context: bool = false)
     -> Option<CloudMessage<T>> needs { http.Client } fails { CloudError } {
+    let .Some((msg, _, _)) = sub.receive(with_context)? else { return .None }
+    .Some(move msg)
+}
+
+priv fn CloudSubscription.receive<T: std.Json>(sub: CloudSubscription<T>, with_context: bool)
+    -> Option<(CloudMessage<T>, str, bool)> needs { http.Client } fails { CloudError } {
     if !valid_name(sub.name, "subscription") { fail .InvalidName }
     let key = if sub.topic is .Some(topic) {
         if !valid_name(topic, "topic") { fail .InvalidName }
@@ -66,7 +72,8 @@ pub fn CloudSubscription.pull<T: std.Json>(sub: CloudSubscription<T>, with_conte
     let bytes = cloud_decode(response.data, CLOUD_MESSAGE_LIMIT)?
     let json = Vec.into_str(move bytes) ?? fail .InvalidEncoding
     let meta = MessageContext {}
-    let data = if with_context && (try std.json.Cursor.new(json).field("senketsu_context")).is_ok() {
+    let envelope = with_context && (try std.json.Cursor.new(json).field("senketsu_context")).is_ok()
+    let data = if envelope {
         let event = std.json.decode<CloudEnvelope<T>>(json) ?? fail .InvalidEncoding
         if !event.senketsu_context.valid() { fail .InvalidEncoding }
         meta = move event.senketsu_context
@@ -74,9 +81,10 @@ pub fn CloudSubscription.pull<T: std.Json>(sub: CloudSubscription<T>, with_conte
     } else {
         std.json.decode<T>(json) ?? fail .InvalidEncoding
     }
-    .Some(CloudMessage {
+    let msg = CloudMessage {
         id: move response.id, data, meta, subscription: move key, token: move response.token,
-    })
+    }
+    .Some((move msg, move json, envelope))
 }
 
 pub fn CloudMessage.ack<T: std.Json>(msg: CloudMessage<T>) needs { http.Client } fails { CloudError } {
@@ -85,4 +93,50 @@ pub fn CloudMessage.ack<T: std.Json>(msg: CloudMessage<T>) needs { http.Client }
 
 pub fn CloudMessage.retry<T: std.Json>(msg: CloudMessage<T>) needs { http.Client } fails { CloudError } {
     let _ = cloud_request("subscription", msg.subscription, "retry", CloudRequest { token: msg.token.clone() })?
+}
+
+pub fn CloudTopic.publish_traced<T: std.Json>(topic: CloudTopic<T>, mut ctx: Context, data: T,
+    policy: TopicPolicy = TopicPolicy {}, meta: Option<MessageContext> = .None)
+    -> str needs { http.Client, std.sys.Clock } fails { CloudError } {
+    if !valid_name(topic.name, "topic") { fail .InvalidName }
+    let outgoing = meta ?? ctx.message()
+    if !outgoing.valid() { fail .Invalid }
+    let body = std.json.encode(data)
+    if body.len() > CLOUD_MESSAGE_LIMIT { fail .TooLarge }
+    ctx.begin_publish(topic.name)
+    outgoing.traceparent = ctx.traceparent()
+    let json = "{\"senketsu_context\":${std.json.encode(outgoing)},\"data\":$body}"
+    let budget = TopicBudget {}
+    if json.len() <= CLOUD_MESSAGE_LIMIT { budget.record(mut ctx, policy, "json", topic.name, .Publish, body) }
+    let result = try cloud_publish(topic.name, json)
+    ctx.end(result.is_ok())
+    result?
+}
+
+priv fn cloud_delivery_data(json: [u8], envelope: bool) -> [u8] from { json } {
+    if !envelope { return json }
+    let parser = std.json.Pull.with_surrogates(json, .Reject)
+    parser.enter_object() ?? return []
+    let data: [u8] = []
+    loop {
+        let .Some(raw) = parser.next_field_key() ?? return [] else { break }
+        let key = std.json.key_str(raw) ?? return []
+        if key == "data" {
+            if !data.is_empty() { return [] }
+            let start = parser.offset()
+            parser.skip_value() ?? return []
+            data = json[start..parser.offset()]
+        } else { parser.skip_value() ?? return [] }
+    }
+    if !parser.at_end() { return [] }
+    data
+}
+
+pub fn CloudSubscription.pull_traced<T: std.Json>(sub: CloudSubscription<T>, service: str,
+    policy: TopicPolicy = TopicPolicy {}) -> Option<(CloudMessage<T>, Context)>
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { CloudError } {
+    let ctx = consumer_context(service, sub.name, "") ?? fail CloudError.Unavailable
+    let .Some((msg, json, envelope)) = sub.receive(true)? else { return .None }
+    ctx.start_delivery(msg.meta.traceparent, policy, "json", sub.topic ?? "", sub.name, cloud_delivery_data(json, envelope))
+    .Some((move msg, move ctx))
 }

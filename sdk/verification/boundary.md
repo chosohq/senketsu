@@ -68,7 +68,7 @@ documented cloud delivery contract, not to specify application business policy.
 | boundary-peer-path | sdk/peers/client.blood:30 | The joined path stays under the resolved prefix using unreserved ASCII and single slashes, with no dot segments, escaped path or absolute URL. |
 | boundary-peer-forwarding | sdk/peers/peers_tests.blood:124 | A peer call sends its child trace and context fields only to the resolved provider, without asserting a fingerprint or following redirects. |
 | boundary-cloud-names | sdk/cloud/README.md:43 | Before transport, restrict each logical name component to its kind-specific ASCII grammar and 1–63 bytes; only topics permit internal periods, and secrets use identifier syntax. |
-| boundary-cloud-queue | sdk/cloud/messages.blood:52 | A qualified subscription requires a separately validated topic and undotted local name. It retains the full logical key for pull and settlement, never falling back to its suffix. |
+| boundary-cloud-queue | sdk/cloud/messages.blood:58 | A qualified subscription requires a separately validated topic and undotted local name. It retains the full logical key for pull and settlement, never falling back to its suffix. |
 | boundary-bridge-queue | providers/bridge/proxy/proxy.go:88 | Reject bare and qualified aliases or repeated physical queues in one bridge; distinct qualified keys route only to the explicitly granted queue. |
 | boundary-cloud-destination | sdk/cloud/protocol.blood:66 | Send a marked JSON POST only to the fixed loopback bridge route for kind, logical name and action; keys, data and receipts stay in the body. |
 | boundary-cloud-single-hop | sdk/cloud/README.md:28 | No redirect, transport error or ambiguous write may cause automatic replay, alternate provider access or local fallback. |
@@ -86,9 +86,9 @@ documented cloud delivery contract, not to specify application business policy.
 | boundary-cloud-sign-request | sdk/cloud/storage.blood:65 | Signing requires a valid object key and lifetime of 1–604800 seconds, defaulting to 3600, with distinct upload and download actions. |
 | boundary-cloud-sign-result | sdk/cloud/storage.blood:70 | Expose only a redacted, parseable HTTPS link of at most 16 KiB with a query and no fragment. |
 | boundary-cloud-publish | sdk/cloud/messages.blood:41 | A publication sends one typed JSON value with a 256 KiB limit including any context envelope and succeeds only with a nonempty ID of at most 16 KiB. |
-| boundary-cloud-envelope | sdk/cloud/messages.blood:69 | Only opted-in messages use validated context; opted-in pull accepts legacy data but never treats an invalid reserved envelope as legacy. |
-| boundary-cloud-delivery | sdk/cloud/messages.blood:62 | A delivery requires nonempty ID and token each at most 16 KiB and at most 256 KiB of decodable typed UTF-8 JSON; malformed deliveries are not acknowledged. |
-| boundary-cloud-settlement | sdk/cloud/messages.blood:82 | Ack and retry use the original subscription and opaque token for that delivery, never its message ID or another delivery’s receipt. |
+| boundary-cloud-envelope | sdk/cloud/messages.blood:75 | Only opted-in messages use validated context; opted-in pull accepts legacy data but never treats an invalid reserved envelope as legacy. |
+| boundary-cloud-delivery | sdk/cloud/messages.blood:68 | A delivery requires nonempty ID and token each at most 16 KiB and at most 256 KiB of decodable typed UTF-8 JSON; malformed deliveries are not acknowledged. |
+| boundary-cloud-settlement | sdk/cloud/messages.blood:90 | Ack and retry use the original subscription and opaque token for that delivery, never its message ID or another delivery’s receipt. |
 | boundary-bridge-startup | providers/bridge/cmd/bridge/main.go:38 | Validate bindings and any requested scope before initializing the selected AWS or GCP adapter, then open only the IPv4 loopback listener. |
 | boundary-bridge-bindings | providers/bridge/proxy/proxy.go:56 | Require a valid binding document of at most 1 MiB and at least one cloud binding, rejecting unknown or malformed groups and ignoring database, cache and dead-letter outputs only after document validation. |
 | boundary-bridge-targets | providers/bridge/proxy/proxy.go:70 | Every cloud binding requires a valid logical name and a nonempty physical identifier of at most 2048 bytes free of whitespace and controls. |
@@ -136,7 +136,7 @@ documented cloud delivery contract, not to specify application business policy.
 | boundary-provider-delivery | providers/bridge/awsprovider/messaging.go:52 | Forward only a single well-formed delivery with bounded base64 data and nonempty ID and receipt, enforcing AWS 100 and 1024 byte bounds or GCP 16 KiB each. |
 | boundary-provider-settlement | providers/bridge/gcpprovider/pubsub.go:58 | Only a valid receipt may delete or acknowledge a message; retry instead sets its visibility or acknowledgment deadline to zero. |
 | boundary-worker-placement | examples/storefront/cloud.blood:84 | Start a cloud relay only for a validated cloud target with migrated access for the selected worker mode; the isolated self-hosted worker consumes locally and neither isolated nor cloud APIs consume receipts. |
-| boundary-outbox-commit | examples/storefront/orders.blood:117 | Commit the order and SQL delivery together, exposing neither to the relay on rollback. |
+| boundary-outbox-commit | examples/storefront/orders.blood:114 | Commit the order and SQL delivery together, exposing neither to the relay on rollback. |
 | boundary-outbox-settlement | examples/storefront/cloud.blood:22 | A relay may acknowledge a claim only after a successful publish; publication failure requests SQL retry, and stale workers cannot remove a reclaimed delivery. |
 | boundary-worker-receipt | examples/storefront/cloud.blood:33 | Only positive IDs reach receipt storage, using create-only writes keyed by order ID so duplicate or conflicting delivery never replaces stored bytes. |
 | boundary-worker-settlement | examples/storefront/cloud.blood:54 | Acknowledge only after a confirmed write or byte-identical conflict read; storage failure or mismatch requests cloud retry instead. |

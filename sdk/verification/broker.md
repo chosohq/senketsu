@@ -30,7 +30,7 @@ cleanup, exactly-once effects or the dashboard transport.
 | broker-proto-wire | sdk/broker/encoding.blood:42 | Protobuf is distinct from JSON and raw, preserves acknowledgement mode, emits unframed bytes including the empty default and returns the original wire even when decoded fields re-encode in a different order. |
 | broker-proto-consumption | sdk/broker/encoding.blood:38 | Reject malformed data and readers that leave bytes unconsumed on encode and decode. |
 | broker-proto-limits | sdk/broker/encoding.blood:34 | Bound messages and retained unknown bytes at 8 MiB, with the reader's depth 100 and 1,048,576-field limits. |
-| broker-proto-preflight | sdk/broker/topic.blood:128 | Validate every encoded batch item before sending any; valid publications use the Protobuf binary binding and return IDs in input order. |
+| broker-proto-preflight | sdk/broker/topic.blood:135 | Validate every encoded batch item before sending any; valid publications use the Protobuf binary binding and return IDs in input order. |
 | broker-proto-claim | sdk/broker/delivery.blood:110 | A corrupt Protobuf claim retries as invalid-payload under the current receipt instead of exposing a delivery, including the final attempt. |
 | broker-filter-registration | sdk/broker/topic.blood:55 | Only complete attribute expressions reach registration; rejected syntax neither writes nor includes private literals in configuration errors. |
 | broker-filter-keys | sdk/broker/filters.blood:67 | Selectors require non-reserved field names of 1–63 bytes; hyphens need quoted keys rather than dot notation. |
@@ -40,7 +40,7 @@ cleanup, exactly-once effects or the dashboard transport.
 | broker-filter-precedence | sdk/broker/filters.blood:155 | Negation binds before conjunction before disjunction; grouping overrides this order and variables follow source order. Reject negation of a bare string or attribute value rather than treating it as a negated comparison. |
 | broker-filter-format | sdk/broker/filters.blood:187 | Only string equality maps and well-formed attrs-v1 arrays with string variables and a definite result permit publication; a bad or incompatible subscriber blocks all recipients. |
 | broker-filter-change | sdk/broker/topic.blood:84 | Plain, map and expression re-registration replace the previous filter only at commit; registration itself never rewrites existing deliveries. |
-| broker-filter-fanout | sdk/broker/topic.blood:171 | One statement snapshot gives each matching subscription a copy with the same ID; no matches still returns an ID. |
+| broker-filter-fanout | sdk/broker/topic.blood:185 | One statement snapshot gives each matching subscription a copy with the same ID; no matches still returns an ID. |
 | broker-publish-atomic | sdk/broker/README.md:53 | The application write, filtered copies and their publication events are invisible until commit and all disappear on rollback. |
 | broker-pause-binding | sdk/broker/inspection.blood:111 | Pause and resume update only the named matching wire, mode and policy and require exactly one affected registration. |
 | broker-pause-durable | sdk/broker/schema.blood:13 | Registrations start unpaused; only a committed control changes the durable flag, preserved across restart and re-registration. |
