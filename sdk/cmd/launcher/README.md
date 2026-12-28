@@ -172,6 +172,6 @@ for the repeated compiler checks and process launches.
   attachment. Listing, status and teardown need the physical checkout
   but do not need to recompile the app or access message data.
 - Only `verify` and **unselected** `test` or `test --settings ROOT` delegate
-  to the unchanged [repository adapter](../../../bin/README.md). These full
-  gates keep their existing requirements, including Bun and, for the full
-  tests, Docker. App commands never fall back to that adapter.
+  to the [repository adapter](../../../bin/README.md). Both use the native
+  [proof runner](../../../docs/verification.md); only full tests require
+  Bun and Docker. App commands never fall back to that adapter.

@@ -1,6 +1,7 @@
 # Framework verification rules
 
-Run `bin/senketsu setup`, then `bin/senketsu verify` with Bun 1.5.0. The same
+Run `bin/senketsu setup`, then `bin/senketsu verify`. The focused check runs
+entirely in Blood 0.0.25 after the repository adapter starts it. The same
 check runs inside `bin/senketsu test` on pull requests and main. It needs no
 cloud account and adds no deployment step. The focused command does not
 replace the live tests in [release checks](release.md).
@@ -15,6 +16,7 @@ they do not share a verdict.
 
 | Inventory and assumptions | Native models | Subject |
 | --- | --- | --- |
+| [Verification accounting](../sdk/verification/accounting.md) | [Blood](../sdk/verification/accounting_tests.blood) | Required areas, model bindings, compiler execution, proof receipts and totals |
 | [Declaration](../sdk/verification/declaration.md) | [Blood](../sdk/verification/declaration_tests.blood) | Catalog, discovery, ownership, policy, workload bindings |
 | [Ingress](../sdk/verification/ingress.md) | [Blood](../sdk/verification/ingress_tests.blood) | Routing, browser policy, gateway, private admin authorization and audit, developer plane, lifecycle |
 | [Shutdown](../sdk/verification/shutdown.md) | [Blood](../sdk/verification/shutdown_tests.blood) | Process intake, drain budget, resource release, final export and forced exit |
@@ -64,17 +66,26 @@ the actual in-memory bucket. An input may not be silently discarded. Exhaustion
 is over these specified domains, **not** every concrete string, machine word,
 possible deployment or unbounded population of clients.
 
-The [runner](../bin/verify.mjs) validates inventory IDs, source locations and
+The [runner](../sdk/cmd/launcher/proofcheck/main.blood) validates inventory IDs, source locations and
 model bindings before starting Blood with verdict caching disabled. It matches
 the ordered receipts emitted **after** the native assertions to the corresponding
 completed tests in Blood's JSON output. Missing, duplicate, refused, cached,
 skipped, failed, sampled, unknown and bounded proofs cannot satisfy the gate.
 Skips of unrelated live tests do not count as proofs or invalidate a proof.
-Run `bun test tests/verification.test.mjs` to check the accounting separately.
+The child has a 15-minute budget and a 16 MiB stdout limit. Its exit status
+and test counts must agree with the report. No previous report is reused.
+
+To run the native mutation tests separately, use
+`BLOOD_NO_VERDICT_CACHE=1 blood --frozen test -k 'proofcheck.' --all-reaching`
+from the checkout. If `setup` installed Blood outside `PATH`, substitute
+`~/.local/share/senketsu/blood-0.0.25/blood` for `blood` (default Linux location).
+For the focused runner directly, use
+`blood --frozen run --dev appcli.proofcheck.main -- blood`. The full
+`bin/senketsu test` gates still prepare the dashboard and live test services.
 
 ## Maintaining the inventory
 
-Run `bin/senketsu verify` for **every** pull request and put the proved/total count in the description alongside the relevant scenario evidence and model limits. If a PR adds a new inventory area, register the pair in `bin/verify.mjs` and the table above as well. A missing area must not silently shrink the denominator.
+Run `bin/senketsu verify` for **every** pull request and put the proved/total count in the description alongside the relevant scenario evidence and model limits. If a PR adds an area, put its stem on one line in [areas.txt](../sdk/verification/areas.txt) and link the pair in the table above. Each registered stem requires both `STEM.md` and `STEM_tests.blood`. Unregistered files of either kind are rejected; `proof_tests.blood` is the shared harness, not an inventory area.
 
 When changing a contract, inspect the SDK, its callers, documented behavior,
 and scenario tests. Register each independent guarantee **before** implementing

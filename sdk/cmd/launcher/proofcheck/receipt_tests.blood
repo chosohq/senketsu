@@ -1,0 +1,168 @@
+namespace appcli.proofcheck
+
+priv const GROUP: str = "senketsu.proof source-one"
+priv const ONE: str = "Proved source-one 3 states 2 edges\n"
+priv const TWO: str = "Proved source-two 4 states 5 edges\n"
+
+priv fn sample() -> Inventory {
+    let inventory = Inventory {}
+    inventory.rules.insert("source-one", "source")
+    inventory.rules.insert("source-two", "source")
+    inventory.tests.insert(GROUP.clone(), ["source-one", "source-two"])
+    inventory
+}
+
+priv fn completed(name: str, lines: str) -> Choice {
+    Choice {
+        name: name.clone(), refusal: "", cached: false, cases: 1,
+        observation: .Some(Observation {
+            engine: "native", stop: "Complete", ran: 1, budget_reached: false, stderr: lines.clone(), detail: "",
+        }),
+    }
+}
+
+priv fn report(choices: Vec<Choice>) -> Report {
+    let n = choices.len()
+    Report {
+        ok: true, exit_code: 0, listing: false, listed: 0, picked: n, executed: n, passed: n, skipped: 0,
+        failed: 0, refused: 0, cached: 0, omitted: 0, exclusions: [], refusals: [], choices: choices.clone(),
+    }
+}
+
+priv fn valid() -> Report { report([completed(GROUP, "$ONE$TWO"), completed(CONTROL, "")]) }
+
+test "one ordered receipt per rule in the real checkout" {
+    provide { std.sys.SystemFs } {
+        let mapping = inventory()?
+        let choices: Vec<Choice> = [completed(CONTROL, "")]
+        for name in mapping.tests.keys_view() {
+            let lines = ""
+            for id in mapping.tests.get_cloned(name) ?? [] { lines.push("Proved $id 3 states 2 edges\n") }
+            choices.push(completed(name, lines))
+        }
+        let n = mapping.rules.len()
+        assert n > 0 && choices.len() > 1
+        let summary = coverage(mapping, report(choices))?
+        assert summary.contains("$n/$n framework rules proved (100%); ${3 * n} states, ${2 * n} edges")
+    }
+}
+
+test "listing, failed, omitted, refused, cached and inflated runs never pass" {
+    let good = valid()
+    let wire = std.json.encode(good)
+    assert coverage(sample(), std.json.decode<Report>(wire)?)? ==
+        "Blood tests: 2 passed, 0 skipped\nBlood verification: 2/2 framework rules proved (100%); 7 states, 7 edges across exact explorations\n"
+    for (old, new) in [("\"ok\":true", "\"ok\":false"), ("\"listing\":false", "\"listing\":true"),
+        ("\"exit_code\":0", "\"exit_code\":1"), ("\"failed\":0", "\"failed\":1"), ("\"omitted\":0", "\"omitted\":1"),
+        ("\"refused\":0", "\"refused\":1"), ("\"cached\":0", "\"cached\":1"), ("\"listed\":0", "\"listed\":1"),
+        ("\"passed\":2", "\"passed\":3"), ("\"picked\":2", "\"picked\":1"), ("\"skipped\":0", "\"skipped\":1"),
+        ("\"executed\":2", "\"executed\":0")] {
+        let changed = std.json.decode<Report>(wire.replace(old, new))?
+        assert (try coverage(sample(), changed)).is_err()
+    }
+    for bad in ["{}", "$wire$wire", wire.replace("\"ok\":true", "\"ok\":false,\"ok\":true"),
+        wire.replace("\"cached\":false,", ""), wire.replace("\"ran\":1", "\"ran\":\"1\"")] {
+        assert (try std.json.decode<Report>(bad)).is_err()
+    }
+}
+
+test "each proof and the negative control must execute exactly once on native" {
+    for i in 0..2 {
+        for edit in 0..9 {
+            let run = valid()
+            let .Some(o) = run.choices[i].observation else { assert false; return }
+            let changed = o.clone()
+            match edit {
+                0 => changed.stop = "Skipped",
+                1 => changed.ran = 0,
+                2 => changed.budget_reached = true,
+                3 => changed.engine = "vm",
+                4 => changed.ran = 2,
+                5 => changed.stop = "Failed",
+                6 => run.choices[i].cached = true,
+                7 => run.choices[i].refusal = "unprepared",
+                _ => {},
+            }
+            run.choices[i].observation = if edit == 8 { .None } else { .Some(move changed) }
+            let .Err(err) = try coverage(sample(), run) else { assert false; return }
+            assert err.message.starts_with("Not executed")
+        }
+        let repeated = valid()
+        let duplicate = repeated.choices[i].clone()
+        repeated.choices.push(move duplicate)
+        let .Err(err) = try coverage(sample(), repeated) else { assert false; return }
+        assert err.message.starts_with("Repeated test")
+        let missing = report([valid().choices[i].clone()])
+        let .Err(absent) = try coverage(sample(), missing) else { assert false; return }
+        assert absent.message.starts_with("Missing execution")
+    }
+    let extra = valid()
+    extra.choices.push(completed("senketsu.proof foreign", ONE))
+    let .Err(unexpected) = try coverage(sample(), extra) else { assert false; return }
+    assert unexpected.message.starts_with("Unexpected proof test")
+}
+
+test "a skip outside the proof suite is not a proof" {
+    let unrelated = completed("other.test", ONE)
+    let .Some(result) = unrelated.observation else { assert false; return }
+    let skipped = result.clone()
+    skipped.stop = "Skipped"
+    unrelated.observation = .Some(move skipped)
+    let run = report([unrelated, completed(CONTROL, ""), completed(GROUP, "$ONE$TWO")])
+    run.exclusions.push(Notice { name: "other.excluded", why: "not applicable" })
+    run.passed = 2
+    run.skipped = 2
+    assert coverage(sample(), run)?.starts_with("Blood tests: 2 passed, 2 skipped\nBlood verification: 2/2")
+    for name in [CONTROL, GROUP] {
+        run.exclusions[0].name = name.clone()
+        assert (try coverage(sample(), run)).is_err()
+    }
+}
+
+test "even completed native tests need unique exact receipts in model order" {
+    for verdict in ["Bounded", "Sampled", "Violated", "Unknown", ""] {
+        let run = report([completed(GROUP, "${ONE.replace("Proved", verdict)}$TWO"), completed(CONTROL, "")])
+        let .Err(err) = try coverage(sample(), run) else { assert false; return }
+        assert err.message.contains("Proof.Proved")
+    }
+    for lines in ["", ONE, "$TWO$ONE", "$ONE$ONE", "$ONE$TWO$ONE", "Missing witness for source-one\n$ONE$TWO",
+        "Proved other 3 states 2 edges\n$TWO", "Proved source-one 0 states 2 edges\n$TWO",
+        "Proved source-one 3 states 02 edges\n$TWO", "Proved source-one 3 states 0 edges\n$TWO",
+        "Proved source-one 18446744073709551615 states 2 edges\n$TWO", "Proved source-one 3 states 18446744073709551616 edges\n$TWO"] {
+        let run = report([completed(GROUP, lines), completed(CONTROL, "")])
+        assert (try coverage(sample(), run)).is_err()
+    }
+}
+
+test "launch a frozen uncached child without reentering the verifier" {
+    let env = std.sys.EnvMap.from([("PORT", "9444"), ("BLOOD_NO_VERDICT_CACHE", "0")])?
+    for full in [false, true] {
+        let cmd = command("blood", full, env)?
+        let base: Vec<str> = ["--frozen", "--json", "test", "--show-output", "--all-reaching"]
+        if !full { base.append_cloned(["-k", PREFIX, "-k", CONTROL]) }
+        assert cmd.program == "blood" && cmd.args == base && cmd.stderr is .Inherit && cmd.timeout_ns > 0
+        let .Some(entries) = cmd.env else { assert false; return }
+        assert entries.len() == 2 && entries.contains("BLOOD_NO_VERDICT_CACHE=1") && entries.contains("PORT=9444")
+    }
+}
+
+test "no output including a valid report can hide child failure or truncation" {
+    provide { std.sys.SystemStdio } {
+        let ok = std.sys.BytesOutput { status: .Code { code: 0 }, stdout: std.bytes.of_str(std.json.encode(valid())) }
+        assert check(sample(), ok)? == coverage(sample(), valid())?
+        for i in 0..8 {
+            let output = ok.clone()
+            match i {
+                0 => output.status = .Code { code: 1 },
+                1 => output.status = .Signal { number: 9 },
+                2 => output.status = .Unknown,
+                3 => output.timed_out = true,
+                4 => output.truncated = true,
+                5 => output.spawn = .Some(std.sys.io(.Denied, "blood")),
+                6 => output.stdout = [],
+                _ => output.stdout = [255],
+            }
+            assert (try check(sample(), output)).is_err()
+        }
+    }
+}

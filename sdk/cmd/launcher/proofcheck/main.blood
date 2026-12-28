@@ -1,0 +1,64 @@
+namespace appcli.proofcheck
+
+pub fn command(compiler: str, full: bool, env: std.sys.EnvMap) -> std.sys.Command fails { Error } {
+    let cmd = std.sys.command(compiler)
+    cmd.args = ["--frozen", "--json", "test", "--show-output", "--all-reaching"]
+    if !full { cmd.args.append_cloned(["-k", PREFIX, "-k", CONTROL]) }
+    let entries: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1"]
+    for pair in env.entries_bytes() {
+        let key = pair.key.to_str() ?? fail problem("Invalid environment key")
+        if key == "BLOOD_NO_VERDICT_CACHE" { continue }
+        let value = pair.value.to_str() ?? fail problem("Invalid environment value for $key")
+        entries.push("$key=$value")
+    }
+    cmd.env = .Some(move entries)
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 900_000_000_000
+    cmd
+}
+
+pub fn check(mapping: Inventory, output: std.sys.BytesOutput) -> str needs { std.sys.Stdio } fails { Error } {
+    if output.truncated { fail problem("Blood output exceeded 16 MiB") }
+    if output.timed_out { fail problem("Blood timed out") }
+    if output.spawn.is_some() { fail problem("Cannot start Blood") }
+    let text = std.text.from_utf8(output.stdout) ?? fail problem("Invalid Blood output encoding")
+    let report = std.json.decode<Report>(text) ?? fail problem("Invalid Blood test report")
+    for notice in report.refusals { std.sys.Stdio.eprintln("${notice.name}: ${notice.why}") }
+    for choice in report.choices {
+        if !choice.refusal.is_empty() { std.sys.Stdio.eprintln("${choice.name}: ${choice.refusal}") }
+        if choice.observation is .Some(o) && o.stop != "Complete" {
+            let detail = if o.detail.is_empty() { o.stderr.clone() } else { o.detail.clone() }
+            std.sys.Stdio.eprintln("${choice.name} ${o.stop} $detail")
+        }
+    }
+    match output.status {
+        .Code { code: 0 } => {},
+        .Code { code } => fail problem("Blood failed ($code)"),
+        .Signal { number } => fail problem("Blood interrupted (signal $number)"),
+        .Unknown => fail problem("Blood did not finish"),
+    }
+    coverage(mapping, report)?
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error } {
+    if args.len() != 1 && (args.len() != 2 || args[1] != "--full") {
+        fail problem("usage: proofcheck BLOOD [--full]")
+    }
+    let mapping = inventory()?
+    let cmd = command(args[0], args.len() == 2, std.sys.Env.snapshot())?
+    let output = std.sys.run_bytes(cmd, 16 * 1024 * 1024) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail problem("Blood timed out"),
+        _ => fail problem("Cannot run Blood: ${args[0]}"),
+    }
+    let summary = check(mapping, output)?
+    std.sys.Stdio.write_out_no_sigpipe(summary) ?? fail problem("Cannot write verification summary")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch {
+            Error { message } => { std.sys.Stdio.eprintln("Verification failed: $message"); return 1 },
+        }
+        0
+    }
+}
