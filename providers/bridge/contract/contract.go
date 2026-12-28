@@ -30,6 +30,7 @@ type Request struct {
 	IfMatch  string         `json:"if_match,omitempty"`
 	Range    *ByteRange     `json:"range,omitempty"`
 	Headers  *ObjectHeaders `json:"headers,omitempty"`
+	Patch    *ObjectPatch   `json:"patch,omitempty"`
 }
 
 func (r Request) Lifetime() (time.Duration, error) {

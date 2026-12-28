@@ -1,0 +1,209 @@
+namespace senketsu
+
+priv struct MetadataRows { remaining: u64 }
+
+impl std.Iter<(str, u64)> for MetadataRows {
+    fn next(mut rows: Self) -> Option<(str, u64)> {
+        if rows.remaining == 0 { return .None }
+        rows.remaining -= 1
+        .Some(("owner", rows.remaining))
+    }
+}
+
+test "bucket profile accepts typed metadata iterators and clears an explicit empty iterator" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, OpenSsl } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-profile-attrs")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external")
+        let bucket = (Bucket { name: "profile", versioned: true, public_base_url: .Some("https://cdn.example") }).profiled()
+        let options = UploadOptions { cache_control: "private" }
+        options.add_metadata([("0", "kept")])
+        options.add_metadata_iter(MetadataRows { remaining: 3 })
+        let saved = bucket.upload_with("k", b"x", options)?
+        assert saved.metadata.len() == 2 && saved.metadata.get("owner")? == "0"
+        let patch = ObjectPatch { content_disposition: .Some("inline") }
+        patch.add_metadata_iter(MetadataRows { remaining: 0 })
+        let edited = bucket.update_attrs("k", patch, .Match { revision: saved.revision.clone() })?
+        assert edited.metadata.is_empty() && edited.etag == saved.etag
+        assert bucket.public_response("k")?.header("content-disposition") == .Some("inline")
+        assert bucket.attrs_version("k", saved.revision)?.metadata.get("0")? == "kept"
+        options.metadata.insert("Owner", "bad")
+        assert (try bucket.upload_stream("k", 0, options) { .None }) is .Err(.InvalidMetadata)
+        assert bucket.attrs("k")?.revision == edited.revision
+    }
+}
+
+test "bucket rejects invalid metadata before staging, pulling chunks or rewriting history" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-invalid-attrs")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.path())
+        let bucket = Bucket { name: "files", versioned: true }
+        let first = bucket.upload("key", b"first")?
+        let live = bucket.upload("key", b"second")?
+        let path = temp.join(bucket_leaf(bucket, "key"))?
+        let original = std.sys.Fs.read(path)?
+        let history = std.sys.Fs.read("$path.${first.revision}")?
+        for (key, value) in [("Bad", "x"), ("-x", ""), ("_x", "x"), ("", ""), ("a.b", ""), ("a/b", ""),
+            ("a", "x\n"), ("a", "é"), ("a", "\t"), ("a", "\u{7f}"), ("a", "x".repeat(8192))] {
+            let options = UploadOptions {}
+            options.metadata.insert(key.clone(), value.clone())
+            assert (try bucket.upload_with("key", b"bad", options)) is .Err(.InvalidMetadata)
+            options.condition = .Match { revision: live.revision.clone() }
+            let pulled = false
+            let stream = try bucket.upload_stream("key", 0, options) {
+                pulled = true
+                .None
+            }
+            assert stream is .Err(.InvalidMetadata) && !pulled
+            assert (try bucket.replace_metadata_if_match("key", options.metadata, live.revision)) is .Err(.InvalidMetadata)
+            assert (try bucket.replace_metadata_if_etag("key", options.metadata, live.etag)) is .Err(.InvalidMetadata)
+            assert std.sys.Fs.read(path)? == original
+            assert std.sys.Fs.read("$path.${first.revision}")? == history
+            assert std.sys.Fs.list(temp.path())?.len() == 3
+        }
+        let saved = bucket.upload_if_match("key", b"third", live.revision)?
+        assert saved.revision != live.revision && bucket.download_version("key", live.revision)? == std.bytes.of_str("second")
+    }
+}
+
+test "bucket rejects unsafe upload and patch headers without creating storage" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-bad-headers")?
+        defer std.r#test.TempDir.close(move temp)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", temp.join("data")?)
+        let bucket = Bucket { name: "files" }
+        assert (try bucket.public_response("key")) is .Err(.PrivateBucket)
+        for bad in ["\r\nX-Bad: injected", "\n", "\0", "\t", "\u{7f}"] {
+            for i in 0..3 {
+                let options = UploadOptions {}
+                let patch = ObjectPatch {}
+                match i {
+                    0 => { options.content_type = bad.clone(); patch.content_type = .Some(bad.clone()) },
+                    1 => { options.cache_control = bad.clone(); patch.cache_control = .Some(bad.clone()) },
+                    _ => { options.content_disposition = bad.clone(); patch.content_disposition = .Some(bad.clone()) },
+                }
+                assert (try bucket.upload_with("key", b"bad", options)) is .Err(.InvalidMetadata)
+                let pulled = false
+                let rejected = try bucket.upload_stream("key", 0, options) { pulled = true; .None }
+                assert rejected is .Err(.InvalidMetadata) && !pulled
+                assert (try bucket.update_attrs("key", patch)) is .Err(.InvalidMetadata)
+            }
+        }
+        let huge = UploadOptions { cache_control: "\\".repeat(32768) }
+        assert (try bucket.upload_with("key", b"", huge)) is .Err(.InvalidMetadata)
+        assert (try bucket.upload_stream("key", 0, huge) { .None }) is .Err(.InvalidMetadata)
+        assert std.sys.Fs.list(temp.path())?.is_empty()
+        let ok = UploadOptions { content_disposition: "attachment; filename=\"café.txt\"" }
+        ok.add_metadata([("a", " ".repeat(8191))])
+        assert bucket.upload_with("key", b"x", ok)?.metadata.get("a")?.len() == 8191
+        assert bucket.attrs("key")?.content_disposition == ok.content_disposition
+    }
+}
+
+test "bucket reads legacy records without reinterpreting metadata or serving unsafe headers" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "files", versioned: true, public_base_url: .Some("https://cdn.example") }
+        let first = bucket.upload("key", b"old")?
+        let path = ".senketsu/storage/${bucket_leaf(bucket, "key")}"
+        let json = "{\"key\":\"key\",\"size\":3,\"revision\":\"${first.revision}\",\"etag\":\"${first.etag}\",\"content_type\":\"a\\nb\",\"metadata\":{\"Upper\":\"é\"}}"
+        let raw = std.bytes.Bytes.new()
+        raw.push_u32_le(json.len().to_u32())
+        raw.push_str(json)
+        raw.push_str("old")
+        let original = std.bytes.Bytes.into_vec(move raw)
+        std.sys.Fs.write(path, original)?
+        assert bucket.attrs("key")?.metadata.get("Upper")? == "é"
+        assert bucket.download("key")? == std.bytes.of_str("old")
+        assert (try bucket.public_response("key")) is .Err(.InvalidMetadata)
+        assert std.sys.Fs.read(path)? == original
+        let patch = ObjectPatch { content_type: .Some("text/plain") }
+        let repaired = bucket.update_attrs("key", patch, .Match { revision: first.revision.clone() })?
+        assert repaired.metadata.get("Upper")? == "é" && repaired.etag == first.etag
+        assert bucket.public_response("key")?.content_type == "text/plain"
+        assert std.sys.Fs.read("$path.${first.revision}")? == original
+    }
+}
+
+priv layer BucketHTTP(bucket: Bucket, root: str): http.App needs { std.sys.Fs } {
+    fn routes(mut _b: http.RouterBuilder) {}
+    fn handle(mut _req: http.Request) -> http.Response {
+        let env = std.sys.EnvMap.from([("SENKETSU_STORAGE", root.clone())]) ?? return http.Response.status(500)
+        provide { std.sys.Env.Fixed(move env) } { bucket.public_response("key") ?? http.Response.status(404) }
+    }
+}
+
+priv fn bucket_listener(listener: std.os.Fd, bucket: Bucket, root: str, stop: std.sync.Atomic<bool>)
+    -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    provide { BucketHTTP(bucket.clone(), root.clone()) } {
+        http.serve_on(listener, tick_ms: .Some(5), drain_ms: 100) { _ =>
+            if stop.load(.Acquire) { .Stop } else { .Continue }
+        } ?? return false
+    }
+    true
+}
+
+test "bucket serves matching bytes and headers across conditional uploads, stream and sparse updates" {
+    let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(policy) } {
+        let temp = std.r#test.TempDir.with_prefix("senketsu-object-http")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = temp.path()
+        let bucket = Bucket { name: "files", versioned: true, public_base_url: .Some("https://cdn.example") }
+        let fd = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move fd)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(fd)?}/key"
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let worker = fork { bucket_listener(fd, bucket, root, stop) }
+            defer { assert worker.join_ok() }
+            defer stop.store(true, .Release)
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SENKETSU_STORAGE", root.clone())])?) } {
+                let revision = ""
+                for i in 0..3 {
+                    let options = UploadOptions {
+                        content_type: "text/x-$i", cache_control: "max-age=$i", content_disposition: "attachment; filename=\"$i.txt\"",
+                    }
+                    if i > 0 { options.condition = .Match { revision: revision.clone() } }
+                    options.add_metadata([("owner", "first"), ("0key", "kept"), ("owner", "last")])
+                    options.add_metadata([("owner", i)])
+                    let body = "body-$i"
+                    let saved = if i == 2 {
+                        let chunk: Option<Vec<u8>> = .Some(std.bytes.of_str(body))
+                        bucket.upload_stream("key", body.len(), options) { std.mem.replace(mut chunk, .None) }?
+                    } else { bucket.upload_with("key", body, options)? }
+                    revision = saved.revision.clone()
+                    let attrs = bucket.attrs("key")?
+                    assert attrs.metadata.len() == 2 && attrs.metadata.get("owner")? == "$i"
+                    assert attrs.metadata.get("0key")? == "kept" && attrs.content_type == options.content_type
+                    assert attrs.cache_control == options.cache_control && attrs.content_disposition == options.content_disposition
+                    let response = http.Client.get(url)?
+                    assert response.status == 200 && response.body == std.bytes.of_str(body)
+                    assert response.header("content-type") == .Some(attrs.content_type)
+                    assert response.header("cache-control") == .Some(attrs.cache_control)
+                    assert response.header("content-disposition") == .Some(attrs.content_disposition)
+                    assert response.header("owner").is_none()
+                }
+                let edit = ObjectPatch { cache_control: .Some("no-store"), content_disposition: .Some("") }
+                let edited = bucket.update_attrs("key", edit, .Match { revision: revision.clone() })?
+                assert edited.metadata.len() == 2 && edited.content_type == "text/x-2"
+                assert (try bucket.update_attrs("key", edit, .Match { revision: revision.clone() })) is .Err(.PreconditionFailed)
+                let archived = bucket.attrs_version("key", revision)?
+                assert archived.cache_control == "max-age=2" && archived.etag == edited.etag
+                let response = http.Client.get(url)?
+                assert response.header("cache-control") == .Some("no-store") && response.header("content-disposition").is_none()
+                let patch = ObjectPatch {}
+                patch.add_metadata([("a-b_c9", "x y"), ("a-b_c9", "fresh")])
+                let replaced = bucket.update_attrs("key", patch, .MatchEtag { etag: archived.etag.clone() })?
+                assert replaced.metadata.len() == 1 && replaced.metadata.get("a-b_c9")? == "fresh"
+                let clear = ObjectPatch { metadata: .Some(Map.new()), content_type: .Some(""), cache_control: .Some("") }
+                let cleared = bucket.update_attrs("key", clear)?
+                assert cleared.metadata.is_empty() && cleared.content_type == "application/octet-stream"
+                let end = http.Client.get(url)?
+                assert end.header("content-type") == .Some("application/octet-stream")
+                assert end.header("cache-control").is_none() && end.body == std.bytes.of_str("body-2")
+            }
+        }
+    }
+}

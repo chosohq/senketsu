@@ -23,9 +23,28 @@ type ByteRange struct {
 }
 
 type ObjectHeaders struct {
-	ContentType  string            `json:"content_type"`
-	CacheControl string            `json:"cache_control"`
-	Metadata     map[string]string `json:"metadata"`
+	ContentType        string            `json:"content_type"`
+	CacheControl       string            `json:"cache_control"`
+	ContentDisposition string            `json:"content_disposition,omitempty"`
+	Metadata           map[string]string `json:"metadata"`
+}
+
+type ObjectPatch struct {
+	ContentType        *string           `json:"content_type,omitempty"`
+	CacheControl       *string           `json:"cache_control,omitempty"`
+	ContentDisposition *string           `json:"content_disposition,omitempty"`
+	Metadata           map[string]string `json:"metadata,omitzero"`
+}
+
+func (p ObjectPatch) ChangesHeaders() bool {
+	return p.ContentType != nil || p.CacheControl != nil || p.ContentDisposition != nil
+}
+
+func (r Request) AttributePatch() ObjectPatch {
+	if r.Patch != nil {
+		return *r.Patch
+	}
+	return ObjectPatch{Metadata: r.Headers.Metadata}
 }
 
 type Revision struct {
@@ -55,7 +74,7 @@ type VersionPage struct {
 
 var (
 	versionID    = regexp.MustCompile(`^[A-Za-z0-9_+./=-]+$`)
-	metadataName = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	metadataName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 )
 
 func ValidKey(s string, prefix bool) bool {
@@ -106,13 +125,17 @@ func headerValue(s string) bool {
 	return true
 }
 
-func (h ObjectHeaders) Valid() bool {
-	if !headerValue(h.ContentType) || !headerValue(h.CacheControl) || h.Metadata == nil || len(h.Metadata) > 32 {
+func ValidMetadataKey(name string) bool {
+	return metadataName.MatchString(name)
+}
+
+func validMetadata(metadata map[string]string) bool {
+	if len(metadata) > 32 {
 		return false
 	}
 	size := 0
-	for key, value := range h.Metadata {
-		if !metadataName.MatchString(key) || !headerValue(value) {
+	for key, value := range metadata {
+		if !ValidMetadataKey(key) || !headerValue(value) {
 			return false
 		}
 		size += len(key) + len(value)
@@ -120,7 +143,25 @@ func (h ObjectHeaders) Valid() bool {
 	return size <= 2048
 }
 
+func (h ObjectHeaders) Valid() bool {
+	return headerValue(h.ContentType) && headerValue(h.CacheControl) && headerValue(h.ContentDisposition) &&
+		h.Metadata != nil && validMetadata(h.Metadata)
+}
+
+func (p ObjectPatch) Valid() bool {
+	for _, v := range []*string{p.ContentType, p.CacheControl, p.ContentDisposition} {
+		if v != nil && !headerValue(*v) {
+			return false
+		}
+	}
+	return validMetadata(p.Metadata)
+}
+
 func (r Request) ValidObjectOptions(action string) bool {
+	if r.Patch != nil {
+		return action == "replace-metadata-if-match" && ValidRevision(r.IfMatch) && ValidKey(r.Key, false) &&
+			r.Patch.Valid() && r == (Request{Key: r.Key, IfMatch: r.IfMatch, Patch: r.Patch})
+	}
 	switch action {
 	case "get", "put", "delete", "list", "sign-download", "sign-upload":
 		return r.Version == "" && r.IfMatch == "" && r.Range == nil && r.Headers == nil
@@ -161,7 +202,7 @@ func (r Request) ValidObjectOptions(action string) bool {
 			}
 			want.Headers = r.Headers
 			if action == "replace-metadata-if-match" {
-				if r.Headers.ContentType != "" || r.Headers.CacheControl != "" {
+				if r.Headers.ContentType != "" || r.Headers.CacheControl != "" || r.Headers.ContentDisposition != "" {
 					return false
 				}
 			} else {

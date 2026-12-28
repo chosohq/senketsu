@@ -1,0 +1,154 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct ObjectPatch {
+    @std.Json(omit_empty)
+    pub content_type: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub cache_control: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub content_disposition: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub metadata: Option<Map<str, str>> = .None,
+}
+
+priv fn object_add_pairs<K: std.Show, V: std.Show>(mut metadata: Map<str, str>, pairs: [(K, V)]) {
+    for (key, value) in pairs { metadata.insert("$key", "$value") }
+}
+
+pub fn UploadOptions.add_metadata<K: std.Show, V: std.Show>(mut options: UploadOptions, pairs: [(K, V)]) {
+    object_add_pairs(mut options.metadata, pairs)
+}
+
+pub fn ObjectPatch.add_metadata<K: std.Show, V: std.Show>(mut patch: ObjectPatch, pairs: [(K, V)]) {
+    let metadata = std.mem.replace(mut patch.metadata, .None) ?? Map.new()
+    object_add_pairs(mut metadata, pairs)
+    patch.metadata = .Some(move metadata)
+}
+
+priv fn object_metadata_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if letter(c) || (c >= 48 && c <= 57) { continue }
+        if i == 0 || (c != 45 && c != 95) { return false }
+    }
+    true
+}
+
+priv fn object_metadata_valid(metadata: Map<str, str>, limit: u64) -> bool {
+    let total: u64 = 0
+    for (key, value) in metadata.entries() {
+        total += key.len() + value.len()
+        if total > limit || !object_metadata_key(key) { return false }
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            if c < 32 || c > 126 { return false }
+        }
+    }
+    true
+}
+
+priv fn object_header_valid(value: str) -> bool {
+    if value.len() > OBJECT_HEADER_LIMIT { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+priv fn bucket_upload_attrs(bucket: Bucket, key: str, size: u64, options: UploadOptions)
+    -> ObjectAttrs fails { BucketError } {
+    if !storage_key_valid(key) { fail .InvalidKey }
+    if !storage_slug(bucket.name) { fail .InvalidName }
+    if size > std.sys.MAX_FILE_LEN - OBJECT_HEADER_LIMIT - 4 { fail .InvalidSize }
+    if !object_header_valid(options.content_type) || !object_header_valid(options.cache_control) ||
+        !object_header_valid(options.content_disposition) || !object_metadata_valid(options.metadata, 8192) {
+        fail .InvalidMetadata
+    }
+    let placeholder = "0000000000000000000000000000000000000000000000000000000000000000"
+    let attrs = ObjectAttrs {
+        key: key.clone(), size, revision: placeholder.clone(), etag: placeholder,
+        content_type: options.content_type.clone(), cache_control: options.cache_control.clone(),
+        content_disposition: options.content_disposition.clone(), metadata: options.metadata.clone(),
+        retain_until: bucket_retention(bucket, options.retain_until)?,
+        storage_class: bucket_upload_class(bucket, options),
+    }
+    let _ = bucket_header(attrs)?
+    attrs
+}
+
+priv fn bucket_patch(bucket: Bucket, key: str, patch: ObjectPatch, condition: UploadCondition)
+    -> ObjectAttrs needs { std.sys.Fs, std.sys.Env, BucketHashes } fails { BucketError } {
+    if !object_header_valid(patch.content_type ?? "") || !object_header_valid(patch.cache_control ?? "") ||
+        !object_header_valid(patch.content_disposition ?? "") { fail .InvalidMetadata }
+    if patch.metadata is .Some(tags) {
+        if !object_metadata_valid(tags, 8192) { fail .InvalidMetadata }
+    }
+    bucket_update_attrs(bucket, key, condition) { mut attrs =>
+        if patch.content_type is .Some(value) {
+            attrs.content_type = if value.is_empty() { "application/octet-stream" } else { value.clone() }
+        }
+        if patch.cache_control is .Some(value) { attrs.cache_control = value.clone() }
+        if patch.content_disposition is .Some(value) { attrs.content_disposition = value.clone() }
+        if patch.metadata is .Some(tags) { attrs.metadata = tags.clone() }
+    }?
+}
+
+pub fn Bucket.update_attrs(bucket: Bucket, key: str, patch: ObjectPatch, condition: UploadCondition = .Any)
+    -> ObjectAttrs needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
+    provide { LocalBucketHashes } { bucket_patch(bucket, key, patch, condition)? }
+}
+
+pub fn ProfiledBucket.update_attrs(bucket: ProfiledBucket, key: str, patch: ObjectPatch, condition: UploadCondition = .Any)
+    -> ObjectAttrs needs { std.sys.Fs, std.sys.Env, OpenSsl } fails { BucketError } {
+    provide { ProfiledBucketHashes } { bucket_patch(bucket.inner, key, patch, condition)? }
+}
+
+priv fn bucket_public_response(bucket: Bucket, key: str)
+    -> http.Response needs { std.sys.Fs, std.sys.Env, BucketHashes } fails { BucketError } {
+    let _ = bucket.public_url(key)?
+    let record = bucket_fetch(bucket, key, .Full)?
+    let attrs = move record.attrs
+    if !object_header_valid(attrs.content_type) || !object_header_valid(attrs.cache_control) ||
+        !object_header_valid(attrs.content_disposition) { fail .InvalidMetadata }
+    let media = if attrs.content_type.is_empty() { "application/octet-stream" } else { attrs.content_type.clone() }
+    let response = http.Response.bytes(200, move record.bytes).with_content_type(media)
+    if !attrs.cache_control.is_empty() { response = response.with_header("Cache-Control", attrs.cache_control) }
+    if !attrs.content_disposition.is_empty() {
+        response = response.with_header("Content-Disposition", attrs.content_disposition)
+    }
+    response
+}
+
+pub fn Bucket.public_response(bucket: Bucket, key: str)
+    -> http.Response needs { std.sys.Fs, std.sys.Env } fails { BucketError } {
+    provide { LocalBucketHashes } { bucket_public_response(bucket, key)? }
+}
+
+pub fn ProfiledBucket.public_response(bucket: ProfiledBucket, key: str)
+    -> http.Response needs { std.sys.Fs, std.sys.Env, OpenSsl } fails { BucketError } {
+    provide { ProfiledBucketHashes } { bucket_public_response(bucket.inner, key)? }
+}
+
+priv fn object_iter_pairs<K: std.Show, V: std.Show, I: std.Iter<(K, V)>>(mut metadata: Map<str, str>, move pairs: I) {
+    loop {
+        let .Some((key, value)) = pairs.next() else { break }
+        metadata.insert("$key", "$value")
+    }
+}
+
+pub fn UploadOptions.add_metadata_iter<K: std.Show, V: std.Show, I: std.Iter<(K, V)>>(mut options: UploadOptions, move pairs: I) {
+    object_iter_pairs<K, V, I>(mut options.metadata, move pairs)
+}
+
+pub fn CloudHeaders.add_metadata_iter<K: std.Show, V: std.Show, I: std.Iter<(K, V)>>(mut headers: CloudHeaders, move pairs: I) {
+    object_iter_pairs<K, V, I>(mut headers.metadata, move pairs)
+}
+
+pub fn ObjectPatch.add_metadata_iter<K: std.Show, V: std.Show, I: std.Iter<(K, V)>>(mut patch: ObjectPatch, move pairs: I) {
+    let metadata = std.mem.replace(mut patch.metadata, .None) ?? Map.new()
+    object_iter_pairs<K, V, I>(mut metadata, move pairs)
+    patch.metadata = .Some(move metadata)
+}

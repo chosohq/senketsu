@@ -36,6 +36,15 @@ jq -e '
     {service:"reports",kind:"bucket",name:"covers",action:"read"},
     {service:"reports",kind:"database",name:"books",action:"read"}
   ]' locations >/dev/null
+printf '%s\n' 'namespace library' \
+    'fn serve_cover(key: str) needs { std.sys.Fs, std.sys.Env } { let _ = try covers().public_response(key) }' \
+    'fn edit_cover(key: str) needs { std.sys.Fs, std.sys.Env } { let _ = try covers().update_attrs(key, senketsu.ObjectPatch { cache_control: .Some("private") }) }' \
+    > "$root/reports/attrs.blood"
+discover --locations | jq -e '
+  any(.sites[]; .operation == "public_response" and .action == "read" and .service == "reports")
+  and any(.sites[]; .operation == "update_attrs" and .action == "write" and .service == "reports")
+  and any(.uses[]; .service == "reports" and .kind == "bucket" and .name == "covers" and .action == "write")' >/dev/null
+rm "$root/reports/attrs.blood"
 discover >catalog.json
 bin/senketsu plan >compiled
 jq -e --slurpfile source catalog.json '.uses == $source[0].uses' compiled >/dev/null

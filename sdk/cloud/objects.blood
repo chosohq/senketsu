@@ -4,7 +4,19 @@ namespace senketsu
 pub struct CloudHeaders {
     pub content_type: str = "application/octet-stream",
     pub cache_control: str = "",
+    @std.Json(omit_empty)
+    pub content_disposition: str = "",
     pub metadata: Map<str, str> = Map.new(),
+}
+
+pub fn CloudHeaders.add_metadata<K: std.Show, V: std.Show>(mut headers: CloudHeaders, pairs: [(K, V)]) {
+    object_add_pairs(mut headers.metadata, pairs)
+}
+
+pub struct CloudUploadOptions {
+    pub headers: CloudHeaders = CloudHeaders {},
+    pub if_absent: bool = false,
+    pub if_match: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -22,6 +34,8 @@ pub struct CloudObjectAttrs {
     pub version: str,
     pub content_type: str,
     pub cache_control: str,
+    @std.Json(omit_empty)
+    pub content_disposition: str = "",
     pub metadata: Map<str, str>,
 }
 
@@ -83,13 +97,17 @@ priv fn cloud_header_valid(value: str) -> bool {
 }
 
 priv fn cloud_metadata_valid(metadata: Map<str, str>) -> bool {
-    if metadata.len() > 32 { return false }
-    let total: u64 = 0
+    if metadata.len() > 32 || !object_metadata_valid(metadata, 2048) { return false }
     for (key, value) in metadata.entries() {
-        if !valid_name(key, "field") || !cloud_header_valid(value) { return false }
-        total += key.len() + value.len()
+        if key.len() > 63 || !cloud_header_valid(value) { return false }
     }
-    total <= 2048
+    true
+}
+
+priv fn cloud_upload_valid(key: str, headers: CloudHeaders) -> bool {
+    cloud_key_valid(key, false) && !headers.content_type.is_empty() && cloud_header_valid(headers.content_type) &&
+        cloud_header_valid(headers.cache_control) && cloud_header_valid(headers.content_disposition) &&
+        cloud_metadata_valid(headers.metadata)
 }
 
 priv fn cloud_attrs(bucket: CloudBucket, key: str, action: str, version: str)
@@ -104,7 +122,7 @@ priv fn cloud_attrs(bucket: CloudBucket, key: str, action: str, version: str)
     if attrs.key != key || attrs.size > CLOUD_MAX_I64 || attrs.modified > CLOUD_MAX_I64 ||
         (!version.is_empty() && version != attrs.version) || !cloud_revision_pair(attrs.revision, attrs.version) ||
         !cloud_header_valid(attrs.content_type) || !cloud_header_valid(attrs.cache_control) ||
-        !cloud_metadata_valid(attrs.metadata) {
+        !cloud_header_valid(attrs.content_disposition) || !cloud_metadata_valid(attrs.metadata) {
         fail .BadResponse
     }
     attrs
@@ -221,9 +239,7 @@ priv fn cloud_write(bucket: CloudBucket, action: str, request: CloudRequest)
 
 priv fn cloud_put(bucket: CloudBucket, key: str, data: [u8], headers: CloudHeaders, if_absent: bool, revision: str)
     -> CloudRevision needs { http.Client } fails { CloudError } {
-    if !cloud_key_valid(key, false) || headers.content_type.is_empty() ||
-        !cloud_header_valid(headers.content_type) || !cloud_header_valid(headers.cache_control) ||
-        !cloud_metadata_valid(headers.metadata) { fail .Invalid }
+    if !cloud_upload_valid(key, headers) { fail .Invalid }
     if data.len() > CLOUD_OBJECT_LIMIT { fail .TooLarge }
     let action = if !revision.is_empty() { "put-if-match" }
         else if if_absent { "create-with-attrs" } else { "put-with-attrs" }
@@ -238,21 +254,40 @@ pub fn CloudBucket.put_with_attrs(bucket: CloudBucket, key: str, data: [u8], hea
     cloud_put(bucket, key, data, headers, if_absent, "")?
 }
 
-pub fn CloudBucket.put_stream(bucket: CloudBucket, key: str, size: u64, if_absent: bool,
-    next: () -> Option<Vec<u8>> from { next } fails E)
-    needs { http.Client } fails { CloudError, E } {
+priv fn cloud_collect_upload(bucket: CloudBucket, key: str, size: u64,
+    next: () -> Option<Vec<u8>> from { next } fails E) -> std.bytes.Bytes fails { CloudError, E } {
     if !valid_name(bucket.name, "bucket") { fail .InvalidName }
     if !cloud_key_valid(key, false) { fail .Invalid }
     if size > CLOUD_OBJECT_LIMIT { fail .TooLarge }
     let data = std.bytes.Bytes.with_capacity(size)
-    defer data.zeroize()
+    errdefer data.zeroize()
     loop {
         let .Some(chunk) = next()? else { break }
         if chunk.is_empty() || chunk.len() > size - data.len() { fail .Invalid }
         data.push_bytes(chunk)
     }
     if data.len() != size { fail .Invalid }
+    data
+}
+
+pub fn CloudBucket.put_stream(bucket: CloudBucket, key: str, size: u64, if_absent: bool,
+    next: () -> Option<Vec<u8>> from { next } fails E)
+    needs { http.Client } fails { CloudError, E } {
+    let data = cloud_collect_upload(bucket, key, size, next)?
+    defer data.zeroize()
     bucket.put(key, data, if_absent)?
+}
+
+pub fn CloudBucket.put_stream_with_attrs(bucket: CloudBucket, key: str, size: u64, options: CloudUploadOptions,
+    next: () -> Option<Vec<u8>> from { next } fails E)
+    -> CloudRevision needs { http.Client } fails { CloudError, E } {
+    if !cloud_upload_valid(key, options.headers) { fail .Invalid }
+    if options.if_match is .Some(revision) {
+        if options.if_absent || !cloud_revision_valid(revision) { fail .Invalid }
+    }
+    let data = cloud_collect_upload(bucket, key, size, next)?
+    defer data.zeroize()
+    cloud_put(bucket, key, data, options.headers, options.if_absent, options.if_match ?? "")?
 }
 
 pub fn CloudBucket.put_if_match(bucket: CloudBucket, key: str, data: [u8], revision: str,
@@ -270,5 +305,18 @@ pub fn CloudBucket.replace_metadata_if_match(bucket: CloudBucket, key: str, meta
     cloud_write(bucket, "replace-metadata-if-match", CloudRequest {
         key: key.clone(), if_match: revision.clone(),
         headers: .Some(CloudHeaders { content_type: "", metadata: metadata.clone() }),
+    })?
+}
+
+pub fn CloudBucket.update_attrs_if_match(bucket: CloudBucket, key: str, patch: ObjectPatch, revision: str)
+    -> CloudRevision needs { http.Client } fails { CloudError } {
+    if !cloud_key_valid(key, false) || !cloud_revision_valid(revision) ||
+        !cloud_header_valid(patch.content_type ?? "") || !cloud_header_valid(patch.cache_control ?? "") ||
+        !cloud_header_valid(patch.content_disposition ?? "") { fail .Invalid }
+    if patch.metadata is .Some(tags) {
+        if !cloud_metadata_valid(tags) { fail .Invalid }
+    }
+    cloud_write(bucket, "replace-metadata-if-match", CloudRequest {
+        key: key.clone(), if_match: revision.clone(), patch: .Some(patch.clone()),
     })?
 }

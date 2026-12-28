@@ -1,0 +1,53 @@
+namespace senketsu
+
+test "cloud attributed stream and patch preserve exact options and reject invalid inputs before IO" {
+    provide { http.Client.Stub(.empty()) } {
+        let files = CloudBucket { name: "files" }
+        let options = CloudUploadOptions { if_match: .Some("s3:abc") }
+        options.headers.content_disposition = "inline"
+        options.headers.add_metadata([("a-b_c9", "old"), ("0", "kept")])
+        options.headers.add_metadata([("a-b_c9", "x y")])
+        let pulled = false
+        for i in 0..4 {
+            let bad = options.clone()
+            match i {
+                0 => bad.headers.content_disposition = "x\r\nbad",
+                1 => bad.headers.metadata.insert("Upper", "bad"),
+                2 => bad.if_absent = true,
+                _ => bad.if_match = .Some(""),
+            }
+            let result = try files.put_stream_with_attrs("k", 0, bad) { pulled = true; .None }
+            assert result is .Err(.Invalid) && !pulled
+        }
+        assert (try files.put_stream_with_attrs("k", 3, options) { .None }) is .Err(.Invalid)
+        let patch = ObjectPatch { cache_control: .Some("no-store"), content_disposition: .Some("") }
+        let invalid = patch.clone()
+        invalid.add_metadata([("k", "é")])
+        assert (try files.update_attrs_if_match("k", invalid, "s3:abc")) is .Err(.Invalid)
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on(.Post, .Any, 412, "")
+        assert (try files.update_attrs_if_match("k", patch, "s3:old")) is .Err(.PreconditionFailed)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 200, CLOUD_OBJECT_REPLY)
+        let chunks: Vec<Vec<u8>> = [[99], [97, 98]]
+        let written = files.put_stream_with_attrs("k", 3, options) {
+            if chunks.is_empty() { .None } else { .Some(chunks.pop()?) }
+        }?
+        assert written.revision == "s3:abc"
+        cloud_expect(1, "bucket/files/put-if-match", r#"{"key":"k","data":"YWJj","if_absent":false,"if_match":"s3:abc","headers":{"content_type":"application/octet-stream","cache_control":"","content_disposition":"inline","metadata":{"a-b_c9":"x y","0":"kept"}}}"#)
+        let _ = files.update_attrs_if_match("k", patch, written.revision)?
+        cloud_expect(2, "bucket/files/replace-metadata-if-match", r#"{"key":"k","if_match":"s3:abc","patch":{"cache_control":"no-store","content_disposition":""}}"#)
+        let clear = ObjectPatch { metadata: .Some(Map.new()) }
+        let _ = files.update_attrs_if_match("k", clear, written.revision)?
+        cloud_expect(3, "bucket/files/replace-metadata-if-match", r#"{"key":"k","if_match":"s3:abc","patch":{"metadata":{}}}"#)
+        http.ClientStubCtrl.clear_routes()
+        let info = CLOUD_OBJECT_INFO.replace("\"owner\":\"team\"", "\"a-b_c9\":\"x y\"")
+            .replace("\"metadata\":", "\"content_disposition\":\"inline\",\"metadata\":")
+        http.ClientStubCtrl.on(.Post, .Any, 200, info)
+        let attrs = files.attrs("a/b")?
+        assert attrs.content_disposition == "inline" && attrs.metadata.get("a-b_c9")? == "x y"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 200, info.replace("inline", "a\\nb"))
+        assert (try files.attrs("a/b")) is .Err(.BadResponse)
+    }
+}

@@ -79,6 +79,7 @@ func (p *provider) bucket(ctx context.Context, name, action string, req contract
 		if h := req.Headers; h != nil {
 			contentType = h.ContentType
 			obj.ContentType, obj.CacheControl, obj.Metadata = contentType, h.CacheControl, h.Metadata
+			obj.ContentDisposition = h.ContentDisposition
 		}
 		call := p.objects.Insert(name, obj).
 			Media(bytes.NewReader(data), googleapi.ContentType(contentType), googleapi.ChunkSize(0))
@@ -128,7 +129,7 @@ func written(obj *storage.Object, key string) (contract.Response, error) {
 }
 
 func (p *provider) attributes(ctx context.Context, name string, req contract.Request, generation, match int64) (contract.Response, error) {
-	call := p.objects.Get(name, req.Key).Fields("name", "generation", "metageneration", "size", "updated", "contentType", "cacheControl", "metadata")
+	call := p.objects.Get(name, req.Key).Fields("name", "generation", "metageneration", "size", "updated", "contentType", "cacheControl", "contentDisposition", "metadata")
 	if generation != 0 {
 		call.Generation(generation)
 	}
@@ -143,7 +144,7 @@ func (p *provider) attributes(ctx context.Context, name string, req contract.Req
 	if err != nil || (generation != 0 && obj.Generation != generation) || obj.Size > math.MaxInt64 {
 		return contract.Response{}, contract.ErrUnavailable
 	}
-	h := contract.ObjectHeaders{ContentType: obj.ContentType, CacheControl: obj.CacheControl, Metadata: obj.Metadata}
+	h := contract.ObjectHeaders{ContentType: obj.ContentType, CacheControl: obj.CacheControl, ContentDisposition: obj.ContentDisposition, Metadata: obj.Metadata}
 	if h.Metadata == nil {
 		h.Metadata = map[string]string{}
 	}
@@ -165,10 +166,32 @@ func (p *provider) attributes(ctx context.Context, name string, req contract.Req
 	if obj.Metageneration <= 0 {
 		return contract.Response{}, contract.ErrUnavailable
 	}
-	patch := &storage.Object{Metadata: req.Headers.Metadata, ForceSendFields: []string{"Metadata"}}
-	for key := range obj.Metadata {
-		if _, keep := patch.Metadata[key]; !keep {
-			patch.NullFields = append(patch.NullFields, "Metadata."+key)
+	change := req.AttributePatch()
+	patch := &storage.Object{Metadata: change.Metadata}
+	if change.Metadata != nil {
+		patch.ForceSendFields = []string{"Metadata"}
+		for key := range obj.Metadata {
+			if _, keep := patch.Metadata[key]; !keep {
+				patch.NullFields = append(patch.NullFields, "Metadata."+key)
+			}
+		}
+	}
+	if change.ContentType != nil {
+		patch.ContentType = *change.ContentType
+		if patch.ContentType == "" {
+			patch.ContentType = "application/octet-stream"
+		}
+	}
+	if change.CacheControl != nil {
+		patch.CacheControl = *change.CacheControl
+		if patch.CacheControl == "" {
+			patch.NullFields = append(patch.NullFields, "CacheControl")
+		}
+	}
+	if change.ContentDisposition != nil {
+		patch.ContentDisposition = *change.ContentDisposition
+		if patch.ContentDisposition == "" {
+			patch.NullFields = append(patch.NullFields, "ContentDisposition")
 		}
 	}
 	out, err := p.objects.Patch(name, req.Key, patch).IfGenerationMatch(match).IfMetagenerationMatch(obj.Metageneration).

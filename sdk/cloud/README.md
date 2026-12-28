@@ -108,21 +108,34 @@ and [Cloud Storage behavior](../../providers/bridge/gcpprovider/README.md#object
 | `put_with_attrs(key, bytes, headers, true)` | `create-with-attrs` | Atomic create-only upload, `.Exists` on failed create precondition. |
 | `put_with_attrs(key, bytes, headers)` | `put-with-attrs` | Unconditional replacement, including metadata. |
 | `put_if_match(key, bytes, revision, headers)` | `put-if-match` | Replace if the live content revision matches. Omitted headers use defaults, not the old headers. |
+| `put_stream_with_attrs(key, size, options) { ... }` | Same as the corresponding attributed upload | `CloudUploadOptions` carries `headers`, `if_absent` (default false) and `if_match` (default `.None`). Do not combine the two conditions. Validates before pulling, buffers up to 4 MiB, sends once after exact EOF. |
 | `replace_metadata_if_match(key, metadata, revision)` | `replace-metadata-if-match` | Replace the custom map on matching live content. An empty map clears it. |
+| `update_attrs_if_match(key, patch, revision)` | `replace-metadata-if-match`; serving-header edits also require `put-if-match` | Apply a sparse `ObjectPatch` to the live object under its content condition. Both actions must target this same bucket when changing any serving header. |
 | `delete_if_match(key, revision)` | `delete-if-match` | Conditionally delete the live key, not a specific archive. |
 
 `CloudObjectAttrs` contains `key`, total `size`, `modified` (Unix seconds),
-`content_type`, `cache_control`, `metadata`, `version` and `revision`. Writes
+`content_type`, `cache_control`, `content_disposition`, `metadata`, `version` and `revision`. Writes
 above, except deletes, return `CloudRevision { revision, version }` from the
 mutation itself, without a follow-up lookup of the live key. S3 can return
 an empty `version` on unversioned buckets. Historical availability depends
 on provider versioning and retention; the SDK does not configure either.
 
-`CloudHeaders` defaults to `application/octet-stream`, an empty cache
-directive and empty `Map<str, str>`. Use at most 32 metadata pairs and 2,048
-bytes of keys plus values. Names match `[a-z]([a-z0-9-]{0,61}[a-z0-9])?`.
+`CloudHeaders` defaults to `application/octet-stream`, empty cache control
+and disposition and an empty `Map<str, str>`. Use at most 32 metadata pairs
+and 2,048 bytes of keys plus values. Names match `[a-z0-9][a-z0-9_-]{0,62}`.
 Header values, including metadata values, use printable ASCII up to 512 bytes
-each, without outer spaces. Range lengths are 1–4,194,304 bytes; the exclusive
+each, without outer spaces. These bridge limits apply to both providers,
+including GCS, and are stricter than [local storage](../storage/README.md#metadata-and-http-headers).
+`add_metadata` and `add_metadata_iter` accumulate pairs on the request; last
+value wins. An invalid write fails with `CloudError.Invalid` before dispatch.
+`ObjectPatch` omits unchanged fields. Empty cache control and disposition
+clear them; an empty type resets to `application/octet-stream`. A supplied
+metadata map replaces all previous keys, including `.Some(Map.new())` to clear
+them. `attrs` reads the result separately. Use matching SDK and bridge
+versions for these options; existing requests without patches or disposition
+retain the old wire format.
+
+Range lengths are 1–4,194,304 bytes; the exclusive
 end must fit a signed 64-bit integer. Full reads and writes retain the 4 MiB
 limit. Ignored or inconsistent provider ranges fail rather than returning a
 different part of the object.
