@@ -83,6 +83,8 @@ Carry `ctx.message()` from the active publish span. `msg.context("receipts")?` r
 
 Topic payloads are **off by default**. Install a trusted `TopicPolicy` at the service's publish or consume call site only if **all unmarked wire fields** are safe for the local trace journal. This is a mask list, not an allowlist. An absent field is not an error: spell wire keys and aliases exactly. Use `[[]]` to mask the whole document. Do not load policy from a message, request, user input or transport metadata.
 
+The [selector and parser](topic_redaction.blood) and [trace recorder](topic_recording.blood) do not require SQL or a broker. The example below uses the existing [PostgreSQL compatibility adapter](../broker/traced.blood); it is not an embedded NSQ implementation. The [private local operator](../../docs/pubsub-operator.md) has separate consent and projection rules. A topic trace policy never enables, populates or grants access to private payload history.
+
 ```blood
 let policy = senketsu.TopicPolicy { service: "orders", rules: [
     senketsu.TopicRule { topic: "sales.new", target: .Publish,

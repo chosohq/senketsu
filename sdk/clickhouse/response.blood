@@ -1,0 +1,170 @@
+namespace senketsu
+
+priv fn clickhouse_server_error(status: u16, header: Option<str>, data: [u8]) -> ClickHouseFetchError {
+    let text = std.text.from_utf8_lossy(data)
+    let start = text.find("Code: ") ?? 0
+    let message = text[start..text.len()].trim()
+    if message.is_empty() { message = "ClickHouse answered HTTP $status" }
+    if message.ends_with("\n__exception__") {
+        message = message[0..message.len() - "\n__exception__".len()].trim()
+    }
+    let last = message.rfind("\n") ?? message.len()
+    if last < message.len() {
+        let tail = message[last + 1..message.len()]
+        let end = tail.find(" ") ?? 0
+        let length: Option<u64> = try std.num.parse_u64(tail[0..end])
+        if length.is_some() { message = message[0..last].trim() }
+    }
+    let code: i32 = 0
+    if message.starts_with("Code: ") {
+        let i: u64 = 6
+        while i < message.len() && message.byte(i) >= 48 && message.byte(i) <= 57 { i += 1 }
+        code = std.num.parse_i32(message[6..i]) ?? 0
+    }
+    if header is .Some(v) { code = std.num.parse_i32(v) ?? code }
+    let name = ""
+    let i: u64 = 0
+    while i < message.len() {
+        let at = std.bytes.find_byte(message, i, message.len(), '(')
+        if at == message.len() { break }
+        i = at + 1
+        if i == message.len() || message.byte(i) < 65 || message.byte(i) > 90 { continue }
+        while i < message.len() {
+            let c = message.byte(i)
+            if c == 41 { name = message[at + 1..i].clone(); break }
+            if !(c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95) { break }
+            i += 1
+        }
+    }
+    .Server { code, name, message }
+}
+
+priv fn clickhouse_header_string(data: [u8], mut pos: u64) -> str fails { ClickHouseBinaryError } {
+    let n = clickhouse_varint(data, mut pos)?
+    if n > CLICKHOUSE_RESPONSE_LIMIT { fail .TooLarge }
+    if n > data.len() - pos { fail .Incomplete }
+    let value = std.text.from_utf8_slice(data[pos..pos + n]) ?? fail .Invalid("column metadata is not UTF-8")
+    pos += n
+    value
+}
+
+priv fn clickhouse_header(data: [u8], mut pos: u64) -> Vec<ClickHouseColumn> fails { ClickHouseBinaryError } {
+    let count = clickhouse_varint(data, mut pos)?
+    if count == 0 { fail .Invalid("empty RowBinary column list") }
+    if count > 4096 { fail .TooLarge }
+    let names: Vec<str> = []
+    for _ in 0..count { names.push(clickhouse_header_string(data, mut pos)?) }
+    let columns: Vec<ClickHouseColumn> = []
+    for name in names {
+        let type_name = clickhouse_header_string(data, mut pos)?
+        let ty = ClickHouseType.parse(type_name) ?? fail .Invalid("invalid column type")
+        columns.push(ClickHouseColumn { name: name.clone(), type_name, ty })
+    }
+    columns
+}
+
+priv struct ClickHouseCursor {
+    columns: Vec<ClickHouseColumn> = [],
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pos: u64 = 0,
+    ready: u64 = 0,
+    count: u64 = 0,
+    header_size: u64 = 0,
+    repeated_bytes: u64 = 0,
+    pending: Vec<ClickHouseValue> = [],
+    budget: ClickHouseBinaryBudget = ClickHouseBinaryBudget {},
+    marker: str,
+    tagged: bool,
+    exception: bool = false,
+    eof: bool = false,
+}
+
+priv fn clickhouse_cursor(tag: Option<str>) -> ClickHouseCursor fails { ClickHouseFetchError } {
+    let marker = if tag is .Some(value) {
+        if value.is_empty() || value.len() > 256 { fail .Decode("invalid exception tag") }
+        "\r\n__exception__\r\n$value"
+    } else {
+        "__exception__\r\nCode: "
+    }
+    ClickHouseCursor { marker, tagged: tag.is_some() }
+}
+
+priv fn clickhouse_append(mut c: ClickHouseCursor, chunk: [u8]) {
+    c.bytes.consume(c.pos)
+    c.ready -= c.pos
+    c.pos = 0
+    c.bytes.push_bytes(chunk)
+    if c.exception { return }
+    if !c.tagged { c.ready = c.bytes.len(); return }
+    let data = c.bytes.view_of()
+    while c.ready < data.len() {
+        c.ready = std.bytes.find_byte(data, c.ready, data.len(), c.marker.byte(0))
+        if c.ready == data.len() { break }
+        let rest = data[c.ready..data.len()]
+        if std.bytes.starts_with(rest, c.marker) {
+            c.exception = true
+            break
+        }
+        if std.bytes.starts_with(c.marker, rest) { break }
+        c.ready += 1
+    }
+}
+
+priv fn clickhouse_finish(mut c: ClickHouseCursor, broken: bool) {
+    c.eof = true
+    if !broken && !c.tagged { c.exception = false }
+    if !c.exception { c.ready = c.bytes.len() }
+}
+
+priv fn ClickHouseCursor.legacy_marker(mut c: ClickHouseCursor) -> bool {
+    if c.tagged || c.eof || c.exception || !c.pending.is_empty() || c.pos == c.ready { return false }
+    let suffix = c.bytes.view_range(c.pos, c.ready)
+    if std.bytes.starts_with(suffix, c.marker) {
+        c.exception = true
+        c.ready = c.pos
+        return true
+    }
+    std.bytes.starts_with(c.marker, suffix)
+}
+
+priv fn ClickHouseCursor.incomplete(c: ClickHouseCursor) fails { ClickHouseFetchError } {
+    if !c.eof { return }
+    if c.exception { fail clickhouse_server_error(200, .None, c.bytes.view_range(c.ready, c.bytes.len())) }
+    fail .Decode(if c.columns.is_empty() { "truncated RowBinary header" } else { "truncated RowBinary row" })
+}
+
+priv fn clickhouse_read_header(mut c: ClickHouseCursor) -> bool fails { ClickHouseFetchError } {
+    if c.legacy_marker() { return false }
+    let pos: u64 = 0
+    let columns = clickhouse_header(c.bytes.view_range(0, c.ready), mut pos) catch {
+        ClickHouseBinaryError.Invalid(message) => fail .Decode(message),
+        ClickHouseBinaryError.TooLarge => fail .TooLarge,
+        ClickHouseBinaryError.Incomplete => { c.incomplete()?; return false },
+    }
+    c.columns = move columns
+    c.header_size = pos
+    c.pos = pos
+    true
+}
+
+priv fn clickhouse_read_row(mut c: ClickHouseCursor) -> Option<ClickHouseRow> fails { ClickHouseFetchError } {
+    if c.legacy_marker() { return .None }
+    if c.pos == c.ready {
+        if c.exception || !c.pending.is_empty() { c.incomplete()? }
+        return .None
+    }
+    if c.count >= CLICKHOUSE_ROW_LIMIT { fail .TooLarge }
+    for i in c.pending.len()..c.columns.len() {
+        let value = clickhouse_budgeted_value(c.bytes.view_range(0, c.ready), mut c.pos, c.columns[i].ty, mut c.budget) catch {
+            ClickHouseBinaryError.Invalid(message) => fail .Decode(message),
+            ClickHouseBinaryError.TooLarge => fail .TooLarge,
+            ClickHouseBinaryError.Incomplete => { c.incomplete()?; return .None },
+        }
+        c.pending.push(move value)
+    }
+    if c.budget.wire == CLICKHOUSE_RESPONSE_LIMIT { fail .Decode("zero-width RowBinary row") }
+    c.repeated_bytes += c.header_size + (CLICKHOUSE_RESPONSE_LIMIT - c.budget.labels)
+    c.budget = ClickHouseBinaryBudget {}
+    c.count += 1
+    .Some(ClickHouseRow { columns: c.columns.clone(), values: std.mem.replace(mut c.pending, []) })
+}

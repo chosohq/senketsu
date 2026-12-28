@@ -20,6 +20,7 @@ they do not share a verdict.
 | [Shutdown](../sdk/verification/shutdown.md) | [Blood](../sdk/verification/shutdown_tests.blood) | Process intake, drain budget, resource release, final export and forced exit |
 | [Boundary](../sdk/verification/boundary.md) | [Blood](../sdk/verification/boundary_tests.blood) | Profiles, peers, cloud SDK, bridge and workers |
 | [SQL](../sdk/verification/sql.md) | [Blood](../sdk/verification/sql_tests.blood) | PostgreSQL, reader roles, explorer, ClickHouse, migration and recovery |
+| [ClickHouse reads](../sdk/verification/clickhouse.md) | [Blood](../sdk/verification/clickhouse_tests.blood) | Read-only streaming transport, RowBinary, typed and dynamic projections, cardinality and cancellation |
 | [Replicas](../sdk/verification/replicas.md) | [Blood](../sdk/verification/replicas_tests.blood) | Read-only routing, recovery state, eligibility, pool lifecycle and no statement replay |
 | [Storage](../sdk/verification/storage.md) | [Blood](../sdk/verification/storage_tests.blood) | Conditional writes, versioned reads, publication, retention and lifecycle |
 | [Provider objects](../sdk/verification/objects.md) | [Blood](../sdk/verification/objects_tests.blood) | Ranges, revisions, metadata, optional action scopes and provider conditions |
@@ -30,6 +31,7 @@ they do not share a verdict.
 | [Named fixtures](../sdk/verification/fixtures.md) | [Blood](../sdk/verification/fixtures_tests.blood) | Module selection, named snapshots, concurrent reuse, invalidation, recovery and teardown |
 | [Delivery](../sdk/verification/delivery.md) | [Blood](../sdk/verification/delivery_tests.blood) | Publication, ordering, retry, fencing, acknowledgment, UTC jobs |
 | [Local broker](../sdk/verification/broker.md) | [Blood](../sdk/verification/broker_tests.blood) | Protobuf, attribute expressions, pause, structural journal and release |
+| [Pub/Sub operator](../sdk/verification/operator.md) | [Blood](../sdk/verification/operator_tests.blood) | Private checkout, consent, selectors, delivery administration and bounded history |
 | [Telemetry](../sdk/verification/telemetry.md) | [Blood](../sdk/verification/telemetry_tests.blood) | Context, spans, logs, redaction, metrics, OTLP and dashboard projections |
 | [Tools](../sdk/verification/tools.md) | [Blood](../sdk/verification/tools_tests.blood) | Runner, scaffolding, sessions, namespace forks, inspection, MCP, client and streaming RPC generation |
 | [Workloads](../sdk/verification/workloads.md) | [Blood](../sdk/verification/workloads_tests.blood) | Runtime bindings, isolated API and worker roles, readiness and worker progress |

@@ -1,0 +1,350 @@
+namespace rpcchannel
+
+priv struct Exchange {
+    priv call: grpc.CallState
+    priv info: ResponseInfo = ResponseInfo {}
+    priv sent_status: bool = false
+    priv proxy: bool = false
+    priv body: Vec<u8> = []
+}
+
+priv fn Exchange.receive_headers(mut x: Exchange, move fields: Vec<http.H2Field>, end: bool)
+    fails { grpc.Status } {
+    x.info.headers = Headers { fields }
+    defer {
+        if !x.info.headers.fields.is_empty() && std.bytes.eq(x.info.headers.fields[0].name, b":status") {
+            let _ = x.info.headers.fields.remove(0) ?? http.H2Field { name: [], value: [] }
+        }
+    }
+    let status = x.info.headers.get(":status") ?? ""
+    let code = std.num.parse_u64(status) ?? fail grpc.Status.internal("invalid HTTP status")
+    if code > 599 || code < 100 { fail grpc.Status.internal("invalid HTTP status") }
+    x.info.status = code.to_u16()
+    let content = std.text.ascii_lower_str(x.info.headers.get("content-type") ?? "")
+    let grpc_type = content == "application/grpc" || content.starts_with("application/grpc+")
+        || content.starts_with("application/grpc;")
+    if (code != 200 || !grpc_type) && x.info.headers.get("grpc-status") is .None {
+        x.proxy = true
+        if end { x.call.apply_end_without_trailers() }
+    } else if end {
+        let only = grpc.parse_trailers_only(x.info.headers.fields)?
+        x.sent_status = only.trailers.status.is_some()
+        x.call.apply_trailers_only(only)
+    } else {
+        let head = grpc.parse_response_headers(x.info.headers.fields)?
+        if !head.content_type.is_grpc() { fail grpc.Status.unimplemented("unsupported gRPC content type") }
+        x.call.apply_initial_headers(move head)?
+    }
+}
+
+priv fn Exchange.receive_data(mut x: Exchange, bytes: [u8], end: bool) fails { grpc.Status } {
+    if x.proxy {
+        let n = std.num.min(4096 - x.body.len(), bytes.len)
+        x.body.push_bytes(bytes[0..n])
+        if x.body.len() == 4096 { x.call.apply_end_without_trailers() }
+    } else {
+        x.call.feed_data(bytes)?
+    }
+    if end { x.call.apply_end_without_trailers() }
+}
+
+priv fn Exchange.receive_trailers(mut x: Exchange, move fields: Vec<http.H2Field>) fails { grpc.Status } {
+    x.info.trailers = Headers { fields }
+    let parsed = grpc.parse_trailers(x.info.trailers.fields)?
+    x.sent_status = parsed.status.is_some() && (try x.call.deframer.finish()).is_ok()
+    x.call.apply_trailers(parsed)
+}
+
+priv linear struct Session {
+    priv socket: Socket
+    priv h2: http.H2Conn
+    priv out: std.bytes.Bytes
+    priv offset: u64 = 0
+    priv stop: u64 = 0
+    priv calls: Vec<Exchange> = []
+    priv failed: bool = false
+}
+
+priv fn new_session(move socket: Socket) -> Session {
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Client, http.H2Config.streaming(), mut out)
+    Session { socket: move socket, h2, out }
+}
+
+priv fn Session.find(s: Session, id: u32) -> Option<u64> {
+    for i in 0..s.calls.len() {
+        if s.calls[i].call.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Session.abort(mut s: Session) {
+    s.failed = true
+    for x in mut s.calls { x.call.fail_stream(grpc.Status.unavailable("gRPC connection lost")) }
+}
+
+priv fn Session.reset(mut s: Session, id: u32, status: grpc.Status) {
+    let i = s.find(id) ?? return
+    s.calls[i].call.fail_stream(status)
+    s.h2.cancel(id, mut s.out)
+}
+
+priv fn Session.dispatch(mut s: Session, move event: http.H2StreamEvent) fails { grpc.Status } {
+    match move event {
+        .Headers { stream, headers, end_stream } => {
+            let i = s.find(stream) ?? return
+            s.calls[i].receive_headers(move headers, end_stream) catch { e => s.reset(stream, e) }
+        },
+        .Data { stream, bytes, end_stream } => {
+            let i = s.find(stream) ?? return
+            s.calls[i].receive_data(bytes, end_stream) catch { e => s.reset(stream, e) }
+            s.h2.release_stream_capacity(stream, bytes.len(), mut s.out)
+                ?? fail grpc.Status.unavailable("HTTP/2 flow control failed")
+        },
+        .Trailers { stream, trailers } => {
+            let i = s.find(stream) ?? return
+            s.calls[i].receive_trailers(move trailers) catch { e => s.reset(stream, e) }
+        },
+        .Reset { stream, code } => {
+            let i = s.find(stream) ?? return
+            s.calls[i].call.fail_stream(grpc.Status.h2_reset(code))
+        },
+        .GoAway { last, code } => {
+            if code != 0 { s.abort(); return }
+            for x in mut s.calls {
+                if x.call.id > last { x.call.fail_stream(grpc.Status.unavailable("gRPC channel draining")) }
+            }
+        },
+        .Informational { .. } => {},
+    }
+}
+
+priv fn Session.write(mut s: Session) -> bool needs { Transport } fails { grpc.Status } {
+    if s.offset == s.out.len() { return false }
+    if s.stop == s.offset { s.stop = std.num.min(s.offset + 16_384, s.out.len()) }
+    let n = socket_write(mut s.socket, s.out.view_of()[s.offset..s.stop])?
+    if n > 0 {
+        s.offset += n
+        if s.offset == s.out.len() {
+            s.out.clear()
+            s.offset = 0
+            s.stop = 0
+        }
+    }
+    n != 0
+}
+
+priv fn Session.read(mut s: Session) -> bool needs { Transport } fails { grpc.Status } {
+    let buf_in: [u8; 16_384] = [0; 16_384]
+    let n = socket_read(mut s.socket, mut buf_in)?
+    let at: u64 = 0
+    while at < n {
+        let before = at
+        let event = s.h2.receive_stream(buf_in[0..n], mut at, mut s.out) catch { e => {
+            if e.stream == 0 { fail grpc.Status.unavailable("invalid HTTP/2 connection") }
+            s.reset(e.stream, grpc.Status.internal("invalid HTTP/2 stream"))
+            .None
+        } }
+        if at == before { fail grpc.Status.unavailable("stalled HTTP/2 decoder") }
+        match move event {
+            .Some(ev) => s.dispatch(move ev)?,
+            .None => {},
+        }
+    }
+    n > 0
+}
+
+priv fn Session.start(mut s: Session, move headers: Vec<http.H2Field>, until: u64)
+    -> u32 fails { grpc.Status } {
+    if s.failed || s.h2.draining() { fail grpc.Status.unavailable("gRPC channel unavailable") }
+    if s.calls.len() >= 64 || s.out.len() > 8_388_608 { fail grpc.Status.resource_exhausted("channel is full") }
+    let id = s.h2.open_stream(move headers, false, mut s.out) catch { e => {
+        if e.code is .RefusedStream { fail grpc.Status.resource_exhausted("HTTP/2 stream limit") }
+        fail grpc.Status.invalid_argument("invalid or oversized headers")
+    } }
+    s.calls.push(Exchange { call: grpc.CallState.new(id, until, .Identity, grpc.EnvelopeLimits.default(), 64, 8_388_608) })
+    id
+}
+
+@derive(Copy)
+priv enum Want { Flushed, Headers, Message }
+
+priv enum Step { Wait { fd: i32, writable: bool, nanos: u64 }, Progress, Done, Message(Vec<u8>) }
+
+priv fn Session.advance(mut s: Session, id: u32, want: Want, now: u64) -> Step
+    needs { Transport } fails { CallError } {
+    let i = s.find(id) ?? fail failure(grpc.Status.failed_precondition("released RPC"))
+    let until = s.calls[i].call.deadline
+    if now >= until {
+        s.reset(id, expired())
+        let _ = s.write() ?? false
+        fail failure(expired(), s.calls[i].info)
+    }
+    if want is .Message {
+        if s.calls[i].call.take_message() is .Some(bytes) { return .Message(move bytes) }
+    }
+    if want is .Headers && s.calls[i].call.have_headers { return .Done }
+    if s.calls[i].call.terminal_status() is .Some(status) {
+        if s.calls[i].proxy { fail proxy_error(s.calls[i].info, s.calls[i].body) }
+        if !status.is_ok() { fail failure(status, s.calls[i].info, s.calls[i].sent_status) }
+        return .Done
+    }
+    if want is .Flushed && s.out.is_empty() && s.h2.queued_out(id) == 0 { return .Done }
+    let wrote = s.write() catch { grpc.Status { .. } => { s.abort(); return .Progress } }
+    if wrote { return .Progress }
+    let read = s.read() catch { grpc.Status { .. } => { s.abort(); return .Progress } }
+    if read { return .Progress }
+    .Wait { fd: socket_descriptor(s.socket), writable: !s.out.is_empty(), nanos: std.num.min(5_000_000, until - now) }
+}
+
+priv fn Session.queue(mut s: Session, id: u32, frame: [u8], end: bool, now: u64) fails { CallError } {
+    let i = s.find(id) ?? fail failure(grpc.Status.failed_precondition("released RPC"))
+    if now >= s.calls[i].call.deadline {
+        s.reset(id, expired())
+        fail failure(expired(), s.calls[i].info)
+    }
+    if !s.calls[i].call.send_open {
+        if s.calls[i].call.terminal_status() is .Some(status) && !status.is_ok() {
+            fail failure(status, s.calls[i].info, s.calls[i].sent_status)
+        }
+        fail failure(grpc.Status.failed_precondition("request stream closed"), s.calls[i].info)
+    }
+    if s.out.len() > 8_388_608 { fail failure(grpc.Status.resource_exhausted("channel is full"), s.calls[i].info) }
+    s.h2.send_data(id, frame, end, mut s.out) catch { e => {
+        if e.code is .EnhanceYourCalm { fail failure(grpc.Status.resource_exhausted("send buffer full"), s.calls[i].info) }
+        fail failure(grpc.Status.unavailable("HTTP/2 send failed"), s.calls[i].info)
+    } }
+    if end { s.calls[i].call.mark_half_closed() }
+}
+
+priv fn Session.stop_call(mut s: Session, id: u32, remove: bool) needs { Transport } {
+    let i = s.find(id) ?? return
+    if !s.calls[i].call.is_finished() {
+        s.calls[i].call.cancel()
+        s.h2.cancel(id, mut s.out)
+    } else {
+        s.h2.reset(id, .NoError, mut s.out)
+    }
+    if remove { let _ = s.calls.swap_remove(i) ?? return }
+    if !s.failed { let _ = s.write() catch { grpc.Status { .. } => { s.abort(); false } } }
+}
+
+pub linear struct Call {
+    priv link: Shared<Mutex<Session>>
+    priv id: u32
+    priv ended: bool = false
+}
+
+pub fn Call.response_info(c: Call) -> ResponseInfo {
+    c.link.with_mutex() { mut s =>
+        match s.find(c.id) {
+            .Some(i) => {
+                let info = s.calls[i].info.clone()
+                if !c.ended { info.trailers = Headers {} }
+                info
+            },
+            .None => ResponseInfo {},
+        }
+    }
+}
+
+pub fn Call.cancel(mut c: Call) needs { Transport } {
+    c.link.with_mutex() { mut s => s.stop_call(c.id, false) }
+}
+
+pub fn Call.close(move c: Call) needs { Transport } {
+    let Call { link, id, .. } = move c
+    link.with_mutex() { mut s => s.stop_call(id, true) }
+    release(move link)
+}
+
+priv fn Call.wait(mut c: Call, want: Want) -> Option<Vec<u8>>
+    needs { Transport, std.sys.Clock } fails { CallError } {
+    loop {
+        let result = c.link.with_mutex() { mut s => try s.advance(c.id, want, std.sys.Clock.now()) }
+        match move result {
+            .Ok(.Wait { fd, writable, nanos }) => wait_socket(fd, writable, nanos),
+            .Ok(.Progress) => {},
+            .Ok(.Done) => break .None,
+            .Ok(.Message(bytes)) => break .Some(move bytes),
+            .Err(err) => fail err,
+        }
+    }
+}
+
+priv fn Call.transmit(mut c: Call, frame: [u8], end: bool) needs { Transport, std.sys.Clock }
+    fails { CallError } {
+    let result = c.link.with_mutex() { mut s => try s.queue(c.id, frame, end, std.sys.Clock.now()) }
+    if result is .Err(err) { fail err }
+    let _ = c.wait(.Flushed)?
+}
+
+pub fn Call.send(mut c: Call, bytes: [u8], end: bool = false) needs { Transport, std.sys.Clock }
+    fails { CallError } {
+    let frame = grpc.frame_message(bytes, .Identity, grpc.EnvelopeLimits.default()) catch { e => fail failure(e, c.response_info()) }
+    c.transmit(frame, end)?
+}
+
+pub fn Call.finish(mut c: Call) needs { Transport, std.sys.Clock } fails { CallError } {
+    c.transmit(b"", true)?
+}
+
+pub fn Call.message<T, D: grpc.Decoder<T>>(mut c: Call, decoder: D) -> Option<T>
+    needs { Transport, std.sys.Clock } fails { CallError } {
+    if c.ended { return .None }
+    errdefer {
+        c.ended = true
+        c.cancel()
+    }
+    let .Some(data) = c.wait(.Message)? else { c.ended = true; return .None }
+    let value = grpc.Decoder.decode_message(decoder, data, 4_194_304) catch { e => fail failure(e, c.response_info()) }
+    .Some(move value)
+}
+
+pub fn Call.reply<T, D: grpc.Decoder<T>>(mut c: Call, decoder: D) -> Reply<T>
+    needs { Transport, std.sys.Clock } fails { CallError } {
+    let value = c.message(decoder)? ?? fail failure(grpc.Status.internal("missing response"), c.response_info())
+    if c.message(decoder)? is .Some(_) {
+        c.ended = true
+        c.cancel()
+        fail failure(grpc.Status.internal("multiple responses"), c.response_info())
+    }
+    Reply { value, info: c.response_info() }
+}
+
+priv fn open(pool: Pool, client: Client, path: str, opts: Options) -> Call
+    needs { Transport, std.sys.Clock } fails { grpc.Status } {
+    let until = deadline(client, opts, std.sys.Clock.now())
+    let t = target(client.base, pool.policy)?
+    let fields = metadata(client, opts)?
+    let link = acquire(pool, t, until)?
+    errdefer release(move link)
+    let headers = request(t, path, move fields, until, std.sys.Clock.now())?
+    let result = link.with_mutex() { mut s => try s.start(move headers, until) }
+    let id = match result { .Ok(n) => n, .Err(e) => fail e }
+    Call { link: move link, id }
+}
+
+pub fn streaming(pool: Pool, client: Client, path: str, opts: Options) -> Call
+    needs { Transport, std.sys.Clock } fails { CallError } {
+    let call = open(pool, client, path, opts) catch { e => fail failure(e) }
+    errdefer call.close()
+    let _ = call.wait(.Flushed)?
+    move call
+}
+
+pub fn server_stream(pool: Pool, client: Client, path: str, opts: Options, bytes: [u8]) -> Call
+    needs { Transport, std.sys.Clock } fails { CallError } {
+    let call = open(pool, client, path, opts) catch { e => fail failure(e) }
+    errdefer call.close()
+    call.send(bytes, true)?
+    let _ = call.wait(.Headers)?
+    move call
+}
+
+pub fn unary<T, D: grpc.Decoder<T>>(pool: Pool, client: Client, path: str, opts: Options, bytes: [u8], decoder: D)
+    -> Reply<T> needs { Transport, std.sys.Clock } fails { CallError } {
+    let call = server_stream(pool, client, path, opts, bytes)?
+    defer call.close()
+    call.reply(decoder)?
+}

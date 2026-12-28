@@ -1,0 +1,129 @@
+namespace senketsu
+
+priv fn operator_publish(mut db: pg.Conn, q: BrokerCommand, registrations: pg.QueryResult) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let meta = MessageContext { attributes: q.attributes.clone() }
+    let id = if registrations.rows.is_empty() {
+        let result = db.query(r"
+            SELECT senketsu_published(nextval('senketsu_broker_seq'),$1,$2,$3::json,NULL,$4::json)",
+            [pg.Param.text(q.topic), pg.Param.text(q.ordering_key), pg.Param.text(q.message), pg.Param.text(std.json.encode(meta))],
+            0, .None)?
+        pg.decode_i64(operator_answer(result)?)?
+    } else {
+        let topic = Topic.new<str>(q.topic)
+        topic.confirmed = broker_column(registrations.rows[0], 0)? == "true"
+        let payload = std.bytes.Bytes.new()
+        payload.push_str(q.message)
+        broker_enqueue(topic, mut db, std.bytes.Bytes.into_vec(move payload), q.ordering_key, meta)?
+    }
+    let published = db.query(r"
+        SELECT json_build_object('id',$1::bigint::text,'subscriptions',coalesce(json_agg(subscription ORDER BY subscription),'[]'))::text
+        FROM senketsu_deliveries WHERE message_id=$1 AND topic=$2", [pg.Param.text("$id"), pg.Param.text(q.topic)], 0, .None)?
+    operator_answer(published)?
+}
+
+priv fn operator_write(mut db: pg.Conn, q: BrokerCommand) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if q.action == "purge" {
+        let _ = db.exec(r"
+            DELETE FROM senketsu_deliveries d WHERE ($1='' OR d.topic=$1)
+                AND (lease_until IS NULL OR lease_until<=statement_timestamp())
+                AND (discarding OR (dead_at IS NULL AND expires_at<=statement_timestamp()))",
+            [pg.Param.text(q.topic)], 0, .None)?
+        let result = db.query(r"
+            WITH done AS MATERIALIZED (
+                SELECT f.message_id,f.topic FROM senketsu_operator.finished f
+                WHERE ($1='' OR f.topic=$1) AND EXISTS (
+                    SELECT FROM senketsu_operator.scope,jsonb_array_elements(binding->'topics') t WHERE t->>'name'=f.topic
+                )
+            ), journal AS (
+                DELETE FROM senketsu_delivery_history h USING done d WHERE h.message_id=d.message_id AND h.topic=d.topic
+            ), removed AS (
+                DELETE FROM senketsu_operator.messages m USING done d WHERE m.message_id=d.message_id RETURNING m.message_id
+            )
+            SELECT json_build_object('count',count(*))::text FROM removed", [pg.Param.text(q.topic)], 0, .None)?
+        return operator_answer(result)?
+    }
+    let registrations = db.query(r"
+        SELECT confirmed::text FROM senketsu_subscriptions WHERE topic=$1 AND ($2='' OR name=$2)
+        ORDER BY name FOR UPDATE", [pg.Param.text(q.topic), pg.Param.text(q.subscription)], 0, .None)?
+    if q.action == "publish" { return operator_publish(mut db, q, registrations)? }
+    if q.action == "resume" || q.action == "pause" {
+        let paused = q.action == "pause"
+        if q.subscription.is_empty() {
+            let _ = db.exec("UPDATE senketsu_operator.topics SET paused=$2 WHERE name=$1",
+                [pg.Param.text(q.topic), pg.Param.text("$paused")], 0, .None)?
+        }
+        let result = db.query(r"
+            WITH changed AS (
+                UPDATE senketsu_subscriptions SET paused=CASE WHEN $2='' THEN paused ELSE $3::boolean END,
+                    topic_paused=CASE WHEN $2='' THEN $3::boolean ELSE topic_paused END
+                WHERE topic=$1 AND ($2='' OR name=$2) RETURNING name
+            )
+            SELECT json_build_object('count',count(*),'paused',$3::boolean,'topic',$1,'subscription',$2)::text FROM changed",
+            [pg.Param.text(q.topic), pg.Param.text(q.subscription), pg.Param.text("$paused")], 0, .None)?
+        return operator_answer(result)?
+    }
+    let ids = std.json.encode(q.ids)
+    if !q.ids.is_empty() {
+        let unknown = db.query(r"
+            SELECT 1 FROM jsonb_array_elements_text($2::jsonb) AS id WHERE NOT EXISTS (
+                SELECT FROM senketsu_operator.messages m WHERE m.topic=$1 AND m.message_id=id::bigint
+            ) LIMIT 1", [pg.Param.text(q.topic), pg.Param.text(ids)], 0, .None)?
+        if !unknown.rows.is_empty() { fail .Config("unknown message for topic") }
+    }
+    let params = [pg.Param.text(q.topic), pg.Param.text(q.subscription), pg.Param.text(ids), pg.Param.text(std.json.encode(q.states))]
+    let selection = r"
+        WITH picked AS MATERIALIZED (
+            SELECT d.message_id,d.subscription,d.state,d.ordering_key,d.context
+            FROM senketsu_operator.live d
+            WHERE d.topic=$1 AND ($2='' OR d.subscription=$2)
+                AND ($3::jsonb='[]' OR $3::jsonb ? d.message_id::text)
+                AND ($4::jsonb='[]' OR $4::jsonb ? d.state)
+                AND ELIGIBLE
+            ORDER BY d.message_id,d.subscription FOR UPDATE OF d
+        )"
+    if q.action == "discard" {
+        let discard = selection.replace("ELIGIBLE", "d.state IN ('waiting','retrying','in-flight','dead')")
+        discard.push(r",
+            changed AS (
+                UPDATE senketsu_deliveries d SET discarding=true FROM picked p
+                WHERE d.topic=$1 AND d.subscription=p.subscription AND d.message_id=p.message_id RETURNING p.state
+            )
+            SELECT json_build_object('count',count(*),'deferred',count(*) FILTER (WHERE state='in-flight'))::text FROM changed")
+        let result = db.query(discard, params, 0, .None)?
+        return operator_answer(result)?
+    }
+    if q.action != "release" { fail .Config("invalid action") }
+    let release = selection.replace("ELIGIBLE", "d.state IN ('retrying','dead') AND d.attempt>0")
+    release.push(r#",
+        held AS (
+            SELECT p.*, s.filter_by, (s.policy->>'retention_ms')::bigint AS retention,
+                CASE WHEN p.context IS NULL OR json_typeof(p.context)='object'
+                    THEN coalesce(p.context::jsonb->'attributes','{}'::jsonb) END AS attrs
+            FROM picked p JOIN senketsu_subscriptions s ON s.topic=$1 AND s.name=p.subscription
+        ), decisions AS MATERIALIZED (
+            SELECT *, CASE WHEN jsonb_typeof(attrs)='object' AND retention BETWEEN 1 AND 2678400000
+                AND NOT jsonb_path_exists(attrs,'$.* ? (@.type() != "string")')
+                THEN FILTER_MATCH END AS matches FROM held
+        ), locks AS MATERIALIZED (
+            SELECT pg_advisory_xact_lock(hashtextextended($1,hashtextextended(ordering_key,0)))
+            FROM (SELECT DISTINCT ordering_key FROM decisions WHERE matches AND state='dead' AND ordering_key<>'' ORDER BY 1) keys
+        ), positions AS MATERIALIZED (
+            SELECT d.*, CASE WHEN state='dead' THEN nextval('senketsu_broker_seq') END AS tail
+            FROM decisions d CROSS JOIN (SELECT count(*) FROM locks) acquired WHERE matches ORDER BY message_id,subscription
+        ), released AS (
+            UPDATE senketsu_deliveries d SET position=coalesce(p.tail,d.position),
+                expires_at=CASE WHEN p.state='dead' THEN clock_timestamp()+p.retention*interval '1 millisecond' ELSE d.expires_at END,
+                available_at=clock_timestamp(),attempt=0,lease_token=NULL,lease_until=NULL,renew_until=NULL,dead_at=NULL,reason=''
+            FROM positions p WHERE d.topic=$1 AND d.subscription=p.subscription AND d.message_id=p.message_id RETURNING p.state
+        ), dropped AS (
+            DELETE FROM senketsu_deliveries d USING decisions p
+            WHERE NOT p.matches AND d.topic=$1 AND d.subscription=p.subscription AND d.message_id=p.message_id RETURNING d.message_id
+        )
+        SELECT json_build_object('count',count(*),'woken',count(*) FILTER (WHERE state='retrying'),
+            'requeued',count(*) FILTER (WHERE state='dead'),'discarded',(SELECT count(*) FROM dropped))::text
+        FROM released HAVING NOT EXISTS (SELECT FROM decisions WHERE matches IS NULL)"#.replace("FILTER_MATCH", broker_filter_sql("attrs")))
+    let result = db.query(release, params, 0, .None)?
+    operator_answer(result)?
+}

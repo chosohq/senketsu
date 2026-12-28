@@ -1,0 +1,261 @@
+namespace senketsu
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GatewaySpec {
+    pub name: str,
+    pub expose: Vec<GatewayRule> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Expose {
+    pub gateway: str,
+    pub path: str,
+    pub rewrite: str = "",
+}
+
+@derive(std.Json)
+pub struct ExposedRoute {
+    pub service: str,
+    pub method: str,
+    pub path: str,
+    pub public_path: str = "",
+    pub omitted: bool = false,
+}
+
+@derive(std.Json)
+pub struct GatewaySurface {
+    pub gateway: str,
+    pub routes: Vec<ExposedRoute> = [],
+    pub unmatched: Vec<GatewayRule> = [],
+}
+
+priv fn gateway_rules(c: Catalog, spec: GatewaySpec) -> Vec<GatewayRule> {
+    let rules = spec.expose.clone()
+    for owner in c.services {
+        for rule in owner.expose {
+            if rule.gateway == spec.name {
+                rules.push(GatewayRule { service: owner.name.clone(), path: rule.path.clone(), rewrite: rule.rewrite.clone() })
+            }
+        }
+    }
+    rules.sort_by { a, b => a.path.cmp(b.path) }
+    rules
+}
+
+priv fn validate_gateways(c: Catalog) fails { InvalidPlan } {
+    let names: Set<str> = Set.new()
+    if c.gateways is .Some(specs) {
+        for spec in specs {
+            if !valid_name(spec.name, "service") || spec.name == "all" || spec.name == "shared"
+                || c.services.any({ s => s.name == spec.name }) || !names.insert(spec.name.clone()) {
+                fail InvalidPlan { reason: "Invalid or duplicate gateway: ${spec.name}" }
+            }
+            let _ = compile_gateway(c, gateway_rules(c, spec))?
+        }
+    }
+    for owner in c.services {
+        for route in owner.routes {
+            let captures: Vec<Capture> = []
+            let _ = parse_template(route.path, mut captures)?
+        }
+        for rule in owner.expose {
+            if !names.contains(rule.gateway) { fail InvalidPlan { reason: "Unknown gateway: ${rule.gateway}" } }
+        }
+    }
+}
+
+priv fn selected_spec(c: Catalog, name: str) -> GatewaySpec fails { InvalidPlan } {
+    let .Some(specs) = c.gateways else { fail InvalidPlan { reason: "No gateways declared" } }
+    if name.is_empty() {
+        if specs.len() != 1 { fail InvalidPlan { reason: "Expected exactly one gateway or a gateway name" } }
+        return specs[0].clone()
+    }
+    for spec in specs {
+        if spec.name == name { return spec.clone() }
+    }
+    fail InvalidPlan { reason: "Unknown gateway: $name" }
+}
+
+pub fn Catalog.select_gateway(c: Catalog, name: str = "") -> GatewayPlan fails { InvalidPlan } {
+    c.validate()?
+    let spec = selected_spec(c, name)?
+    let plan = compile_gateway(c, gateway_rules(c, spec))?
+    plan.name = spec.name.clone()
+    plan
+}
+
+priv fn segment_rank(part: str) -> u8 {
+    if part.starts_with("{*") { return 0 }
+    if part.starts_with("{") { return 1 }
+    2
+}
+
+priv fn overlaps(a: Vec<str>, b: Vec<str>) -> bool {
+    for i in 1..std.num.min(a.len(), b.len()) {
+        let left = segment_rank(a[i])
+        let right = segment_rank(b[i])
+        if left == 0 || right == 0 { return true }
+        if a[i] == b[i] { continue }
+        if a[i].is_empty() || b[i].is_empty() { return false }
+        if left == 2 && right == 2 && match_key(a[i]) != match_key(b[i]) { return false }
+    }
+    a.len() == b.len()
+}
+
+priv fn outranks(a: Vec<str>, b: Vec<str>) -> bool {
+    for i in 1..std.num.min(a.len(), b.len()) {
+        let left = segment_rank(a[i])
+        let right = segment_rank(b[i])
+        if left != right { return left > right }
+    }
+    false
+}
+
+priv fn invert(rule: GatewayRule, dst: Vec<str>, endpoint: Vec<str>) -> Option<str> {
+    if rule.rewrite.is_empty() {
+        for i in 1..dst.len() {
+            if segment_rank(dst[i]) == 0 { break }
+            if i >= endpoint.len() || segment_rank(dst[i]) > segment_rank(endpoint[i]) { return .None }
+        }
+        return .Some(std.text.join(endpoint, "/"))
+    }
+    let values: Map<str, str> = Map.new()
+    for i in 1..dst.len() {
+        if i >= endpoint.len() { return .None }
+        let part = dst[i]
+        let rank = segment_rank(part)
+        if rank > segment_rank(endpoint[i]) { return .None }
+        if rank == 0 {
+            values.insert(part[2..part.len() - 1].clone(), std.text.join(endpoint.slice(i, endpoint.len()), "/"))
+            break
+        }
+        if rank == 1 { values.insert(part[1..part.len() - 1].clone(), endpoint[i].clone()) }
+    }
+    let src = rule.path.split("/")
+    let path = ""
+    for i in 1..src.len() {
+        path.push("/")
+        let part = src[i]
+        let rank = segment_rank(part)
+        if rank == 2 { path.push(part); continue }
+        let start: u64 = if rank == 0 { 2 } else { 1 }
+        let value = values.get(part[start..part.len() - 1]) ?? return .None
+        if rank == 1 && (value.is_empty() || value.contains("/") || value.starts_with("{*")) { return .None }
+        path.push(value)
+    }
+    .Some(path)
+}
+
+priv struct Mapping {
+    source: Vec<str>,
+    destination: Vec<str>,
+    matched: bool = false,
+}
+
+priv fn shadowed(plan: GatewayPlan, mappings: Vec<Mapping>, index: u64, path: str) -> bool {
+    if reserved_path(path) { return true }
+    let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let .Some((winner, _)) = gateway_match(plan.router, plan.routes, path, mut spans) else { return true }
+    let rule = plan.routes[index].rule
+    if winner != index && (plan.routes[winner].rule.service != rule.service
+        || !rule.rewrite.is_empty() || !plan.routes[winner].rule.rewrite.is_empty()) { return true }
+    if !path.contains("{") { return false }
+    let candidate = path.split("/")
+    for j in 0..mappings.len() {
+        if j == index || !outranks(mappings[j].source, mappings[index].source)
+            || !overlaps(mappings[j].source, candidate) { continue }
+        let other = plan.routes[j].rule
+        if rule.service != other.service || !other.rewrite.is_empty() || !rule.rewrite.is_empty() { return true }
+    }
+    false
+}
+
+priv fn described_route(owner: Service, route: Route) -> ExposedRoute {
+    ExposedRoute { service: owner.name.clone(), method: route.method.clone(), path: route.path.clone() }
+}
+
+priv fn explicit_surface(c: Catalog, plan: GatewayPlan) -> GatewaySurface {
+    let result = GatewaySurface { gateway: plan.name.clone() }
+    let mappings: Vec<Mapping> = []
+    for item in plan.routes {
+        let rule = item.rule
+        let dst = if rule.rewrite.is_empty() { rule.path.clone() } else { rule.rewrite.clone() }
+        mappings.push(Mapping { source: rule.path.split("/"), destination: dst.split("/") })
+    }
+    for owner in c.services {
+        for route in owner.routes {
+            let endpoint = route.path.split("/")
+            let row = described_route(owner, route)
+            for i in 0..mappings.len() {
+                let rule = plan.routes[i].rule
+                if rule.service != owner.name || !overlaps(mappings[i].destination, endpoint) { continue }
+                mappings[i].matched = true
+                if !row.public_path.is_empty() { continue }
+                row.omitted = true
+                let .Some(path) = invert(rule, mappings[i].destination, endpoint) else { continue }
+                if path.len() > 8192 || shadowed(plan, mappings, i, path) { continue }
+                row.public_path = path
+                row.omitted = false
+            }
+            result.routes.push(row)
+        }
+    }
+    for i in 0..mappings.len() {
+        let rule = plan.routes[i].rule
+        if !mappings[i].matched && c.services.any({ s => s.name == rule.service && !s.routes.is_empty() }) {
+            result.unmatched.push(rule.clone())
+        }
+    }
+    result
+}
+
+priv fn gateway_reaches(c: Catalog, service: str, path: str) -> bool {
+    let .Some(specs) = c.gateways else { return false }
+    let endpoint = path.split("/")
+    for spec in specs {
+        for rule in gateway_rules(c, spec) {
+            if rule.service != service { continue }
+            let dst = if rule.rewrite.is_empty() { rule.path.clone() } else { rule.rewrite.clone() }
+            if overlaps(dst.split("/"), endpoint) { return true }
+        }
+    }
+    false
+}
+
+pub fn Catalog.gateway_surface(c: Catalog, name: str = "") -> GatewaySurface fails { InvalidPlan } {
+    if c.gateways.is_some() || !name.is_empty() {
+        return explicit_surface(c, c.select_gateway(name)?)
+    }
+    c.validate()?
+    let result = GatewaySurface { gateway: "" }
+    for owner in c.services {
+        for route in owner.routes {
+            let row = described_route(owner, route)
+            if public_method(route).is_some() { row.public_path = route.path.clone() }
+            result.routes.push(row)
+        }
+    }
+    result
+}
+
+priv fn gateway_catalog(move c: Catalog, plan: GatewayPlan) -> str {
+    let surface = explicit_surface(c, plan)
+    let index: u64 = 0
+    for owner in mut c.services {
+        for route in mut owner.routes {
+            let row = surface.routes[index]
+            route.public = !row.public_path.is_empty()
+            if route.public { route.path = row.public_path.clone() }
+            index += 1
+        }
+    }
+    std.json.encode(c)
+}
+
+priv fn check_gateway_placement(plan: GatewayPlan, workload: Workload) fails { InvalidPlan } {
+    if !workload.hosted_gateways.contains(plan.name) || plan.routes.any({ r => !workload.hosts(r.rule.service) }) {
+        fail InvalidPlan { reason: "Gateway or target service is not hosted by this workload" }
+    }
+}

@@ -88,6 +88,28 @@ discover | cmp - original
 cat >"$extra" <<'BLOOD'
 namespace library
 
+fn sessions() -> senketsu.Cache { senketsu.Cache { name: "sessions" } }
+fn first_session() -> Option<str>
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { senketsu.CacheError } {
+    let reader = sessions().read()?
+    defer reader.close()
+    let group = reader.scans()
+    let keys = group.scan<str>(senketsu.ScanOptions.default().pattern("user:*"))
+    let .Some(key) = keys.next() else { return .None }
+    .Some(key?)
+}
+fn primary() -> senketsu.CacheScanReader needs { std.sys.Env } fails { senketsu.CacheError } {
+    sessions().read_primary()?
+}
+BLOOD
+discover --locations | jq -e '
+  [.uses[] | select(.kind == "cache")] == [{service:"catalog",kind:"cache",name:"sessions",action:"read"}]
+  and ([.sites[] | select(.name == "sessions") | .operation] | sort) == ["read","read_primary"]
+' >/dev/null
+cat >"$extra" <<'BLOOD'
+namespace library
+
 fn changes() -> senketsu.Topic<str> { senketsu.Topic.utf8("updates").exactly_once() }
 fn watch() -> senketsu.Subscription<str> { changes().subscription("audit") }
 fn message(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {

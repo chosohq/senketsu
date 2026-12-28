@@ -1503,11 +1503,12 @@ priv fn tool_openapi_exposure(i: u64) -> Observation {
     plan.services[1].routes[0].public = tool_bit(i, 1)
     plan.services[1].routes[1].public = tool_bit(i, 2)
     let gateway = tool_bit(i, 4)
+    let surface = plan.gateway_surface() ?? return .Violation
     let methods: Vec<str> = []
     let models: u64 = 0
     for verb in ["GET", "POST"] {
-        for r in plan.services[1].routes {
-            if r.method != verb || r.path != "/books" || (gateway && !r.public) { continue }
+        for r in surface.routes {
+            if r.method != verb || r.path != "/books" || (gateway && r.public_path.is_empty()) { continue }
             methods.push(verb.clone())
             models = models | (if verb == "GET" { 1 } else { 4 })
         }
@@ -1516,6 +1517,42 @@ priv fn tool_openapi_exposure(i: u64) -> Observation {
     let expected = [15u64, 15u64, 15u64, 15u64, 0u64, 11u64, 4u64, 15u64]
     observe(linked == expected[i] && methods.contains("GET") == (i != 4 && i != 6)
         && methods.contains("POST") == (i != 4 && i != 5), gateway && i != 7)
+}
+
+priv fn tool_public_mapping(i: u64) -> Observation {
+    let plan = tool_service_catalog()
+    let service = if tool_bit(i, 1) { "front" } else { "books" }
+    let method = if tool_bit(i, 2) { "PATCH" } else { "GET" }
+    let path = if tool_bit(i, 4) { "/passthrough" } else { "/books" }
+    let selector = if tool_bit(i, 8) { "other" } else { "api" }
+    let rule = GatewayRule { service: "books", path: "/v1", rewrite: "/books" }
+    plan.gateways = .Some([GatewaySpec { name: "api", expose: [rule] }])
+    let surface = plan.gateway_surface(selector) ?? return observe(selector != "api", true)
+    if selector != "api" { return .Violation }
+    let mapped = ""
+    for row in surface.routes {
+        if row.service == service && row.path == path && row.method == method { mapped = row.public_path.clone() }
+    }
+    observe(mapped == (if i == 0 { "/v1" } else { "" }), i != 0)
+}
+
+priv fn tool_public_order(i: u64) -> Observation {
+    let sources = ["/v/{a}/{b}", "/v/{b}/{a}", "/v/{a}", r#"/$key/{b}/{a}"#, "/v/{a}/{b}/{c}"]
+    let plan = tool_service_catalog()
+    let n = i / 2
+    let destination = if i % 2 == 0 { "/s/{a}/{b}" } else { "/s/{b}/{a}" }
+    plan.services[1].routes[0].path = "/s/{shelf}/{id}"
+    plan.gateways = .Some([GatewaySpec { name: "api", expose: [
+        GatewayRule { service: "books", path: sources[n].clone(), rewrite: destination },
+    ] }])
+    let surface = plan.gateway_surface() ?? return observe(n == 2, true)
+    if n == 2 || surface.routes.len() != 3 { return .Violation }
+    let row = surface.routes[0]
+    if n == 4 { return observe(row.omitted && row.public_path.is_empty(), true) }
+    let path = row.public_path.replace("{shelf}", "north").replace("{id}", "42")
+    let args = if (n == 0) == (i % 2 == 0) { "north/42" } else { "42/north" }
+    let prefix = if n == 3 { r#"/$key"# } else { "/v" }
+    observe(row.path == "/s/{shelf}/{id}" && path == "$prefix/$args", false)
 }
 
 priv fn tool_resolve(gateway: bool, caller: str) -> Client needs { std.sys.Env } fails { CallError } {
@@ -1728,6 +1765,8 @@ test "proof tools-openapi-document" {
         assert_inputs("tools-openapi-signature", 384, tool_openapi_signature)
         assert_inputs("tools-openapi-catalog", 16, tool_openapi_catalog)
         assert_inputs("tools-openapi-exposure", 8, tool_openapi_exposure)
+        assert_inputs("tools-openapi-gateway-map", 16, tool_public_mapping)
+        assert_inputs("tools-openapi-order", 10, tool_public_order)
         assert_inputs("tools-openapi-resolution", 32, tool_openapi_resolution)
         assert_inputs("tools-openapi-context", 4, tool_openapi_context)
         assert_inputs("tools-openapi-redirect", 8, tool_openapi_redirect)
@@ -3355,5 +3394,396 @@ test "proof tools-grpc-bidi-open" {
         assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-hook-visibility", ToolDuplex { rule: .Visibility })
         assert_rule<ToolDuplex, ToolEchoCall, ToolEchoOp>("tools-grpc-stream-isolation", ToolDuplex { rule: .Sibling })
         assert_rule<ToolDeadline, ToolBudget, u64>("tools-grpc-stream-deadline", ToolDeadline {})
+    }
+}
+
+priv fn channel_surface(i: u64) -> Observation {
+    let shape = i % 4
+    let pooled = tool_bit(i, 4)
+    let exposed = tool_bit(i, 8)
+    let streaming = tool_bit(i, 16)
+    let taken = tool_bit(i, 32)
+    let names: Set<str> = Set.new()
+    if taken { let _ = names.insert("ShelfCalls") }
+    let accepted = exposed && (shape == 0 || streaming)
+    let emitted = accepted && pooled && names.insert("ShelfCalls")
+    let sends = emitted && tool_bit(shape, 1)
+    let receives = emitted && tool_bit(shape, 2)
+    let expected = i == 12 || (i >= 28 && i <= 31)
+    observe(emitted == expected && sends == (i == 29 || i == 31) && receives == (i == 30 || i == 31), !emitted)
+}
+
+priv fn channel_target(i: u64) -> Observation {
+    let sites = ["https://example.org", "http://127.0.0.1:90/base", "https://example.org/base///",
+        "https://example.org/..", "ftp://example.org/", "https://user@example.org", "https://example.org/?a",
+        "https://example.org/#a", "https://example.org/%2f", "https://example.org:0"]
+    let key = i % sites.len()
+    let allow = i >= sites.len()
+    let expected = key == 0 || key == 2 || (key == 1 && allow)
+    let base = sites[key]
+    let url = http.parse_url(base) ?? return tool_gate(false, expected)
+    let end = url.target.len()
+    while end > 0 && url.target.byte(end - 1) == '/' { end -= 1 }
+    let path = url.target[0..end]
+    let valid = (url.scheme is .Https || allow) && !base.contains("#") && !path.contains("?")
+        && !path.contains("%") && !path.contains("..")
+    if valid && "$path/p.S/Read" != (if key == 0 { "/p.S/Read" } else { "/base/p.S/Read" }) { return .Violation }
+    tool_gate(valid, expected)
+}
+
+priv fn channel_address(i: u64) -> Observation {
+    let addresses: Vec<str> = ["1.1.1.1", "127.0.0.1", "::1", "::ffff:127.0.0.1", "not-an-address"]
+    let a = i % 5
+    let b = (i / 5) % 5
+    let private = i >= 25
+    let expected = if private { a != 4 && b != 4 } else { a == 0 && b == 0 }
+    for n in [a, b] {
+        let ip = addresses[n]
+        if http.parse_ip(ip).is_none() || (!private && http.is_private(ip)) { return tool_gate(false, expected) }
+    }
+    tool_gate(true, expected)
+}
+
+priv fn channel_trust(i: u64) -> Observation {
+    let provided = tool_bit(i, 1)
+    let system_trusted = tool_bit(i, 2)
+    let file_trusted = tool_bit(i, 4)
+    let identity = tool_bit(i, 8)
+    let h2 = tool_bit(i, 16)
+    let roots = if provided { file_trusted } else { system_trusted }
+    let negotiated: u8 = if roots && identity && h2 { 2 } else { 0 }
+    let expected = i == 26 || i == 29 || i == 30 || i == 31
+    observe(negotiated != 1 && (negotiated == 2) == expected, !expected)
+}
+
+priv fn channel_connect(i: u64) -> Observation {
+    let limit = [5u64, 20, std.u64.MAX][i % 3]
+    let dns = [0u64, 3, 10][(i / 3) % 3]
+    let tcp = [0u64, 2, 9][(i / 9) % 3]
+    let tls = [0u64, 4, 10][(i / 27) % 3]
+    let now: u64 = 0
+    let cutoff = std.num.min(10, limit)
+    for elapsed in [dns, tcp, tls] {
+        now += elapsed
+        if now >= cutoff { break }
+    }
+    let result: u8 = if now < cutoff { 0 } else if now >= limit { 4 } else { 14 }
+    let total = dns + tcp + tls
+    let expected: u8 = if i % 3 == 0 && total >= 5 { 4 } else if total >= 10 { 14 } else { 0 }
+    observe(result == expected, result != 0)
+}
+
+priv fn channel_retirement(i: u64) -> Observation {
+    let ages = [0u64, 299, 300, 301]
+    let a = ages[i % 4]
+    let b = ages[(i / 4) % 4]
+    let held = (i / 16) % 3
+    let kept: Vec<u64> = []
+    if a < 300 { kept.push(1) }
+    if b < 300 { kept.push(2) }
+    if kept.len() == 2 { let _ = kept.remove(if a >= b { 0 } else { 1 }) ?? return .Violation }
+    kept.push(3)
+    let closed: Vec<u64> = []
+    for n in 1..=2 { if !kept.contains(n) && held != n { closed.push(n) } }
+    let winner = if a >= 300 && b >= 300 { 0 } else if a < b { 1 } else { 2 }
+    let good = kept.contains(3) && kept.len() <= 2 && kept.contains(1) == (winner == 1)
+        && kept.contains(2) == (winner == 2) && !closed.contains(held)
+    observe(good, held > 0 && held != winner)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ChannelState {
+    a: u8 = 0, b: u8 = 0, pending: bool = false, waiting: bool = false,
+    user: u8 = 0, sibling: u8 = 0, sent: u8 = 0, failed: bool = false,
+    recovered: bool = false, shared: bool = false,
+}
+
+@derive(Copy)
+priv enum ChannelOp { Acquire, Dial, Refuse, Second, Other, Submit, Lose, Next }
+
+@derive(Copy)
+priv struct ChannelCache { recovery: bool }
+
+impl SafetyRule<ChannelState, ChannelOp> for ChannelCache {
+    fn init(_m: Self, mut out: Vec<ChannelState>) { out.push(ChannelState {}) }
+    fn actions(_m: Self, _s: ChannelState, mut out: Vec<ChannelOp>) {
+        for op in [ChannelOp.Acquire, .Dial, .Refuse, .Second, .Other, .Submit, .Lose, .Next] { out.push(op) }
+    }
+    fn step(_m: Self, s: ChannelState, op: ChannelOp) -> Option<ChannelState> {
+        let n = s
+        match op {
+            .Acquire if s.a == 0 && !s.pending && !s.failed => n.pending = true,
+            .Dial if s.pending => {
+                n.a = 1
+                n.user = n.a
+                n.pending = false
+                if s.waiting { n.sibling = n.a; n.shared = true }
+                n.waiting = false
+            },
+            .Refuse if s.pending => { n.pending = false; n.waiting = false },
+            .Second if s.pending => n.waiting = true,
+            .Second if s.a != 0 => { n.sibling = s.a; n.shared = true },
+            .Other => n.b = 2,
+            .Submit if s.user == 1 && s.sent == 0 => n.sent += 1,
+            .Lose if s.a == 1 && s.sent > 0 => {
+                n.a = 0
+                n.user = 0
+                n.sibling = 0
+                n.failed = true
+            },
+            .Next if s.failed && s.a == 0 => { n.a = 3; n.user = n.a; n.recovered = true },
+            _ => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ChannelState) -> Observation {
+        if s.waiting && !s.pending || s.pending && s.a != 0 || s.b != 0 && s.b == s.a { return .Violation }
+        if s.user != s.a || (s.sibling != 0 && s.sibling != s.user) || s.sent > 1 { return .Violation }
+        if m.recovery {
+            if s.failed {
+                return observe(s.sent == 1 && (if s.recovered { s.a == 3 } else { s.a == 0 && s.sibling == 0 }), !s.recovered)
+            }
+        } else if s.b != 0 {
+            if s.waiting { return observe(s.a == 0, true) }
+            if s.shared && s.sibling > 0 { return observe(s.user == s.sibling, false) }
+        }
+        .Pending
+    }
+}
+
+test "proof tools-grpc-callers" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-grpc-callers", 64, channel_surface)
+        assert_inputs("tools-grpc-target", 20, channel_target)
+        assert_inputs("tools-grpc-address", 50, channel_address)
+        assert_inputs("tools-grpc-trust", 32, channel_trust)
+        assert_inputs("tools-grpc-connect", 81, channel_connect)
+        assert_rule<ChannelCache, ChannelState, ChannelOp>("tools-grpc-pool", ChannelCache { recovery: false })
+        assert_inputs("tools-grpc-retire", 48, channel_retirement)
+        assert_rule<ChannelCache, ChannelState, ChannelOp>("tools-grpc-reconnect", ChannelCache { recovery: true })
+    }
+}
+
+priv fn channel_headers(i: u64) -> Observation {
+    let names = ["x-user", "X-User", "x-other", "grpc-timeout", "te", "x bad"]
+    let key = std.text.ascii_lower_str(names[i % 6])
+    let defaults: Map<str, str> = Map.new()
+    defaults.insert("x-user", "client")
+    let first = defaults.clone()
+    let second = defaults.clone()
+    if key.starts_with("grpc-") || key == "te" || key.contains(" ") { return tool_gate(false, i % 6 < 3) }
+    first.insert(key.clone(), "override")
+    if i >= 6 { first.insert(key.clone(), "last") }
+    let actual = first.get("x-user") ?? return .Violation
+    let expected = if i % 6 == 2 { "client" } else if i >= 6 { "last" } else { "override" }
+    observe(i % 6 < 3 && actual == expected && second.lookup("x-user") == .Some("client")
+        && second.lookup("x-other") is .None, i >= 6)
+}
+
+priv fn channel_binary(i: u64) -> Observation {
+    let wire = ["", "AA==", "AA", "AP8Q", "AQI=", "AQI", "!", "AQI==", "A", "a b", "AP_Q"][i]
+    let expected: Vec<Vec<u8>> = [[], [0], [0], [0, 255, 16], [1, 2], [1, 2]]
+    let alphabet = if wire.ends_with("=") { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
+    let value = std.enc.base64_decode_vec(wire, alphabet) ?? return tool_gate(false, i < expected.len())
+    observe(i < expected.len() && value == expected[i] && std.enc.base64_str(value, alphabet) == wire, false)
+}
+
+priv fn channel_info(i: u64) -> Observation {
+    let slots = [0u64, 0u64]
+    let trailers = [0u64, 0u64]
+    let ended = [false, false]
+    let first = i % 4
+    let second = i / 4
+    for n in [1u64, 0u64] {
+        let answer = if n == 0 { first } else { second }
+        if answer == 0 { continue }
+        slots[n] = 200
+        if answer == 1 { ended[n] = true }
+        if answer >= 2 {
+            trailers[n] = n + 1
+            ended[n] = answer == 3
+        }
+    }
+    for n in 0..2 {
+        let answer = if n == 0 { first } else { second }
+        let visible = if ended[n] { trailers[n] } else { 0 }
+        if (slots[n] == 200) != (answer > 0) || visible != (if answer == 3 { n + 1 } else { 0 }) {
+            return .Violation
+        }
+    }
+    observe(true, second < 2)
+}
+
+priv fn channel_error(i: u64) -> Observation {
+    let code = i % 16 + 1
+    let mapped: u64 = match code {
+        1 => 499, 3 | 9 | 11 => 400, 4 => 504, 5 => 404, 6 | 10 => 409, 7 => 403, 8 => 429,
+        12 => 501, 14 => 503, 16 => 401, _ => 500,
+    }
+    let status = if tool_bit(i, 16) { mapped } else { 0 }
+    let has_details = status > 0 && tool_bit(i, 32)
+    let canonical = [499u64, 500, 400, 504, 404, 409, 403, 429, 400, 409, 400, 501, 500, 503, 500, 401]
+    let sent = i % 32 >= 16
+    observe(status == (if sent { canonical[code - 1] } else { 0 }) && has_details == (i >= 48), !sent)
+}
+
+priv fn channel_any(data: [u8]) -> Vec<u64> fails { proto.Error } {
+    let ids: Vec<u64> = []
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(field) {
+        if field.number() != 3 { continue }
+        let raw = r.bytes_view(data, field)?
+        let any = proto.Reader.new(raw, proto.Options.standard())?
+        let url = ""
+        let payload: Vec<u8> = []
+        while any.next(raw)? is .Some(f) {
+            if f.number() == 1 { url = any.string(raw, f)? }
+            if f.number() == 2 { payload = any.bytes(raw, f)? }
+        }
+        if !url.ends_with("/common.Id") { continue }
+        let item = proto.Reader.new(payload, proto.Options.standard())?
+        while item.next(payload)? is .Some(id) {
+            if id.number() == 1 { ids.push(item.uint64(payload, id)?) }
+        }
+    }
+    ids
+}
+
+priv fn channel_details(i: u64) -> Observation {
+    let outer = proto.Writer.new()
+    outer.int32(1, 5)
+    for n in 0..i % 3 {
+        let item = proto.Writer.new()
+        item.uint64(1, 42 - n)
+        let any = proto.Writer.new()
+        any.string(1, if i >= 3 { "type.example/other.Id" } else { "type.example/common.Id" })
+        any.bytes(2, item.finish())
+        outer.bytes(3, any.finish())
+    }
+    if i >= 6 { outer.raw(b"\x1a\x02\x0a") }
+    let values = channel_any(outer.finish()) ?? return tool_gate(false, i < 6)
+    let expected: Vec<u64> = match i { 1 => [42], 2 => [42, 41], _ => [] }
+    observe(i < 6 && values == expected, i >= 3)
+}
+
+priv fn channel_proxy(i: u64) -> Observation {
+    let statuses = [400u64, 401, 403, 404, 429, 502, 503, 504, 500, 200]
+    let key = i % statuses.len()
+    let http_code = statuses[key]
+    let code: u64 = match http_code {
+        400 => 13, 401 => 16, 403 => 7, 404 => 12, 429 | 502 | 503 | 504 => 14, _ => 2,
+    }
+    let kept = if http_code >= 400 { http_code } else { 500 }
+    let text = i >= 10
+    let count = if text { std.num.min(4096u64, 4095 + i % 3) } else { 0 }
+    let want = [13u64, 16, 7, 12, 14, 14, 14, 14, 2, 2]
+    observe(code == want[key] && kept == (if key == 9 { 500 } else { http_code })
+        && (if text { count >= 4095 && count <= 4096 } else { count == 0 }), !text)
+}
+
+priv fn channel_limits(i: u64) -> Observation {
+    let default_limit = [0u64, 30, std.u64.MAX][i % 3]
+    let setting = (i / 3) % 4
+    let budget = match setting { 0 => default_limit, 1 => 10, 2 => 60, _ => std.u64.MAX }
+    let dial = [0u64, 9, 10, 30, 60][i / 12]
+    let remaining: Option<u64> = if budget == std.u64.MAX { .None } else { .Some(budget.saturating_sub(dial)) }
+    let expected = [0u64, 30, std.u64.MAX, 10, 10, 10, 60, 60, 60, std.u64.MAX, std.u64.MAX, std.u64.MAX][i % 12]
+    let ok = match remaining {
+        .None => expected == std.u64.MAX,
+        .Some(0) => expected <= dial,
+        .Some(ms) => ms + dial == expected,
+    }
+    observe(ok, remaining is .Some(0))
+}
+
+priv fn channel_cardinality(i: u64) -> Observation {
+    let messages = i % 3
+    let malformed = tool_bit(i / 3, 1)
+    let late = i >= 6
+    let delivered = 0u64
+    let error = false
+    for _ in 0..messages {
+        if malformed || delivered != 0 { error = true; break }
+        delivered += 1
+    }
+    tool_gate(!error && !late && delivered == 1, i == 1)
+}
+
+test "proof tools-grpc-headers" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("tools-grpc-headers", 12, channel_headers)
+        assert_inputs("tools-grpc-binary", 11, channel_binary)
+        assert_inputs("tools-grpc-info", 16, channel_info)
+        assert_inputs("tools-grpc-error", 64, channel_error)
+        assert_inputs("tools-grpc-details", 9, channel_details)
+        assert_inputs("tools-grpc-proxy", 20, channel_proxy)
+        assert_inputs("tools-grpc-limits", 60, channel_limits)
+        assert_inputs("tools-grpc-cardinality", 12, channel_cardinality)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ChannelFlow {
+    now: u8 = 0, phase: u8 = 0, delivered: u8 = 0, queued: u8 = 0,
+    reset: bool = false, expired: bool = false, ended: bool = false,
+    released: bool = false, sibling: u8 = 0, terminal: u8 = 0,
+}
+
+@derive(Copy)
+priv enum ChannelEvent { Advance, Delay, Buffer, Read, Cancel, Release, Sibling }
+
+@derive(Copy)
+priv struct ChannelStream { timeout: bool }
+
+impl SafetyRule<ChannelFlow, ChannelEvent> for ChannelStream {
+    fn init(_m: Self, mut out: Vec<ChannelFlow>) { out.push(ChannelFlow {}) }
+    fn actions(_m: Self, _s: ChannelFlow, mut out: Vec<ChannelEvent>) {
+        for e in [ChannelEvent.Advance, .Delay, .Buffer, .Read, .Cancel, .Release, .Sibling] { out.push(e) }
+    }
+    fn step(_m: Self, s: ChannelFlow, e: ChannelEvent) -> Option<ChannelFlow> {
+        let n = s
+        match e {
+            .Sibling if s.sibling < 2 => n.sibling += 1,
+            .Release if !s.released => {
+                if !s.ended { n.reset = true }
+                n.queued = 0
+                n.released = true
+            },
+            _ if s.released || s.ended => return .None,
+            .Delay if s.now < 3 => n.now += 1,
+            .Cancel => { n.reset = true; n.ended = true; n.terminal += 1; n.queued = 0 },
+            .Advance if s.phase < 3 && s.now < 3 => n.phase += 1,
+            .Buffer if s.phase == 3 && s.queued + s.delivered < 2 => n.queued += 1,
+            .Read | .Advance if s.now >= 3 => {
+                n.expired = true
+                n.terminal += 1
+                n.reset = true
+                n.ended = true
+            },
+            .Read if s.queued != 0 => { n.queued -= 1; n.delivered += 1 },
+            .Read if s.delivered == 2 => { n.ended = true; n.terminal += 1 },
+            _ => return .None,
+        }
+        if n.delivered != s.delivered && (s.now >= 3 || s.reset || s.released) { n.terminal = 2 }
+        .Some(n)
+    }
+    fn audit(m: Self, s: ChannelFlow) -> Observation {
+        if s.terminal > 1 || s.delivered + s.queued > 2 || (s.ended && s.terminal != 1) { return .Violation }
+        if s.expired && (s.now != 3 || !s.ended || !s.reset) { return .Violation }
+        if m.timeout && s.ended {
+            if s.expired { return observe(s.terminal == 1, true) }
+            if !s.reset { return observe(s.now < 3 && s.delivered == 2, false) }
+        }
+        if !m.timeout && s.released && s.sibling == 2 {
+            return observe(s.queued == 0 && (s.reset || s.delivered == 2), s.reset)
+        }
+        .Pending
+    }
+}
+
+test "proof tools-grpc-expiry" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ChannelStream, ChannelFlow, ChannelEvent>("tools-grpc-expiry", ChannelStream { timeout: true })
+        assert_rule<ChannelStream, ChannelFlow, ChannelEvent>("tools-grpc-release", ChannelStream { timeout: false })
     }
 }

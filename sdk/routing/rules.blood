@@ -1,6 +1,7 @@
 namespace senketsu
 
 @derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
 pub struct GatewayRule {
     pub service: str,
     pub path: str,
@@ -8,6 +9,7 @@ pub struct GatewayRule {
 }
 
 pub struct GatewayPlan {
+    priv name: str = "",
     priv router: http.Router,
     priv routes: Vec<GatewayRoute>,
     priv recording: Vec<Option<RecordingPolicy>>,
@@ -108,6 +110,11 @@ priv fn compile_rewrite(rule: GatewayRule, source: Vec<Capture>) -> Rewrite fail
 
 pub fn Catalog.gateway(c: Catalog, rules: Vec<GatewayRule>) -> GatewayPlan fails { InvalidPlan } {
     c.validate()?
+    if c.gateways.is_some() { fail InvalidPlan { reason: "Select a declared gateway" } }
+    compile_gateway(c, rules)?
+}
+
+priv fn compile_gateway(c: Catalog, rules: Vec<GatewayRule>) -> GatewayPlan fails { InvalidPlan } {
     let services: Map<str, u64> = Map.new()
     let recording: Vec<Option<RecordingPolicy>> = []
     for service in c.services {
@@ -153,33 +160,53 @@ priv fn raw_captures(path: [u8], captures: Vec<Capture>, mut spans: [http.ParamS
     }
 }
 
+priv fn gateway_match(router: http.Router, routes: Vec<GatewayRoute>, path: [u8], mut spans: [http.ParamSpan; 16]) -> Option<(u64, u8)> {
+    let encoded = needs_key(path)
+    let found = if encoded {
+        let key = match_key(path)
+        router.match_bytes(.Get, key, mut spans)
+    } else {
+        router.match_bytes(.Get, path, mut spans)
+    }
+    let .Found { index, param_count } = found else { return .None }
+    if encoded { raw_captures(path, routes[index].captures, mut spans) }
+    .Some((index, param_count))
+}
+
 pub layer Gateway.Explicit(move plan: GatewayPlan): http.App needs { Application, Telemetry, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
 
     fn handle(mut req: http.Request) -> http.Response {
-        if !valid_gateway_path(req) { return http.Response.text(400, "invalid_argument") }
-        if reserved_path(req.path()) { return http.Response.status(404) }
-        let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
-        let encoded = needs_key(req.path())
-        let found = if encoded {
-            let key = match_key(req.path())
-            plan.router.match_bytes(.Get, key, mut spans)
-        } else {
-            plan.router.match_bytes(.Get, req.path(), mut spans)
-        }
-        let .Found { index, param_count } = found else { return http.Response.status(404) }
-        let route = plan.routes[index]
-        if encoded { raw_captures(req.path(), route.captures, mut spans) }
-        req.match_status = 200
-        req.route_id = index.to_u32()
-        req.param_count = param_count
-        req.pattern = route.rule.path.clone()
-        req.allow = ""
-        for i in 0..param_count.to_u64() {
-            req.params[i] = std.bytes.Span { off: req.head.target.off + spans[i].off, len: spans[i].len }
-        }
-        gateway_call(route.rule.service, mut req, route.destination, plan.policy, plan.hooks, plan.recording[route.owner])
+        dispatch_gateway(mut req, plan.router, plan.routes, plan.recording, plan.policy, plan.hooks)
     }
+}
+
+priv layer NamedGateway(move router: http.Router, move table: Vec<GatewayRoute>, move recording: Vec<Option<RecordingPolicy>>)
+    : http.App needs { Application, Telemetry, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_gateway(mut req, router, table, recording, GatewayPolicy {}, [])
+    }
+}
+
+priv fn dispatch_gateway(mut req: http.Request, router: http.Router, routes: Vec<GatewayRoute>,
+    recording: Vec<Option<RecordingPolicy>>, policy: GatewayPolicy, hooks: Vec<GatewayHook>) -> http.Response
+    needs { Application, Telemetry, std.sys.Clock, std.sys.Random } {
+    if !valid_gateway_path(req) { return http.Response.text(400, "invalid_argument") }
+    if reserved_path(req.path()) { return http.Response.status(404) }
+    let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let .Some((index, param_count)) = gateway_match(router, routes, req.path(), mut spans) else { return http.Response.status(404) }
+    let route = routes[index]
+    req.match_status = 200
+    req.route_id = index.to_u32()
+    req.param_count = param_count
+    req.pattern = route.rule.path.clone()
+    req.allow = ""
+    for i in 0..param_count.to_u64() {
+        req.params[i] = std.bytes.Span { off: req.head.target.off + spans[i].off, len: spans[i].len }
+    }
+    gateway_call(route.rule.service, mut req, route.destination, policy, hooks, recording[route.owner])
 }
 
 priv fn forward_gateway(service: str, mut req: http.Request, mut ctx: Context, destination: Rewrite) -> http.Response

@@ -2,8 +2,16 @@ namespace senketsu
 
 pub fn broker_inspection_schema(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Env } fails { pg.Error } {
     if external_security() { fail .Config("Broker inspection requires local development") }
+    let operator = std.sys.Env.var("SENKETSU_OPERATOR_SCOPE")
     let _ = db.simple_query(r"
         SELECT pg_advisory_xact_lock(1838572808, 3);
+        DO $privacy$
+        BEGIN
+            IF current_schema()='public' AND to_regclass('senketsu_operator.payloads') IS NOT NULL THEN
+                DELETE FROM senketsu_operator.payloads WHERE NOT OPERATOR_ENABLED OR expires<=statement_timestamp();
+            END IF;
+        END;
+        $privacy$;
         CREATE TABLE IF NOT EXISTS senketsu_delivery_history (
             event_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
             topic text NOT NULL,
@@ -24,7 +32,8 @@ pub fn broker_inspection_schema(mut db: pg.Conn) needs { std.sys.Net, std.sys.Po
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 item := OLD;
-                event := CASE WHEN OLD.lease_token IS NOT NULL AND OLD.lease_until > statement_timestamp()
+                event := CASE WHEN OLD.discarding THEN 'discarded'
+                              WHEN OLD.lease_token IS NOT NULL AND OLD.lease_until > statement_timestamp()
                               THEN 'acknowledged'
                               WHEN OLD.dead_at <= statement_timestamp()
                                 OR (OLD.attempt > 0 AND OLD.available_at > statement_timestamp()
@@ -33,6 +42,7 @@ pub fn broker_inspection_schema(mut db: pg.Conn) needs { std.sys.Net, std.sys.Po
             ELSE
                 item := NEW;
                 IF TG_OP = 'INSERT' THEN event := 'published';
+                ELSIF NEW.discarding THEN RETURN NULL;
                 ELSIF NEW.attempt = 0 AND OLD.attempt > 0 THEN event := 'released';
                 ELSIF NEW.attempt > OLD.attempt THEN event := 'claimed';
                 ELSIF NEW.lease_token IS NULL AND NEW.dead_at IS NOT NULL THEN event := 'failed';
@@ -56,7 +66,10 @@ pub fn broker_inspection_schema(mut db: pg.Conn) needs { std.sys.Net, std.sys.Po
         CREATE TRIGGER senketsu_record_delivery
           AFTER INSERT OR UPDATE OF attempt,lease_token,dead_at OR DELETE ON senketsu_deliveries
           FOR EACH ROW EXECUTE FUNCTION senketsu_record_delivery();
-    ")?
+    ".replace("OPERATOR_ENABLED", if operator.is_some() && operator_local() { "true" } else { "false" }))?
+    if operator is .Some(scope) {
+        install_operator(mut db, scope)?
+    }
 }
 
 @derive(std.Json)
@@ -114,6 +127,7 @@ priv fn queue_snapshot<T>(sub: Subscription<T>, mut db: pg.Conn, req: QueueReque
                      WHEN available_at > statement_timestamp() THEN 'delayed'
                      ELSE 'waiting' END AS state
             FROM senketsu_deliveries WHERE topic=$1 AND subscription=$2
+                AND (NOT discarding OR lease_until > statement_timestamp())
         ), counts AS (
             SELECT count(*) FILTER (WHERE state IN ('waiting','delayed')) AS waiting,
                 count(*) FILTER (WHERE state='active') AS active,
@@ -141,7 +155,7 @@ priv fn queue_snapshot<T>(sub: Subscription<T>, mut db: pg.Conn, req: QueueReque
             SELECT message_id::text AS id, state, attempt, (extract(epoch FROM at_time)*1000)::bigint AS at_ms, bytes, trace_id
             FROM events ORDER BY rank NULLS FIRST LIMIT $5
         )
-        SELECT json_build_object('topic',s.topic,'subscription',s.name,'paused',s.paused,'can_control',$6::boolean,
+        SELECT json_build_object('topic',s.topic,'subscription',s.name,'paused',s.paused OR s.topic_paused,'can_control',$6::boolean,
             'waiting',counts.waiting,'active',counts.active,'failed',counts.failed,
             'entries',coalesce((SELECT json_agg(page) FROM page),'[]'))::text
         FROM senketsu_subscriptions s CROSS JOIN counts WHERE s.topic=$1 AND s.name=$2",

@@ -28,40 +28,6 @@ fn Context.begin_publish(mut ctx: Context, name: str) needs { std.sys.Clock } {
     })
 }
 
-pub fn Topic.publish_traced<T>(topic: Topic<T>, mut db: pg.Conn, mut ctx: Context, data: T,
-    policy: TopicPolicy = TopicPolicy {}, ordering_key: Option<str> = .None, meta: Option<MessageContext> = .None)
-    -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
-    broker_check_name(topic.name, true)?
-    if ordering_key is .Some(key) { broker_check_key(key)? }
-    let outgoing = meta ?? ctx.message()
-    if !outgoing.valid() { fail .Config("invalid message context") }
-    let payload = broker_payload(topic, data)?
-    ctx.begin_publish(topic.name)
-    outgoing.traceparent = ctx.traceparent()
-    let budget = TopicBudget {}
-    budget.record(mut ctx, policy, topic.wire, topic.name, .Publish, payload)
-    let result = try topic.enqueue(mut db, move payload, ordering_key ?? "", outgoing)
-    ctx.end(result.is_ok())
-    result?
-}
-
-pub fn Topic.publish_batch_traced<T>(topic: Topic<T>, mut db: pg.Conn, mut ctx: Context,
-    items: [Publication<T>], policy: TopicPolicy = TopicPolicy {}) -> Vec<Result<i64, pg.Error>>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
-    broker_check_name(topic.name, true)?
-    if items.is_empty() { return [] }
-    ctx.begin_publish(topic.name)
-    let parent = ctx.traceparent()
-    let budget = TopicBudget {}
-    let result = try topic.send_batch(mut db, items, parent, |i: u64, payload: [u8]| {
-        let index: Option<u64> = if items.len() > 1 { .Some(i) } else { .None }
-        budget.record(mut ctx, policy, topic.wire, topic.name, .Publish, payload, index)
-    })
-    let ok = match result { .Ok(ids) => !ids.any({ id => id.is_err() }), .Err(_) => false }
-    ctx.end(ok)
-    result?
-}
-
 fn Context.start_delivery(mut ctx: Context, parent: str, policy: TopicPolicy, wire: str,
     topic: str, subscription: str, data: [u8]) needs { std.sys.Clock } {
     if std.log.SpanContext.parse_traceparent(parent) is .Some(p) {
@@ -71,29 +37,4 @@ fn Context.start_delivery(mut ctx: Context, parent: str, policy: TopicPolicy, wi
     }
     let budget = TopicBudget {}
     budget.record(mut ctx, policy, wire, topic, .Delivery(subscription.clone()), data)
-}
-
-pub fn Subscription.claim_traced<T>(sub: Subscription<T>, mut db: pg.Conn, service: str,
-    policy: TopicPolicy = TopicPolicy {}) -> Option<(Delivery<T>, Context)>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { pg.Error } {
-    let ctx = consumer_context(service, sub.name, "") ?? fail pg.Error.Config("Trace unavailable")
-    let .Some(msg) = sub.claim(mut db)? else { return .None }
-    ctx.start_delivery(msg.meta.traceparent, policy, sub.topic.wire, msg.receipt.topic, msg.receipt.subscription, msg.raw_data)
-    .Some((move msg, move ctx))
-}
-
-@inline
-pub fn Subscription.deliver_traced<T>(sub: Subscription<T>, mut db: pg.Conn, service: str, policy: TopicPolicy,
-    handle: (mut pg.Conn, Delivery<T>, mut Context) -> () from { handle } fails E) -> DeliveryStatus
-    needs { Telemetry, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { pg.Error, E } {
-    let .Some((msg, ctx)) = sub.claim_traced(mut db, service, policy)? else { return .Idle }
-    let status: u16 = 503
-    defer { Telemetry.record(ctx.finish(status)) }
-    {
-        errdefer { let _ = msg.retry(mut db, "handler-error") ?? false }
-        handle(mut db, msg, mut ctx)?
-    }
-    if !msg.ack(mut db)? { return .Stale }
-    status = 200
-    .Acked
 }

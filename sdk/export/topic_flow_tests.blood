@@ -236,3 +236,58 @@ test "topic bridge redacts only the JSON data, retains envelope metadata and ref
         assert cloud_delivery_data(r#"{"data":1,"d\u0061ta":2}"#, true).is_empty()
     }
 }
+
+test "traced sends reach private history without sharing capture permission or copies" {
+    provide { std.sys.Host } {
+        if !test_services_available() { return }
+        let owner = TestScope.create(Database { name: "shop" })?
+        defer owner.close()?
+        let data = owner.data()?
+        let db = data.open()?
+        defer db.close()
+        let topic = Topic.new<SaleEvent>("sales.new")
+        let sub = topic.subscription("ship")
+        sub.register(mut db)?
+        let history = BrokerCommand { action: "history", topic: topic.name.clone() }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SENKETSU_DEV", "1")
+            std.sys.Env.Test.set("SENKETSU_PUBSUB", "1")
+            let binding = OperatorScope {
+                database: data.id(), workspace: "a".repeat(64), epoch: "b".repeat(32),
+                topics: [.{ name: topic.name.clone(), subscriptions: [.{ name: sub.name.clone(), service: "orders" }] }],
+            }
+            for capture in [false, true] {
+                if capture { binding.topics[0].capture = .Some(BrokerProjection { fields: ["billing"] }) }
+                let scope = std.json.encode(binding)
+                std.sys.Env.Test.set("SENKETSU_OPERATOR_SCOPE", scope)
+                install_operator(mut db, scope)?
+                let ctx = Context.start(RequestInfo { service: "orders", method: "POST", pattern: "/orders" })?
+                let policy = topic_test_policy()
+                let id = topic.publish_traced(mut db, mut ctx, SaleEvent {}, policy)?
+                let items = [Publication { data: SaleEvent {} }, Publication { data: SaleEvent {} }]
+                let ids = topic.publish_batch_traced(mut db, mut ctx, items, policy)?
+                let trace = std.json.encode(ctx.finish(200))
+                assert trace.contains("ship-visible") && !trace.contains("bill-visible") && !trace.contains("canary")
+                let rows = broker_operator(mut db, history, false)?
+                for key in [id, ids[0].clone()?, ids[1].clone()?] {
+                    assert rows.contains("\"$key\"")
+                    let .Some(msg) = sub.claim(mut db)? else { assert false; return }
+                    assert msg.id == key && msg.data == SaleEvent {} && msg.ack(mut db)?
+                }
+                assert !rows.contains("visible") && !rows.contains("canary")
+                assert (try broker_operator(mut db, history, true)).is_err()
+                let copies = db.query("SELECT projection::text FROM senketsu_operator.payloads", [], 0, .None)?
+                assert copies.rows.len() == (if capture { 3 } else { 0 })
+                for row in copies.rows {
+                    let text = broker_column(row, 0)?
+                    assert text.contains("bill-visible") && !text.contains("ship-visible") && !text.contains("canary")
+                }
+            }
+            std.sys.Env.Test.set("SENKETSU_OPERATOR_READ", "1")
+            let allowed = broker_operator(mut db, history, true)?
+            assert allowed.contains("bill-visible") && !allowed.contains("ship-visible") && !allowed.contains("canary")
+            std.sys.Env.Test.set("SENKETSU_REDACT", "1")
+            assert (try broker_operator(mut db, history, true)).is_err()
+        }
+    }
+}

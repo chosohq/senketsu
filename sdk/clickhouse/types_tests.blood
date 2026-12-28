@@ -1,0 +1,120 @@
+namespace senketsu
+
+priv fn clickhouse_scalar_examples() -> Vec<(str, ClickHouseType)> {
+    [
+        ("Bool", .Bool), ("Int8", .Int8), ("Int16", .Int16), ("Int32", .Int32),
+        ("Int64", .Int64), ("Int128", .Int128), ("Int256", .Int256),
+        ("UInt8", .UInt8), ("UInt16", .UInt16), ("UInt32", .UInt32), ("UInt64", .UInt64),
+        ("UInt128", .UInt128), ("UInt256", .UInt256), ("Float32", .Float32), ("Float64", .Float64),
+        ("BFloat16", .BFloat16), ("String", .String), ("FixedString(17)", .FixedString(17)),
+        ("UUID", .Uuid), ("Date", .Date), ("Date32", .Date32), ("DateTime", .DateTime(.None)),
+        ("DateTime('Europe/Oslo')", .DateTime(.Some("Europe/Oslo"))),
+        ("DateTime64(3, 'UTC')", .DateTime64(3, .Some("UTC"))), ("DateTime64(6)", .DateTime64(6, .None)),
+        ("Time", .Time), ("Time64(3)", .Time64(3)), ("IPv4", .Ipv4), ("IPv6", .Ipv6),
+        ("JSON", .Json), ("Nothing", .Nothing), ("Decimal(10, 2)", .Decimal { precision: 10, scale: 2 }),
+    ]
+}
+
+test "clickhouse column scalar names resolve to wire types and canonical names" {
+    for (name, expected) in clickhouse_scalar_examples() {
+        let ty = ClickHouseType.parse(name)?
+        assert ty == expected
+        assert ty.display() == name
+        assert !ty.is_nullable()
+    }
+    assert ClickHouseType.parse("IntervalSecond")? is .Interval
+    assert ClickHouseType.parse("IntervalMicrosecond")?.display() == "Int64"
+    assert ClickHouseType.parse("Boolean")? is .Bool
+}
+
+test "clickhouse column aliases wrappers and aggregate parameters normalize recursively" {
+    for (name, display) in [
+        ("Decimal(12)", "Decimal(12, 0)"),
+        ("Decimal32(2)", "Decimal(9, 2)"),
+        ("Decimal64(4)", "Decimal(18, 4)"),
+        ("Decimal128(9)", "Decimal(38, 9)"),
+        ("Decimal256(0)", "Decimal(76, 0)"),
+        ("LowCardinality(Nullable(String))", "Nullable(String)"),
+        ("Nested(x UInt32, y String)", "Array(Tuple(x UInt32, y String))"),
+        ("SimpleAggregateFunction(anyLast, Nullable(String))", "Nullable(String)"),
+        ("SimpleAggregateFunction(quantiles(0.5, 0.9), Array(Float64))", "Array(Float64)"),
+        ("Object('json')", "JSON"),
+        ("JSON(max_dynamic_paths = 10)", "JSON"),
+        ("Point", "Tuple(Float64, Float64)"),
+        ("LineString", "Array(Tuple(Float64, Float64))"),
+        ("Ring", "Array(Tuple(Float64, Float64))"),
+        ("Polygon", "Array(Array(Tuple(Float64, Float64)))"),
+        ("MultiLineString", "Array(Array(Tuple(Float64, Float64)))"),
+        ("MultiPolygon", "Array(Array(Array(Tuple(Float64, Float64))))"),
+        (" \nMap ( String,\t Array( Tuple ( UInt8 ,Nullable( Float64 ))))\r", "Map(String, Array(Tuple(UInt8, Nullable(Float64))))"),
+    ] {
+        let ty = ClickHouseType.parse(name)?
+        assert ty.display() == display
+        assert ty == ClickHouseType.parse(display)?
+    }
+    assert ClickHouseType.parse("LowCardinality(Nullable(String))")?.is_nullable()
+    assert !ClickHouseType.parse("Array(Nullable(String))")?.is_nullable()
+}
+
+test "clickhouse column tuple names enum labels and zones decode escaped utf8" {
+    let tuple = ClickHouseType.parse(r#"Tuple(`a``b` String, "名""前" Array(UInt8), UUID, "DateTime"('UTC'))"#)?
+    assert tuple == .Tuple([
+        (.Some("a`b"), .String), (.Some("名\"前"), .Array(.UInt8)), (.None, .Uuid), (.None, .DateTime(.Some("UTC"))),
+    ])
+    assert tuple.display() == "Tuple(a`b String, 名\"前 Array(UInt8), UUID, DateTime('UTC'))"
+    let tiny = ClickHouseType.parse(r"Enum8('a' = 1, 'b\'c' = -2, 'a''b' = -128, '東京' = 127)")?
+    assert tiny == .Enum8([("a", 1), ("b'c", -2), ("a'b", -128), ("東京", 127)])
+    assert tiny.display() == r"Enum8('a' = 1, 'b\'c' = -2, 'a\'b' = -128, '東京' = 127)"
+    let wide = ClickHouseType.parse(r"Enum16('x'=-32768,'é'=32767)")?
+    assert wide == .Enum16([("x", -32768), ("é", 32767)])
+    assert wide.display() == "Enum16('x' = -32768, 'é' = 32767)"
+    let escapes = ClickHouseType.parse(r"DateTime('\n\t\r\0\b\f\\\x\é')")?
+    assert escapes == .DateTime(.Some("\n\t\r\0\x08\x0c\\xé"))
+    assert ClickHouseType.parse("DateTime64(0, 'a''b')")?.display() == r"DateTime64(0, 'a\'b')"
+}
+
+test "clickhouse column opaque arguments balance only outside quotes and preserve variant order" {
+    let opaque = r#"AggregateFunction (anyNested(')(', `a``)`, "«(»"), UInt64)"#
+    let ty = ClickHouseType.parse(" Variant (String, $opaque , Dynamic, UInt64) ")?
+    assert ty == .Variant([.String, .Unsupported(opaque.clone()), .Unsupported("Dynamic"), .UInt64])
+    assert ty.display() == "Variant(String, $opaque, Dynamic, UInt64)"
+    assert ClickHouseType.parse("SomeFutureType('é', x(1))")? == .Unsupported("SomeFutureType('é', x(1))")
+    assert ClickHouseType.parse("SimpleAggregateFunction(f(')', g(1, '(')), JSON(x Tuple(String)))")? is .Json
+}
+
+test "clickhouse column malformed signatures and numeric overflow are decode failures" {
+    for name in [
+        "", "  ", "Nope", "int8", "UInt8()", "String String", "UInt8\0", "é", "Tuple(名 String)",
+        "Array(UInt8", "Map(String)", "Map(UInt8,)", "Map(UInt8, String, Bool)", "Nullable()", "Nested()",
+        "Tuple()", "Tuple(a String,)", "Variant()", "Variant(,Bool)", "Tuple(`name String)", "Tuple(\"x\"UInt8)",
+        "LowCardinality", "SimpleAggregateFunction(f(1) String)", "Object", "Object('unclosed)",
+        "AggregateFunction((',')", "Dynamic(é", "JSON('é\\", "DateTime(UTC)", "DateTime()", "DateTime64",
+        "DateTime64(3,)", "DateTime64(256)", "Time64(-1)", "Time64(+1)", "Decimal()", "Decimal(1,)",
+        "Decimal(-1)", "Decimal64(256)", "Decimal256(3, 4)", "Decimal(2, -1)", "Decimal(2, 99999999999999999999)",
+        "FixedString(-1)", "FixedString(9223372036854775808)", "FixedString(١)", "Enum8()", "Enum8('x'=128)",
+        "Enum8('x'=-129)", "Enum16('x'=32768)", "Enum16('x'=-32769)", "Enum16('x'=-)", "Enum8(x=0)",
+        "Enum8('x' = 0,)", "Enum8('é' = 1.5)", "Enum8('x' 7)", "Enum8('x'=0) extra",
+    ] {
+        assert (try ClickHouseType.parse(name)) is .Err(.Decode(_))
+    }
+    assert ClickHouseType.parse("FixedString(9223372036854775807)")? == .FixedString(9223372036854775807)
+    assert ClickHouseType.parse("DateTime64(255)")? == .DateTime64(255, .None)
+    assert ClickHouseType.parse("Decimal(255, 255)")? == .Decimal { precision: 255, scale: 255 }
+    let .Err(.Decode(reason)) = try ClickHouseType.parse("DateTime('é')x") else { assert false; return }
+    assert reason.contains("offset 14") && reason.contains("unexpected trailing input")
+    assert ClickHouseType.parse("UInt8")? is .UInt8
+}
+
+test "clickhouse column parser caps name bytes and counts nested types before recursion" {
+    let deepest = "${"Array(".repeat(127)}UInt8${")".repeat(127)}"
+    assert ClickHouseType.parse(deepest)?.display() == deepest
+    for wrapper in ["Array(", "Nullable(", "Map(String, ", "Variant(String, ", "Tuple(a ", "Nested(x ", "LowCardinality(", "SimpleAggregateFunction(sum, "] {
+        let too_deep = "${wrapper.repeat(128)}UInt8${")".repeat(128)}"
+        let .Err(.Decode(reason)) = try ClickHouseType.parse(too_deep) else { assert false; return }
+        assert reason.contains("nested more than 128")
+    }
+    assert (try ClickHouseType.parse("Array(".repeat(1_000_000))) is .Err(.Decode(_))
+    let limit = " ".repeat(1_048_571)
+    assert ClickHouseType.parse("UInt8$limit")? is .UInt8
+    assert (try ClickHouseType.parse("UInt8$limit ")) is .Err(.Decode(_))
+}
