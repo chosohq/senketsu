@@ -1,0 +1,186 @@
+namespace appcli.proofcheck
+
+const DIRECTORY: str = "sdk/verification"
+const PREFIX: str = "senketsu.proof "
+const CONTROL: str = "senketsu.removing exclusive access permits two create winners"
+
+pub struct Error { message: str }
+fn problem(message: str) -> Error { Error { message: message.clone() } }
+
+pub struct Inventory {
+    rules: Map<str, str> = Map.new(),
+    tests: Map<str, Vec<str>> = Map.new(),
+}
+
+struct Index {
+    inventory: Inventory = Inventory {},
+    bindings: Set<str> = Set.new(),
+    mapped: Set<str> = Set.new(),
+    sources: Map<str, Vec<bool>> = Map.new(),
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 16 * 1024 * 1024) ?? fail problem("Cannot read $path")
+    data.to_str() ?? fail problem("Invalid UTF-8 in $path")
+}
+
+priv fn identifier(s: str) -> bool {
+    if s.is_empty() || !std.text.is_ascii_lower(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' { return false }
+    }
+    true
+}
+
+fn areas(registry: str, files: Vec<str>) -> Vec<str> fails { Error } {
+    let names = registry.lines()
+    let required = Set.new<str>()
+    if names.is_empty() { fail problem("Empty area registry") }
+    for area in names {
+        if !identifier(area) || !required.insert(area.clone()) { fail problem("Invalid or duplicate area: $area") }
+    }
+    for file in files {
+        if file == "proof_tests.blood" { continue }
+        for suffix in [".md", "_tests.blood"] {
+            if file.ends_with(suffix) && !required.contains(file[..file.len() - suffix.len()]) {
+                fail problem("Unregistered inventory file: $file")
+            }
+        }
+    }
+    for area in names {
+        for file in ["$area.md", "${area}_tests.blood"] {
+            if !files.contains(file) { fail problem("Missing inventory file: $file") }
+        }
+    }
+    names
+}
+
+fn positive(s: str) -> u64 {
+    if s.is_empty() || s.byte(0) == '0' { return 0 }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return 0 } }
+    std.num.parse_u64(s) ?? 0
+}
+
+priv fn anchor(mut index: Index, id: str, location: str) needs { std.sys.Fs } fails { Error } {
+    let invalid = problem("Invalid source for $id")
+    let pair = std.text.split_once(location, ":") ?? fail invalid
+    let path = pair.before
+    let line = positive(pair.after)
+    if path.is_empty() || path.starts_with("/") || path.contains("..") || line == 0 { fail invalid }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '/' && b != '-' { fail invalid }
+    }
+    if !index.sources.contains(path) {
+        let text = read(path)?
+        let used = [nonblank(s) for s in text.split_views("\n")]
+        index.sources.insert(path.clone(), move used)
+    }
+    let .Some(lines) = index.sources.get_view(path) else { fail invalid }
+    if line > lines.len() || !lines[line - 1] { fail problem("Missing source for $id: $location") }
+}
+
+fn add_rules(mut index: Index, area: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let rows = 0u64
+    for row in text.split("\n") {
+        if !row.starts_with("|") { continue }
+        rows += 1
+        if rows <= 2 {
+            if !row.contains(if rows == 1 { "Rule" } else { "---" }) { fail problem("Missing inventory for $area") }
+            continue
+        }
+        let columns = row.split("|")
+        let malformed = problem("Malformed rule in $area: $row")
+        if columns.len() != 5 { fail malformed }
+        let id = columns[1].trim()
+        let source = columns[2].trim()
+        if !identifier(id) || !id.starts_with("$area-") || columns[3].trim().is_empty()
+            || row != "| $id | $source |${columns[3]}|" || !columns[3].starts_with(" ") || !columns[3].ends_with(" ") {
+            fail malformed
+        }
+        anchor(mut index, id, source)?
+        if index.inventory.rules.contains(id) { fail problem("Duplicate $id") }
+        index.inventory.rules.insert(id.clone(), area.clone())
+    }
+    if rows <= 2 { fail problem("Missing inventory for $area") }
+}
+
+priv fn bind(mut index: Index, area: str, name: str, line: str) fails { Error } {
+    let bad = problem("Malformed mapping in $area: $line")
+    let call = std.text.split_once(line, "(\"") ?? fail bad
+    let args = std.text.split_once(call.after, "\", ") ?? fail bad
+    let id = args.before
+    let model = std.text.strip_suffix(args.after, ")") ?? fail bad
+    let engine = call.before
+    let binding = if engine == "assert_inputs" {
+        let pair = std.text.split_once(model, ",") ?? fail bad
+        pair.after.clone()
+    } else {
+        if !engine.starts_with("assert_rule<") || !engine.ends_with(">") || engine.contains("(") || engine.contains(")") { fail bad }
+        "$engine$model"
+    }
+    if name.is_empty() || index.inventory.rules.get_cloned(id) != .Some(area.clone()) {
+        fail problem("Uninventoried mapping: $id")
+    }
+    let key = ""
+    for c in binding.chars() {
+        if !space(c) { std.text.push_char(mut key, c) }
+    }
+    if key.is_empty() || model.trim().is_empty() { fail bad }
+    if !index.bindings.insert(key.clone()) { fail problem("Duplicate model: $key") }
+    if !index.mapped.insert(id.clone()) { fail problem("Duplicate mapping for $id") }
+    let slot = index.inventory.tests.index_of(name) ?? fail bad
+    index.inventory.tests.push_at(slot, id.clone())
+}
+
+priv fn space(c: std.text.Char) -> bool {
+    c == 0xfeff || (c != 0x85 && std.text.is_whitespace(c))
+}
+
+priv fn nonblank(s: str) -> bool {
+    for c in s.chars() { if !space(c) { return true } }
+    false
+}
+
+fn add_models(mut index: Index, area: str, text: str) fails { Error } {
+    let name = ""
+    for line in text.split("\n") {
+        if line.starts_with("test ") || line == "}" { name = "" }
+        if line.starts_with("test \"proof ") {
+            let bad = problem("Malformed proof test: $line")
+            let id = std.text.strip_suffix(line["test \"proof ".len()..], "\" {") ?? fail bad
+            if !identifier(id) { fail bad }
+            name = "$PREFIX$id"
+            if index.inventory.tests.contains(name) { fail problem("Duplicate $name") }
+            index.inventory.tests.insert(name.clone(), [])
+        }
+        let trimmed = line.trim_start_view()
+        if trimmed.starts_with("assert_inputs(") || trimmed.starts_with("assert_rule<") {
+            bind(mut index, area, name, trimmed)?
+        }
+    }
+}
+
+fn finish(move index: Index) -> Inventory fails { Error } {
+    if index.inventory.rules.is_empty() { fail problem("Empty rule inventory") }
+    for id in index.inventory.rules.keys_view() {
+        if !index.mapped.contains(id) { fail problem("Missing proof for $id") }
+    }
+    for name in index.inventory.tests.keys_view() {
+        let ids = index.inventory.tests.get_cloned(name) ?? []
+        if ids.is_empty() || name != "$PREFIX${ids[0]}" { fail problem("Empty or misnamed test: $name") }
+    }
+    move index.inventory
+}
+
+pub fn inventory() -> Inventory needs { std.sys.Fs } fails { Error } {
+    let files = std.sys.Fs.list(DIRECTORY) ?? fail problem("Cannot list $DIRECTORY")
+    let names = areas(read("$DIRECTORY/areas.txt")?, [file.name.clone() for file in files])?
+    let index = Index {}
+    for area in names {
+        add_rules(mut index, area, read("$DIRECTORY/$area.md")?)?
+        add_models(mut index, area, read("$DIRECTORY/${area}_tests.blood")?)?
+    }
+    finish(move index)?
+}
