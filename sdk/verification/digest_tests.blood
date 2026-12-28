@@ -1,0 +1,154 @@
+namespace senketsu
+
+@derive(Copy, Eq, Hash)
+priv enum DigestStep { Allocate, Method, Init, Caller, Update, Lookup, Size, Finish, Free, Done }
+
+@derive(Copy, Eq, Hash)
+priv struct DigestState {
+    step: DigestStep = .Allocate,
+    allocated: bool = false, method: bool = false, initialized: bool = false,
+    handed_off: bool = false, abandoned: bool = false, empty: bool = false,
+    updated: bool = false, update_ok: bool = false, found: bool = false,
+    advertised: u8 = 0, finalized: bool = false, success: bool = false, written: u8 = 0,
+    result: bool = false, frees: u8 = 0,
+}
+
+@derive(Copy)
+priv enum DigestStream { Ownership, Output }
+
+impl SafetyRule<DigestState, u8> for DigestStream {
+    fn init(_m: Self, mut out: Vec<DigestState>) { out.push(DigestState {}) }
+    fn actions(_m: Self, s: DigestState, mut out: Vec<u8>) {
+        let count: u8 = match s.step {
+            .Done => 0, .Free => 1, .Caller | .Size => 3, .Finish => 6, _ => 2,
+        }
+        for i in 0..count.to_u64() { out.push(i.to_u8()) }
+    }
+    fn step(_m: Self, s: DigestState, a: u8) -> Option<DigestState> {
+        let n = s
+        n.step = match s.step {
+            .Allocate => { n.allocated = a == 1; if n.allocated { .Method } else { .Done } },
+            .Method => { n.method = a == 1; if n.method { .Init } else { .Free } },
+            .Init => {
+                n.initialized = a == 1
+                n.handed_off = n.initialized
+                if n.initialized { .Caller } else { .Free }
+            },
+            .Caller => {
+                n.abandoned = a == 0
+                n.empty = a == 1
+                if n.abandoned { .Free } else if n.empty { .Lookup } else { .Update }
+            },
+            .Update => { n.updated = true; n.update_ok = a == 1; if n.update_ok { .Lookup } else { .Free } },
+            .Lookup => { n.found = a == 1; if n.found { .Size } else { .Free } },
+            .Size => { n.advertised = 31 + a; if n.advertised == 32 { .Finish } else { .Free } },
+            .Finish => {
+                n.finalized = true
+                n.success = a >= 3
+                n.written = 31 + a % 3
+                n.result = n.success && n.written == 32
+                .Free
+            },
+            .Free => { n.frees += 1; .Done },
+            .Done => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(m: Self, s: DigestState) -> Observation {
+        if !(s.step is .Done) { return .Pending }
+        let ready = s.allocated && s.method && s.initialized
+        let run = ready && !s.abandoned
+        let can_finish = run && (s.empty || s.update_ok) && s.found && s.advertised == 32
+        match m {
+            .Ownership => observe(s.handed_off == ready && s.frees == (if s.allocated { 1 } else { 0 }),
+                s.allocated && !ready),
+            .Output => observe(s.updated == (run && !s.empty) && s.finalized == can_finish &&
+                s.result == (can_finish && s.success && s.written == 32), s.finalized && !s.result),
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum CompareStep { Method, First, Second, Compare, Cleanse, Done }
+
+@derive(Copy, Eq, Hash)
+priv struct CompareState {
+    step: CompareStep = .Method, method: bool = false,
+    left: u8 = 0, right: u8 = 0, left_ok: bool = false, right_ok: bool = false,
+    compared: u8 = 0, equal: bool = false, accepted: bool = false,
+    cleared_left: u8 = 0, cleared_right: u8 = 0,
+}
+
+@derive(Copy)
+priv struct DigestComparison {}
+
+impl SafetyRule<CompareState, u8> for DigestComparison {
+    fn init(_m: Self, mut out: Vec<CompareState>) { out.push(CompareState {}) }
+    fn actions(_m: Self, s: CompareState, mut out: Vec<u8>) {
+        let count: u8 = match s.step {
+            .Done => 0, .Cleanse => 1, .First | .Second => 6, .Method | .Compare => 2,
+        }
+        for i in 0..count.to_u64() { out.push(i.to_u8()) }
+    }
+    fn step(_m: Self, s: CompareState, a: u8) -> Option<CompareState> {
+        let n = s
+        n.step = match s.step {
+            .Method => { n.method = a == 1; if n.method { .First } else { .Cleanse } },
+            .First => {
+                n.left = 31 + a % 3
+                n.left_ok = a >= 3
+                if n.left_ok { .Second } else { .Cleanse }
+            },
+            .Second => {
+                n.right = 31 + a % 3
+                n.right_ok = a >= 3
+                if n.right_ok && s.left == 32 && n.right == 32 { .Compare } else { .Cleanse }
+            },
+            .Compare => { n.compared = 32; n.equal = a == 0; n.accepted = n.equal; .Cleanse },
+            .Cleanse => { n.cleared_left = 64; n.cleared_right = 64; .Done },
+            .Done => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: CompareState) -> Observation {
+        if !(s.step is .Done) { return .Pending }
+        let full = s.method && s.left_ok && s.right_ok && s.left == 32 && s.right == 32
+        observe((s.left != 0) == s.method && (s.right != 0) == s.left_ok &&
+            s.compared == (if full { 32 } else { 0 }) && s.accepted == (full && s.equal) &&
+            s.cleared_left == 64 && s.cleared_right == 64, s.left_ok && !s.right_ok)
+    }
+}
+
+priv struct DigestMatrix { width: u64, results: Vec<bool> }
+
+priv fn digest_matrix() -> DigestMatrix needs { OpenSsl } {
+    let texts = ["", "\0", "\0\0", "a", "a\0", "a\0b", "a\0c", "a\0猫", "a\0猫x", "é", "e\u{301}"]
+    let results: Vec<bool> = []
+    for text in texts {
+        let secret = std.Redacted.new(text.clone())
+        for candidate in texts { results.push(secure_equal(secret, candidate)) }
+    }
+    DigestMatrix { width: texts.len(), results }
+}
+
+impl SafetyRule<Option<u64>, u64> for DigestMatrix {
+    fn init(_m: Self, mut out: Vec<Option<u64>>) { out.push(.None) }
+    fn actions(m: Self, s: Option<u64>, mut out: Vec<u64>) {
+        if s.is_none() { for i in 0..(m.width * m.width) { out.push(i) } }
+    }
+    fn step(_m: Self, _s: Option<u64>, i: u64) -> Option<Option<u64>> { .Some(.Some(i)) }
+    fn audit(m: Self, s: Option<u64>) -> Observation {
+        let .Some(i) = s else { return .Pending }
+        let same = i / m.width == i % m.width
+        observe(m.results[i] == same, !same)
+    }
+}
+
+test "proof digest-context-start" {
+    provide { std.sys.SystemStdio, OpenSsl } {
+        assert_rule<DigestStream, DigestState, u8>("digest-context-start", DigestStream.Ownership)
+        assert_rule<DigestStream, DigestState, u8>("digest-output-size", DigestStream.Output)
+        assert_rule<DigestComparison, CompareState, u8>("digest-comparison-exit", DigestComparison {})
+        assert_rule<DigestMatrix, Option<u64>, u64>("digest-input-bytes", digest_matrix())
+    }
+}
