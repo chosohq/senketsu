@@ -53,9 +53,9 @@ documented cloud delivery contract, not to specify application business policy.
 | boundary-data-mode | sdk/profile.blood:28 | An explicit data mode must be mtls or managed, and managed requires external security. |
 | boundary-external-flags | sdk/profile.blood:47 | External security rejects any present developer, SQL or bind-all flag other than literal zero. |
 | boundary-provider-origin | sdk/profile.blood:54 | External service discovery accepts only literal HTTP 127.0.0.1 origins with a canonical decimal port from 1024 through 65535. |
-| boundary-digest-lifetime | sdk/security/openssl.blood:39 | A digest is returned only after successful creation, update and full 32-byte finalization, releasing every allocated context on success or failure. |
-| boundary-secret-comparison | sdk/security/openssl.c:33 | Accept a secret only after two successful full-input digests of the required size compare equal using the fixed-size native comparison. |
-| boundary-comparison-cleanup | sdk/security/openssl.c:37 | Both temporary digest buffers must be cleansed before a comparison result or failure returns. |
+| boundary-digest-lifetime | sdk/security/openssl.blood:55 | A digest is returned only after successful creation, update and full 32-byte finalization, releasing every allocated context on success or failure. |
+| boundary-secret-comparison | sdk/security/openssl.blood:73 | Accept a secret only after two successful full-input digests of the required size compare equal using the fixed-size native comparison. |
+| boundary-comparison-cleanup | sdk/security/openssl.blood:65 | Both temporary digest buffers must be cleansed before a comparison result or failure returns. |
 | boundary-peer-configuration | sdk/peers/peers.blood:21 | Private routes require a valid catalog, a known destination and only known caller services in the pin set. |
 | boundary-peer-pins | sdk/peers/peers.blood:32 | Each pin is exactly 64 lowercase hex digits and unique across all bindings; distinct pins may identify one service during rotation. |
 | boundary-peer-socket | sdk/peers/peers.blood:86 | Listen only under validated external security on a fresh absolute owner-only Unix socket, removing only a successfully bound path on normal teardown. |
