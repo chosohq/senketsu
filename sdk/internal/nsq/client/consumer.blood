@@ -1,0 +1,174 @@
+namespace nsq
+
+@derive(Copy, Eq)
+pub struct Receipt { priv token: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Ack { Sent, Stale }
+
+pub struct Delivery {
+    pub id: str,
+    pub timestamp: i64,
+    pub attempts: u16,
+    pub body: Vec<u8>,
+    pub deadline: u64,
+    pub receipt: Receipt,
+}
+
+priv linear struct Flight {
+    receipt: Receipt,
+    id: str,
+    deadline: u64,
+    link: ClientLink,
+}
+
+pub struct Consumer {
+    priv port: u16,
+    priv topic: str,
+    priv channel: str,
+    priv lease_ms: u64,
+    priv capacity: u64,
+    priv reserved: std.sync.Atomic<u64>,
+    priv flights: std.sync.Mutex<Vec<Flight>>,
+}
+
+pub fn Consumer.new(hosts: Vec<str>, topic: str, channel: str, max_in_flight: u64, lease_ms: u64 = 60000)
+    -> Consumer fails { std.sys.IoError } {
+    if !valid_name(topic) || !valid_name(channel) || lease_ms == 0 || max_in_flight == 0 {
+        fail invalid("Invalid NSQ subscription")
+    }
+    Consumer { port: local_port(hosts)?, topic: topic.clone(), channel: channel.clone(),
+        capacity: max_in_flight, lease_ms, reserved: std.sync.Atomic.new(0),
+        flights: std.sync.Mutex.new(Vec.new_linear<Flight>()) }
+}
+
+priv fn drop_flight(move flight: Flight) needs { std.sys.Net, std.sys.Poll } {
+    let Flight { link, .. } = move flight
+    client_link_close(move link)
+}
+
+pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
+    let Consumer { flights, .. } = move c
+    let active = std.sync.Mutex.into_inner(move flights)
+    for f in move active { drop_flight(move f) }
+}
+
+priv fn client_delivery(move data: Vec<u8>, deadline: u64) -> Delivery fails { std.sys.IoError } {
+    if data.len() < 26 { fail client_protocol() }
+    let timestamp = std.bytes.load_i64_be(data.view_of(), 0)
+    let attempts = std.bytes.load_u16_be(data.view_of(), 8)
+    let id = data.to_str_range(10, 26) ?? fail client_protocol()
+    if sequence(id).is_none() || attempts == 0 { fail client_protocol() }
+    data.consume(26)
+    Delivery { id, timestamp, attempts, body: data, deadline, receipt: Receipt { token: std.sync.next_unique_id() } }
+}
+
+priv fn read_delivery(mut link: ClientLink, topic: str, channel: str, until: u64) -> Option<Delivery>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    client_link_write(mut link, "SUB $topic $channel\n", until)?
+    let reply = client_link_answer(mut link, until)?
+    if !(reply is .Response(ok) && ok == "OK") { fail client_protocol() }
+    client_link_write(mut link, b"RDY 1\n", until)?
+    let .Some(frame) = client_link_next(mut link, until)? else { return .None }
+    let .Message(data) = move frame else { fail client_protocol() }
+    let deadline = client_until(link.lease_ns)
+    client_link_write(mut link, b"RDY 0\n", deadline)?
+    .Some(client_delivery(move data, deadline)?)
+}
+
+priv fn Consumer.pull(c: Consumer, until: u64) -> Option<Delivery>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let link = connect_wait(c.port, std.num.min(until, client_until(CLIENT_CONNECT_NS)), c.lease_ms)?
+    let reply = try read_delivery(mut link, c.topic, c.channel, until)
+    match move reply {
+        .Ok(.Some(item)) => {
+            let flight = Flight { receipt: item.receipt, id: item.id.clone(), deadline: item.deadline, link: move link }
+            c.flights.with { mut active => active.push(move flight) }
+            .Some(move item)
+        },
+        .Ok(.None) => { client_link_close(move link); .None },
+        .Err(e) => { client_link_close(move link); fail e },
+    }
+}
+
+pub fn Consumer.poll(c: Consumer, wait_ms: u64) -> Option<Delivery>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if wait_ms == 0 { return .None }
+    loop {
+        let n = c.reserved.load(.Acquire)
+        if n >= c.capacity { return .None }
+        if c.reserved.compare_exchange(n, n + 1, .AcqRel, .Acquire).1 { break }
+    }
+    let reply = try c.pull(client_until(wait_ms.saturating_mul(1_000_000)))
+    if !(reply is .Ok(.Some(_))) { let _ = c.reserved.fetch_sub(1, .Release) }
+    reply?
+}
+
+priv fn flight_index(active: Vec<Flight>, receipt: Receipt) -> Option<u64> {
+    for i in 0..active.len() {
+        if active[i].receipt == receipt { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Consumer.deadline(c: Consumer, receipt: Receipt) -> Option<u64> {
+    c.flights.with { mut active =>
+        if flight_index(active, receipt) is .Some(i) { .Some(active[i].deadline) } else { .None }
+    }
+}
+
+priv fn Consumer.take(c: Consumer, receipt: Receipt) -> Option<Flight> {
+    c.flights.with { mut active =>
+        if flight_index(active, receipt) is .Some(i) { (try active.swap_remove(i)).ok() } else { .None }
+    }
+}
+
+pub fn Consumer.abandon(c: Consumer, receipt: Receipt) needs { std.sys.Net, std.sys.Poll } {
+    let removed = c.take(receipt)
+    if move removed is .Some(flight) {
+        drop_flight(move flight)
+        let _ = c.reserved.fetch_sub(1, .Release)
+    }
+}
+
+priv fn write_action(mut flight: Flight, verb: str, rest: str) -> Ack
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() >= flight.deadline { return .Stale }
+    let until = std.num.min(flight.deadline, client_until(CLIENT_ANSWER_NS))
+    if client_link_next(mut flight.link, until, false)?.is_some() { return .Stale }
+    let next = client_until(flight.link.lease_ns)
+    client_link_write(mut flight.link, "$verb ${flight.id}$rest\n", until)?
+    flight.deadline = next
+    .Sent
+}
+
+pub fn Consumer.touch(c: Consumer, receipt: Receipt) -> Ack
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let result: Result<Ack, std.sys.IoError> = c.flights.with { mut active =>
+        if flight_index(active, receipt) is .Some(i) {
+            try write_action(mut active[i], "TOUCH", "")
+        } else { .Ok(.Stale) }
+    }
+    if !(result is .Ok(.Sent)) { c.abandon(receipt) }
+    result?
+}
+
+priv fn respond(c: Consumer, receipt: Receipt, verb: str, rest: str) -> Ack
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let match_flight = c.take(receipt)
+    let .Some(flight) = move match_flight else { return .Stale }
+    defer { let _ = c.reserved.fetch_sub(1, .Release) }
+    defer drop_flight(move flight)
+    write_action(mut flight, verb, rest)?
+}
+
+pub fn Consumer.finish(c: Consumer, receipt: Receipt) -> Ack
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    respond(c, receipt, "FIN", "")?
+}
+
+pub fn Consumer.requeue(c: Consumer, receipt: Receipt, delay_ms: u64) -> Ack
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if delay_ms > 3_600_000 { fail invalid("NSQ requeue delay exceeds one hour") }
+    respond(c, receipt, "REQ", " $delay_ms")?
+}

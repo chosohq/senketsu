@@ -1,0 +1,54 @@
+namespace nsq
+
+priv fn remove_message(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    exec(mut db, "DELETE FROM attempts WHERE message=?", [.Int(id)])?
+    exec(mut db, "DELETE FROM events WHERE message=?", [.Int(id)])?
+    exec(mut db, "DELETE FROM deliveries WHERE message=?", [.Int(id)])?
+    exec(mut db, "DELETE FROM bodies WHERE id=?", [.Int(id)])?
+    exec(mut db, "DELETE FROM messages WHERE id=?", [.Int(id)])?
+}
+
+priv fn collect(mut db: bsqlite.Database, opts: Options, topic: Option<str>, purge: bool, now: i64)
+    -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cutoff = now.saturating_sub(opts.history_ms * 1_000_000)
+    let kept: u64 = 0
+    let remaining = opts.history_bytes
+    let dropped: u64 = 0
+    let before = std.i64.MAX
+    loop {
+        let rows = query(mut db, r"SELECT m.id,m.size,coalesce(max(d.updated),m.published)
+            FROM messages m LEFT JOIN deliveries d ON d.message=m.id
+            WHERE m.id<?1 AND (?2 IS NULL OR m.topic=?2)
+            GROUP BY m.id,m.size,m.published HAVING coalesce(min(d.state),4)>3
+            ORDER BY m.id DESC LIMIT 256", [.Int(before), optional(topic)])?
+        for r in rows.rows {
+            before = int_at(r, 0)?
+            let size = int_at(r, 1)?.to_u64()
+            if purge || int_at(r, 2)? < cutoff || size > remaining || kept >= (opts.history_count ?? std.u64.MAX) {
+                if !purge && size > remaining && int_at(r, 2)? >= cutoff { remaining = 0 }
+                remove_message(mut db, before)?
+                dropped += 1
+            } else {
+                kept += 1
+                remaining -= size
+            }
+        }
+        if rows.len() < 256 { break }
+    }
+    dropped
+}
+
+priv fn housekeeping(mut db: bsqlite.Database, opts: Options, now: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    advance(mut db, now)?
+    expire(mut db, now)?
+    if scalar(mut db, "SELECT gc FROM settings")? <= now {
+        let _ = collect(mut db, opts, .None, false, now)?
+        exec(mut db, "UPDATE settings SET gc=?", [.Int(due(now, 600_000)?)])?
+    }
+}
+
+pub fn Broker.purge(b: Broker, topic: Option<str> = .None) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<u64>(b) { mut db, now => try collect(mut db, b.options, topic, true, now) }?
+}

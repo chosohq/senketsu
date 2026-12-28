@@ -1,0 +1,161 @@
+namespace nsq
+
+pub struct Server {
+    priv port: u16,
+    priv listener: std.sync.Mutex<Option<std.os.Fd>>,
+}
+
+pub fn Server.bind(port: u16) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{ backlog: 128 })?
+    let bound = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    match bound {
+        .Err(err) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail err
+        }
+        .Ok(actual) => Server { port: actual, listener: std.sync.Mutex.new(Option.Some(move fd)) },
+    }
+}
+
+pub fn Server.endpoint(server: Server) -> str { "127.0.0.1:${server.port}" }
+
+pub fn Server.close(move server: Server) needs { std.sys.Net } {
+    let Server { port: _, listener } = move server
+    match move std.sync.Mutex.into_inner(move listener) {
+        .Some(fd) => std.sys.Net.close(move fd) ?? (),
+        .None => {},
+    }
+}
+
+priv fn v2_accept(listener: std.os.Fd, mut poll: std.sys.Poller, mut peers: Vec<V2Peer>, mut serial: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for _ in 0..32 {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        let fd = match move accepted {
+            .Err(err) => {
+                if err.kind is .WouldBlock { return }
+                fail err
+            }
+            .Ok(socket) => move socket,
+        }
+        serial += 1
+        let token = std.sys.Token { raw: serial }
+        if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), token, .of(.Readable))) is .Err(err) {
+            std.sys.Net.close(move fd) ?? ()
+            fail err
+        }
+        peers.push(V2Peer { fd: move fd, token, last_write: now })
+    }
+}
+
+priv fn v2_mark(mut peers: Vec<V2Peer>, events: [std.sys.PollEvent]) -> bool {
+    let accepting = false
+    for event in events {
+        if event.token.raw == 0 { accepting = true; continue }
+        for i in 0..peers.len() {
+            if peers[i].token == event.token {
+                if event.readable || event.hangup { peers[i].readable = true }
+                if event.writable || event.hangup { peers[i].writable = true }
+                if event.error { peers[i].failed = true }
+                break
+            }
+        }
+    }
+    accepting
+}
+
+priv fn v2_deliver(mut peers: Vec<V2Peer>, broker: Broker, mut turn: u64, stop: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let order: Vec<u64> = []
+    for i in 0..peers.len() {
+        if peers[i].session.enabled && !peers[i].closing && !peers[i].blocked && !peers[i].failed {
+            order.push(i)
+        }
+    }
+    order.sort_by { a, b => peers[a].last_claim.cmp(peers[b].last_claim) }
+    let sent = false
+    for i in order {
+        if stop.load(.Acquire) { break }
+        if v2_claim(mut peers[i], broker, turn) {
+            turn += 1
+            sent = true
+        }
+    }
+    sent
+}
+
+priv fn v2_run(listener: std.os.Fd, mut peers: Vec<V2Peer>, broker: Broker, stop: std.sync.Atomic<bool>,
+    describe: Option<fn([u8]) -> Description>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 0 }, .of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let serial: u64 = 0
+    let turn: u64 = 1
+    let again = false
+    let next_claim: u64 = 0
+    let next_maintenance = std.sys.Clock.now() / 1_000_000 + 1000
+    while !stop.load(.Acquire) && !std.tasks.scope_cancelled() {
+        let wait: u64 = if again { 0 } else { 20_000_000 }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait))?
+        if stop.load(.Acquire) || std.tasks.scope_cancelled() { break }
+        let now = std.sys.Clock.now() / 1_000_000
+        if now >= next_maintenance {
+            broker.maintain()?
+            next_maintenance = now + 1000
+            next_claim = now
+        }
+        if v2_mark(mut peers, events) { v2_accept(listener, mut poll, mut peers, mut serial, now)? }
+        for i in 0..peers.len() {
+            if stop.load(.Acquire) { return }
+            if peers[i].failed || peers[i].blocked { continue }
+            if !peers[i].buffered { v2_receive(mut peers[i]) }
+            if peers[i].buffered && !peers[i].failed && v2_process(mut peers[i], broker, now, describe) { next_claim = now }
+        }
+        again = false
+        if now >= next_claim {
+            again = v2_deliver(mut peers, broker, mut turn, stop)
+            next_claim = if again { now } else { now + 20 }
+        }
+        let i: u64 = 0
+        while i < peers.len() {
+            if !peers[i].failed {
+                v2_flush(mut peers[i], mut poll, now) ?? { peers[i].failed = true }
+            }
+            if peers[i].failed {
+                std.sys.Poll.deregister_fd(mut poll, peers[i].fd.borrow()) ?? ()
+                let peer = peers.swap_remove(i) ?? fail std.sys.io(.Invalid, "nsq peer")
+                v2_close_peer(move peer, broker)?
+                next_claim = now
+                again = true
+            } else {
+                if peers[i].buffered && !peers[i].blocked { again = true }
+                i += 1
+            }
+        }
+    }
+}
+
+pub fn Server.serve(server: Server, broker: Broker, stop: std.sync.Atomic<bool>,
+    describe: Option<fn([u8]) -> Description> = .None)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if broker.control { fail std.sys.io(.Denied, "A management handle cannot serve NSQ") }
+    let available = server.listener.with { mut slot => slot.take() }
+    let listener = match move available {
+        .None => fail std.sys.io(.Invalid, "nsq listener already served"),
+        .Some(fd) => move fd,
+    }
+    let peers: Vec<V2Peer> = Vec.new()
+    let result = try v2_run(listener, mut peers, broker, stop, describe)
+    std.sys.Net.close(move listener) ?? ()
+    let failure: Option<std.sys.IoError> = .None
+    for peer in move peers {
+        if (try v2_close_peer(move peer, broker)) is .Err(err) { failure = .Some(err) }
+    }
+    if result is .Err(err) { fail err }
+    if failure is .Some(err) { fail err }
+}

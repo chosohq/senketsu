@@ -1,0 +1,98 @@
+namespace nsq
+
+@derive(Copy, Eq)
+priv enum FilterJoin { None, All, Any }
+
+priv struct FilterCost {
+    bytes: u64,
+    join: FilterJoin = .None,
+    terms: Vec<u64>,
+}
+
+priv fn attribute_cost(t: AttributeTest, n: u64) -> FilterCost {
+    let key = if t.key.contains(".") { "\"${t.key}\"" } else { t.key.clone() }
+    let not = if t.negative { "NOT " } else { "" }
+    let cost = FilterCost { bytes: 0, terms: [1u64 << n] }
+    match t.condition {
+        .Present => cost.bytes = "${not}attributes:$key".len(),
+        .Prefix(s) => cost.bytes = "${not}hasPrefix(attributes.$key, \"$s\")".len(),
+        .Values(values) => {
+            let op = if t.negative { "!=" } else { "=" }
+            for value in values { cost.bytes += "attributes.$key $op \"$value\"".len() }
+            if values.len() > 1 {
+                cost.join = if t.negative { .All } else { .Any }
+                cost.bytes += (values.len() - 1) * (if t.negative { 5 } else { 4 })
+            }
+        },
+    }
+    cost
+}
+
+priv fn FilterCost.operand(c: FilterCost, join: FilterJoin) -> u64 {
+    if c.join != .None && c.join != join { c.bytes + 2 } else { c.bytes }
+}
+
+priv fn filter_join_cost(a: FilterCost, b: FilterCost, join: FilterJoin) -> FilterCost fails { std.sys.IoError } {
+    let all = join == .All
+    let size = if all { a.terms.len() * b.terms.len() } else { a.terms.len() + b.terms.len() }
+    if size > 150 { fail filter_error("more than 150 SNS alternatives") }
+    let terms: Vec<u64> = []
+    if all {
+        for x in a.terms { for y in b.terms { terms.push(x | y) } }
+    } else {
+        for x in a.terms { terms.push(x) }
+        for y in b.terms { terms.push(y) }
+    }
+    let bytes = a.operand(join) + b.operand(join) + (if all { 5 } else { 4 })
+    FilterCost { bytes, join, terms }
+}
+
+priv fn filter_cost(f: Filter, i: u64) -> FilterCost fails { std.sys.IoError } {
+    match f.nodes[i] {
+        .Leaf(n) => attribute_cost(f.tests[n], n),
+        .All(a, b) => filter_join_cost(filter_cost(f, a)?, filter_cost(f, b)?, .All)?,
+        .Any(a, b) => filter_join_cost(filter_cost(f, a)?, filter_cost(f, b)?, .Any)?,
+    }
+}
+
+priv fn filter_matchers(f: Filter, term: u64, key: str) -> u64 fails { std.sys.IoError } {
+    let present = false
+    let absent = false
+    let index: Option<u64> = .None
+    for i in 0..f.tests.len() {
+        if (term & (1u64 << i)) == 0 || f.tests[i].key != key { continue }
+        if f.tests[i].condition is .Present {
+            if f.tests[i].negative { absent = true } else { present = true }
+        } else if index is .Some(n) && f.tests[n] != f.tests[i] {
+            fail filter_error("SNS cannot require two different value tests on one attribute")
+        } else { index = .Some(i) }
+    }
+    if present && absent { fail filter_error("contradictory presence tests") }
+    let .Some(i) = index else { return 1 }
+    if f.tests[i].negative { return if present || absent { 1 } else { 2 } }
+    if absent { fail filter_error("a positive test requires a present attribute") }
+    if f.tests[i].condition is .Values(options) { return options.len() }
+    1
+}
+
+priv fn filter_combinations(f: Filter, terms: Vec<u64>) -> u64 fails { std.sys.IoError } {
+    let keys: Vec<str> = []
+    for t in f.tests {
+        if !keys.contains(t.key) { keys.push(t.key.clone()) }
+        if keys.len() > 5 { fail filter_error("more than five SNS attributes") }
+    }
+    let combinations = 0u64
+    for term in terms {
+        let count = 1u64
+        for key in keys { count *= filter_matchers(f, term, key)? }
+        combinations += count
+        if combinations > 150 { fail filter_error("more than 150 SNS combinations") }
+    }
+    combinations
+}
+
+priv fn check_portable_filter(f: Filter) fails { std.sys.IoError } {
+    let cost = filter_cost(f, f.nodes.len() - 1)?
+    if cost.bytes > 256 { fail filter_error("GCP filter exceeds 256 bytes") }
+    let _ = filter_combinations(f, cost.terms)?
+}

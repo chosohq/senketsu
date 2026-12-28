@@ -1,0 +1,489 @@
+namespace senketsu
+
+priv fn nsq_name_case(i: u64) -> Observation {
+    let names = ["a", "signups__alpha", "send-welcome", "._-9A", "topic#ephemeral",
+        "x".repeat(64), "${"x".repeat(54)}#ephemeral", "#ephemeral", "", "x".repeat(65),
+        "${"x".repeat(55)}#ephemeral", ".#ephemeral#", "bad channel", "t\n", "ø"]
+    observe(nsq.valid_name(names[i]) == (i < 7), i >= 7)
+}
+
+priv fn nsq_id_case(i: u64) -> Observation {
+    if i >= 5 {
+        let bad = ["0", "0000000000000000", "8000000000000000", "ffffffffffffffff", "000000000000000x", "dcp0e2bj42acjco5p4lg"]
+        return observe(nsq.sequence(bad[i - 5]).is_none(), true)
+    }
+    let n = [1i64, 15, 16, 65536, std.i64.MAX][i]
+    let id = nsq.wire_id(n)
+    observe(id.len() == 16 && std.enc.is_lower_hex(id) && nsq.sequence(id) == .Some(n), false)
+}
+
+priv fn nsq_endpoint_case(i: u64) -> Observation {
+    if i == 0 { return observe((try nsq.local_port([])).is_err(), true) }
+    if i == 1 { return observe((try nsq.local_port(["127.0.0.1:2", "127.0.0.1:3"])).is_err(), true) }
+    let host = ["127.0.0.1:1", "127.0.0.1:65535", "127.0.0.1:0", "127.0.0.1:65536", "::1:4150", "0.0.0.0:2", "localhost:4150", "127.0.0.1:2/"][i - 2]
+    observe((try nsq.local_port([host.clone()])).is_ok() == (i < 4), i >= 4)
+}
+
+priv fn nsq_frame_case(i: u64) -> Observation {
+    let full = b"PUB s\n\x00\x00\x00\x03a\nbNOP\n"
+    if i < 18 {
+        let got = nsq.v2_read(full[0..i])
+        if i < 13 { return observe(got is .Incomplete, true) }
+        return observe(got is .Complete(.Publish(_, 0), 10, 13), false)
+    }
+    let broken = if i == 18 { "PUB x\n\x04\x00\x00\x01" } else { "NOPE\n" }
+    observe(nsq.v2_read(broken) is .Fatal(_), true)
+}
+
+priv fn nsq_batch_case(i: u64) -> Observation {
+    let bytes = b"\0\0\0\x02\0\0\0\x01A\0\0\0\x02B\0"
+    let result = nsq.v2_batch(bytes[0..i])
+    if i < 15 { return observe(result.is_none(), true) }
+    observe(result is .Some(v) && v.len() == 2 && std.bytes.eq(v[0], b"A") && std.bytes.eq(v[1], b"B\0"), false)
+}
+
+priv fn nsq_ready_case(i: u64) -> Observation {
+    let line = ["RDY -1\n", "RDY 0\n", "RDY 1\n", "RDY 2500\n", "RDY 2501\n", "RDY 1 1\n", "RDY a\n"][i]
+    let result = nsq.v2_read(line)
+    if i >= 5 { return observe(result is .Fatal(_), true) }
+    observe(result is .Complete(.Ready(count), _, _) && count == [0i64, 0, 1, 2500, 2500][i], i == 0 || i == 4)
+}
+
+priv fn nsq_sub_case(i: u64) -> Observation {
+    let commands = [nsq.V2Command.Subscribe("t", "c"), .Finish("0000000000000001"), .Ready(1),
+        .Touch("0000000000000001"), .Requeue("0000000000000001", 500), .Auth, .Nop]
+    let reject = match i % 7 { 0 => i >= 7, 5 => true, 6 => false, _ => i < 7 }
+    observe(commands[i % 7].rejection(i >= 7).is_some() == reject, reject)
+}
+
+priv fn nsq_heartbeat_case(i: u64) -> Observation {
+    let hb = [-1i64, 0, 999, 1000, 3000][i / 5]
+    let idle = [999u64, 1000, 2999, 3000, 30000][i % 5]
+    let settings = nsq.V2Settings {}.identify("{\"heartbeat_interval\":$hb}") ?? return .Violation
+    let due = hb != -1 && idle >= (if hb < 1000 { 30000u64 } else { hb.to_u64() })
+    observe(settings.heartbeat_due(idle) == due, !due)
+}
+
+priv fn nsq_identify_case(i: u64) -> Observation {
+    let base = nsq.V2Settings {}
+    if i >= 6 { return observe(base.identify(if i == 6 { "{" } else { "{\"msg_timeout\":\"1\"}" }).is_none(), true) }
+    let ms = [-1i64, 0, 999, 1000, 900000, 900001][i]
+    let settings = base.identify("{\"feature_negotiation\":true,\"msg_timeout\":$ms}") ?? return .Violation
+    let expected = [60000i64, 60000, 1000, 1000, 900000, 900000][i]
+    let reply = settings.response()
+    observe(reply.contains("\"msg_timeout\":$expected") && reply.contains("\"auth_required\":false") &&
+        reply.contains("\"tls_v1\":false"), ms != expected)
+}
+
+priv fn nsq_filter_case(i: u64) -> Observation {
+    let attrs: Map<str, str> = Map.new()
+    let kind = i % 4
+    if kind != 0 { attrs.insert("region", ["", "", "eu", "us"][kind].clone()) }
+    let expression = ["has(attrs.region)", "attrs.region == 'eu'", "attrs.region != 'eu'", "attrs.region.startsWith('e')"][i / 4]
+    let filter = nsq.Filter.parse(expression) ?? return .Violation
+    let expected = match i / 4 { 0 => kind != 0, 2 => kind != 2, _ => kind == 2 }
+    observe(filter.matches(attrs) == expected, !expected)
+}
+
+priv fn nsq_filter_admission(i: u64) -> Observation {
+    let expr = ["attrs.region == 'eu'", "has(attrs.region)", "body.region == 'eu'", "attrs.region == ",
+        "attrs.region == 'us' && attrs.region == 'eu'", "attrs.region == '${"a".repeat(257)}'",
+        "attrs.encore_ctx_test == 'a'"][i]
+    observe((try nsq.Filter.portable(expr)).is_ok() == (i < 2), i >= 2)
+}
+
+test "proof nsq-names" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("nsq-names", 15, nsq_name_case)
+        assert_inputs("nsq-identity", 11, nsq_id_case)
+        assert_inputs("nsq-loopback", 10, nsq_endpoint_case)
+        assert_inputs("nsq-framing", 20, nsq_frame_case)
+        assert_inputs("nsq-batch", 16, nsq_batch_case)
+        assert_inputs("nsq-rdy", 7, nsq_ready_case)
+        assert_inputs("nsq-subscribe", 14, nsq_sub_case)
+        assert_inputs("nsq-heartbeat", 25, nsq_heartbeat_case)
+        assert_inputs("nsq-negotiation", 8, nsq_identify_case)
+        assert_inputs("nsq-filter", 16, nsq_filter_case)
+        assert_inputs("nsq-filter-admission", 7, nsq_filter_admission)
+    }
+}
+
+priv fn nsq_meta(body: [u8]) -> nsq.Description {
+    let attrs: Map<str, str> = Map.new()
+    let first = body.len() == 1 && body[0] == 1
+    attrs.insert("region", if first { "eu" } else { "us" })
+    nsq.Description { key: .Some("same"), scope: .Some(if first { "alpha" } else { "beta" }), attrs }
+}
+
+priv fn nsq_route(i: u64) -> Observation fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let b = nsq.Broker.open()?
+        defer nsq.Broker.close(move b)
+        let _ = b.configure("t", "eu", .{ filter: "attrs.region == 'eu'" })?
+        if i >= 2 { b.create_channel("t", "all")? }
+        let read: fn([u8]) -> nsq.Description = nsq_meta
+        let sent = b.publish("t", if i % 2 == 0 { b"\x01" } else { b"\x02" }, .Some(read))?
+        b.create_channel("t", "late")?
+        let record = b.message(sent.id)? ?? return .Violation
+        observe(sent.channels.contains("eu") == (i % 2 == 0) && sent.channels.contains("all") == (i >= 2) &&
+            record.summary.deliveries.len() == sent.channels.len() && b.queue("t", "late")?.total == 0, i % 2 != 0)
+    }
+}
+
+priv fn nsq_fanout(i: u64) -> Observation { nsq_route(i) ?? .Violation }
+
+priv fn nsq_pair(b: nsq.Broker, second: str = "t") needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    b.create_channel("t", "sub")?
+    let read: fn([u8]) -> nsq.Description = nsq_meta
+    let _ = b.publish("t", b"\x01", .Some(read))?
+    let _ = b.publish_many(second, [[2]], 500, .Some(read))?
+}
+
+priv fn nsq_inspect(i: u64, rule: u64) -> Observation fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let b = nsq.Broker.open()?
+        defer nsq.Broker.close(move b)
+        nsq_pair(b, if rule == 5 && i >= 2 { "other" } else { "t" })?
+        if rule == 0 {
+            let key = ["same", "0000000000000001", "other", "0"][i]
+            let expected: Option<i64> = if i < 2 { .Some(2 - i.to_i64()) } else { .None }
+            return observe(b.resolve(key)? == expected && b.history()?.len() == 2, i >= 2)
+        }
+        if rule == 1 {
+            let source = ["attrs.region == 'eu'", "attrs.region == 'us'", "attrs.region == 'none'", "not valid"][i]
+            let update = try b.configure("t", "sub", .{ filter: source.clone() })
+            let page = b.queue("t", "sub")?
+            if i == 3 { return observe(update.is_err() && page.total == 2 && b.config("t", "sub")?.filter.is_empty(), true) }
+            let kept: u64 = if i == 2 { 0 } else { 1 }
+            return observe(update is .Ok(n) && n + kept == 2 && page.total == kept &&
+                (kept == 0 || page.messages[0].id == i.to_i64() + 1), false)
+        }
+        if rule == 2 {
+            if i % 2 == 1 { b.pause("t")? }
+            if i >= 2 { b.pause("t", .Some("sub"))? }
+            let _ = b.publish("t", b"third")?
+            let ch = b.channels()?[0]
+            let hidden = b.pending()?.is_empty()
+            b.resume("t")?
+            return observe(hidden == (i > 0) && ch.paused == (i >= 2) && ch.topic_paused == (i % 2 == 1)
+                && b.pending()?.is_empty() == (i >= 2) && ch.waiting == 2 && ch.retrying == 1, i > 0)
+        }
+        if rule == 3 {
+            if i == 4 { b.pause("t")? }
+            let work = b.pending(match i { 0 => .None, 1 => .Some("alpha"), 2 => .Some("beta"), _ => .Some("other") })?
+            if i >= 3 { return observe(work.is_empty(), true) }
+            return observe(work.len() == 1 && work[0].waiting == (if i == 2 { 0 } else { 1 }) &&
+                work[0].retrying == (if i == 1 { 0 } else { 1 }), false)
+        }
+        if rule == 4 {
+            let q = nsq.QueueQuery { states: [.Retrying], limit: 1 }
+            if i == 1 { q.offset = 1 }
+            if i == 2 { q.scope = .Some("alpha") }
+            if i == 3 { q.ids = [1] }
+            let page = b.queue("t", "sub", q)?
+            return observe(page.total == (if i < 2 { 1 } else { 0 }) && (if i == 0 {
+                page.messages.len() == 1 && page.messages[0].id == 2
+            } else { page.messages.is_empty() }), i != 0)
+        }
+        if rule == 5 {
+            let q = nsq.HistoryQuery { topic: .Some("t"), channel: .Some("sub"), limit: 1 }
+            if i % 2 == 1 { q.before = .Some(2) }
+            let page = b.history(q)?
+            return observe(page.len() == 1 && page[0].id == (if i == 0 { 2 } else { 1 }), i >= 2)
+        }
+        if rule == 6 {
+            let selection = nsq.Selection { ids: [1] }
+            if i == 1 { selection.ids.push(3) }
+            if i == 2 { selection.states = [.Retrying] }
+            let result = try b.discard("t", .Some("sub"), selection)
+            let expected = if i == 0 { 1u64 } else { 0 }
+            return observe((if i == 1 { result.is_err() } else { result is .Ok(n) && n == expected })
+                && b.queue("t", "sub")?.total + expected == 2, i != 0)
+        }
+        let selection = nsq.Selection { ids: [if i == 0 { 2 } else { 1 }] }
+        if i == 2 { selection.states = [.Waiting] }
+        let result = try b.release("t", .Some("sub"), selection)
+        let expected = if i == 0 { 1u64 } else { 0 }
+        observe((if i == 2 { result.is_err() } else { result is .Ok(r) && r.retried == expected }) &&
+            b.channels()?[0].waiting == 1 + expected, i != 0)
+    }
+}
+
+priv fn nsq_duplicate(i: u64) -> Observation { nsq_inspect(i, 0) ?? .Violation }
+priv fn nsq_narrow(i: u64) -> Observation { nsq_inspect(i, 1) ?? .Violation }
+priv fn nsq_pauses(i: u64) -> Observation { nsq_inspect(i, 2) ?? .Violation }
+priv fn nsq_counts(i: u64) -> Observation { nsq_inspect(i, 3) ?? .Violation }
+priv fn nsq_page(i: u64) -> Observation { nsq_inspect(i, 4) ?? .Violation }
+priv fn nsq_cursor(i: u64) -> Observation { nsq_inspect(i, 5) ?? .Violation }
+priv fn nsq_remove(i: u64) -> Observation { nsq_inspect(i, 6) ?? .Violation }
+priv fn nsq_held(i: u64) -> Observation { nsq_inspect(i, 7) ?? .Violation }
+
+priv fn nsq_clock(i: u64, purge: bool) -> Observation fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let b = nsq.Broker.open(.{ history_bytes: if i == 1 { 0 } else { 1024 } })?
+        defer nsq.Broker.close(move b)
+        if !purge {
+            let _ = b.configure("t", "sub", .{ retention_ms: 10 })?
+            nsq_pair(b)?
+            b.pause("t")?
+            std.sys.Clock.Test.advance(std.time.millis(9 + i.to_i64()))
+            b.maintain()?
+            return observe(b.queue("t", "sub")?.total == (if i >= 2 { 0 } else { 2 }), i >= 2)
+        }
+        nsq_pair(b, "other")?
+        if i == 0 { let _ = b.purge()? } else { b.maintain()? }
+        observe(b.message(1)?.is_some() && b.message(2)?.is_some() == (i == 2), i != 2)
+    }
+}
+
+priv fn nsq_age(i: u64) -> Observation { nsq_clock(i, false) ?? .Violation }
+priv fn nsq_gc(i: u64) -> Observation { nsq_clock(i, true) ?? .Violation }
+
+test "proof nsq-fanout" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("nsq-fanout", 4, nsq_fanout)
+        assert_inputs("nsq-no-dedup", 4, nsq_duplicate)
+        assert_inputs("nsq-reconfigure", 4, nsq_narrow)
+        assert_inputs("nsq-pause", 4, nsq_pauses)
+        assert_inputs("nsq-pending", 5, nsq_counts)
+        assert_inputs("nsq-queue", 4, nsq_page)
+        assert_inputs("nsq-history", 4, nsq_cursor)
+        assert_inputs("nsq-discard", 3, nsq_remove)
+        assert_inputs("nsq-release", 3, nsq_held)
+        assert_inputs("nsq-expiry", 3, nsq_age)
+        assert_inputs("nsq-collection", 3, nsq_gc)
+    }
+}
+
+priv fn nsq_outcome_case(i: u64) -> Observation {
+    let outcome = [nsq.Outcome.Acked, .Failed, .TimedOut, .Interrupted][i % 4]
+    let attempts = [1u16, 2, 3][i / 4 % 3]
+    let limit: Option<u16> = if i / 12 % 2 == 0 { .None } else { .Some(2) }
+    let delay = if i / 24 % 2 == 0 { 0i64 } else { 500 }
+    let tombstone = i >= 48
+    let actual = nsq.next_state(tombstone, outcome, attempts, limit, delay)
+    let expected: nsq.DeliveryState = match outcome {
+        .Acked => .Acked, .Interrupted => .Waiting,
+        _ if limit.is_some() && attempts >= 2 => .Dead,
+        _ if delay > 0 => .Retrying,
+        _ => .Waiting,
+    }
+    observe(actual == (if tombstone { .Discarded } else { expected }), tombstone || expected == .Dead)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct NsqRow {
+    stage: nsq.DeliveryState = .Waiting,
+    owner: u8 = 0,
+    credit: bool = false,
+    paused: bool = false,
+    renewed: bool = false,
+    tombstone: bool = false,
+    budget: u16 = 0,
+    ordinal_odd: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum NsqOp { Start, Toggle, Ready, Claim(u8), Fin(u8), Req(u8), Touch(u8), Timeout, Lost, Restart, Due, Discard, Release }
+
+@derive(Copy, Eq, Hash)
+priv struct NsqStep { prior: NsqRow, row: NsqRow, op: NsqOp, accepted: bool = false }
+
+@derive(Copy)
+priv enum NsqCheck { Credit, Receipt, Recovery, Discard, Retry }
+
+priv fn nsq_end(mut row: NsqRow, outcome: nsq.Outcome, delay: i64) {
+    row.stage = nsq.next_state(row.tombstone, outcome, row.budget, .Some(2), delay)
+    if outcome == .Interrupted { row.budget -= 1 }
+    row.owner = 0
+    row.tombstone = false
+    row.renewed = false
+}
+
+impl SafetyRule<NsqStep, NsqOp> for NsqCheck {
+    fn init(_m: Self, mut out: Vec<NsqStep>) {
+        out.push(NsqStep { prior: NsqRow {}, row: NsqRow {}, op: .Start })
+    }
+    fn actions(_m: Self, s: NsqStep, mut out: Vec<NsqOp>) {
+        out.push(.Toggle)
+        out.push(.Ready)
+        out.push(.Restart)
+        for id in [1u8, 2] {
+            out.push(.Claim(id))
+            out.push(.Fin(id))
+            out.push(.Req(id))
+            out.push(.Touch(id))
+        }
+        match s.row.stage {
+            .InFlight => { out.push(.Lost); out.push(.Timeout); out.push(.Discard) },
+            .Retrying => { out.push(.Due); out.push(.Release) },
+            .Dead => out.push(.Release),
+            _ => {},
+        }
+    }
+    fn step(_m: Self, s: NsqStep, a: NsqOp) -> Option<NsqStep> {
+        let row = s.row
+        let accepted = false
+        match a {
+            .Toggle => row.paused = !row.paused,
+            .Ready => row.credit = !row.credit,
+            .Claim(id) if row.credit && !row.paused && row.stage == .Waiting => {
+                accepted = true
+                row.owner = id
+                row.stage = .InFlight
+                row.ordinal_odd = !row.ordinal_odd
+                row.budget += 1
+            },
+            .Fin(id) if id == row.owner => { accepted = true; nsq_end(mut row, .Acked, 0) },
+            .Req(id) if id == row.owner => { accepted = true; nsq_end(mut row, .Failed, 500) },
+            .Touch(id) if id == row.owner => { accepted = true; row.renewed = true },
+            .Timeout => nsq_end(mut row, .TimedOut, 0),
+            .Lost | .Restart => {
+                if row.owner != 0 { nsq_end(mut row, .Interrupted, 0) }
+                row.credit = false
+            },
+            .Due => row.stage = .Waiting,
+            .Discard => row.tombstone = true,
+            .Release => { row.stage = .Waiting; row.budget = 0 },
+            _ => {},
+        }
+        .Some(NsqStep { prior: s.row, row, op: a, accepted })
+    }
+    fn audit(m: Self, s: NsqStep) -> Observation {
+        let old = s.prior
+        let row = s.row
+        if row.budget > 2 || (row.owner != 0) != (row.stage == .InFlight) ||
+            (row.owner == 0 && (row.tombstone || row.renewed)) { return .Violation }
+        match m {
+            .Credit => {
+                let .Claim(id) = s.op else { return .Pending }
+                let allowed = old.stage == .Waiting && !old.paused && old.credit
+                observe(s.accepted == allowed && (if allowed {
+                    row.owner == id && row.budget == old.budget + 1 && row.ordinal_odd != old.ordinal_odd
+                } else { row == old }), !allowed)
+            },
+            .Receipt => {
+                let id = match s.op { .Fin(who) => who, .Req(who) => who, .Touch(who) => who, _ => return .Pending }
+                let live = old.stage == .InFlight && old.owner == id
+                let correct = if !live { old == row } else if s.op is .Touch(_) {
+                    row.renewed && row.owner == id && old.budget == row.budget
+                } else { row.owner == 0 }
+                observe(correct && s.accepted == live, !live)
+            },
+            .Recovery => {
+                if !(s.op is .Lost | .Restart) { return .Pending }
+                let active = old.stage == .InFlight
+                let stage = if !active { old.stage } else if old.tombstone {
+                    nsq.DeliveryState.Discarded
+                } else { nsq.DeliveryState.Waiting }
+                observe(!row.credit && row.owner == 0 && row.ordinal_odd == old.ordinal_odd && row.stage == stage &&
+                    row.budget + (if active { 1u16 } else { 0 }) == old.budget, active)
+            },
+            .Discard => {
+                if s.op is .Discard { return observe(row.tombstone && row.owner == old.owner, false) }
+                if !old.tombstone || row.owner != 0 { return .Pending }
+                observe(row.stage == .Discarded, true)
+            },
+            .Retry => {
+                if s.op is .Release { return observe(row.stage == .Waiting && row.budget == 0 && row.ordinal_odd == old.ordinal_odd, false) }
+                if old.tombstone || !(s.op is .Timeout || (s.op is .Req(_) && s.accepted)) { return .Pending }
+                let expected: nsq.DeliveryState = if old.budget >= 2 { .Dead } else if s.op is .Timeout { .Waiting } else { .Retrying }
+                observe(row.stage == expected && row.budget == old.budget, expected == .Dead)
+            },
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum NsqPhase { Idle, Body, Routed, Committed }
+
+@derive(Copy, Eq, Hash)
+priv enum NsqWriteOp { Start, Begin, Route, Commit, Reply, Lose, Abort, Crash, Open, Attach, Claim }
+
+@derive(Copy, Eq, Hash)
+priv struct NsqDisk {
+    phase: NsqPhase = .Idle,
+    rows: u8 = 0,
+    reported: bool = false,
+    owner: bool = true,
+    flight: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct NsqWrite { before: NsqDisk, after: NsqDisk, action: NsqWriteOp }
+
+@derive(Copy)
+priv enum NsqCommit { Atomic, Ambiguous, Exclusive }
+
+impl SafetyRule<NsqWrite, NsqWriteOp> for NsqCommit {
+    fn init(_m: Self, mut out: Vec<NsqWrite>) {
+        out.push(NsqWrite { before: NsqDisk {}, after: NsqDisk {}, action: .Start })
+    }
+    fn actions(_m: Self, s: NsqWrite, mut out: Vec<NsqWriteOp>) {
+        let r = s.after
+        out.push(.Open)
+        if !r.owner { return }
+        out.push(.Attach)
+        out.push(.Crash)
+        if r.rows > 0 && !r.flight { out.push(.Claim) }
+        match r.phase {
+            .Idle if !r.reported && r.rows < 2 => out.push(.Begin),
+            .Body => { out.push(.Route); out.push(.Abort) },
+            .Routed => { out.push(.Commit); out.push(.Abort) },
+            .Committed => { out.push(.Reply); out.push(.Lose) },
+            _ => {},
+        }
+    }
+    fn step(_m: Self, s: NsqWrite, a: NsqWriteOp) -> Option<NsqWrite> {
+        let r = s.after
+        match a {
+            .Begin => r.phase = .Body,
+            .Route => r.phase = .Routed,
+            .Commit => { r.rows += 1; r.phase = .Committed },
+            .Reply => { r.reported = true; r.phase = .Idle },
+            .Lose | .Abort => r.phase = .Idle,
+            .Crash => { r.phase = .Idle; r.owner = false },
+            .Claim => r.flight = true,
+            .Open if !r.owner => { r.owner = true; r.flight = false },
+            _ => {},
+        }
+        .Some(NsqWrite { before: s.after, after: r, action: a })
+    }
+    fn audit(m: Self, s: NsqWrite) -> Observation {
+        let old = s.before
+        let new = s.after
+        if new.reported && new.rows == 0 { return .Violation }
+        match m {
+            .Atomic => {
+                if s.action is .Commit { return observe(old.phase == .Routed && new.rows == old.rows + 1, false) }
+                if old.rows != new.rows { return .Violation }
+                if s.action is .Abort | .Crash { return observe(new.phase == .Idle, true) }
+                .Pending
+            },
+            .Ambiguous => match s.action {
+                .Reply => observe(old.phase == .Committed && new.reported && new.rows > 0, new.rows == 2),
+                .Lose => observe(!new.reported && old.rows == new.rows && new.rows > 0, true),
+                _ => .Pending,
+            },
+            .Exclusive => {
+                if s.action is .Open && !old.owner { return observe(new.owner && !new.flight, false) }
+                if s.action is .Attach | .Open { return observe(new == old, old.flight) }
+                .Pending
+            },
+        }
+    }
+}
+
+test "proof nsq-attempt-outcome" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("nsq-attempt-outcome", 96, nsq_outcome_case)
+        assert_rule<NsqCheck, NsqStep, NsqOp>("nsq-credit", NsqCheck.Credit)
+        assert_rule<NsqCheck, NsqStep, NsqOp>("nsq-receipt", NsqCheck.Receipt)
+        assert_rule<NsqCheck, NsqStep, NsqOp>("nsq-interruption", NsqCheck.Recovery)
+        assert_rule<NsqCheck, NsqStep, NsqOp>("nsq-discard-flight", NsqCheck.Discard)
+        assert_rule<NsqCheck, NsqStep, NsqOp>("nsq-retry", NsqCheck.Retry)
+        assert_rule<NsqCommit, NsqWrite, NsqWriteOp>("nsq-transaction", NsqCommit.Atomic)
+        assert_rule<NsqCommit, NsqWrite, NsqWriteOp>("nsq-ambiguity", NsqCommit.Ambiguous)
+        assert_rule<NsqCommit, NsqWrite, NsqWriteOp>("nsq-ownership", NsqCommit.Exclusive)
+    }
+}

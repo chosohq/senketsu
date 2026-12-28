@@ -1,0 +1,138 @@
+namespace nsqfixture
+
+priv bundle Host = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+    std.sys.Stdio, std.sys.Random }
+
+priv const SIGNUP: str = r#"{"id":"07ed4507e71a1694e6cd5d0b","attrs":{},"body":{"user_id":"katherine"}}"#
+
+@derive(std.Json)
+priv struct Header { id: str }
+
+priv fn describe(body: [u8]) -> nsq.Description {
+    let header = std.json.decode_bytes<Header>(body) ?? return nsq.Description {}
+    nsq.Description { key: .Some(header.id.clone()) }
+}
+
+priv fn ensure(condition: bool, reason: str) fails { std.sys.IoError } {
+    if !condition { fail std.sys.io(.Invalid, reason) }
+}
+
+priv fn serve(dir: str) needs { Host } fails { std.sys.IoError } {
+    let b = nsq.Broker.open(.{ dir: dir.clone() })?
+    defer nsq.Broker.close(move b)
+    let _ = b.configure("signups", "send-welcome", .{ max_attempts: .Some(1) })?
+    let s = nsq.Server.bind(0)?
+    defer nsq.Server.close(move s)
+    std.sys.Stdio.write_out("${s.endpoint()}\n")?
+    let stop = std.sync.Atomic.new(false)
+    s.serve(b, stop, .Some(describe))?
+}
+
+priv fn consume(endpoint: str, hold: bool) needs { Host } fails { std.sys.IoError } {
+    let c = nsq.Consumer.new([endpoint.clone()], "signups", "send-welcome", 1)?
+    defer nsq.Consumer.close(move c)
+    let m = c.poll(5_000)? ?? fail std.sys.io(.TimedOut, "no signup")
+    ensure(m.id == "0000000000000001" && m.attempts == 1 && std.bytes.eq(m.body, SIGNUP), "wrong envelope or attempt")?
+    if hold {
+        std.sys.Stdio.write_out("held ${m.id} ${m.attempts}\n")?
+        std.sys.Clock.sleep(std.time.seconds(30))
+        fail std.sys.io(.TimedOut, "expected the supervisor to interrupt")
+    }
+    ensure(c.finish(m.receipt)? == .Sent, "stale FIN")?
+}
+
+priv fn child(mode: str, target: str) -> std.sys.IoChild needs { Host } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["/proc/self/exe", mode.clone(), target.clone()])
+    std.sys.spawn_io(cmd, .{ stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn line(mut process: std.sys.IoChild) -> str fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < 128 {
+        if process.read_stdout_within(mut data, 10_000_000_000)? == 0 { break }
+        let value = data.to_str() ?? fail std.sys.io(.Invalid, "child encoding")
+        if value.ends_with("\n") { return std.text.trim(value) }
+    }
+    fail std.sys.io(.Invalid, "child did not announce readiness")
+}
+
+priv fn inspect(dir: str, state: nsq.DeliveryState, logs: u64) needs { Host } fails { std.sys.IoError } {
+    let b = nsq.Broker.manage(.{ dir: dir.clone() })?
+    defer nsq.Broker.close(move b)
+    let until = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let item = b.message(1)? ?? fail std.sys.io(.NotFound, "missing persistent publication")
+        ensure(item.summary.key == .Some("07ed4507e71a1694e6cd5d0b") && item.summary.deliveries.len() == 1, "identity")?
+        let d = item.summary.deliveries[0]
+        if d.state == state {
+            ensure(d.attempt_log.len() == logs, "attempt log length")?
+            for i in 0..logs {
+                let a = d.attempt_log[i]
+                ensure(a.n == i.to_i64() + 1 && a.attempt == 1, "spent budget or lost ordinal")?
+                if i + 1 < logs || state == .Waiting {
+                    ensure(a.outcome == .Some(.Interrupted) && a.ended_unix_ns.is_some(), "not interrupted")?
+                } else if state == .Acked {
+                    ensure(a.outcome == .Some(.Acked) && a.ended_unix_ns.is_some(), "not acknowledged")?
+                } else {
+                    ensure(a.outcome.is_none() && a.ended_unix_ns.is_none(), "attempt already ended")?
+                }
+            }
+            ensure(d.attempts == (if state == .Waiting { 0 } else { 1 }), "charged attempt")?
+            std.sys.Stdio.write_out("$state log=$logs attempts=${d.attempts}\n")?
+            return
+        }
+        if std.sys.Clock.now() >= until { fail std.sys.io(.TimedOut, "wrong delivery state ${d.state}") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn crash(dir: str, kill_broker: bool) needs { Host } fails { std.sys.IoError } {
+    let server = child("serve", dir)?
+    errdefer server.abort()
+    let endpoint = line(mut server)?
+    std.sys.Stdio.write_out("broker ${server.pid()} $endpoint\n")?
+    let publisher = nsq.Publisher.new([endpoint.clone()])?
+    defer nsq.Publisher.close(move publisher)
+    publisher.publish("signups", std.bytes.of_str(SIGNUP))?
+    {
+        let handler = child("hold", endpoint)?
+        defer handler.abort()
+        ensure(line(mut handler)? == "held 0000000000000001 1", "expected first attempt")?
+        inspect(dir, .InFlight, 1)?
+        if kill_broker {
+            server.abort()
+            return
+        }
+    }
+    inspect(dir, .Waiting, 1)?
+    server.abort()
+}
+
+priv fn run(dir: str, kill_broker: bool) needs { Host } fails { std.sys.IoError } {
+    crash(dir, kill_broker)?
+    inspect(dir, .Waiting, 1)?
+    {
+        let server = child("serve", dir)?
+        defer server.abort()
+        let endpoint = line(mut server)?
+        std.sys.Stdio.write_out("restarted ${server.pid()} $endpoint\n")?
+        consume(endpoint, false)?
+        inspect(dir, .Acked, 2)?
+    }
+    inspect(dir, .Acked, 2)?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "serve" { serve(args[1])?; return 0 }
+        if args.len() == 2 && args[0] == "hold" { consume(args[1], true)?; return 0 }
+        if !args.is_empty() { return 2 }
+        let root = "/tmp/nsq-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        defer std.sys.Fs.remove_tree(root)?
+        run("$root/consumer", false)?
+        run("$root/broker", true)?
+        0
+    }
+}

@@ -1,0 +1,186 @@
+namespace nsq
+
+priv fn state_of(code: i64) -> DeliveryState fails { std.sys.IoError } {
+    match code {
+        0 => .Waiting, 1 => .Retrying, 2 => .InFlight, 3 => .Dead,
+        4 => .Acked, 5 => .Discarded, 6 => .Expired,
+        _ => fail invalid("Invalid delivery state"),
+    }
+}
+
+priv fn state_code(state: DeliveryState) -> i64 {
+    match state {
+        .Waiting => 0, .Retrying => 1, .InFlight => 2, .Dead => 3,
+        .Acked => 4, .Discarded => 5, .Expired => 6,
+    }
+}
+
+priv fn outcome_of(code: i64) -> Outcome fails { std.sys.IoError } {
+    match code {
+        1 => .Acked, 2 => .Failed, 3 => .TimedOut, 4 => .Interrupted,
+        _ => fail invalid("Invalid attempt outcome"),
+    }
+}
+
+priv fn outcome_code(outcome: Outcome) -> i64 {
+    match outcome {
+        .Acked => 1, .Failed => 2, .TimedOut => 3, .Interrupted => 4,
+    }
+}
+
+priv fn due(now: i64, ms: i64) -> i64 fails { std.sys.IoError } {
+    if ms < 0 { fail invalid("Negative NSQ delay") }
+    let delta = ms.checked_mul(1_000_000) ?? fail invalid("NSQ duration out of range")
+    now.checked_add(delta) ?? fail invalid("NSQ timestamp out of range")
+}
+
+priv fn ticket(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    exec(mut db, "UPDATE settings SET ticket=ticket+1")?
+    scalar(mut db, "SELECT ticket FROM settings")?
+}
+
+priv fn journal(mut db: bsqlite.Database, id: i64, channel: str, event: str, now: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    exec(mut db, r"INSERT INTO events(message,topic,channel,state,attempt,stamp,bytes,trace)
+        SELECT m.id,m.topic,d.channel,?,d.attempts,?,m.bytes,m.trace FROM messages m
+        JOIN deliveries d ON m.id=d.message WHERE m.id=? AND d.channel=?",
+        [text(event), .Int(now), .Int(id), text(channel)])?
+    let seq = db.last_insert_rowid()
+    if seq > 1000 { exec(mut db, "DELETE FROM events WHERE seq<=?", [.Int(seq - 1000)])? }
+}
+
+priv fn promote(mut db: bsqlite.Database, topic: str, channel: str, lane: str, id: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = if lane.is_empty() {
+        query(mut db, "SELECT message,state,turn FROM deliveries WHERE message=? AND channel=?",
+            [.Int(id), text(channel)])?
+    } else {
+        query(mut db, r"SELECT message,state,turn FROM deliveries WHERE topic=? AND channel=? AND lane=?
+            AND state<=2 ORDER BY position LIMIT 1", [text(topic), text(channel), text(lane)])?
+    }
+    if head.is_empty() || int_at(head.rows[0], 1)? != 0 || int_at(head.rows[0], 2)? != 0 { return }
+    let turn = ticket(mut db)?
+    exec(mut db, "UPDATE deliveries SET turn=? WHERE message=? AND channel=?",
+        [.Int(turn), .Int(int_at(head.rows[0], 0)?), text(channel)])?
+}
+
+priv struct Slot {
+    id: i64,
+    topic: str,
+    channel: str,
+    state: DeliveryState,
+    attempts: u16,
+    lane: str,
+    discarding: bool,
+}
+
+priv const SLOTS: str = "SELECT message,topic,channel,state,attempts,lane,discarding FROM deliveries "
+
+priv fn slot(r: bsqlite.OutRow) -> Slot fails { std.sys.IoError } {
+    Slot { id: int_at(r, 0)?, topic: str_at(r, 1)?, channel: str_at(r, 2)?,
+        state: state_of(int_at(r, 3)?)?, attempts: int_at(r, 4)?.to_u16(), lane: str_at(r, 5)?,
+        discarding: int_at(r, 6)? != 0 }
+}
+
+priv fn transition(mut db: bsqlite.Database, item: Slot, target: DeliveryState, attempts: u16,
+    deadline: Option<i64>, now: i64, event: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tail = item.state == .Dead && target == .Waiting
+    let position = if tail { number(.Some(ticket(mut db)?)) } else { bsqlite.OwnedVal.Null }
+    exec(mut db, r"UPDATE deliveries SET state=?,attempts=?,deadline=?,updated=?,session=NULL,
+        discarding=0,turn=0,position=coalesce(?,position) WHERE message=? AND channel=?",
+        [.Int(state_code(target)), .Int(attempts.to_i64()), number(deadline), .Int(now),
+         position, .Int(item.id), text(item.channel)])?
+    if !event.is_empty() { journal(mut db, item.id, item.channel, event, now)? }
+    if target != .Retrying {
+        promote(mut db, item.topic, item.channel, item.lane, item.id)?
+    }
+}
+
+pub fn next_state(discarding: bool, outcome: Outcome, attempts: u16, max_attempts: Option<u16>,
+    delay_ms: i64) -> DeliveryState {
+    if discarding { return .Discarded }
+    if outcome == .Acked { return .Acked }
+    if outcome == .Interrupted { return .Waiting }
+    if max_attempts is .Some(limit) && attempts >= limit { return .Dead }
+    if delay_ms > 0 { .Retrying } else { .Waiting }
+}
+
+priv fn event_name(state: DeliveryState, outcome: Outcome) -> str {
+    match state {
+        .Discarded => "discarded",
+        .Dead => "failed",
+        .Acked => "acknowledged",
+        _ => if outcome == .Interrupted { "interrupted" } else { "retried" },
+    }
+}
+
+priv fn decode_config(value: str) -> ChannelConfig fails { std.sys.IoError } {
+    std.json.decode<ChannelConfig>(value) ?? fail invalid("Invalid stored NSQ configuration")
+}
+
+priv fn policy(mut db: bsqlite.Database, topic: str, channel: str) -> ChannelConfig
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = query(mut db, "SELECT config FROM channels WHERE topic=? AND channel=?", [text(topic), text(channel)])?
+    if rows.is_empty() { fail missing() }
+    decode_config(str_at(rows.rows[0], 0)?)?
+}
+
+priv fn complete(mut db: bsqlite.Database, item: Slot, outcome: Outcome, delay_ms: i64, now: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cfg = policy(mut db, item.topic, item.channel)?
+    let target = next_state(item.discarding, outcome, item.attempts, cfg.max_attempts, delay_ms)
+    let attempts = if outcome == .Interrupted && item.attempts > 0 { item.attempts - 1 } else { item.attempts }
+    let deadline: Option<i64> = if target == .Retrying { .Some(due(now, delay_ms)?) } else { .None }
+    exec(mut db, "UPDATE attempts SET ended=?,outcome=? WHERE message=? AND channel=? AND ended IS NULL",
+        [.Int(now), .Int(outcome_code(outcome)), .Int(item.id), text(item.channel)])?
+    if db.changes() != 1 { fail invalid("NSQ missing open attempt") }
+    transition(mut db, item, target, attempts, deadline, now, event_name(target, outcome))?
+}
+
+priv fn interrupt(mut db: bsqlite.Database, session: Option<i64>, now: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if session.is_some() { advance(mut db, now)? }
+    let rows = query(mut db, "${SLOTS}WHERE state=2 AND (?1 IS NULL OR session=?1) ORDER BY message", [number(session)])?
+    for r in rows.rows { complete(mut db, slot(r)?, .Interrupted, 0, now)? }
+    exec(mut db, "DELETE FROM consumers WHERE ?1 IS NULL OR session=?1", [number(session)])?
+}
+
+priv fn advance(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = query(mut db, "${SLOTS}WHERE deadline<=? AND state IN (1,2) ORDER BY message", [.Int(now)])?
+    for r in rows.rows {
+        let item = slot(r)?
+        if item.state == .InFlight { complete(mut db, item, .TimedOut, 0, now)? }
+        else { transition(mut db, item, .Waiting, item.attempts, .None, now, "")? }
+    }
+}
+
+priv fn expire(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = query(mut db, "${SLOTS}WHERE expires<? AND state IN (0,1,3) ORDER BY message", [.Int(now)])?
+    for r in rows.rows {
+        let item = slot(r)?
+        transition(mut db, item, .Expired, item.attempts, .None, now, "expired")?
+    }
+}
+
+priv fn start(options: Options, control: bool) -> Broker needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let broker = open_store(options, control)?
+    errdefer Broker.close(move broker)
+    let recover = broker.owner.with { mut owner => owner.is_some() }
+    transaction<()>(broker) { mut db, now => try recover_store(mut db, recover, now) }?
+    if control { broker.owner.with { mut owner => unlock(std.mem.replace(mut owner, .None)) } }
+    move broker
+}
+
+priv fn recover_store(mut db: bsqlite.Database, recover: bool, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if recover { interrupt(mut db, .None, now)? }
+    advance(mut db, now)?
+    expire(mut db, now)?
+}
+
+pub fn Broker.open(options: Options = Options {}) -> Broker needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    start(options, false)?
+}
+
+pub fn Broker.manage(options: Options) -> Broker needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    start(options, true)?
+}
