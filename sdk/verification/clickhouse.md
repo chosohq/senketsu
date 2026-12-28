@@ -1,4 +1,4 @@
-# ClickHouse reads
+# ClickHouse prepared reads and writes
 
 These models call the production request, response, stream and row functions.
 The TCP peer runs on Blood's simulated network. It counts requests, splits
@@ -37,11 +37,24 @@ derives, custom codecs, tuple arities or allocation costs. The infallible `get`
 assertion is checked separately with native trap-child tests; lookup proofs use
 `try_get` on adverse inputs and compare `get` on accepted inputs.
 
+Parameter models cover all single bytes at top level and inside an array,
+selected scalar extrema, clocks, addresses, nulls, map order, nested values,
+and request size and depth boundaries. Insert models exercise the production
+JSON and identifier writers on records, maps and malformed rows, including
+missing versus explicit null, UTF-8 replacement, and size limits. Write models
+cross the two consuming builders with the simulated TCP peer, complete,
+truncated, contradictory and rejected replies, raw server counters and
+per-call settings. They check the exact POST, preflight failures, attempt
+count and socket release. They do not prove all possible caller values,
+arbitrary serializers, database defaults, server timing, proxy behavior,
+commit outcomes or idempotency. The disposable test compares summaries with
+the query log and drops two replies **after** ClickHouse confirms the writes.
+
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| clickhouse-request | sdk/clickhouse/prepare.blood:61 | Construction is lazy. One fetch sends one independent loopback POST with bound values outside the unchanged SQL; invalid targets, IDs or parameters never reach transport. |
-| clickhouse-settings | sdk/clickhouse/prepare.blood:49 | Reject ambiguous or reserved settings; caller settings cannot replace the database, readonly mode, bounded execution, response format, identity or cancellation policy. |
-| clickhouse-bounds | sdk/clickhouse/prepare.blood:64 | Enforce request and response limits including 1 MiB, 4096 rows, throwing overflow, at most ten server seconds and fifteen total client seconds. |
+| clickhouse-request | sdk/clickhouse/prepare.blood:152 | Construction is lazy. One fetch sends one independent loopback POST with bound values outside the unchanged SQL; invalid targets, IDs or parameters never reach transport. |
+| clickhouse-settings | sdk/clickhouse/prepare.blood:62 | Reject ambiguous or reserved settings; caller settings cannot replace the database, readonly mode, bounded execution, response format, identity or cancellation policy. |
+| clickhouse-bounds | sdk/clickhouse/prepare.blood:92 | Enforce request and response limits including 1 MiB, 4096 rows, throwing overflow, at most ten server seconds and fifteen total client seconds. |
 | clickhouse-head | sdk/clickhouse/stream.blood:53 | Only status 200, no exception code, matching nonblank query ID and compatible output format permit opening the stream. |
 | clickhouse-header | sdk/clickhouse/response.blood:51 | Consume only a complete, valid header with 1–4096 UTF-8 names and parsed types, retaining metadata in wire order. |
 | clickhouse-incremental | sdk/clickhouse/response.blood:150 | Yield complete rows before EOF, retaining a split row until complete; no duplicates, skipped rows or partial successes. |
@@ -57,8 +70,8 @@ assertion is checked separately with native trap-child tests; lookup proofs use
 | clickhouse-all | sdk/clickhouse/stream.blood:139 | Collection returns every row in order or an error, never a successful prefix. |
 | clickhouse-collection | sdk/clickhouse/stream.blood:151 | Each row charges its wire header size plus copied enum and time zone labels against a 16 MiB collection limit. |
 | clickhouse-split | sdk/clickhouse/response.blood:150 | A partial second column cannot yield a row. Legacy exception-like bytes inside a string do not defer delivery until EOF. |
-| clickhouse-transport | sdk/clickhouse/prepare.blood:39 | Map cancellation, over-limit, malformed and unreachable failures to distinct typed errors without echoing the transport URL. |
-| clickhouse-isolation | sdk/clickhouse/prepare.blood:11 | Settings, parameters and query IDs belong only to the prepared call, including when a different preparation is rejected. |
+| clickhouse-transport | sdk/clickhouse/prepare.blood:52 | Map cancellation, over-limit, malformed and unreachable failures to distinct typed errors without echoing the transport URL. |
+| clickhouse-isolation | sdk/clickhouse/prepare.blood:12 | Settings, parameters and query IDs belong only to the prepared call, including when a different preparation is rejected. |
 | clickhouse-types-name | sdk/clickhouse/types.blood:11 | A type name is at most 1 MiB and consumes exactly one type apart from ASCII whitespace; bad or trailing input returns Decode. |
 | clickhouse-types-scalar | sdk/clickhouse/types.blood:149 | Canonical scalar names select their exact wire variants; a lowercase misspelling is unknown or opaque, never equivalent. |
 | clickhouse-types-depth | sdk/clickhouse/types.blood:145 | Count all enclosing typed wrappers, including erased ones, refusing a 129th type before descending. |
@@ -101,3 +114,24 @@ assertion is checked separately with native trap-child tests; lookup proofs use
 | clickhouse-row-enum | sdk/clickhouse/row_derive.blood:34 | Resolve enum labels and renamed variants, refusing unknown names or malformed payloads. |
 | clickhouse-row-json | sdk/clickhouse/row_json.blood:41 | Keep JSON text, parse nested fields for typed targets, and refuse malformed, trailing or excessively nested typed documents. |
 | clickhouse-row-identifiers | sdk/clickhouse/row_scalars.blood:37 | Read typed UUID and IP literals without changing their text; reject malformed identifiers and wrong address families. |
+| clickhouse-param-scalar | sdk/clickhouse/param.blood:8 | Preserve signed, unsigned, floating, boolean and identifier representations and reject malformed explicit numeric text. |
+| clickhouse-param-calendar | sdk/clickhouse/param.blood:136 | Bind dates as calendar text and timestamps as signed fixed-point epoch seconds without zone conversion or unsigned wraparound. |
+| clickhouse-param-escape | sdk/clickhouse/param_text.blood:3 | Encode each byte once under the correct top-level or nested Escaped rules; retain non-UTF-8 bytes. |
+| clickhouse-param-null | sdk/clickhouse/param.blood:162 | Distinguish an absent option or explicit NULL from a provided value and from literal backslash-N, including inside a composite. |
+| clickhouse-param-array | sdk/clickhouse/param.blood:48 | Byte vectors and slices bind as String; wider integers, explicit arrays, nested vectors and parameter vectors keep their array shape. |
+| clickhouse-param-composite | sdk/clickhouse/param_text.blood:46 | Bind maps and tuples with isolated quoted members and exact decimal scale; invalid members fail the entire conversion. |
+| clickhouse-param-limits | sdk/clickhouse/param_text.blood:90 | Reject parameter depth over 128 or escaped output over 8192 bytes. |
+| clickhouse-param-wire | sdk/clickhouse/prepare.blood:18 | Keep typed and legacy parameters separate from SQL and URL controls; refuse duplicates across both, invalid names, excess count or an oversized encoded request. |
+| clickhouse-insert-table | sdk/clickhouse/insert.blood:30 | Quote database and table separately at the first dot, escaping backticks and backslashes and rejecting empty or invalid components. |
+| clickhouse-insert-shape | sdk/clickhouse/insert.blood:38 | Require a complete JSON object with distinct decoded field names per row and a nonempty column union per nonempty batch. |
+| clickhouse-insert-defaults | sdk/clickhouse/insert.blood:55 | Quote the first-seen union once and keep omitted fields, explicit null and provided values distinct in the newline-delimited body. |
+| clickhouse-insert-text | sdk/clickhouse/insert_value.blood:10 | Insert dates, precise timestamps and UUIDs as text; explicit byte fields use UTF-8 replacement, unlike raw binary parameters. |
+| clickhouse-insert-json | sdk/clickhouse/insert_value.blood:73 | Emit typed fields as one JSON value; preserve wide numbers, decimal strings, tuples and maps, and never append partial output on failure. |
+| clickhouse-insert-limits | sdk/clickhouse/insert.blood:56 | Refuse over 65,536 rows, over 16 MiB of body including line endings, or oversized SQL before sending any batch. |
+| clickhouse-write-settings | sdk/clickhouse/prepare.blood:127 | Send synchronous defaults once, wait for explicitly asynchronous inserts, protect execution limits and keep insert format settings local. |
+| clickhouse-write-summary | sdk/clickhouse/exec.blood:44 | Require three unique, exact u64 server counters, accepting strings or integers and ignoring unrelated fields. |
+| clickhouse-write-lazy | sdk/clickhouse/exec.blood:31 | Discarded builders, invalid calls and empty batches do not connect; an empty insert yields a default result. |
+| clickhouse-write-post | sdk/clickhouse/exec.blood:88 | Execute one independent POST with unchanged SQL and escaped typed parameters or a separately quoted JSONEachRow query and data body. |
+| clickhouse-write-id | sdk/clickhouse/exec.blood:64 | Accept a single generated or matching supplied nonblank server ID and unambiguous summary and tag headers. |
+| clickhouse-write-errors | sdk/clickhouse/exec.blood:67 | Reject HTTP failures, exception headers, tagged or legacy late errors and unexpected insert data; statements discard result rows. |
+| clickhouse-write-once | sdk/clickhouse/exec.blood:91 | Close the socket on every exit without replay after a redirect, disconnect, truncated response, oversized body or malformed receipt. |

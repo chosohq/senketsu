@@ -49,6 +49,14 @@ reads=$(docker exec "$container" clickhouse-client --query "
 printf '%s\n' "$reads"
 [[ $reads == $'senketsu-cancel\t1\t0\t1\t2\nsenketsu-complete\t1\t1\t0\t2\nsenketsu-decode\t1\t0\t1\t2\nsenketsu-drop\t1\t0\t1\t2\nsenketsu-first\t1\t0\t1\t2\nsenketsu-many\t1\t0\t1\t2' ]]
 echo 'ClickHouse streaming, read cancellation and single execution passed'
+writes=$(docker exec "$container" clickhouse-client --query "
+    SELECT query_id, countIf(type='QueryStart'), countIf(type='QueryFinish'), count()
+    FROM system.query_log
+    WHERE query_id IN ('ch-typed-stream','ch-statement','ch-batch','ch-unused-exec','ch-unused-insert','lost-exec','lost-insert')
+    GROUP BY query_id ORDER BY query_id")
+printf '%s\n' "$writes"
+[[ $writes == $'ch-batch\t1\t1\t2\nch-statement\t1\t1\t2\nch-typed-stream\t1\t1\t2\nlost-exec\t1\t1\t2\nlost-insert\t1\t1\t2' ]]
+echo 'ClickHouse typed requests, lazy writes, server counters and lost-reply non-replay passed'
 docker restart "$container" >/dev/null
 ready
 SENKETSU_CLICKHOUSE_TEST="${address##*:}:$host:recover" "$blood" --frozen test -k 'clickhouse disposable' --timeout 60

@@ -3,17 +3,30 @@ namespace senketsu
 pub struct ClickHouseQuery {
     priv db: ClickHouse,
     priv sql: str,
-    priv params: Vec<(str, str)>,
+    priv params: Vec<(str, Vec<u8>)> = [],
+    priv error: Option<ClickHouseFetchError> = .None,
     priv settings: Vec<(str, str)> = [],
     priv id: Option<str> = .None,
 }
 
 pub fn ClickHouse.prepare(db: ClickHouse, sql: str, params: Vec<(str, str)> = []) -> ClickHouseQuery from {} {
-    ClickHouseQuery { db: db.clone(), sql: sql.clone(), params: params.clone() }
+    let q = ClickHouseQuery { db: db.clone(), sql: sql.clone() }
+    for (name, value) in params { q = q.param(name, value) }
+    q
 }
 
-pub fn ClickHouseQuery.param(move q: ClickHouseQuery, name: str, value: str) -> ClickHouseQuery from { q } {
-    q.params.push((name.clone(), value.clone()))
+priv fn ch_bind<T: ClickHouseBind>(mut q: ClickHouseQuery, name: str, value: T) fails { ClickHouseFetchError } {
+    if q.params.len() >= 32 { fail .TooLarge }
+    if !clickhouse_parameter(name) { fail .InvalidArgument("invalid parameter name") }
+    for (key, _) in q.params {
+        if key == name { fail .InvalidArgument("duplicate parameter name") }
+    }
+    let v = T.bind_clickhouse(value)?
+    q.params.push((name.clone(), v.to_param_text()?))
+}
+
+pub fn ClickHouseQuery.param<T: ClickHouseBind>(move q: ClickHouseQuery, name: str, value: T) -> ClickHouseQuery from { q } {
+    if q.error.is_none() { ch_bind(mut q, name, value) catch { e => q.error = .Some(e) } }
     move q
 }
 
@@ -58,10 +71,24 @@ priv fn clickhouse_reserved(name: str) -> bool {
     false
 }
 
-priv fn clickhouse_read_request(q: ClickHouseQuery) -> http.ClientRequest fails { ClickHouseFetchError } {
-    let url = clickhouse_target(q.db, q.sql, q.params) catch { e => fail clickhouse_input_error(e) }
-    url.push("&default_format=RowBinaryWithNamesAndTypes&output_format_binary_write_json_as_string=1")
-    url.push("&wait_end_of_query=0&http_response_buffer_size=1&cancel_http_readonly_queries_on_client_close=1")
+@derive(Copy)
+priv enum ChOperation { Read, Exec, Insert }
+
+priv fn ch_options(q: ClickHouseQuery, mode: ChOperation) -> str fails { ClickHouseFetchError } {
+    let url = clickhouse_target(q.db, q.sql, []) catch { e => fail clickhouse_input_error(e) }
+    if q.error is .Some(e) { fail e.clone() }
+    if mode is .Read {
+        url.push("&default_format=RowBinaryWithNamesAndTypes&output_format_binary_write_json_as_string=1")
+        url.push("&wait_end_of_query=0&http_response_buffer_size=1&cancel_http_readonly_queries_on_client_close=1")
+    } else {
+        url.push("&wait_end_of_query=1")
+        if mode is .Insert {
+            url.push("&query=")
+            std.url.encode_component(mut url, q.sql)
+        } else {
+            url.push("&default_format=Null")
+        }
+    }
     url.push("&max_result_rows=$CLICKHOUSE_ROW_LIMIT&max_result_bytes=$CLICKHOUSE_RESPONSE_LIMIT&result_overflow_mode=throw")
     if q.id is .Some(id) {
         if id.len() > 8192 { fail .TooLarge }
@@ -85,17 +112,43 @@ priv fn clickhouse_read_request(q: ClickHouseQuery) -> http.ClientRequest fails 
         if name == "max_execution_time" {
             timeout = std.num.parse_u64(value) ?? fail .InvalidArgument("invalid execution time")
             if timeout == 0 || timeout > 10 { fail .InvalidArgument("execution time must be 1–10 seconds") }
+        } else if !(mode is .Read) && (name == "mutations_sync" || name == "alter_sync" || name == "wait_for_async_insert") {
+            if value != "1" { fail .InvalidArgument("writes require synchronous completion") }
         } else {
             url.push("&$name=")
             std.url.encode_component(mut url, value)
         }
         if url.len() > 8192 { fail .TooLarge }
     }
-    url.push("&max_execution_time=$timeout&readonly=2")
+    url.push("&max_execution_time=$timeout")
+    if mode is .Read {
+        url.push("&readonly=2")
+    } else {
+        url.push("&mutations_sync=1&alter_sync=1&wait_for_async_insert=1")
+        if !names.contains("async_insert") { url.push("&async_insert=0") }
+        if mode is .Insert {
+            if !names.contains("date_time_input_format") { url.push("&date_time_input_format=best_effort") }
+            if !names.contains("input_format_json_named_tuples_as_objects") { url.push("&input_format_json_named_tuples_as_objects=0") }
+            if !names.contains("input_format_defaults_for_omitted_fields") { url.push("&input_format_defaults_for_omitted_fields=1") }
+            if !names.contains("input_format_null_as_default") { url.push("&input_format_null_as_default=1") }
+        }
+    }
     if url.len() > 8192 { fail .TooLarge }
-    clickhouse_bind(mut url, q.params) catch { e => fail clickhouse_input_error(e) }
+    for (name, bytes) in q.params {
+        url.push("&param_$name=")
+        std.url.encode_component_bytes(mut url, bytes)
+        if url.len() > 8192 { fail .TooLarge }
+    }
+    url
+}
+
+priv fn ch_post(move url: str, move data: str) -> http.ClientRequest {
     http.ClientRequest {
-        method: .Post, url, body: .Text { data: q.sql.clone() },
+        method: .Post, url, body: .Text { data },
         timeout: clickhouse_timeout(), max_response_bytes: CLICKHOUSE_RESPONSE_LIMIT,
     }
+}
+
+priv fn clickhouse_read_request(q: ClickHouseQuery) -> http.ClientRequest fails { ClickHouseFetchError } {
+    ch_post(ch_options(q, .Read)?, q.sql.clone())
 }

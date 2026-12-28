@@ -1173,3 +1173,451 @@ test "proof clickhouse-row-date" {
         assert_inputs("clickhouse-row-identifiers", 6, ch_row_identifiers)
     }
 }
+
+priv fn ch_param_scalar(i: u64) -> Observation fails { ClickHouseFetchError } {
+    let expected = ["-9223372036854775808", "18446744073709551615", "true", "false", "0.5", "-1.25",
+        "00000000-0000-0000-0000-000000000000", "192.0.2.255", "2001:db8::1",
+        "-170141183460469231731687303715884105728", "340282366920938463463374607431768211455"]
+    let p = match i {
+        0 => ClickHouseParam.new(std.i64.MIN)?,
+        1 => ClickHouseParam.new(std.u64.MAX)?,
+        2 | 3 => ClickHouseParam.new(i == 2)?,
+        4 => ClickHouseParam.new(0.5f32)?,
+        5 => ClickHouseParam.new(-1.25f64)?,
+        6 => ClickHouseParam.new(std.Uuid.nil())?,
+        7 | 8 => ClickHouseParam.new(std.sys.IpAddr.parse(expected[i]) ?? return .Violation)?,
+        9 => ClickHouseParam.new(ClickHouseValue.Int128(expected[i].clone()))?,
+        10 => ClickHouseParam.new(std.bigint.BigInt.parse(expected[i]) ?? return .Violation)?,
+        _ => {
+            let v: ClickHouseValue = if i == 11 { .UInt128("-1") } else { .BigInt("1,2") }
+            return observe((try v.to_param_text()) is .Err(.InvalidArgument(_)), true)
+        },
+    }
+    observe(p == p.clone() && p.value().to_param_text()? == std.bytes.of_str(expected[i]), false)
+}
+
+priv fn ch_param_calendar(i: u64) -> Observation fails { ClickHouseFetchError } {
+    let instants: Vec<i64> = [std.i64.MIN, -1001, -1, 0, 999, 1000, std.i64.MAX]
+    let expected = ["-9223372036.854776", "-0.000002", "-0.000001", "0.000000", "0.000000", "0.000001", "9223372036.854775"]
+    if i < instants.len() {
+        let t = std.time.Timestamp { ns: instants[i] }
+        let utc = ClickHouseParam.new(t)?
+        let naive = ClickHouseParam.new(std.time.utc(t))?
+        return observe(utc == naive && utc.value().to_param_text()? == std.bytes.of_str(expected[i]), t.ns < 0)
+    }
+    if i == 7 {
+        let date = std.time.date(2024, 2, 29) ?? return .Violation
+        return observe(ClickHouseParam.new(date)?.value().to_param_text()? == std.bytes.of_str("2024-02-29"), false)
+    }
+    let value = ClickHouseValue.DateTime64 { ticks: -1500, precision: if i == 8 { 3 } else { 10 }, tz: .Some("Asia/Tokyo") }
+    if i == 8 { return observe(value.to_param_text()? == std.bytes.of_str("-1.500"), true) }
+    observe((try value.to_param_text()) is .Err(.InvalidArgument(_)), true)
+}
+
+priv fn ch_param_escape(i: u64) -> Observation {
+    let c = (i % 256).to_u8()
+    let nested = i >= 256
+    let cell = ClickHouseValue.String([c])
+    let value: ClickHouseValue = if nested { .Array([cell]) } else { cell }
+    let special = [0u8, 8, 9, 10, 12, 13, 39, 92]
+    let escaped = [48u8, 98, 116, 110, 102, 114, 39, 92]
+    let wanted: Vec<u8> = if nested { [91, 39] } else { [] }
+    let byte = c
+    for j in 0..special.len() {
+        if special[j] != c || (nested && (c == 8 || c == 12)) || (!nested && c == 39) { continue }
+        wanted.push(92)
+        byte = escaped[j]
+    }
+    wanted.push(byte)
+    if nested { wanted.push(39); wanted.push(93) }
+    observe((try value.to_param_text()) == .Ok(wanted), c < 32 || c >= 128 || c == 92 || c == 39)
+}
+
+priv fn ch_param_null(i: u64) -> Observation fails { ClickHouseFetchError } {
+    let some: Option<str> = .Some("\\N")
+    let none: Option<str> = .None
+    let p = match i % 4 {
+        0 => ClickHouseParam.new(some)?,
+        1 => ClickHouseParam.new("")?,
+        2 => ClickHouseParam.new(none)?,
+        _ => ClickHouseParam.null(),
+    }
+    let v: ClickHouseValue = if i < 4 { p.value().to_owned() } else { .Tuple([p.value().to_owned()]) }
+    let text = ["\\\\N", "", "\\N", "\\N", "('\\\\N')", "('')", "(NULL)", "(NULL)"]
+    observe(v.to_param_text()? == std.bytes.of_str(text[i]) && (p.value() is .Null) == (i % 4 >= 2), i % 4 >= 2)
+}
+
+priv fn ch_param_array(i: u64) -> Observation fails { ClickHouseFetchError } {
+    let bytes: Vec<u8> = [0, 255]
+    let wider: Vec<u16> = [0, 255]
+    let nested: Vec<Vec<u8>> = [bytes.clone()]
+    let mixed: Vec<ClickHouseParam> = [ClickHouseParam.new(0u8)?, ClickHouseParam.new(255u8)?]
+    let raw = ClickHouseValue.String(bytes.clone())
+    let array = ClickHouseValue.Array([.UInt(0), .UInt(255)])
+    let p = match i {
+        0 => ClickHouseParam.new(bytes)?,
+        1 => ClickHouseParam.new(bytes.view_of())?,
+        2 => ClickHouseParam.new(wider)?,
+        3 => ClickHouseParam.new(array)?,
+        4 => ClickHouseParam.array(mixed.view_of())?,
+        _ => ClickHouseParam.new(nested)?,
+    }
+    let expected = if i < 2 { raw } else if i < 5 { array } else { ClickHouseValue.Array([raw]) }
+    observe(p.value() == expected, i < 2)
+}
+
+priv fn ch_param_composite(i: u64) -> Observation fails { ClickHouseFetchError } {
+    let decimal = ClickHouseValue.Decimal(if i < 3 { "-12.30" } else { "1.0,2" })
+    let v = ClickHouseValue.Tuple([decimal, .String([39]), .Bool(false)])
+    let hash: Map<str, ClickHouseValue> = Map.new()
+    let ordered: std.OrderedMap<str, ClickHouseValue> = std.OrderedMap.new()
+    let tree: std.BTreeMap<str, ClickHouseValue> = std.BTreeMap.new()
+    hash.insert("k", v.clone())
+    ordered.insert("k", v.clone())
+    tree.insert("k", v)
+    let param = match i % 3 {
+        0 => ClickHouseParam.new(hash)?,
+        1 => ClickHouseParam.new(ordered)?,
+        _ => ClickHouseParam.new(tree)?,
+    }
+    let text = try param.value().to_param_text()
+    if i >= 3 { return observe(text is .Err(.InvalidArgument(_)), true) }
+    observe(text == .Ok(std.bytes.of_str("{'k':(-12.30,'\\'',false)}")), false)
+}
+
+priv fn ch_param_limits(i: u64) -> Observation {
+    let size = [8191u64, 8192, 8193, 4095, 4096, 4097, 127, 128, 129][i]
+    let v = ClickHouseValue.Null
+    if i < 6 { v = .String(Vec.filled(size, if i < 3 { 120 } else { 0 })) }
+    else { for _ in 0..size { v = .Tuple([move v]) } }
+    let result = try v.to_param_text()
+    if i % 3 == 2 { return observe(result == .Err(.TooLarge), true) }
+    let count = if i < 3 { size } else if i < 6 { size * 2 } else { size * 2 + 4 }
+    observe(result is .Ok(encoded) && encoded.len() == count, false)
+}
+
+priv fn ch_param_wire(i: u64) -> Observation {
+    let db = ClickHouse { name: "db" }
+    let sql = "SELECT {x:String} AS s, {n:UInt8}"
+    let q = db.prepare(sql, [("n", "7")])
+    let raw: Vec<u8> = [255, 9, 38, 0, 39]
+    q = q.param("x", raw)
+    match i {
+        0 => {},
+        1 | 2 => { for j in 0..(29 + i) { q = q.param("p$j", j) } },
+        3 => q = q.param("n", 1u8),
+        4 => q = q.param("x", 3i64),
+        5 => q = q.param("y&role", true),
+        6 => q = q.param("y", "s\0"),
+        _ => q = q.param("y", "&".repeat(3000)),
+    }
+    let result = try clickhouse_read_request(q)
+    if i == 2 || i == 7 { return observe(result == .Err(.TooLarge), true) }
+    if i > 2 { return observe(result is .Err(.InvalidArgument(_)), true) }
+    let .Ok(req) = result else { return .Violation }
+    let .Text { data } = req.body else { return .Violation }
+    observe(data == sql && req.url.contains("&readonly=2&param_n=7&param_x=%FF%5Ct%26%5C0%27"), false)
+}
+
+test "proof clickhouse-param-scalar" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("clickhouse-param-scalar", 13, { i => ch_param_scalar(i) ?? .Violation })
+        assert_inputs("clickhouse-param-calendar", 10, { i => ch_param_calendar(i) ?? .Violation })
+        assert_inputs("clickhouse-param-escape", 512, ch_param_escape)
+        assert_inputs("clickhouse-param-null", 8, { i => ch_param_null(i) ?? .Violation })
+        assert_inputs("clickhouse-param-array", 6, { i => ch_param_array(i) ?? .Violation })
+        assert_inputs("clickhouse-param-composite", 6, { i => ch_param_composite(i) ?? .Violation })
+        assert_inputs("clickhouse-param-limits", 9, ch_param_limits)
+        assert_inputs("clickhouse-param-wire", 8, ch_param_wire)
+    }
+}
+
+priv fn ch_insert_table(i: u64) -> Observation {
+    let input = ["t", "db.t", "d`b.w.e\\`", "x) FORMAT CSV --", "", ".t", "db.", "a\0b"]
+    let expected = ["`t`", "`db`.`t`", "`d\\`b`.`w.e\\\\\\``", "`x) FORMAT CSV --`"]
+    let result = try ch_table(input[i])
+    if i >= expected.len() { return observe(result is .Err(.InvalidArgument(_)), true) }
+    observe(result == .Ok(expected[i].clone()), false)
+}
+
+priv fn ch_insert_shape(i: u64) -> Observation {
+    let forms = ["{\"n\":1}", "{}", "{\"n\":null,\"k\":[]}", "{\"n\":1,\"\\u006e\":2}", "{}{}", "{\"\":1}",
+        "{\"\\u0000\":1}", "5", "null", "[]", "{\"n\":", "{\"n\":1,}"]
+    let sql = ""
+    let names: Set<str> = Set.new()
+    let result = try ch_columns(forms[i], 1, mut names, mut sql)
+    if i >= 3 { return observe(result is .Err(.InvalidArgument(_)), true) }
+    if i == 1 {
+        let maps: Vec<Map<str, u8>> = [Map.new(), Map.new()]
+        return observe(result.is_ok() && sql.is_empty() && (try ch_batch("t", maps)) is .Err(.InvalidArgument(_)), true)
+    }
+    observe(result.is_ok() && sql == (if i == 0 { "`n`" } else { "`n`, `k`" }), false)
+}
+
+priv fn ch_insert_defaults(i: u64) -> Observation {
+    let maps: Vec<Map<str, Option<u8>>> = []
+    for choice in [i / 3, i % 3] {
+        let m: Map<str, Option<u8>> = Map.new()
+        m.insert("id", .Some(1))
+        if choice == 1 { m.insert("v", .None) }
+        if choice == 2 { m.insert("v", .Some(7)) }
+        maps.push(move m)
+    }
+    let (sql, data) = ch_batch("t", maps) ?? return .Violation
+    let forms = ["{\"id\":1}\n", "{\"id\":1,\"v\":null}\n", "{\"id\":1,\"v\":7}\n"]
+    let columns = if i == 0 { "`id`" } else { "`id`, `v`" }
+    observe(sql == "INSERT INTO `t` ($columns) FORMAT JSONEachRow" && data == forms[i / 3].concat(forms[i % 3]), i != 8)
+}
+
+priv fn ch_insert_text_model(i: u64) -> Observation fails { ClickHouseFetchError } {
+    let ts = std.time.Timestamp { ns: -1 }
+    let field = match i {
+        0 => ClickHouseField.new(std.time.utc(ts).date)?,
+        1 => ClickHouseField.new(ts)?,
+        2 => ClickHouseField.new(std.time.utc(ts))?,
+        3 => ClickHouseField.new(std.Uuid.nil())?,
+        _ => {
+            let bytes: Vec<u8> = if i == 4 { [97, 98] } else { [97, 255] }
+            let param = ClickHouseParam.new(bytes)?
+            if param.value().to_param_text()? != bytes { return .Violation }
+            ClickHouseField.new(bytes)?
+        },
+    }
+    let text = ["1969-12-31", "1969-12-31T23:59:59.999999999Z", "1969-12-31T23:59:59.999999999Z",
+        "00000000-0000-0000-0000-000000000000", "ab", "a�"]
+    observe(std.json.encode(field) == std.json.encode(text[i]), i == 5)
+}
+
+priv fn ch_insert_json_model(i: u64) -> Observation {
+    let v: ClickHouseValue = match i {
+        0 => .UInt128("340282366920938463463374607431768211455"),
+        1 => .Tuple([.Decimal("-1.00"), .Int(-3), .Float64(0.5), .Bool(true), .Null]),
+        2 => .Map([(.Int(1), .Array([.Enum("x"), .String([34])]))]),
+        3 => .Json("{\"n\":7}"),
+        4 => ClickHouseValue.timestamp_micros(-1500000),
+        5 => .Time64 { ticks: -3601500, precision: 3 },
+        6 => .Json("null null"),
+        7 => .BigInt("0,\"v\":1"),
+        8 => .Tuple([.Int(2), .UInt128("-4")]),
+        _ => .DateTime64 { ticks: 0, precision: 10, tz: .None },
+    }
+    let expected = ["340282366920938463463374607431768211455", "[\"-1.00\",-3,0.5,true,null]", "{\"1\":[\"x\",\"\\\"\"]}",
+        "{\"n\":7}", "\"1969-12-31T23:59:58.500000Z\"", "\"-01:00:01.500\""]
+    let out = "prefix"
+    let result = try v.write_json(mut out)
+    if i >= expected.len() { return observe(result is .Err(.InvalidArgument(_)) && out == "prefix", true) }
+    observe(result.is_ok() && out == "prefix${expected[i]}", false)
+}
+
+priv fn ch_insert_limits(i: u64) -> Observation {
+    if i < 2 {
+        let row: Map<str, u8> = Map.new()
+        row.insert("n", 1)
+        let rows = Vec.filled(65536 + i, row)
+        let result = try ch_batch("t", rows)
+        if i == 1 { return observe(result is .Err(.TooLarge), true) }
+        return observe(result is .Ok(pair) && pair.1.len() == 524288, false)
+    }
+    let row: Map<str, str> = Map.new()
+    if i < 4 { row.insert("n", "a".repeat(16777207 + i - 2)) }
+    else { row.insert("`".repeat(if i == 4 { 100 } else { 4096 }), "a") }
+    let rows = [row]
+    let result = try ch_batch("t", rows)
+    if i == 3 || i == 5 { return observe(result is .Err(.TooLarge), true) }
+    observe(result is .Ok(pair) && (i == 4 || pair.1.len() == 16777216), false)
+}
+
+test "proof clickhouse-insert-table" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("clickhouse-insert-table", 8, ch_insert_table)
+        assert_inputs("clickhouse-insert-shape", 12, ch_insert_shape)
+        assert_inputs("clickhouse-insert-defaults", 9, ch_insert_defaults)
+        assert_inputs("clickhouse-insert-text", 6, { i => ch_insert_text_model(i) ?? .Violation })
+        assert_inputs("clickhouse-insert-json", 10, ch_insert_json_model)
+        assert_inputs("clickhouse-insert-limits", 6, ch_insert_limits)
+    }
+}
+
+priv fn ch_write_settings(i: u64) -> Observation {
+    let db = ClickHouse { name: "analytics" }
+    let mode: ChOperation = if i % 2 == 0 { .Exec } else { .Insert }
+    let which = i / 2
+    let names = ["async_insert", "max_execution_time", "date_time_input_format", "mutations_sync", "no_such_setting",
+        "readonly", "query", "param_x", "wait_for_async_insert", "alter_sync", "mutations_sync", "max_execution_time",
+        "http_response_buffer_size", "session_id", "replace_running_query", "wait_end_of_query", "max_threads"]
+    let values = ["1", "3", "basic", "1", "&user=x", "0", "x", "1", "0", "0", "0", "11", "0", "a", "1", "0", "2"]
+    let q = db.prepare("INSERT t").setting(names[which], values[which])
+    if which == 16 { q = q.setting("max_threads", "1") }
+    let result = try ch_options(q, mode)
+    let fresh = ch_options(db.prepare("INSERT t"), mode) ?? return .Violation
+    if !fresh.contains("&max_execution_time=10&mutations_sync=1&alter_sync=1&wait_for_async_insert=1&async_insert=0")
+        || fresh.contains("&session_id=") || fresh.contains("&readonly=") || !fresh.contains("&wait_end_of_query=1") { return .Violation }
+    let insert = mode is .Insert
+    if fresh.contains("&date_time_input_format=best_effort") != insert || fresh.contains("&default_format=Null") == insert
+        || fresh.contains("&input_format_null_as_default=1") != insert || fresh.contains("&input_format_defaults_for_omitted_fields=1") != insert
+        || fresh.contains("&input_format_json_named_tuples_as_objects=0") != insert { return .Violation }
+    if which >= 5 { return observe(result is .Err(.InvalidArgument(_)), true) }
+    let .Ok(url) = result else { return .Violation }
+    let wanted = if which == 4 { "%26user%3Dx" } else { values[which] }
+    let key = "&${names[which]}="
+    observe(url.contains("$key$wanted") && url.split(key).len() == 2 && !url.contains("&user="), false)
+}
+
+priv fn ch_write_summary(i: u64) -> Observation {
+    let values = ["0", "\"0\"", "18446744073709551615", "\"18446744073709551615\"", "-1", "1.1", "\"-1\"", "true",
+        "null", "18446744073709551616", "\"18446744073709551616\"", "{}", "\"\"", "[]"]
+    let slot = i % 3
+    let choice = i / 3
+    let names = ["read_rows", "written_rows", "written_bytes"]
+    let summary = "{\"elapsed_ns\":\"99\""
+    for j in 0..3 {
+        let key = ",\"${names[j]}\":"
+        if j == slot && choice == 14 { continue }
+        summary.push(key)
+        if j == slot && choice == 15 { summary.push("0$key") }
+        if j == slot && choice < 14 { summary.push(values[choice]) } else { summary.push("${j + 1}") }
+    }
+    summary.push(if choice == 16 { "}{}" } else { "}" })
+    let result = try ch_summary("server", summary)
+    if choice >= 4 { return observe(result is .Err(.Decode(_)), true) }
+    let value: u64 = if choice < 2 { 0 } else { std.u64.MAX }
+    observe(result == .Ok(ClickHouseExecResult {
+        rows_read: if slot == 0 { value } else { 1 }, rows_written: if slot == 1 { value } else { 2 },
+        bytes_written: if slot == 2 { value } else { 3 }, query_id: "server",
+    }), false)
+}
+
+@derive(Copy)
+priv enum ChWriteCheck { Lazy, Post, Id, Errors, Once }
+
+priv const CH_SUMMARY: str = "X-ClickHouse-Summary: {\"read_rows\":3,\"written_rows\":\"1\",\"written_bytes\":27}\r\n"
+
+priv fn ch_write_probe(check: ChWriteCheck, i: u64) -> Observation {
+    let insert = i % 2 == 1
+    let case = i / 2
+    let headers = "X-ClickHouse-Query-Id: ch\r\n$CH_SUMMARY"
+    let status: u16 = 200
+    let payload = ""
+    let extra: u64 = 0
+    match check {
+        .Lazy | .Post => {},
+        .Id => match case {
+            0 | 1 => {},
+            2 => headers = CH_SUMMARY.clone(),
+            3 => headers = "X-ClickHouse-Query-Id: \r\n$CH_SUMMARY",
+            4 => headers = "X-ClickHouse-Query-Id: wrong\r\n$CH_SUMMARY",
+            5 => headers.push("X-ClickHouse-Query-Id: ch\r\n"),
+            6 => headers.push(CH_SUMMARY),
+            7 => headers.push("X-ClickHouse-Exception-Tag: a\r\nX-ClickHouse-Exception-Tag: b\r\n"),
+            _ => headers = "X-ClickHouse-Query-Id: ch\r\n",
+        },
+        .Errors => {
+            if case == 1 { payload = "a\tb\n" }
+            if case >= 2 { payload = "Code: 60. DB::Exception: absent (UNKNOWN_TABLE)" }
+            if case == 2 { status = 404 }
+            if case == 3 { headers.push("X-ClickHouse-Exception-Code: 99\r\n") }
+            if case == 4 { payload = "row\n__exception__\r\n$payload" }
+            if case == 5 {
+                headers.push("X-ClickHouse-Exception-Tag: secret-tag\r\n")
+                payload = "row\r\n__exception__\r\nsecret-tag\r\n$payload"
+            }
+        },
+        .Once => match case {
+            0 | 1 | 2 => {},
+            3 => extra = 1,
+            4 => extra = 1048577,
+            5 => { status = 307; headers.push("Location: http://127.0.0.1:8123/\r\n") },
+            _ => headers = "X-ClickHouse-Query-Id: ch\r\nX-ClickHouse-Summary: {}\r\n",
+        },
+    }
+    let reply = ch_reply(payload, headers, status, extra)
+    if check is .Once && case == 1 { reply.clear() }
+    if check is .Once && case == 2 { reply = reply.slice(0, 24) }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, ChLog } {
+        let outcome = ch_write_peer(check, insert, case, reply)
+        let log = ChProbe.exchange()
+        let no_request = (check is .Lazy && case > 0) || (check is .Post && case == 2)
+        if std.sim.NetCtrl.open_socket_count() != 0 || log.opened != (if no_request { 0 } else { 1 }) { return .Violation }
+        if log.sent.split("POST /?").len() != log.opened + 1 { return .Violation }
+        outcome
+    }
+}
+
+priv fn ch_write_peer(check: ChWriteCheck, insert: bool, case: u64, reply: Vec<u8>) -> Observation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ChProbe } {
+    provide { ChPeer(reply, if case == 0 { 1 } else { 4096 }) } {
+        let db = ClickHouse { name: "analytics" }
+        let rows: Vec<Map<str, u8>> = []
+        if !(check is .Lazy && case == 3) {
+            let m: Map<str, u8> = Map.new()
+            m.insert("id", 7)
+            rows.push(move m)
+        }
+        let exec = db.prepare_exec("INSERT INTO t VALUES ({v:String})").setting("max_threads", "1")
+        let raw: Vec<u8> = [255, 38, 0, 92, 9, 39]
+        exec = exec.param("v", raw)
+        let batch = db.insert("t", rows).setting("max_threads", "1")
+        if !(check is .Id && case == 1) {
+            exec = exec.query_id("ch")
+            batch = batch.query_id("ch")
+        }
+        if check is .Lazy && case == 2 {
+            exec = exec.param("v", 3u8)
+            batch = batch.query_id("bad\nid")
+        }
+        if check is .Post && case == 2 {
+            exec = exec.setting("query", "x")
+            batch = batch.setting("query", "x")
+        }
+        if ChProbe.exchange().opened != 0 { return .Violation }
+        if check is .Lazy && (case == 1 || (case == 3 && !insert)) { return .Adverse }
+        let result = if insert { try batch.execute() } else { try exec.execute() }
+        let wire = ChProbe.exchange().sent
+        let ok = result == .Ok(ClickHouseExecResult { rows_written: 1, bytes_written: 27, rows_read: 3, query_id: "ch" })
+        match check {
+            .Lazy => match case {
+                0 => observe(ok, false),
+                2 => observe(result is .Err(.InvalidArgument(_)), true),
+                _ => observe(result == .Ok(ClickHouseExecResult {}), true),
+            },
+            .Post => {
+                if case == 2 { return observe(result is .Err(.InvalidArgument(_)), true) }
+                if !ok || !wire.starts_with("POST /?database=analytics&wait_end_of_query=1&")
+                    || !wire.contains("&query_id=ch&max_threads=1") || wire.contains("&readonly=") { return .Violation }
+                if insert {
+                    return observe(wire.contains("&query=INSERT%20INTO%20%60t%60%20%28%60id%60%29%20FORMAT%20JSONEachRow&")
+                        && wire.ends_with("\r\n\r\n{\"id\":7}\n"), false)
+                }
+                observe(wire.contains("&param_v=%FF%26%5C0%5C%5C%5Ct%27") && wire.ends_with("\r\n\r\nINSERT INTO t VALUES ({v:String})"), false)
+            },
+            .Id => {
+                if case > 1 { return observe(result is .Err(.Decode(_)), true) }
+                observe(ok && wire.contains("&query_id=ch") == (case == 0), false)
+            },
+            .Errors => {
+                if case == 0 || (case == 1 && !insert) { return observe(ok, false) }
+                if case == 1 { return observe(result is .Err(.Decode(_)), true) }
+                let .Err(.Server { code, name, .. }) = result else { return .Violation }
+                observe(code == (if case == 3 { 99 } else { 60 }) && name == "UNKNOWN_TABLE", true)
+            },
+            .Once => match case {
+                0 => observe(ok, false),
+                4 => observe(result is .Err(.TooLarge), true),
+                5 => observe(result is .Err(.Server { .. }), true),
+                _ => observe(result is .Err(.Decode(_)) || result is .Err(.Unavailable(_)), true),
+            },
+        }
+    }
+}
+
+test "proof clickhouse-write-settings" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("clickhouse-write-settings", 34, ch_write_settings)
+        assert_inputs("clickhouse-write-summary", 51, ch_write_summary)
+        assert_inputs("clickhouse-write-lazy", 8, { i => ch_write_probe(.Lazy, i) })
+        assert_inputs("clickhouse-write-post", 6, { i => ch_write_probe(.Post, i) })
+        assert_inputs("clickhouse-write-id", 18, { i => ch_write_probe(.Id, i) })
+        assert_inputs("clickhouse-write-errors", 12, { i => ch_write_probe(.Errors, i) })
+        assert_inputs("clickhouse-write-once", 14, { i => ch_write_probe(.Once, i) })
+    }
+}

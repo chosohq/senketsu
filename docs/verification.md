@@ -20,7 +20,7 @@ they do not share a verdict.
 | [Shutdown](../sdk/verification/shutdown.md) | [Blood](../sdk/verification/shutdown_tests.blood) | Process intake, drain budget, resource release, final export and forced exit |
 | [Boundary](../sdk/verification/boundary.md) | [Blood](../sdk/verification/boundary_tests.blood) | Profiles, peers, cloud SDK, bridge and workers |
 | [SQL](../sdk/verification/sql.md) | [Blood](../sdk/verification/sql_tests.blood) | PostgreSQL, reader roles, explorer, ClickHouse, migration and recovery |
-| [ClickHouse reads](../sdk/verification/clickhouse.md) | [Blood](../sdk/verification/clickhouse_tests.blood) | Read-only streaming transport, RowBinary, typed and dynamic projections, cardinality and cancellation |
+| [ClickHouse](../sdk/verification/clickhouse.md) | [Blood](../sdk/verification/clickhouse_tests.blood) | Read-only streaming, RowBinary, projections, cardinality, cancellation, typed parameters, statements, JSONEachRow inserts and server summaries |
 | [Replicas](../sdk/verification/replicas.md) | [Blood](../sdk/verification/replicas_tests.blood) | Read-only routing, recovery state, eligibility, pool lifecycle and no statement replay |
 | [Storage](../sdk/verification/storage.md) | [Blood](../sdk/verification/storage_tests.blood) | Conditional writes, versioned reads, publication, retention and lifecycle |
 | [Provider objects](../sdk/verification/objects.md) | [Blood](../sdk/verification/objects_tests.blood) | Ranges, revisions, metadata, optional action scopes and provider conditions |

@@ -3,14 +3,42 @@ import socket
 import subprocess
 import sys
 import threading
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote_to_bytes, urlsplit
 
 
 header = b"\x01\x01n\x06UInt16"
 first = header + b"\x01\x00\x02\x00\x03"
 calls = []
 closed = []
+writes = []
+
+
+def drop_write_reply(path, query, request, data):
+    port, host, phase = os.environ["SENKETSU_CLICKHOUSE_TEST"].split(":")
+    assert phase == "install" and query["database"] == [f"ch_test_{host}"]
+    assert query["wait_end_of_query"] == ["1"] and "session_id" not in query
+    assert query["mutations_sync"] == query["alter_sync"] == ["1"]
+    assert query["async_insert"] == ["0"] and query["wait_for_async_insert"] == ["1"]
+    if request == "lost-exec":
+        assert data == b"INSERT INTO losses (id, payload) VALUES ({id:UInt8}, {v:String})"
+        assert query["param_id"] == ["1"]
+        wire = dict(pair.split("=", 1) for pair in urlsplit(path).query.split("&"))
+        assert unquote_to_bytes(wire["param_v"]) == b"\xff'\\t\\n\\0\\\\&+"
+    else:
+        assert request == "lost-insert"
+        assert query["query"] == ["INSERT INTO `losses` (`id`, `payload`) FORMAT JSONEachRow"]
+        assert data == b'{"id":2,"payload":"batch"}\n'
+    conn = HTTPConnection("127.0.0.1", int(port), timeout=10)
+    try:
+        conn.request("POST", path, data)
+        response = conn.getresponse()
+        assert response.status == 200 and response.read() == b""
+        assert response.getheader("X-ClickHouse-Query-Id") == request
+        writes.append(request)
+    finally:
+        conn.close()
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -22,7 +50,12 @@ class Peer(BaseHTTPRequestHandler):
     def do_POST(self):
         query = parse_qs(urlsplit(self.path).query)
         request = query["query_id"][0]
-        assert self.rfile.read(int(self.headers["Content-Length"])) == b"SELECT n"
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        if request.startswith("lost-"):
+            self.close_connection = True
+            drop_write_reply(self.path, query, request, data)
+            return
+        assert data == b"SELECT n"
         assert query["readonly"] == ["2"]
         calls.append(request)
         self.close_connection = True
@@ -65,3 +98,4 @@ with HTTPServer(("127.0.0.1", 0), Peer) as peer, socket.socket() as down:
         worker.join()
     assert calls == ["withheld", "broken", "oversized", "tagged", "recover"], calls
     assert closed == ["withheld"], closed
+    assert writes == ["lost-exec", "lost-insert"], writes

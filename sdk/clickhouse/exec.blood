@@ -1,0 +1,98 @@
+namespace senketsu
+
+@derive(Eq, std.Show, std.Default)
+pub struct ClickHouseExecResult {
+    pub rows_written: u64 = 0,
+    pub bytes_written: u64 = 0,
+    pub rows_read: u64 = 0,
+    pub query_id: str = "",
+}
+
+pub struct ClickHouseExec {
+    priv query: ClickHouseQuery,
+}
+
+pub fn ClickHouse.prepare_exec(db: ClickHouse, sql: str) -> ClickHouseExec from {} {
+    ClickHouseExec { query: db.prepare(sql) }
+}
+
+pub fn ClickHouseExec.param<T: ClickHouseBind>(move e: ClickHouseExec, name: str, value: T) -> ClickHouseExec from { e } {
+    ClickHouseExec { query: e.query.param(name, value) }
+}
+
+pub fn ClickHouseExec.setting(move e: ClickHouseExec, name: str, value: str) -> ClickHouseExec from { e } {
+    ClickHouseExec { query: e.query.setting(name, value) }
+}
+
+pub fn ClickHouseExec.query_id(move e: ClickHouseExec, id: str) -> ClickHouseExec from { e } {
+    ClickHouseExec { query: e.query.query_id(id) }
+}
+
+pub fn ClickHouseExec.execute(move e: ClickHouseExec) -> ClickHouseExecResult from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    let q = move e.query
+    let url = ch_options(q, .Exec)?
+    ch_write(ch_post(move url, move q.sql), q.id, false)?
+}
+
+priv fn ch_counter(value: std.json.Cursor) -> u64 fails { ClickHouseFetchError } {
+    if (try value.as_u64()) is .Ok(n) { return n }
+    let text = value.as_str() ?? fail .Decode("invalid ClickHouse summary counter")
+    std.num.parse_u64(text) ?? fail .Decode("invalid ClickHouse summary counter")
+}
+
+priv fn ch_summary(id: str, summary: str) -> ClickHouseExecResult fails { ClickHouseFetchError } {
+    let c = std.json.Cursor.new(summary)
+    let result = ClickHouseExecResult { query_id: id.clone() }
+    let seen: Set<str> = Set.new()
+    loop {
+        let field = c.next_field() ?? fail .Decode("invalid ClickHouse summary")
+        let .Some(f) = field else { break }
+        let name = f.key_str() ?? fail .Decode("invalid ClickHouse summary key")
+        match name {
+            "written_rows" => result.rows_written = ch_counter(f.value)?,
+            "written_bytes" => result.bytes_written = ch_counter(f.value)?,
+            "read_rows" => result.rows_read = ch_counter(f.value)?,
+            _ => continue,
+        }
+        if !seen.insert(move name) { fail .Decode("ambiguous ClickHouse summary") }
+    }
+    if !c.at_end() || seen.len() != 3 { fail .Decode("incomplete ClickHouse summary") }
+    result
+}
+
+priv fn ch_write_result(status: u16, headers: http.ClientHeaders, data: [u8], expected: Option<str>, insert: bool)
+    -> ClickHouseExecResult fails { ClickHouseFetchError } {
+    let code = headers.get("x-clickhouse-exception-code")
+    if status != 200 || code.is_some() { fail clickhouse_server_error(status, code, data) }
+    for key in ["x-clickhouse-query-id", "x-clickhouse-summary", "x-clickhouse-exception-tag"] {
+        if headers.get_all(key).len() > 1 { fail .Decode("ambiguous ClickHouse headers") }
+    }
+    if !data.is_empty() {
+        let start = if data.len() > 65536 { data.len() - 65536 } else { 0 }
+        let tail = std.text.from_utf8_lossy(data[start..data.len()])
+        let tagged = headers.get("x-clickhouse-exception-tag") is .Some(tag) && tail.contains("__exception__\r\n$tag")
+        if tagged || (tail.contains("Code: ") && tail.contains(". DB::Exception:")) {
+            fail clickhouse_server_error(status, .None, tail)
+        }
+        if insert { fail .Decode("unexpected insert response") }
+    }
+    let id = headers.get("x-clickhouse-query-id") ?? fail .Decode("missing query ID")
+    if id.trim().is_empty() || (expected.is_some() && expected != .Some(id.clone())) {
+        fail .Decode("invalid query ID")
+    }
+    let summary = headers.get("x-clickhouse-summary") ?? fail .Decode("missing ClickHouse summary")
+    ch_summary(id, summary)?
+}
+
+priv fn ch_write(request: http.ClientRequest, expected: Option<str>, insert: bool)
+    -> ClickHouseExecResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    provide { http.TlsNone, http.LiteralLookup } {
+        let body = http.HttpStream.open(request, http.StreamConfig {
+            allow_http: true, allow_private_ips: true, read_chunk_bytes: 16384, max_body_bytes: .Some(CLICKHOUSE_RESPONSE_LIMIT),
+        }) catch { error => fail clickhouse_transport_error(error) }
+        defer body.close()
+        let data = body.read_all_bytes() catch { error => fail clickhouse_transport_error(error) }
+        ch_write_result(body.status(), body.headers(), data, expected, insert)?
+    }
+}

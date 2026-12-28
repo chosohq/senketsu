@@ -1,0 +1,89 @@
+namespace senketsu
+
+pub struct ClickHouseInsert<T: std.Json> {
+    priv query: ClickHouseQuery,
+    priv rows: [T],
+}
+
+pub fn ClickHouse.insert<T: std.Json>(db: ClickHouse, table: str, rows: [T]) -> ClickHouseInsert<T> from { rows } {
+    ClickHouseInsert { query: db.prepare(table), rows }
+}
+
+pub fn ClickHouseInsert.setting<T: std.Json>(move ins: ClickHouseInsert<T>, name: str, value: str)
+    -> ClickHouseInsert<T> from { ins } {
+    ClickHouseInsert { query: ins.query.setting(name, value), rows: ins.rows }
+}
+
+pub fn ClickHouseInsert.query_id<T: std.Json>(move ins: ClickHouseInsert<T>, id: str) -> ClickHouseInsert<T> from { ins } {
+    ClickHouseInsert { query: ins.query.query_id(id), rows: ins.rows }
+}
+
+priv const CH_BATCH_BYTES: u64 = 16777216
+priv const CH_BATCH_ROWS: u64 = 65536
+
+priv fn ch_identifier(name: str) -> str fails { ClickHouseFetchError } {
+    if name.len() > 8192 { fail .TooLarge }
+    if name.is_empty() || name.contains("\0") { fail .InvalidArgument("empty or invalid ClickHouse identifier") }
+    "`${name.replace("\\", "\\\\").replace("`", "\\`")}`"
+}
+
+priv fn ch_table(table: str) -> str fails { ClickHouseFetchError } {
+    if table.len() > 8192 { fail .TooLarge }
+    let dot = table.find(".") ?? return ch_identifier(table)?
+    let db = ch_identifier(table[0..dot])?
+    let name = ch_identifier(table[dot + 1..table.len()])?
+    "$db.$name"
+}
+
+priv fn ch_columns(row: str, index: u64, mut names: Set<str>, mut sql: str) fails { ClickHouseFetchError } {
+    let fields: Set<str> = Set.new()
+    let c = std.json.Cursor.new(row)
+    loop {
+        let field = c.next_field() ?? fail .InvalidArgument("row $index: expected a JSON object")
+        let .Some(f) = field else { break }
+        let name = f.key_str() ?? fail .InvalidArgument("row $index: invalid column")
+        if !fields.insert(name.clone()) { fail .InvalidArgument("row $index: duplicate column") }
+        if names.insert(name.clone()) {
+            if names.len() > 1 { sql.push(", ") }
+            sql.push(ch_identifier(name)?)
+            if sql.len() > 8192 { fail .TooLarge }
+        }
+    }
+    if !c.at_end() { fail .InvalidArgument("row $index: trailing JSON") }
+}
+
+priv fn ch_batch<T: std.Json>(table: str, rows: [T]) -> (str, str) from {} fails { ClickHouseFetchError } {
+    if rows.len() > CH_BATCH_ROWS { fail .TooLarge }
+    let target = ch_table(table)?
+    let sql = "INSERT INTO $target ("
+    let names: Set<str> = Set.new()
+    let data = ""
+    for i in 0..rows.len() {
+        let need: u64 = 0
+        let scratch: [u8; 1] = [0]
+        std.Json.to_json(rows[i], mut scratch, mut need)
+        if need >= CH_BATCH_BYTES - data.len() { fail .TooLarge }
+        let row = std.json.encode(rows[i])
+        if row.len() >= CH_BATCH_BYTES - data.len() { fail .TooLarge }
+        ch_columns(row, i, mut names, mut sql)?
+        if row.contains("\n") || row.contains("\r") {
+            data.push(row.replace("\n", "").replace("\r", ""))
+        } else {
+            data.push(row)
+        }
+        data.push("\n")
+    }
+    if names.is_empty() { fail .InvalidArgument("an insert needs at least one column") }
+    sql.push(") FORMAT JSONEachRow")
+    (sql, data)
+}
+
+pub fn ClickHouseInsert.execute<T: std.Json>(move ins: ClickHouseInsert<T>) -> ClickHouseExecResult from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    if ins.rows.is_empty() { return ClickHouseExecResult {} }
+    let q = move ins.query
+    let (sql, data) = ch_batch(q.sql, ins.rows)?
+    q.sql = move sql
+    let url = ch_options(q, .Insert)?
+    ch_write(ch_post(move url, move data), q.id, true)?
+}
