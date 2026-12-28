@@ -1,0 +1,187 @@
+namespace senketsu
+
+@derive(Copy, Eq, Show)
+pub enum WithholdReason { Compressed, Malformed, Unrecognized, TooLarge, Streaming }
+
+pub fn WithholdReason.as_str(reason: WithholdReason) -> str {
+    match reason {
+        .Compressed => "compressed"
+        .Malformed => "malformed"
+        .Unrecognized => "unrecognized"
+        .TooLarge => "too_large"
+        .Streaming => "streaming"
+    }
+}
+
+@derive(Eq, Show)
+pub enum Payload {
+    Nothing,
+    Content { body: Vec<u8>, truncated: bool },
+    Withheld(WithholdReason),
+}
+
+@derive(Eq)
+pub enum TopicStep { Field(str), MapKey, MapValue }
+
+@derive(Eq)
+pub enum TopicTarget { Publish, Delivery(str) }
+
+pub struct TopicRule {
+    pub topic: str,
+    pub target: TopicTarget,
+    pub paths: Vec<Vec<TopicStep>>,
+}
+
+pub struct TopicPolicy {
+    pub service: str = "",
+    pub rules: Vec<TopicRule> = [],
+}
+
+@derive(Copy)
+pub struct TopicRedactor {
+    priv rules: [TopicRule],
+    priv name: view str,
+    priv enabled: bool,
+}
+
+pub fn TopicPolicy.topic(policy: TopicPolicy, service: str, name: str) -> TopicRedactor from { policy, name } {
+    TopicRedactor {
+        name, rules: policy.rules.view_of(),
+        enabled: valid_name(service, "service") && service == policy.service && valid_name(name, "topic")
+            && policy.rules.len() <= 256,
+    }
+}
+
+priv fn TopicRule.valid(rule: TopicRule) -> bool {
+    if rule.paths.is_empty() || rule.paths.len() > 128 { return false }
+    let steps: u64 = 0
+    for path in rule.paths {
+        if path.len() > 128 { return false }
+        steps += path.len()
+        if steps > 1024 { return false }
+        for i in 0..path.len() {
+            match path[i] {
+                .MapKey => if i + 1 != path.len() { return false }
+                .Field(key) => if key.len() > 256 { return false }
+                .MapValue => ()
+            }
+        }
+    }
+    true
+}
+
+fn TopicRedactor.select(redactor: TopicRedactor, target: TopicTarget) -> Option<view TopicRule> from { redactor } {
+    if !redactor.enabled { return .None }
+    if target is .Delivery(sub) && !valid_name(sub, "subscription") { return .None }
+    let selected: Option<view TopicRule> = .None
+    for rule in redactor.rules {
+        if rule.topic != redactor.name || rule.target != target { continue }
+        if !rule.valid() { return .None }
+        if selected is .Some(previous) && previous.paths != rule.paths { return .None }
+        selected = .Some(rule)
+    }
+    selected
+}
+
+pub fn TopicRedactor.publish(redactor: TopicRedactor, data: [u8]) -> Payload {
+    topic_payload(redactor.select(.Publish), data, 65536)
+}
+
+pub fn TopicRedactor.delivery(redactor: TopicRedactor, subscription: str, data: [u8]) -> Payload {
+    if !valid_name(subscription, "subscription") { return .Nothing }
+    topic_payload(redactor.select(.Delivery(subscription.clone())), data, 65536)
+}
+
+priv struct TopicCopy {
+    priv limit: u64,
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv copied: u64 = 0,
+    priv truncated: bool = false,
+}
+
+priv fn TopicCopy.append(mut copy: TopicCopy, bytes: [u8]) {
+    if copy.truncated { return }
+    let count = std.num.min(bytes.len(), copy.limit - copy.out.len())
+    if count < bytes.len() {
+        copy.truncated = true
+        while count > 0 && bytes[count] >= 128 && bytes[count] < 192 { count -= 1 }
+    }
+    copy.out.push_bytes(bytes[..count])
+}
+
+priv fn TopicCopy.mask(mut copy: TopicCopy, data: [u8], start: u64, end: u64) {
+    copy.append(data[copy.copied..start])
+    copy.append("\"[REDACTED]\"")
+    copy.copied = end
+}
+
+priv fn TopicCopy.value(mut copy: TopicCopy, data: [u8], mut parser: std.json.Pull, paths: [Vec<TopicStep>],
+    active: [u64], step: u64, mask: bool) -> bool fails { std.json.Bad } {
+    if mask || active.is_empty() {
+        let start = parser.offset()
+        parser.skip_value()?
+        if mask { copy.mask(data, start, parser.offset()) }
+        return true
+    }
+    match parser.peek_kind()? {
+        .Null => parser.read_null()?
+        .Array => {
+            parser.enter_array()?
+            while parser.next_elem_kind()?.is_some() {
+                if !copy.value(data, mut parser, paths, active, step, false)? { return false }
+            }
+        }
+        .Object => {
+            parser.enter_object()?
+            let next: Vec<u64> = []
+            loop {
+                let before = parser.offset()
+                let .Some(raw) = parser.next_field_key()? else { break }
+                let key = std.json.key_str(raw)?
+                let hide_key = false
+                let hide_value = false
+                next.clear()
+                for i in active {
+                    let path = paths[i]
+                    let matches = match path[step] {
+                        .Field(name) => name == key
+                        .MapValue => true
+                        .MapKey => { hide_key = true; false }
+                    }
+                    if matches {
+                        if step + 1 == path.len() { hide_value = true }
+                        else { next.push(i) }
+                    }
+                }
+                if hide_key {
+                    let start = std.bytes.find(data, before, parser.offset(), "\"")
+                    let end = start + raw.len() + 2
+                    if end > parser.offset() { return false }
+                    copy.mask(data, start, end)
+                }
+                if !copy.value(data, mut parser, paths, next, step + 1, hide_value)? { return false }
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn topic_payload(selected: Option<view TopicRule>, data: [u8], limit: u64) -> Payload {
+    let .Some(rule) = selected else { return .Nothing }
+    if data.len() > 1048576 { return .Withheld(.TooLarge) }
+    let parser = std.json.Pull.with_surrogates(data, .Reject)
+    if (parser.next_doc() ?? .None).is_none() { return .Withheld(.Malformed) }
+    let active: Vec<u64> = []
+    let mask = for i in 0..rule.paths.len() {
+        if rule.paths[i].is_empty() { break true }
+        active.push(i)
+    } else { false }
+    let copy = TopicCopy { limit }
+    if !(copy.value(data, mut parser, rule.paths, active, 0, mask) ?? false) || !parser.at_end() {
+        return .Withheld(.Malformed)
+    }
+    copy.append(data[copy.copied..])
+    let body = std.bytes.Bytes.into_vec(move copy.out)
+    .Content { body, truncated: copy.truncated }
+}

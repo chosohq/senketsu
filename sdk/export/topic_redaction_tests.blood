@@ -1,0 +1,95 @@
+namespace senketsu
+
+priv fn topic_test_policy(owner: str = "orders") -> TopicPolicy {
+    TopicPolicy { service: owner.clone(), rules: [
+        TopicRule { topic: "sales.new", target: .Publish, paths: [[.Field("billing")], [.Field("secret")]] },
+        TopicRule { topic: "sales.new", target: .Delivery("ship"), paths: [[.Field("address")], [.Field("secret")]] },
+        TopicRule { topic: "sales.new", target: .Delivery("file"), paths: [[.Field("tax")], [.Field("secret")]] },
+        TopicRule { topic: "sales.old", target: .Delivery("ship"), paths: [[]] },
+    ] }
+}
+
+priv fn projected(text: str, truncated: bool = false) -> Payload {
+    .Content { body: std.bytes.of_str(text), truncated }
+}
+
+test "topic payloads distinguish no event, a redacted copy, truncation and withholding" {
+    let reasons: Vec<WithholdReason> = [.Compressed, .Malformed, .Unrecognized, .TooLarge, .Streaming]
+    let codes = ["compressed", "malformed", "unrecognized", "too_large", "streaming"]
+    for i in 0..reasons.len() {
+        let payload = Payload.Withheld(reasons[i])
+        assert reasons[i].as_str() == codes[i] && payload.clone() == payload && payload != .Nothing
+    }
+    let policy = topic_test_policy()
+    let safe = policy.topic("orders", "sales.new").publish(r#"{"secret":"canary"}"#)
+    let prefix = projected(r#"{"secret":"[REDACTED]"}"#, true)
+    assert safe != prefix && safe.clone() == safe && !std.text.show(safe).is_empty()
+}
+
+test "topic recording selects exact policies and never borrows rules from adjacent targets" {
+    let policy = topic_test_policy()
+    let input = r#"{"billing":1,"address":2,"tax":3,"secret":"canary"}"#
+    let publish = projected(r#"{"billing":"[REDACTED]","address":2,"tax":3,"secret":"[REDACTED]"}"#)
+    let ship = projected(r#"{"billing":1,"address":"[REDACTED]","tax":3,"secret":"[REDACTED]"}"#)
+    let file = projected(r#"{"billing":1,"address":2,"tax":"[REDACTED]","secret":"[REDACTED]"}"#)
+    {
+        let topic = policy.topic("orders", "sales.new")
+        assert topic.publish(input) == publish
+        assert topic.delivery("ship", input) == ship
+        assert topic.delivery("file", input) == file
+        assert topic.delivery("other", input) == .Nothing
+        assert topic.delivery("", input) == .Nothing
+        assert policy.topic("other", "sales.new").publish(input) == .Nothing
+        assert policy.topic("orders", "sales.old").publish(input) == .Nothing
+        assert policy.topic("orders", "sales.old").delivery("ship", input) == projected("\"[REDACTED]\"")
+        assert policy.topic("orders", "missing").publish("bad") == .Nothing
+    }
+    for name in ["billing", "other", "billing"] {
+        policy.rules.push(TopicRule { topic: "sales.new", target: .Publish, paths: [[.Field(name.clone())], [.Field("secret")]] })
+        let topic = policy.topic("orders", "sales.new")
+        if policy.rules.len() == 5 { assert topic.publish(input) == publish }
+        else { assert topic.publish(input) == .Nothing }
+        assert topic.delivery("ship", input) == ship
+    }
+    policy.rules[1].paths = [[.MapKey, .Field("tax")]]
+    policy.rules[2].paths = []
+    let denied = policy.topic("orders", "sales.new")
+    assert denied.delivery("ship", input) == .Nothing
+    assert denied.delivery("file", input) == .Nothing
+}
+
+test "topic projections preserve wire spelling and redact every matching key and subtree" {
+    let policy = topic_test_policy()
+    policy.rules[0].paths = [
+        [.Field("cards"), .Field("pin")], [.Field("map"), .MapKey],
+        [.Field("map"), .MapValue, .Field("number")], [.Field("😀")], [.Field("all"), .MapValue],
+    ]
+    let original = r#"  {"cards":[[{"p\u0069n" : "canary","pin":null}],null],"map":{"canary" :{"number":12,"ok":1.20},"more":{"number":true}},"\ud83d\ude00":false,"all":{"a":[],"b":{}}} "#
+    let expected = r#"  {"cards":[[{"p\u0069n" : "[REDACTED]","pin":"[REDACTED]"}],null],"map":{"[REDACTED]" :{"number":"[REDACTED]","ok":1.20},"[REDACTED]":{"number":"[REDACTED]"}},"\ud83d\ude00":"[REDACTED]","all":{"a":"[REDACTED]","b":"[REDACTED]"}} "#
+    let topic = policy.topic("orders", "sales.new")
+    assert topic.publish(original) == projected(expected)
+    assert original.contains("canary")
+    for bad in ["", "{", "42", r#"{"cards":"canary"}"#, r#"{"cards":[{"pin":[1,]}]}"#, r#"{"map":{"\ud800":1}}"#, "{}{}"] {
+        assert topic.publish(bad) == .Withheld(.Malformed)
+    }
+    assert topic.publish([34u8, 255u8, 34u8]) == .Withheld(.Malformed)
+    let deepest = "${"[".repeat(128)}null${"]".repeat(128)}"
+    assert topic.publish(deepest) == projected(deepest)
+    assert topic.publish("[$deepest]") == .Withheld(.Malformed)
+}
+
+test "topic copies cap input before parsing and validate the entire tail past a UTF-8 boundary" {
+    let policy = topic_test_policy()
+    let topic = policy.topic("orders", "sales.new")
+    let before = "{\"secret\":\"[REDACTED]\",\"ok\":\""
+    let padding = "a".repeat(65535 - before.len())
+    let input = "{\"secret\":\"canary\",\"ok\":\"${padding}é\""
+    assert topic.publish("$input}") == projected("$before$padding", true)
+    assert topic.publish(input) == .Withheld(.Malformed)
+    assert topic.publish("$input,\"secret\":[]x}") == .Withheld(.Malformed)
+    let big = "{\"secret\":\"${"b".repeat(1048576 - 13)}\"}"
+    assert big.len() == 1048576
+    assert topic.publish(big) == projected(r#"{"secret":"[REDACTED]"}"#)
+    assert topic.publish("$big ") == .Withheld(.TooLarge)
+    assert topic.delivery("unknown", "$big ") == .Nothing
+}

@@ -16,8 +16,8 @@ const types = {
   },
   Secret: { read: "value optional read" },
   OptionalSecret: { read: "value" },
-  Topic: { publish: "publish publish_batch publish_ordered" },
-  Subscription: { consume: "claim deliver deliver_renewing dead_letters replay release register register_filtered register_expression set_paused inspect" },
+  Topic: { publish: "publish publish_batch publish_ordered publish_traced publish_batch_traced" },
+  Subscription: { consume: "claim claim_traced deliver deliver_traced deliver_renewing dead_letters replay release register register_filtered register_expression set_paused inspect" },
   Job: { run: "durable manual" },
 }
 const actions = new Map()

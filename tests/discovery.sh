@@ -101,6 +101,24 @@ discover | jq -e '
   and any(.uses[]; .kind == "topic" and .action == "publish")
   and any(.uses[]; .kind == "subscription" and .action == "consume")
 ' >/dev/null
+cat >>"$extra" <<'BLOOD'
+
+fn traced(mut db: pg.Conn, mut ctx: senketsu.Context)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, senketsu.Telemetry } fails { pg.Error } {
+    let _ = changes().publish_traced(mut db, mut ctx, "event")?
+    let _ = changes().publish_batch_traced(mut db, mut ctx, [senketsu.Publication { data: "event" }])?
+    let _ = watch().claim_traced(mut db, "catalog")?
+    let _ = watch().deliver_traced(mut db, "catalog", senketsu.TopicPolicy {}) { mut tx, msg, mut handler =>
+        handler.log("catalog", msg.data)
+        let _ = tx.simple_query("SELECT 1")?
+    }?
+}
+BLOOD
+discover --locations | jq -e '
+  [.sites[] | select(.operation | endswith("_traced")) | [.operation,.name,.action]] | sort ==
+    [["claim_traced","audit","consume"],["deliver_traced","audit","consume"],
+     ["publish_batch_traced","updates","publish"],["publish_traced","updates","publish"]]
+' >/dev/null
 cat >"$extra" <<'BLOOD'
 namespace library
 
