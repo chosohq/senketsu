@@ -13,6 +13,16 @@ listed combinations, not all argument strings or operating-system behavior.
 The separate native operator and selected-app tests exercise real commands,
 processes, streams, envelopes and reopened store records.
 
+Service-test delivery follows [Encore's per-call guard](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/sdk/rs/encore/src/pubsub.rs#L1311-L1355)
+and [journal cursor](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_sdk_core/src/test_scope.rs#L860-L910).
+The limit model runs the SDK on preloaded and handler-extended journals of
+9,999, 10,000 and 10,001 messages. The resume model checks a queued tail
+after exhaustion, with and without a subsequent handler failure, and a
+failure on the last permitted callback. These finite cases do not model
+unbounded recursion, concurrent callers, filters or Request Context.
+The Rust core expects settlement before asking again but can return an
+unsettled head twice. Senketsu rejects same-channel reentry while busy.
+
 Workspace transitions model two competing starts, two clients, one service,
 two successive Run generations, one retained broker, and one paused or
 eligible publication. They distinguish demand from pins, idle expiry from
@@ -25,11 +35,13 @@ the compiler, HTTP, signal timing, or eventual delivery. The installed
 
 | Rule | Source | Guarantee |
 | --- | --- | --- |
-| signups-declaration | sdk/pubsub/declaration.blood:82 | Distinguish topic names, channel names and malformed declarations. |
-| signups-journal | sdk/pubsub/journal.blood:18 | One service-test scope intercepts typed calls in publication order, preserves content type and isolates the next scope. |
-| signups-retry | sdk/pubsub/journal.blood:50 | An error leaves the same message pending at the next attempt; successful delivery advances only that channel. |
-| signups-reentry | sdk/pubsub/journal.blood:54 | Recursive delivery cannot run the same channel while a handler is still processing its head. |
-| signups-attributes | sdk/pubsub/declaration.blood:104 | Reject reserved context injection before delivering; preserve application content type overrides. |
+| signups-declaration | sdk/pubsub/declaration.blood:83 | Distinguish topic names, channel names and malformed declarations. |
+| signups-journal | sdk/pubsub/journal.blood:20 | One service-test scope intercepts typed calls in publication order, preserves content type and isolates the next scope. |
+| signups-retry | sdk/pubsub/journal.blood:52 | An error leaves the same message pending at the next attempt; successful delivery advances only that channel. |
+| signups-reentry | sdk/pubsub/journal.blood:56 | Recursive delivery cannot run the same channel while a handler is still processing its head. |
+| signups-delivery-limit | sdk/pubsub/journal.blood:61 | Handle up to 10,000 messages per call, including same-topic publications by the handler. Return ResourceExhausted only if another message remains, before invoking it. |
+| signups-delivery-resume | sdk/pubsub/journal.blood:106 | A later call has a fresh budget and starts at the untouched head on attempt one. Only actual failures increase the attempt, and the first handler error wins. |
+| signups-attributes | sdk/pubsub/declaration.blood:105 | Reject reserved context injection before delivering; preserve application content type overrides. |
 | signups-assignment | sdk/pubsub/binding.blood:125 | A subscriber requires an exact service, topic and subscription match, never a publisher-only assignment. |
 | signups-local | sdk/pubsub/binding.blood:62 | Only loopback endpoints with a real port and consistent service, instance and system assignments are accepted. |
 | signups-instance | sdk/pubsub/binding.blood:115 | Explicit instance names qualify both physical resources without affecting unsuffixed system and run bindings. |

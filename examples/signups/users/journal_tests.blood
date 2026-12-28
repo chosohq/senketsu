@@ -1,0 +1,86 @@
+namespace signups
+
+test "service delivery accepts exactly 10000 and leaves overflow untouched per subscription" {
+    provide { std.sys.Host, senketsu.pubsub.Runtime.ServiceTest } {
+        let ids: Vec<str> = []
+        for i in 0..10_000 { ids.push(signups().publish(SignupEvent { user_id: "$i" })?) }
+        let _ = senketsu.pubsub.Topic.new<str>("other").publish("unrelated")?
+        let audit = senketsu.pubsub.Subscription.new(signups(), "audit")
+        let seen: Vec<str> = []
+        let exact = audit.deliver { msg =>
+            assert msg.delivery_attempt == 1 && msg.data.user_id == "${seen.len()}"
+            seen.push(msg.id.clone())
+            .Ok(())
+        }?
+        assert exact == 10_000 && seen == ids
+        assert audit.deliver({ _ => .Err(.Handler("already delivered")) })? == 0
+
+        let tail = signups().publish(SignupEvent { user_id: "tail" })?
+        seen.clear()
+        let result = try welcome().deliver { msg =>
+            assert msg.delivery_attempt == 1
+            seen.push(msg.id.clone())
+            if seen.len() == 10_000 {
+                let nested = try welcome().deliver { _ => .Err(.Handler("reentered")) }
+                assert nested is .Err(.FailedPrecondition("already delivering this subscription"))
+            }
+            .Ok(())
+        }
+        assert seen == ids
+        let .Err(.ResourceExhausted(detail)) = result else { assert false; return }
+        assert detail == "subscription \"send-welcome\" processed 10000 messages in a single deliver() call and more remain: check whether the handler publishes back to its own topic \"signups\" on every invocation"
+        let published = signups().published()?
+        assert published.len() == 10_001 && published[10_000].id == tail
+        for sub in [audit, welcome()] {
+            let resumed = sub.deliver { msg =>
+                assert msg.id == tail && msg.delivery_attempt == 1 && msg.data.user_id == "tail"
+                assert msg.raw_data == published[10_000].raw_data && msg.published_ns == published[10_000].published_ns
+                .Ok(())
+            }?
+            assert resumed == 1 && sub.deliver({ _ => .Err(.Handler("duplicate")) })? == 0
+        }
+    }
+    provide { std.sys.Host, senketsu.pubsub.Runtime.ServiceTest } {
+        assert signups().published()?.is_empty()
+        signed_up("later")?
+        assert welcome().deliver({ msg =>
+            assert msg.data.user_id == "later" && msg.delivery_attempt == 1
+            .Ok(())
+        })? == 1
+    }
+}
+
+test "service delivery counts handler publications and charges only an actual failure" {
+    provide { std.sys.Host, senketsu.pubsub.Runtime.ServiceTest } {
+        let ids: Vec<str> = [signups().publish(SignupEvent { user_id: "0" })?]
+        let calls: u64 = 0
+        let result = try welcome().deliver { msg =>
+            assert msg.id == ids[calls] && msg.data.user_id == "$calls" && msg.delivery_attempt == 1
+            calls += 1
+            if calls <= 10_000 {
+                let id = signups().publish(SignupEvent { user_id: "$calls" }) ?? return .Err(.Handler("publish failed"))
+                ids.push(id)
+            }
+            .Ok(())
+        }
+        assert result is .Err(.ResourceExhausted(_))
+        assert calls == 10_000 && ids.len() == 10_001
+        let later = signups().publish(SignupEvent { user_id: "later" })?
+        let failed = try welcome().deliver { msg =>
+            assert msg.id == ids[10_000] && msg.data.user_id == "10000" && msg.delivery_attempt == 1
+            calls += 1
+            .Err(.Handler("first error"))
+        }
+        assert failed is .Err(.Handler("first error")) && calls == 10_001
+        let retried = welcome().deliver { msg =>
+            if calls == 10_001 { assert msg.id == ids[10_000] && msg.delivery_attempt == 2 }
+            else { assert msg.id == later && msg.delivery_attempt == 1 }
+            calls += 1
+            .Ok(())
+        }?
+        assert retried == 2 && calls == 10_003
+        assert welcome().deliver({ _ => .Err(.Handler("duplicate")) })? == 0
+        let journal = signups().published()?
+        assert journal.len() == 10_002 && journal[10_000].delivery_attempt == 1
+    }
+}
