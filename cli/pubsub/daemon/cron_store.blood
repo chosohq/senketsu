@@ -1,0 +1,123 @@
+namespace pubsubd
+
+struct CronStore {
+    path: str = "",
+    app_id: str,
+    workspace: str,
+}
+
+priv fn database_error() -> Error { problem("Internal: the management database: cannot read or write cron overrides") }
+
+priv fn management_db(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) && (!(stat.kind is .File) || stat.nlink != 1) { fail database_error() }
+    let db = bsqlite.Database.open_rw(path) ?? fail database_error()
+    db.set_busy_timeout(std.time.millis(5000))
+    move db
+}
+
+priv fn sql_text(value: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(value) }
+
+priv fn checkout(plan: Plan) -> (str, str) needs { std.sys.Fs } {
+    let git = "${plan.root}/.git"
+    let plain = ("${plan.root}/${plan.source}", "default")
+    let stat = std.sys.Fs.lstat(git) ?? return plain
+    if stat.kind is .Dir { return ("$git/${plan.source}", "default") }
+    if !(stat.kind is .File) { return plain }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(git, 8192) ?? return plain
+    let text = (bytes.to_str() ?? return plain).trim()
+    if !text.starts_with("gitdir: ") { return plain }
+    let dir = std.sys.Fs.resolve(std.path.join(plan.root, text[8..].clone())) ?? return plain
+    let pair = std.text.rsplit_once(dir, "/worktrees/") ?? return plain
+    if pair.after.is_empty() || pair.after.contains("/") { return plain }
+    ("${pair.before}/${plan.source}", pair.after.clone())
+}
+
+priv fn available(mut db: bsqlite.Database, preferred: str, app: str) -> str needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 1
+    loop {
+        let name = if n == 1 { preferred.clone() } else { "$preferred-$n" }
+        let found = if app.is_empty() {
+            db.query_params("SELECT 1 FROM workspace WHERE app_key=? LIMIT 1", [sql_text(name)]) ?? fail database_error()
+        } else {
+            db.query_params("SELECT 1 FROM workspace WHERE app_key=? AND name=? LIMIT 1",
+                [sql_text(app), sql_text(name)]) ?? fail database_error()
+        }
+        if found.len() == 0 { return name }
+        n += 1
+    }
+}
+
+fn cron_store(plan: Plan) -> CronStore needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let home = std.sys.Env.var("HOME") ?? fail database_error()
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    if !base.starts_with("/") || std.path.normalize(base) != base { fail database_error() }
+    std.sys.Fs.make_dir_all(base) ?? fail database_error()
+    let directory = "$base/senketsu"
+    private_dir(directory)?
+    let path = "$directory/senketsu.db"
+    let (repo, preferred) = checkout(plan)
+    let root = "${plan.root}/${plan.source}"
+    let db = management_db(path)?
+    defer db.close()
+    let _ = db.exec("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE") ?? fail database_error()
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let schema = db.query_params("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace'", []) ?? fail database_error()
+    if schema.len() == 0 {
+        let _ = db.exec(r"CREATE TABLE IF NOT EXISTS workspace (
+            root TEXT PRIMARY KEY, app_key TEXT NOT NULL, name TEXT NOT NULL, repo TEXT NOT NULL,
+            UNIQUE(app_key, name));
+            CREATE TABLE IF NOT EXISTS cron_job_override (
+            app_id TEXT NOT NULL, workspace TEXT NOT NULL, job TEXT NOT NULL, run_locally INTEGER NOT NULL,
+            updated_at TEXT NOT NULL, PRIMARY KEY(app_id, workspace, job))") ?? fail database_error()
+    }
+    let known = db.query_params("SELECT app_key, name FROM workspace WHERE root=?", [sql_text(root)]) ?? fail database_error()
+    let key = ""
+    let workspace = ""
+    if known.len() != 0 {
+        key = known.rows[0].vals[0].as_str() ?? fail database_error()
+        workspace = known.rows[0].vals[1].as_str() ?? fail database_error()
+    } else {
+        let related = db.query_params("SELECT app_key FROM workspace WHERE repo=? LIMIT 1", [sql_text(repo)]) ?? fail database_error()
+        let dir_name = std.text.rsplit_once(root, "/") ?? fail database_error()
+        key = if related.len() != 0 { related.rows[0].vals[0].as_str() ?? fail database_error() }
+            else { available(mut db, dir_name.after, "")? }
+        workspace = available(mut db, preferred, key)?
+        let _ = db.exec_params("INSERT INTO workspace (root,app_key,name,repo) VALUES (?,?,?,?)",
+            [sql_text(root), sql_text(key), sql_text(workspace), sql_text(repo)]) ?? fail database_error()
+    }
+    let _ = db.exec("COMMIT") ?? fail database_error()
+    CronStore { path, app_id: key, workspace }
+}
+
+fn CronStore.read(store: CronStore) -> Map<str, bool> needs { std.sys.Fs } fails { Error } {
+    let values = Map.new<str, bool>()
+    if store.path.is_empty() { return values }
+    let db = management_db(store.path)?
+    defer db.close()
+    let rows = db.query_params("SELECT job, run_locally FROM cron_job_override WHERE app_id=? AND workspace=?",
+        [sql_text(store.app_id), sql_text(store.workspace)]) ?? fail database_error()
+    for row in rows.rows {
+        let job = row.vals[0].as_str() ?? fail database_error()
+        let local = row.vals[1].as_i64() ?? fail database_error()
+        values.insert(job, local != 0)
+    }
+    move values
+}
+
+fn CronStore.set(store: CronStore, job: str, value: Option<bool>) needs { std.sys.Fs } fails { Error } {
+    if store.path.is_empty() { fail problem("Unavailable: daemon management database is unavailable; cannot save override") }
+    let db = management_db(store.path)?
+    defer db.close()
+    let _ = db.exec("BEGIN IMMEDIATE") ?? fail database_error()
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let args: Vec<bsqlite.OwnedVal> = [sql_text(store.app_id), sql_text(store.workspace), sql_text(job)]
+    if value is .Some(local) {
+        args.push(.Int(if local { 1 } else { 0 }))
+        let _ = db.exec_params(r"INSERT OR REPLACE INTO cron_job_override
+            (app_id, workspace, job, run_locally, updated_at) VALUES (?,?,?,?,datetime('now'))", args) ?? fail database_error()
+    } else {
+        let _ = db.exec_params("DELETE FROM cron_job_override WHERE app_id=? AND workspace=? AND job=?", args) ??
+            fail database_error()
+    }
+    let _ = db.exec("COMMIT") ?? fail database_error()
+}

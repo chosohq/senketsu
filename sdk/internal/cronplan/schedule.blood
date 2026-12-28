@@ -1,0 +1,144 @@
+namespace cronplan
+
+priv struct Field { name: str, low: u64, high: u64, names: Vec<str> = [] }
+
+@derive(Copy)
+priv struct Mask { bits: u64 = 0, any: bool = false }
+
+@derive(Copy, Eq, Hash)
+pub struct MinuteCursor { priv last: i64 = std.i64.MIN }
+
+pub fn MinuteCursor.new() -> MinuteCursor { MinuteCursor {} }
+
+pub fn MinuteCursor.sample(mut cursor: MinuteCursor, unix_ms: i64) -> Option<i64> {
+    let minute = std.i64.div_floor(unix_ms, 60_000)
+    if minute <= cursor.last || minute < std.i64.MIN / 60_000 { return .None }
+    cursor.last = minute
+    .Some(minute * 60_000)
+}
+
+priv fn Mask.has(mask: Mask, n: u64) -> bool { n < 64 && (mask.bits & (1u64 << n)) != 0 }
+
+priv fn number(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) ?? return .None
+    if n > std.u32.MAX.to_u64() { return .None }
+    .Some(n)
+}
+
+priv fn Field.value(field: Field, text: str) -> u64 fails { Error } {
+    for i in 0..field.names.len() {
+        if std.text.eq_ignore_ascii_case(text, field.names[i]) { return field.low + i }
+    }
+    let n = number(text) ?? fail invalid("\"$text\" is not a ${field.name}")
+    if n < field.low || n > field.high { fail invalid("$n is outside ${field.low}–${field.high}") }
+    n
+}
+
+priv fn Field.parse(field: Field, text: str) -> Mask fails { Error } {
+    let mask = Mask {}
+    for term in text.split(",") {
+        if term.is_empty() { fail invalid("\"$text\" has an empty item") }
+        let parts = std.text.splitn(term, "/", 2)
+        let range = parts[0]
+        let step: u64 = 1
+        if parts.len() == 2 {
+            step = number(parts[1]) ?? fail invalid("\"$term\" has no valid step after \"/\"")
+            if step == 0 { fail invalid("\"$term\" steps by 0") }
+        }
+        let start = field.low
+        let end = field.high
+        if range == "*" || range == "?" { mask.any = mask.any || step == 1 }
+        else if (try std.text.split_once(range, "-")) is .Ok(pair) {
+            start = field.value(pair.before)?
+            end = field.value(pair.after)?
+        } else {
+            start = field.value(range)?
+            if parts.len() == 1 { end = start }
+        }
+        if end < start { fail invalid("range \"$term\" has a start greater than its end") }
+        while start <= end {
+            mask.bits |= 1u64 << start
+            start += step
+        }
+    }
+    mask
+}
+
+pub struct Schedule {
+    priv interval: u64 = 0,
+    priv minute: Mask = Mask {},
+    priv hour: Mask = Mask {},
+    priv day: Mask = Mask {},
+    priv month: Mask = Mask {},
+    priv weekday: Mask = Mask {},
+}
+
+pub fn expression(text: str) -> Schedule fails { Error } {
+    let parts = std.text.split_whitespace(normalize_spaces(text))
+    if parts.len() != 5 {
+        fail invalid("invalid cron expression: must have exactly 5 fields (minute, hour, day of month, month, day of week), e.g. \"* * * * *\"")
+    }
+    let fields = [
+        Field { name: "minute", low: 0, high: 59 },
+        Field { name: "hour", low: 0, high: 23 },
+        Field { name: "day of month", low: 1, high: 31 },
+        Field { name: "month", low: 1, high: 12, names: ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"] },
+        Field { name: "day of week", low: 0, high: 6, names: ["sun","mon","tue","wed","thu","fri","sat"] },
+    ]
+    let masks: Vec<Mask> = []
+    for i in 0..fields.len() {
+        let mask = fields[i].parse(parts[i]) catch {
+            e => fail invalid("invalid cron expression: the ${fields[i].name} field: ${e.message}")
+        }
+        masks.push(mask)
+    }
+    Schedule { minute: masks[0], hour: masks[1], day: masks[2], month: masks[3], weekday: masks[4] }
+}
+
+pub fn parse(metadata: str) -> Option<Schedule> {
+    let pair = std.text.split_once(metadata, ":") ?? return .None
+    match pair.before {
+        "every" => {
+            let n = number(pair.after) ?? return .None
+            if n == 0 { return .None }
+            .Some(Schedule { interval: n })
+        },
+        "schedule" => .Some(expression(pair.after) ?? return .None),
+        _ => .None,
+    }
+}
+
+priv fn Schedule.matches_date(s: Schedule, days: i64) -> bool {
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { return false }
+    let date = std.time.civil_from_days(days)
+    if !s.month.has(date.month.to_u64()) { return false }
+    let dom = s.day.has(date.day.to_u64())
+    let dow = s.weekday.has(std.i64.rem_floor(days + 4, 7).to_u64())
+    if s.day.any || s.weekday.any { dom && dow } else { dom || dow }
+}
+
+pub fn Schedule.is_due(s: Schedule, unix_ms: i64) -> bool {
+    let n = std.i64.rem_floor(unix_ms, 86_400_000).to_u64() / 60_000
+    if s.interval != 0 { return n % s.interval == 0 }
+    s.minute.has(n % 60) && s.hour.has(n / 60) && s.matches_date(std.i64.div_floor(unix_ms, 86_400_000))
+}
+
+pub fn Schedule.next_after(s: Schedule, unix_ms: i64) -> Option<i64> {
+    let first = std.i64.div_floor(unix_ms, 60_000) + 1
+    let end = first + 366 * 1440 - 1
+    let n = first
+    while n <= end && n <= std.i64.MAX / 60_000 {
+        let today = std.i64.rem_floor(n, 1440).to_u64()
+        if s.interval != 0 {
+            if today % s.interval == 0 { return .Some(n * 60_000) }
+        } else if !s.matches_date(std.i64.div_floor(n, 1440)) {
+            n += 1440 - today.to_i64()
+            continue
+        } else if !s.hour.has(today / 60) {
+            n += 60 - (today % 60).to_i64()
+            continue
+        } else if s.minute.has(today % 60) { return .Some(n * 60_000) }
+        n += 1
+    }
+    .None
+}

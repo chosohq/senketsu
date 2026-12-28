@@ -1,6 +1,10 @@
 namespace pubsubd
 
-struct Store { state: State, broker: nsq.Broker }
+struct Store { state: State, brokers: Vec<nsq.Broker> }
+
+fn Store.close(move store: Store) needs { std.sys.Fs } {
+    for broker in move store.brokers { nsq.Broker.close(move broker) }
+}
 
 struct Workspace {
     plan: Plan,
@@ -8,6 +12,7 @@ struct Workspace {
     stores: Vec<Store>,
     listener: std.os.Fd,
     watcher: std.sys.SignalWatcher,
+    api: u16 = 0,
 }
 
 fn Workspace.take_store(mut w: Workspace, name: str) -> Store needs { Host } fails { Error } {
@@ -17,20 +22,28 @@ fn Workspace.take_store(mut w: Workspace, name: str) -> Store needs { Host } fai
             return w.stores.swap_remove(i) ?? fail problem("missing namespace store")
         }
     }
+    let .Some(r) = w.plan.registration else { return Store { state, brokers: Vec.new_linear<nsq.Broker>() } }
     let broker = nsq.Broker.open(.{ dir: state.path.clone() }) ?? fail problem("cannot open private NSQ store")
     errdefer nsq.Broker.close(move broker)
-    w.plan.registration.configure(broker)?
-    Store { state, broker: move broker }
+    r.configure(broker)?
+    let brokers = Vec.new_linear<nsq.Broker>()
+    brokers.push(move broker)
+    Store { state, brokers: move brokers }
 }
 
 priv fn Workspace.offline(mut w: Workspace, cmd: Invocation) -> str needs { Host } fails { Error } {
     let state = w.plan.state(cmd.namespace_name)?
     state.authorize()?
     let store = w.take_store(cmd.namespace_name)?
-    let result = try operate(store.broker, w.plan.registration, cmd.tail)
+    let result = try manage_broker(store, w.plan, cmd.tail)
     w.stores.push(move store)
     let text = result?
     "$text\n"
+}
+
+fn manage_broker(store: Store, plan: Plan, tail: Vec<str>) -> str needs { Host } fails { Error } {
+    if store.brokers.is_empty() { fail problem("no broker for this service") }
+    operate(store.brokers[0], plan.subscriber()?, tail)?
 }
 
 @derive(std.Json)
@@ -43,6 +56,8 @@ struct Unit { name: str, state: str, pid: Option<u32>, port: Option<u16> }
 struct Status {
     app: str, r#namespace: str, owner: u32, open: bool = false, session: Option<str> = .None,
     app_port: Option<str> = .None, nsq: Option<str> = .None, services: Vec<Unit> = [], clients: Vec<ClientInfo> = [],
+    @std.Json(omit_empty)
+    mcp: str = "",
 }
 
 fn Workspace.status(w: Workspace, cmd: Invocation, live: Option<Status>) -> str needs { Host } {
@@ -52,6 +67,7 @@ fn Workspace.status(w: Workspace, cmd: Invocation, live: Option<Status>) -> str 
     }
     let status = live ?? Status { app: w.plan.app.clone(), r#namespace: cmd.namespace_name.clone(),
         owner: std.sys.Process.pid() }
+    if w.api != 0 { status.mcp = "http://127.0.0.1:${w.api}/mcp" }
     "${std.json.encode(status)}\n"
 }
 
@@ -66,7 +82,7 @@ fn Workspace.validate(w: Workspace, call: Call) fails { Error } {
         return
     }
     if call.fingerprint != w.root.fingerprint { fail problem("application changed; use run new") }
-    if call.cmd.services is .Some(name) && name != "none()" && name != "all()" && name != w.plan.registration.service {
+    if call.cmd.services is .Some(name) && name != "none()" && name != "all()" && name != w.plan.service {
         fail problem("expected the registered service, all() or none()")
     }
 }
@@ -88,7 +104,7 @@ priv fn Workspace.refresh(mut w: Workspace, call: Call) needs { Host } fails { E
         if root.path != w.root.path || root.fingerprint != call.fingerprint { fail problem("checkout changed") }
         while !w.stores.is_empty() {
             let store = w.stores.pop() ?? fail problem("missing namespace")
-            nsq.Broker.close(move store.broker)
+            store.close()
         }
         w.plan = plan
         w.root = root
@@ -96,7 +112,7 @@ priv fn Workspace.refresh(mut w: Workspace, call: Call) needs { Host } fails { E
     w.validate(call)?
 }
 
-priv fn Workspace.loop_requests(mut w: Workspace) needs { Host } fails { Error } {
+priv fn Workspace.loop_requests(mut w: Workspace, cron: Cron) needs { Host } fails { Error } {
     let next: Option<Call> = .None
     loop {
         let call = match move next {
@@ -105,7 +121,7 @@ priv fn Workspace.loop_requests(mut w: Workspace) needs { Host } fails { Error }
                 if (std.sys.Signals.wait(w.watcher, .Some(30_000_000)) ?? fail problem("signal wait failed")).is_some() {
                     return
                 }
-                let .Some(request) = move accept(w.listener)? else { next = .None; continue }
+                let .Some(request) = move accept_queued(w.listener, cron)? else { next = .None; continue }
                 move request
             },
         }
@@ -116,7 +132,7 @@ priv fn Workspace.loop_requests(mut w: Workspace) needs { Host } fails { Error }
                 let store = w.take_store(call.cmd.namespace_name) catch {
                     e => { complete(move call, .Err(e)); next = .None; continue }
                 }
-                let outcome = try serve(mut w, store, move call)
+                let outcome = try serve(mut w, store, move call, cron)
                 w.stores.push(move store)
                 match move outcome? {
                     .Idle => next = .None,
@@ -151,10 +167,36 @@ fn daemon() needs { Host } fails { Error } {
     }
     root.fingerprint = std.enc.hex_str(std.crypto.sha256(plan.catalog))
     let workspace = Workspace { plan, root, stores: Vec.new_linear<Store>(), watcher: move watcher, listener: move socket }
-    let result = try workspace.loop_requests()
+    let result = provide { std.sys.Env.Snapshot } { try workspace.run() }
     let Workspace { listener, watcher: signals, stores, .. } = move workspace
-    for store in move stores { nsq.Broker.close(move store.broker) }
+    for store in move stores { store.close() }
     std.sys.Net.close_quiet(move listener)
     signals.close() ?? ()
+    result?
+}
+
+priv fn Workspace.run(mut w: Workspace) needs { Host } fails { Error } {
+    let cron = Cron.open(w.plan, w.root)?
+    defer std.sys.Fs.remove("${w.root.path}/cron-client") ?? ()
+    defer cron.close()
+    let local = http.listen(0) ?? fail problem("cannot listen for workspace controls")
+    defer std.sys.Net.close_quiet(move local)
+    let port = std.sys.Net.local_port(local) ?? fail problem("cannot locate workspace controls")
+    w.api = port
+    let root = "${w.plan.root}/${w.plan.source}"
+    let result = scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4 {
+            let task = fork { cron.worker() }
+            workers.push(move task)
+            let api = fork { serve_cron_api(local, port, root, cron) }
+            workers.push(move api)
+        }
+        let result = try w.loop_requests(cron)
+        cron.stopping.store(true, .Release)
+        cron.pending.close()
+        for task in move workers { task.cancel() }
+        result
+    }
     result?
 }

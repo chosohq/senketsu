@@ -1,0 +1,147 @@
+namespace pubsubd
+
+priv const MODERN: str = "2026-07-28"
+
+priv const CRON_TOOLS: str = r#"{"tools":[
+    {"name":"cron_list","description":"List job schedules, service paths and local overrides for an absolute app directory. Only an open Run schedules jobs in UTC.",
+     "inputSchema":{"type":"object","properties":{"app":{"type":"string"}},"required":["app"]},
+     "annotations":{"readOnlyHint":true,"openWorldHint":false}},
+    {"name":"cron_set","description":"Override local scheduling in this checkout, or clear the override with declared. Before changing scheduled runs, confirm the local job and when it will run.",
+     "inputSchema":{"type":"object","properties":{"app":{"type":"string"},"job":{"type":"string"},"run_locally":{"type":"string","enum":["on","off","declared"]}},"required":["app","job","run_locally"]},
+     "annotations":{"readOnlyHint":false,"idempotentHint":true,"openWorldHint":false}},
+    {"name":"cron_trigger","description":"Send a manual POST to the service through the app port. Rebuild stale services by default. Reuse an execution_id to test retries. When this action reaches an external system, confirm the target and effect.",
+     "inputSchema":{"type":"object","properties":{"app":{"type":"string"},"job":{"type":"string"},"execution_id":{"type":"string"},"rebuild":{"type":"boolean"}},"required":["app","job"]},
+     "annotations":{"readOnlyHint":false,"openWorldHint":false}}
+]}"#
+
+priv fn pretty_next(next: str) -> str {
+    let ms = std.num.parse_i64(next) ?? 0
+    if ms == 0 { return ", once a session is open" }
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: ms.saturating_mul(1_000_000) })
+    ", next at ${stamp[..10]} ${stamp[11..16]} UTC"
+}
+
+priv fn CronState.describe(job: CronState) -> str {
+    let declared = if job.declared_local { "declared to run locally" } else { "not declared to run locally" }
+    let local = if job.run_locally { "runs locally" } else { "does not run locally" }
+    let prefix = if job.override_local.is_some() { "overridden; " } else { "" }
+    let next = if job.run_locally { pretty_next(job.next_run) } else { "" }
+    "${job.name} (${job.schedule}): POST ${job.path} on ${job.service}; $local ($prefix$declared)$next"
+}
+
+priv fn Triggered.describe(reply: Triggered, name: str) -> str {
+    let call = reply.call
+    let out = "triggered cron job $name (${reply.schedule}): POST ${reply.path} on ${reply.service}, execution ${reply.execution_id}\n\n"
+    out.push("HTTP ${call.status} · ${call.duration_ms} ms · entry ${call.entry} · trace ${call.trace}\n")
+    for h in call.header_list {
+        if h.name != "connection" && h.name != "date" { out.push("${h.name}: ${h.value}\n") }
+    }
+    out.push("\n${call.text()}\n")
+    if !call.events.is_empty() { out.push("\n--- what the request caused\n${call.render_events()}") }
+    if !call.stale.is_empty() { out.push("note: ${std.text.join(call.stale, ", ")} responded from a build older than the current source\n") }
+    for issue in call.problems { out.push("problem: ${issue.summary}\n") }
+    out.push("\ncursor: ${call.cursor}\n")
+    out
+}
+
+priv fn string_field(doc: std.json.Value, name: str) -> str {
+    if doc.get_view(name) is .Some(.Str { value }) { return value.clone() }
+    ""
+}
+
+priv fn Cron.tool(c: Cron, root: str, name: str, params: std.json.Value, client: str)
+    -> str needs { Host } fails { Error } {
+    let args = params.get("arguments") ?? fail problem("missing arguments")
+    let app = string_field(args, "app")
+    if !app.starts_with("/") { fail problem("`app` is required: the absolute directory of the app") }
+    let path = std.sys.Fs.resolve(app) ?? fail problem("app not found")
+    if path != root && !path.starts_with("$root/") { fail problem("app is not this checkout") }
+    if name == "cron_list" {
+        let jobs = c.list()?
+        if jobs.is_empty() { return "the app declares no cron jobs" }
+        let out = ""
+        for job in jobs { out.push("${job.describe()}\n") }
+        return out
+    }
+    let job = string_field(args, "job")
+    if job.is_empty() { fail problem("`job` is required: the cron job's name") }
+    if name == "cron_set" {
+        let local: Option<bool> = match string_field(args, "run_locally") {
+            "on" => .Some(true),
+            "off" => .Some(false),
+            "declared" => .None,
+            _ => fail problem("`run_locally` is required: \"on\", \"off\", or \"declared\" to have the job's declaration decide"),
+        }
+        return c.set(job, local)?.describe()
+    }
+    if name != "cron_trigger" { fail problem("unknown tool") }
+    let run = Trigger { job: job.clone(), execution_id: string_field(args, "execution_id"),
+        rebuild: !(args.get_view("rebuild") is .Some(.Bool { value: false })),
+        client: if client.is_empty() { "mcp" } else { "mcp ($client)" } }
+    c.trigger(run)?.describe(job)
+}
+
+priv fn legacy(version: str) -> bool {
+    version == "2025-11-25" || version == "2025-06-18" || version == "2025-03-26"
+}
+
+priv fn mcp_result(id: str, result: str) -> http.Response {
+    http.Response.ok("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}").with_content_type("application/json")
+}
+
+priv fn mcp_error(id: str, code: i64, message: str) -> http.Response {
+    let text = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+    http.Response.bytes(400, std.bytes.of_str(text)).with_content_type("application/json")
+}
+
+priv fn client_name(value: std.json.Value, key: str) -> str {
+    let info = value.get(key) ?? return ""
+    string_field(info, "name")
+}
+
+fn Cron.call_mcp(c: Cron, req: http.Request, root: str, text: str) -> http.Response needs { Host } {
+    let body = std.json.Value.parse(text) ?? return mcp_error("null", -32700, "parse error")
+    let method = string_field(body, "method")
+    if method.is_empty() { return mcp_error("null", -32600, "expected one request") }
+    let id = (body.get("id") ?? return http.Response.status(202)).encode()
+    if id == "null" { return http.Response.status(202) }
+    let params = body.get("params") ?? .Null
+    let name = string_field(params, "name")
+    let meta = params.get("_meta") ?? .Null
+    let declared = string_field(meta, "io.modelcontextprotocol/protocolVersion")
+    let version = req.header("MCP-Protocol-Version") ?? ""
+    let modern = !declared.is_empty() || version == MODERN || method == "server/discover"
+    let client = ""
+    if modern {
+        if declared != MODERN || version != declared || req.header("Mcp-Method") != .Some(method.clone()) ||
+            (method == "tools/call" && req.header("Mcp-Name") != .Some(name.clone())) ||
+            !(meta.get_view("io.modelcontextprotocol/clientCapabilities") is .Some(.Object { .. })) {
+            return mcp_error(id, -32602, "MCP headers and _meta must match the request")
+        }
+        client = client_name(meta, "io.modelcontextprotocol/clientInfo")
+    } else {
+        if !version.is_empty() && !legacy(version) { return mcp_error(id, -32600, "unsupported protocol version") }
+        if req.header("Mcp-Session-Id") is .Some(key) {
+            client = c.mcp.with { sessions => sessions.lookup(key) } ?? return http.Response.status(404)
+        }
+    }
+    if method == "ping" { return mcp_result(id, "{}") }
+    if method == "server/discover" || method == "initialize" && !modern {
+        let wanted = string_field(params, "protocolVersion")
+        let selected = if modern { MODERN } else if legacy(wanted) { wanted.clone() } else { "2025-11-25" }
+        let out = mcp_result(id, "{\"protocolVersion\":\"$selected\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"senketsu\",\"version\":\"0.0.25\"}}")
+        if modern { return out }
+        let key = identifier(16) ?? return http.Response.status(500)
+        c.mcp.with { mut sessions => sessions.insert(key.clone(), client_name(params, "clientInfo")) }
+        return out.with_header("Mcp-Session-Id", key)
+    }
+    if method == "tools/list" { return mcp_result(id, CRON_TOOLS.replace("\n", "")) }
+    if method != "tools/call" { return mcp_error(id, -32601, "method not found") }
+    let (answer, failed) = match try c.tool(root, name, params, client) {
+        .Ok(value) => (value.clone(), false),
+        .Err(e) => (e.reason.clone(), true),
+    }
+    let result = "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(answer)}}],\"isError\":$failed}"
+    let data = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+    http.Response.ok("event: message\ndata: $data\n\n").with_content_type("text/event-stream")
+}

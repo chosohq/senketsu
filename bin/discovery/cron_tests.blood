@@ -1,0 +1,96 @@
+namespace discovery
+
+priv fn jobs_app(role: str = "") -> App {
+    App { name: "cron", root: "app", packages: [Member { name: "jobs", root: "app", entry: "jobs.main" }],
+        components: [Component { name: "jobs", root: "app/jobs", at: "app/manifest", domain: "shop/billing", role: role.clone() }] }
+}
+
+priv fn declaration(text: str, name: str = "A", line: u64 = 10) -> Definition {
+    let d = Definition { caller: Caller { kind: "const", name: "jobs.$name", file: "app/jobs/main.blood", line },
+        text: "namespace jobs;\n/// Nightly.\nconst $name: senketsu.cron.Job =\n    $text" }
+    let _ = d.edges.insert("senketsu.cron.Job.new")
+    let _ = d.edges.insert("senketsu.cron.Job")
+    d
+}
+
+priv const DIRECT: str = r#"senketsu.cron.Job.new("my_job", "/record", .Every("1h30m"))"#
+
+test "checked job projection keeps the declaration, provenance, optional false and no implicit grant" {
+    let defs = Map.new<str, Definition>()
+    defs.insert("jobs.A", declaration(DIRECT))
+    defs.insert("jobs.B", declaration(r#"senketsu.cron.Job.new("remote", "/nightly",
+        senketsu.cron.Schedule.Cron("0 9-17 * * MON-FRI")).run_in_local(false).title("").tag("data", "pci").tag("flag", "")"#, "B", 15))
+    defs.insert("jobs.C", declaration(r#"senketsu.cron.Job.new("local", r"/control", .Every("45m"),).run_in_local(true)"#, "C", 25))
+    let model = analyze(jobs_app(), defs, true)?
+    assert model.services.len() == 1 && model.resources.len() == 3 && model.uses.is_empty()
+    assert model.resources[0].name == "local" && model.resources[0].detail == "every:45"
+    assert (model.resources[0].cron ?? fail problem("local", "missing")).declared_local()
+    let unsaid = model.resources[1].cron ?? fail problem("my_job", "missing")
+    assert unsaid.title.is_none() && unsaid.run_in.is_none() && unsaid.schedule == "every:90"
+    assert unsaid.target_path == "/record" && unsaid.target_service == "jobs"
+    assert unsaid.defined_at == "app/jobs/main.blood:12:27" && unsaid.doc == .Some("Nightly.")
+    assert unsaid.domain == "shop/billing"
+    let remote = model.resources[2].cron ?? fail problem("remote", "missing")
+    assert remote.title == .Some("") && remote.run_in.is_some() && !remote.declared_local()
+    assert remote.tags.lookup("data") == .Some("pci") && remote.tags.lookup("flag") == .Some("")
+    assert remote.schedule == "schedule:0 9-17 * * MON-FRI"
+    let raw = std.json.encode(model)
+    assert raw.contains(r#""runIn":{"local":false}"#) && raw.contains(r#""title":"""#)
+    check_model(raw, raw, "app")?
+    for changed in [raw.replace("/record", "/other"), raw.replace("false", "true"),
+        raw.replace("every:90", "every:60"), raw.replace("pci", "public")] {
+        assert (try check_model(raw, changed, "app")).is_err()
+    }
+    assert analyze(jobs_app(), Map.new(), false)?.resources.is_empty()
+}
+
+priv fn rejects(d: Definition, code: str, role: str = "") -> bool {
+    let graph = Graph {}
+    let .Err(e) = try graph.declare_cron(jobs_app(role), d) else { return false }
+    graph.bindings.len() == 0 && e.message.contains(code) && e.message.contains("main.blood:")
+}
+
+test "cron source rejects dynamic and misplaced bindings, options, schedules and service placements" {
+    for text in [DIRECT.replace("\"my_job\"", "NAME"), DIRECT.replace("\"/record\"", "PATH"),
+        DIRECT.replace("/record", "record"), DIRECT.replace(", .Every(\"1h30m\")", ""),
+        "$DIRECT.title(TITLE)", "$DIRECT.title(\"a\").title(\"b\")", "$DIRECT.title(\"a\", \"b\")",
+        "$DIRECT.run_in_local(LOCAL)", "$DIRECT.run_in_local(false).run_in_local(true)",
+        "$DIRECT.schedule(\"late\")", "$DIRECT.tag(\"k\", \"v\").tag(\"k\", \"v\")", "$DIRECT.tag(key, \"v\")"] {
+        assert rejects(declaration(text), "ENC0003")
+    }
+    for timing in ["\"0 4 * * *\"", "NIGHTLY", ".Every(\"7h\")", ".Every(\"90s\")", ".Cron(\"@daily\")",
+        ".Every(\"50m\")", ".Cron(EXPR)", ".Every(\"1h\", \"2h\")", ".Every(\"25h\")"] {
+        assert rejects(declaration(DIRECT.replace(".Every(\"1h30m\")", timing)), "ENC0007")
+    }
+    for name in ["", "first_", "last-", "UP", "4name", "with.dot", "a".repeat(64)] {
+        assert rejects(declaration(DIRECT.replace("my_job", name)), "ENC0006")
+    }
+    for key in ["", "Data", "1st", "data.class", "team/owner", "encore-shared", "k".repeat(64)] {
+        assert rejects(declaration("$DIRECT.tag(\"$key\", \"x\")"), "ENC0059")
+    }
+    let text = DIRECT.clone()
+    for i in 0..32 { text.push(".tag(\"key$i\", \"\")") }
+    let g = Graph {}
+    g.declare_cron(jobs_app(), declaration(text))?
+    assert rejects(declaration("$text.tag(\"extra\", \"x\")"), "ENC0059")
+    assert rejects(declaration("$DIRECT.tag(\"data\", \"PCI\")"), "ENC0059")
+    assert rejects(declaration("wrap($DIRECT)"), "ENC0004")
+    let def = declaration(DIRECT)
+    def.caller.kind = "fn"
+    assert rejects(def, "ENC0004")
+    def.caller.kind = "const"
+    def.caller.file = "app/main.blood"
+    assert rejects(def, "ENC0004")
+    assert rejects(declaration(DIRECT), "ENC0042", "gateway")
+    assert rejects(declaration(DIRECT), "ENC0053", "worker")
+}
+
+test "app-wide cron duplicates normalize separators and cite both declaration sites" {
+    let defs = Map.new<str, Definition>()
+    defs.insert("jobs.A", declaration(DIRECT))
+    defs.insert("jobs.B", declaration(DIRECT.replace("my_job", "my-job"), "B", 40))
+    let .Err(e) = try analyze(jobs_app(), defs, false) else { assert false; return }
+    assert e.message.contains("ENC0005") && e.message.contains("main.blood:12:27") && e.message.contains("main.blood:42:27")
+    let _ = defs.remove("jobs.B")
+    assert analyze(jobs_app(), defs, false)?.resources.len() == 1
+}

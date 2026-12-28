@@ -1,0 +1,150 @@
+namespace pubsubd
+
+@derive(std.Json)
+priv struct ServiceDirectory { root: str, name: str }
+
+@derive(std.Json)
+priv struct Directories { components: Vec<ServiceDirectory> }
+
+fn process_environment(root: str, entries: Vec<str>) -> Vec<str> fails { Error } {
+    let variables = Map.new<str, str>()
+    for entry in entries {
+        let pair = std.text.split_once(entry, "=") ?? continue
+        if pair.before.is_empty() || entry.contains("\0") { fail problem("InvalidArgument: invalid environment") }
+        if pair.before.starts_with("SENKETSU_") || pair.before.starts_with("ENCORE_") { continue }
+        variables.insert(pair.before.clone(), pair.after.clone())
+    }
+    let env: Vec<str> = ["SENKETSU_ROOT=$root"]
+    for (key, value) in variables.entries() { env.push("$key=$value") }
+    env.sort()
+    env
+}
+
+priv fn variable(name: str) -> bool {
+    if name.is_empty() || !(std.text.is_ascii_alpha(name.byte(0)) || name.byte(0) == '_') { return false }
+    for b in std.bytes.of_str(name) {
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn dotenv(text: str, mut values: Map<str, str>) fails { Error } {
+    let bad = problem("invalid service dotenv")
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    while i < bytes.len() {
+        let start = i
+        while i < bytes.len() && bytes[i] != '\n' && bytes[i] != '=' && bytes[i] != '#' { i += 1 }
+        let key = text[start..i].trim()
+        if i == bytes.len() || bytes[i] != '=' {
+            if !key.is_empty() { fail bad }
+            while i < bytes.len() && bytes[i] != '\n' { i += 1 }
+            i += 1
+            continue
+        }
+        if key.starts_with("export ") || key.starts_with("export\t") { key = key[7..].trim() }
+        if !variable(key) { fail bad }
+        i += 1
+        while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
+        let quote: u8 = 0
+        let value = std.bytes.Bytes.new()
+        let end = false
+        while i < bytes.len() {
+            let b = bytes[i]
+            i += 1
+            if b == 0 { fail bad }
+            if quote == 0 && (b == '\n' || b == '\r') { break }
+            if quote == 0 && (b == ' ' || b == '\t') { end = true; continue }
+            if quote == 0 && b == '#' && (end || value.len() == 0) {
+                while i < bytes.len() && bytes[i] != '\n' { i += 1 }
+                break
+            }
+            if end { fail bad }
+            if quote == b { quote = 0; continue }
+            if quote == 0 && (b == '\'' || b == '"') { quote = b; continue }
+            if quote == '\'' { value.push_byte(b); continue }
+            if b == '\\' {
+                if i == bytes.len() { fail bad }
+                let escaped = bytes[i]
+                i += 1
+                match escaped {
+                    '\\' | '\'' | '"' | '$' | ' ' => value.push_byte(escaped),
+                    'n' => value.push_byte('\n'),
+                    _ => fail bad,
+                }
+            } else if b == '$' {
+                let braced = i < bytes.len() && bytes[i] == '{'
+                if braced { i += 1 }
+                let from = i
+                while i < bytes.len() && (if braced { bytes[i] != '}' } else {
+                    std.text.is_ascii_alnum(bytes[i]) || bytes[i] == '_'
+                }) { i += 1 }
+                let name = text[from..i].clone()
+                if braced {
+                    if i == bytes.len() { fail bad }
+                    if name.starts_with("secret:") { fail problem("service dotenv requires a declared secret") }
+                    i += 1
+                }
+                if values.lookup(name) is .Some(previous) { value.push_str(previous) }
+            } else { value.push_byte(b) }
+            if value.len() > 131072 { fail bad }
+        }
+        if quote != 0 { fail bad }
+        values.insert(key, value.to_str() ?? fail bad)
+    }
+}
+
+priv fn load_dotenv(path: str, mut env: Map<str, str>) needs { std.sys.Fs } fails { Error } {
+    let values = Map.new<str, str>()
+    for file in [".env", ".env.local"] {
+        let name = "$path/$file"
+        if !(std.sys.Fs.exists(name) ?? fail problem("cannot check $name")) { continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(name, 1_048_576) ?? fail problem("cannot read $name")
+        dotenv(bytes.to_str() ?? fail problem("invalid encoding in $name"), mut values)?
+    }
+    for (key, value) in values.entries() {
+        if key.starts_with("SENKETSU_") || key.starts_with("ENCORE_") || key == "PORT" { continue }
+        env.insert(key.clone(), value.clone())
+    }
+}
+
+fn Plan.guard_environment(plan: Plan, caller: Vec<str>) -> Vec<str> fails { Error } {
+    let dirs = std.json.decode<Directories>(plan.catalog) ?? fail problem("missing service directory")
+    if dirs.components.len() != 1 || dirs.components[0].name != plan.service { fail problem("unexpected service") }
+    let service = dirs.components[0].root
+    if service != plan.source && !service.starts_with("${plan.source}/") { fail problem("invalid service directory") }
+    let env = caller.clone()
+    env.push("SENKETSU_SERVICE_ROOT=${plan.root}/$service")
+    move env
+}
+
+fn service_environment(root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let service = std.sys.Env.var("SENKETSU_SERVICE_ROOT") ?? fail problem("missing service directory")
+    let defaults = Map.new<str, str>()
+    load_dotenv(root, mut defaults)?
+    if service != root { load_dotenv(service, mut defaults)? }
+    let env = app_environment(root)
+    for entry in env {
+        if (try std.text.split_once(entry, "=")) is .Ok(pair) { let _ = defaults.remove(pair.before) }
+    }
+    for (key, value) in defaults.entries() { env.push("$key=$value") }
+    env
+}
+
+test "dotenv resolves earlier directory values without consulting the host" {
+    let values = Map.new<str, str>()
+    dotenv(r#"export OBS_A = "a b"
+OBS_B=$OBS_A
+OBS_UNKNOWN=${HOME}
+OBS_NOEXPAND='${HOME}' # literal"#, mut values)?
+    dotenv(r#"OBS_A=local
+OBS_C="$OBS_B\n$OBS_A""#, mut values)?
+    assert values.lookup("OBS_A") == .Some("local")
+    assert values.lookup("OBS_B") == .Some("a b")
+    assert values.lookup("OBS_C") == .Some("a b\nlocal")
+    assert values.lookup("OBS_UNKNOWN") == .Some("")
+    assert values.lookup("OBS_NOEXPAND") == .Some(r"${HOME}")
+    for invalid in ["1a=b", "a=b c", "a=\\x", "a='open", "a=\0", r"a=${secret:undeclared}"] {
+        assert (try dotenv(invalid, mut values)).is_err()
+    }
+}

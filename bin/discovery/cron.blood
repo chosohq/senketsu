@@ -1,0 +1,126 @@
+namespace discovery
+
+priv fn doc_text(text: str) -> Option<str> {
+    let doc: Vec<str> = []
+    for line in text.lines() {
+        let value = line.trim()
+        if value.starts_with("namespace ") || value.is_empty() { continue }
+        if !value.starts_with("///") { break }
+        doc.push(value[3..].trim())
+    }
+    let result = std.text.join(doc, "\n").trim()
+    if result.is_empty() { .None } else { .Some(result) }
+}
+
+priv fn Source.string_arg(mut s: Source, reason: str) -> str fails { Error } {
+    let .Some(t) = s.tokens.get_view(s.pos) else { fail s.error(reason) }
+    let text = t.text.clone()
+    let value = if text.starts_with("r\"") || text.starts_with("r#") {
+        let start = (text.find("\"") ?? fail s.error(reason)) + 1
+        let end = text.len() - start + 1
+        if start > end { fail s.error(reason) }
+        text[start..end].clone()
+    } else {
+        if !text.starts_with("\"") || text.replace("$$$$", "").contains("$$") { fail s.error(reason) }
+        std.json.decode<str>(text.replace("$$$$", "$$")) ?? fail s.error(reason)
+    }
+    s.pos += 1
+    move value
+}
+
+priv fn Source.end_args(mut s: Source, reason: str) fails { Error } {
+    let _ = s.take(",")
+    if !s.take(")") { fail s.error(reason) }
+}
+
+priv fn Source.schedule(mut s: Source, name: str) -> str fails { Error } {
+    let bad = "ENC0007: expected Schedule.Cron or Schedule.Every written out where the job is declared"
+    let variant = if s.take(".") { s.word() ?? fail s.error(bad) } else {
+        let path = s.path() ?? fail s.error(bad)
+        let pair = std.text.rsplit_once(path, ".") ?? fail s.error(bad)
+        if pair.before != "senketsu.cron.Schedule" { fail s.error(bad) }
+        pair.after.clone()
+    }
+    if (variant != "Every" && variant != "Cron") || !s.take("(") { fail s.error(bad) }
+    let at = s.at()
+    let text = s.string_arg("ENC0007: Schedule.$variant takes a string literal")?
+    s.end_args(bad)?
+    if variant == "Every" {
+        return cronplan.every(name, text) catch { e => fail problem(at, "ENC0007: ${e.message}") }
+    }
+    let _ = cronplan.expression(text) catch { e => fail problem(at, "ENC0007: ${e.message}") }
+    "schedule:$text"
+}
+
+priv fn Source.options(mut s: Source, mut job: cronplan.Definition) fails { Error } {
+    while s.take(".") {
+        let option = s.word()?
+        if !s.take("(") { fail s.error("ENC0003: expected a cron job option") }
+        match option {
+            "title" => {
+                if job.title.is_some() { fail s.error("ENC0003: title is set more than once") }
+                job.title = .Some(s.string_arg("ENC0003: the title must be a string literal")?)
+            },
+            "run_in_local" => {
+                if job.run_in.is_some() { fail s.error("ENC0003: run_in_local is set more than once") }
+                let local = s.take("true")
+                if !local && !s.take("false") { fail s.error("ENC0003: run_in_local takes true or false") }
+                job.run_in = .Some(cronplan.RunIn { local })
+            },
+            "tag" => {
+                let bad = "ENC0003: tag takes a literal key and value"
+                let key = s.string_arg(bad)?
+                if !s.take(",") { fail s.error(bad) }
+                let value = s.string_arg(bad)?
+                if job.tags.contains(key) { fail s.error("ENC0003: the tag '$key' is set more than once") }
+                job.tags.insert(key, value)
+                if !cronplan.valid_tags(job.tags) { fail s.error("ENC0059: invalid cron job tags") }
+            },
+            _ => fail s.error("ENC0003: '$option' is not a cron job option"),
+        }
+        s.end_args("ENC0003: invalid arguments to $option")?
+    }
+    if s.pos != s.tokens.len() { fail s.error("ENC0004: expected a complete cron job declaration") }
+}
+
+fn Graph.declare_cron(mut g: Graph, app: App, def: Definition) fails { Error } {
+    let s = source(def.caller, def.text)?
+    let misplaced = "ENC0004: cron jobs must be module-level constants initialized directly with senketsu.cron.Job.new"
+    let _ = s.take("pub") || s.take("priv")
+    let symbol = std.text.rsplit_once(def.caller.name, ".") ?? fail s.error(misplaced)
+    if def.caller.kind != "const" || !def.edges.contains("senketsu.cron.Job") ||
+        !s.take("const") || !s.take(symbol.after) || !s.take(":") || s.path()? != "senketsu.cron.Job" ||
+        !s.take("=") || s.path()? != "senketsu.cron.Job.new" || !s.take("(") {
+        fail s.error(misplaced)
+    }
+    let at = s.at()
+    let column = (s.tokens.get(s.pos) ?? fail s.error("ENC0003: missing job name")).column
+    let defined_at = "$at:$column"
+    let name = s.string_arg("ENC0003: cron job name must be a string literal")?
+    if !cronplan.valid_name(name) { fail problem(defined_at, "ENC0006: invalid cron job name '$name'") }
+    let arity = "ENC0003: Job.new takes the job's name, the path it requests and its schedule"
+    if !s.take(",") { fail s.error(arity) }
+    let path = s.string_arg("ENC0003: a cron job's path must be a string literal")?
+    if !path.starts_with("/") { fail s.error("ENC0003: a cron job's path must start with '/'") }
+    if !s.take(",") { fail s.error(arity) }
+    let detail = s.schedule(name)?
+    s.end_args(arity)?
+    let service = app.owner(def.caller.file) ?? fail problem(defined_at, "ENC0004: cron job must be declared inside a service")
+    let job = cronplan.Definition { defined_at: defined_at.clone(), doc: doc_text(def.text),
+        target_service: service.clone(), target_path: path, schedule: detail.clone() }
+    s.options(mut job)?
+    for c in app.components {
+        if c.name != service { continue }
+        if c.role == "gateway" { fail problem(defined_at, "ENC0042: cron job cannot be declared in gateway service '$service'") }
+        if c.role == "worker" { fail problem(defined_at, "ENC0053: service '$service' has no main process") }
+        job.domain = c.domain.clone()
+    }
+    let key = "cron:${name.replace("_", "-")}"
+    if g.declarations.lookup(key) is .Some(previous) {
+        fail problem(defined_at, "ENC0005: duplicate cron job '$name', first declared at $previous")
+    }
+    g.declarations.insert(key, defined_at)
+    let resource = Resource { kind: "cron", name, service: service.clone(), detail, cron: .Some(move job) }
+    g.bindings.insert(def.caller.name.clone(), Binding { symbol: def.caller.name.clone(),
+        at, column, service, payload: "", resource })
+}

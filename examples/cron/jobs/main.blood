@@ -1,0 +1,100 @@
+namespace cronjobs
+
+/// Records each run, by its id, with what triggered it.
+const RECORD_RUN: senketsu.cron.Job =
+    senketsu.cron.Job.new("record-run", "/jobs/record", .Every("1h")).title("Record a run")
+
+/// Does nothing: it is declared for its schedule.
+const NIGHTLY: senketsu.cron.Job =
+    senketsu.cron.Job.new("nightly", "/jobs/nightly", senketsu.cron.Schedule.Cron("0 3 * * *")).title("Nightly")
+
+/// Fails each run.
+const FAILING: senketsu.cron.Job =
+    senketsu.cron.Job.new("failing", "/jobs/fail", .Every("1h")).title("Always fails")
+
+@derive(std.Json)
+priv struct Run { execution: str, trigger: str }
+
+@derive(std.Json)
+priv struct Runs { runs: Vec<Run> }
+
+@derive(std.Json)
+priv struct Failure { error: str }
+
+priv fn ok() -> http.Response { http.Response.ok("{}").with_content_type("application/json") }
+
+priv fn store(url: str, run: Option<Run>) -> http.Response
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let db = pg.connect(pg.Config.from_url(url)?)?
+    defer db.close()
+    if run is .Some(row) {
+        let _ = db.exec("INSERT INTO runs (execution, trigger) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            [pg.Param.text(row.execution), pg.Param.text(row.trigger)], 0, .None)?
+        return ok()
+    }
+    let result = db.query("SELECT execution, trigger FROM runs ORDER BY execution", [], 0, .None)?
+    let runs: Vec<Run> = []
+    for row in result.rows {
+        let .Some(execution) = row[0] else { fail pg.Error.Codec("missing execution") }
+        let .Some(trigger) = row[1] else { fail pg.Error.Codec("missing trigger") }
+        runs.push(Run { execution: std.text.from_utf8(execution) ?? fail pg.Error.Codec("invalid execution"),
+            trigger: std.text.from_utf8(trigger) ?? fail pg.Error.Codec("invalid trigger") })
+    }
+    http.Response.json(200, Runs { runs })
+}
+
+priv layer Jobs(database: Option<str>): http.App
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let memory: std.sync.Mutex<Vec<Run>> = std.sync.Mutex.new<Vec<Run>>([])
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, RECORD_RUN.path(), 1)?
+        b.add(.Post, NIGHTLY.path(), 2)?
+        b.add(.Post, FAILING.path(), 3)?
+        b.add(.Get, "/runs", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let run: Option<Run> = .None
+        match req.route_id {
+            1 => {
+                let execution = req.header(senketsu.cron.IDEMPOTENCY_KEY_HEADER) ??
+                    return http.Response.json(400, Failure { error: "no x-encore-cron-execution header" })
+                let trigger = req.header(senketsu.cron.TRIGGER_HEADER) ??
+                    return http.Response.json(400, Failure { error: "no x-encore-cron-trigger header" })
+                run = .Some(Run { execution, trigger })
+            },
+            2 => return ok(),
+            3 => return http.Response.json(500, Failure { error: "failed" }),
+            4 => (),
+            _ => return http.Response.status(404),
+        }
+        if database is .Some(url) {
+            return store(url, run) ?? http.Response.json(500, Failure { error: "runs unavailable" })
+        }
+        if run is .Some(row) {
+            memory.with { mut runs =>
+                if !runs.any({ r => r.execution == row.execution }) { runs.push(row.clone()) }
+            }
+            return ok()
+        }
+        let runs = memory.with { entries => entries.clone() }
+        runs.sort_by_key({ r => r.execution.clone() })
+        http.Response.json(200, Runs { runs })
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let database = std.sys.Env.var("JOBS_DATABASE_URL")
+        provide { Jobs(database) } {
+            let listener = http.listen(0)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            std.sys.Stdio.write_out("listening ${std.sys.Process.pid()} $port\n")?
+            http.serve_on_signals(listener, signals, .{ drain_ms: 5000 }) { _ => .Continue }?
+        }
+    }
+}

@@ -6,6 +6,8 @@ Declare services and infrastructure in Blood. Run them with local PostgreSQL, Re
 
 For a [database-free Pub/Sub application](examples/signups/README.md), run the native Blood signup service. It uses an embedded NSQ-compatible listener, not the PostgreSQL queue in the older storefront. It needs no Docker, installed `nsqd`, Redis, frontend build or cloud account.
 
+For [native local cron](examples/cron/README.md), declare `senketsu.cron.Job` constants and serve ordinary HTTP endpoints. The same CLI's Run session schedules opt-in jobs and sends real requests. It needs no application database. The storefront's `bin/senketsu cron` callback below is a separate, older example.
+
 ## Run a service
 
 On Linux x86-64 with an AVX2-capable CPU, Clang 16+, OpenSSL 3 development headers (`libssl-dev` on Ubuntu), Bash, curl, jq and `flock`, install [Bun 1.5.0](https://bun.com/docs/installation) for the dashboard build:
@@ -79,7 +81,8 @@ Use `examples/hello` as a workspace member template. Choose a new package name, 
 | [Messages](sdk/broker/README.md) | JSON, bytes and Protobuf, checked attribute filters, trace propagation, ordered keys, batches, retry and replay |
 | [Local settings](docs/settings.md) | Load app and service defaults plus scoped secrets, check deployment selectors and isolate test overrides |
 | [Objects](sdk/storage/README.md) · [Conditions](sdk/storage/CONDITIONS.md) · [Settings](sdk/storage/CONFIG.md) | Streaming writes, ETags, revisions, retention, scoped secrets and validated configuration reloads |
-| [Redis](sdk/jobs/REDIS.md) · [Cron](sdk/jobs/DURABILITY.md) | Key namespaces, optimistic transactions and PostgreSQL-backed missed runs |
+| [Local cron](examples/cron/README.md) · [Legacy durable jobs](sdk/jobs/DURABILITY.md) | Run-owned UTC scheduling versus explicit PostgreSQL-backed missed runs |
+| [Redis](sdk/jobs/REDIS.md) | Key namespaces and optimistic transactions |
 | [Isolated tests](sdk/testing/README.md) · [Service policy](policy/README.md) | Independent fixtures, explicit event delivery, declared permission checks and removal previews |
 | [Tracing](sdk/export/README.md) · [Metrics](sdk/metrics/README.md) | Redacted local spans, optional bounded OTLP/HTTP trace export and Prometheus measurements |
 | [Namespaces](docs/namespaces.md) | Fork stopped development data, then smoke-test a checkout |

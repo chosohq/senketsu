@@ -1,0 +1,212 @@
+namespace pubsubd
+
+@derive(std.Json)
+struct Header { name: str, value: str }
+
+@derive(std.Json)
+struct Problem { summary: str }
+
+@derive(std.Json)
+struct RequestStart {
+    id: str, source: str, method: str, path: str, service: str,
+    @std.Json(rename: "traceId")
+    trace: str,
+    @std.Json(rename: "spanId")
+    span: str,
+    @std.Json(rename: "parentSpanId")
+    parent: str,
+}
+
+@derive(std.Json)
+struct RequestEnd {
+    id: str, status: u16, error: bool,
+    @std.Json(rename: "durationMs")
+    duration: str,
+}
+
+@derive(std.Json)
+struct FeedEvent {
+    seq: str, entry: str,
+    @std.Json(rename: "timeUnixMs")
+    time: str,
+    @std.Json(rename: "requestStarted", omit_empty)
+    start: Option<RequestStart> = .None,
+    @std.Json(rename: "requestEnded", omit_empty)
+    end: Option<RequestEnd> = .None,
+}
+
+@derive(std.Json)
+struct CallResult {
+    status: u16,
+    headers: Map<str, str> = Map.new(),
+    @std.Json(rename: "headerList")
+    header_list: Vec<Header> = [],
+    body: str,
+    @std.Json(rename: "traceId")
+    trace: str,
+    entry: str = "",
+    events: Vec<FeedEvent> = [],
+    cursor: str,
+    stale: Vec<str> = [],
+    @std.Json(rename: "durationMs")
+    duration_ms: str = "0",
+    problems: Vec<Problem> = [],
+}
+
+@derive(std.Json)
+struct Triggered {
+    schedule: str, service: str, path: str,
+    @std.Json(rename: "executionId")
+    execution_id: str,
+    call: CallResult,
+}
+
+@derive(std.Json)
+struct Events {
+    cursor: u64 = 0,
+    records: Vec<FeedEvent> = [],
+    messages: Vec<str> = [],
+    calls: Vec<ClientSpan> = [],
+}
+
+struct Feed { state: std.sync.Mutex<Events> }
+
+fn feed() -> Feed { Feed { state: std.sync.Mutex.new(Events {}) } }
+
+fn Feed.record(f: Feed, text: str) {
+    f.state.with { mut data =>
+        if data.messages.len() >= 500 { let _ = data.messages.remove(0) ?? return }
+        data.messages.push(text.clone())
+    }
+}
+
+fn Feed.event(f: Feed, trace: str, start: Option<RequestStart>, end: Option<RequestEnd>) needs { std.sys.Clock } {
+    let time = std.sys.Clock.wall().ns / 1_000_000
+    f.state.with { mut data =>
+        data.cursor += 1
+        if data.records.len() >= 4096 { let _ = data.records.remove(0) ?? return }
+        data.records.push(FeedEvent { time: "$time", seq: "${data.cursor}", entry: "req/${trace[..8]}",
+            start: start.clone(), end: end.clone() })
+    }
+}
+
+priv fn Feed.caused(f: Feed, trace: str, before: u64, mut reply: CallResult) needs { std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    loop {
+        let rows = f.state.with { events =>
+            let result: Vec<FeedEvent> = []
+            for row in events.records {
+                if row.entry != "req/${trace[..8]}" || (std.num.parse_u64(row.seq) ?? 0) <= before { continue }
+                if result.is_empty() && !(row.start is .Some(start) && start.trace == trace) { continue }
+                if result.len() == 500 { let _ = result.remove(1) ?? break }
+                result.push(row.clone())
+            }
+            move result
+        }
+        let elapsed = std.sys.Clock.now() - began
+        if rows.is_empty() {
+            if elapsed >= 250_000_000 { return }
+        } else if rows[rows.len() - 1].end.is_some() || elapsed >= 1_500_000_000 {
+            reply.entry = rows[0].entry.clone()
+            reply.cursor = "${(std.num.parse_u64(rows[0].seq) ?? 1) - 1}"
+            reply.events = rows
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+fn identifier(bytes: u64) -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(bytes) ?? fail problem("Unavailable: cannot generate identifier")
+    if raw.is_empty() { fail problem("empty identifier") }
+    if raw.all({ b => b == 0 }) { raw[bytes - 1] = 1 }
+    std.enc.hex_str(raw)
+}
+
+fn timeout(ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms }
+}
+
+fn RunLease.send_job(lease: RunLease, job: cronplan.Definition, trigger: str, id: str, deadline: u64, history: Feed, client: str)
+    -> Triggered needs { Host } fails { Error } {
+    if lease.address.service != job.target_service { fail problem("FailedPrecondition: service changed") }
+    let trace = identifier(16)?
+    let span = identifier(8)?
+    let before = history.state.with { events => events.cursor }
+    let remaining = deadline.saturating_sub(std.sys.Clock.now())
+    if remaining == 0 { fail problem("DeadlineExceeded: cron request timed out") }
+    let req = service_request(lease, .Post, job.target_path)?.with_timeout(timeout((remaining + 999_999) / 1_000_000))
+    let started = std.sys.Clock.now()
+    let root = client_span(trace, span, client, job)
+    defer history.finish(root, started)
+    for (key, value) in [("x-encore-meta-caller", "encore:platform"),
+        (senketsu.cron.TRIGGER_HEADER, trigger.clone()), (senketsu.cron.IDEMPOTENCY_KEY_HEADER, id.clone()),
+        ("x-request-id", id.clone()), ("traceparent", "00-$trace-$span-01"), ("tracestate", "encore=r")] {
+        req.headers.set(key, value) ?? fail problem("Unavailable: invalid cron request header")
+    }
+    let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let response = provide { http.LiteralLookup, http.ClientFetch(local) } {
+        http.Client.execute(req) catch {
+            http.ClientError.Request { kind: .Timeout { .. }, .. } => {
+                root.failure = "timeout"
+                fail problem("DeadlineExceeded: cron request timed out")
+            },
+            _ => {
+                root.failure = "unavailable"
+                fail problem("Unavailable: could not send or read cron request")
+            },
+        }
+    }
+    root.status = response.status
+    root.failure = if response.status >= 400 { "${response.status}" } else { "" }
+    let call = CallResult { status: response.status, trace: trace.clone(),
+        body: std.enc.base64_str(response.body, .Standard), cursor: "$before" }
+    for h in response.headers.entries() {
+        let value = std.text.from_utf8_slice(h.value) ?? ""
+        let name = std.text.ascii_lower_str(h.name)
+        call.headers.insert(name.clone(), value.clone())
+        call.header_list.push(Header { name, value })
+    }
+    if lease.address.stale { call.stale.push(job.target_service.clone()) }
+    if !lease.address.problem.is_empty() { call.problems.push(Problem { summary: lease.address.problem.clone() }) }
+    history.caused(trace, before, mut call)
+    Triggered { schedule: job.schedule.clone(), service: job.target_service.clone(), path: job.target_path.clone(),
+        execution_id: id.clone(), call }
+}
+
+@derive(std.Json)
+struct ClientSpan {
+    @std.Json(rename: "traceId")
+    trace: str,
+    @std.Json(rename: "spanId")
+    span: str,
+    @std.Json(rename: "clientKind")
+    kind: str,
+    client: str,
+    name: str,
+    service: str,
+    status: u16 = 0,
+    failure: str = "invalid request",
+    @std.Json(rename: "durationMs")
+    elapsed: u64 = 0,
+}
+
+fn client_span(trace: str, span: str, caller: str, job: cronplan.Definition) -> ClientSpan {
+    let (kind, client) = if caller == "dashboard" { ("dashboard", "") }
+        else if caller == "mcp" { ("mcp", "") }
+        else if caller.starts_with("mcp (") && caller.ends_with(")") { ("mcp", caller[5..caller.len() - 1].clone()) }
+        else { ("cli", caller.clone()) }
+    let path = std.text.splitn(job.target_path, "?", 2)[0]
+    ClientSpan { trace: trace.clone(), span: span.clone(), kind, client, service: job.target_service.clone(),
+        name: "call POST /${job.target_service}$path" }
+}
+
+fn Feed.finish(f: Feed, root: ClientSpan, start: u64) needs { std.sys.Clock } {
+    let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+    f.state.with { mut data =>
+        if data.calls.len() >= 2048 { let _ = data.calls.remove(0) ?? return }
+        let completed = root.clone()
+        completed.elapsed = elapsed
+        data.calls.push(move completed)
+    }
+}

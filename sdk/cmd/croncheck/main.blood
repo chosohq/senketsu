@@ -1,0 +1,627 @@
+namespace croncheck
+
+priv bundle Host = { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
+
+@derive(std.Json)
+priv struct Client { name: str, services: Vec<str> }
+
+@derive(std.Json)
+priv struct Unit { state: str, pid: Option<u32>, port: Option<u16> }
+
+@derive(std.Json)
+priv struct Status {
+    open: bool, owner: u32, session: Option<str>, nsq: Option<str>, app_port: Option<str>, mcp: str = "",
+    clients: Vec<Client>, services: Vec<Unit>,
+}
+
+priv struct Check {
+    root: str, data: str, config: str, clock: str = "", api: str = "", database: str = "", idle: bool = false,
+}
+
+priv fn require(ok: bool, message: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io(.Invalid, message) }
+}
+
+priv fn log(text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${std.time.format_rfc3339(std.sys.Clock.wall())} $text")
+}
+
+priv fn copy(root: str, target: str, file: str, mode: u32 = 0o600) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let contents = std.sys.Fs.read_regular_bounded_nofollow("$root/$file", 128 * 1024 * 1024)?
+    let out = std.sys.AtomicFile.create("$target/$file", mode)?
+    out.write_all(contents) catch { e => { out.abort(); fail e } }
+    out.commit()?
+}
+
+priv fn checkout(source: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$target/.senketsu/bin")?
+    for item in ["workspace.blood", "package.lock"] { copy(source, target, item)? }
+    for name in ["discovery", "senketsu", "pubsubd"] { copy(source, target, ".senketsu/bin/$name", 0o700)? }
+    let dirs: Vec<str> = ["examples/cron", "sdk", "bin/discovery", "cli/pubsub/daemon"]
+    while !dirs.is_empty() {
+        let dir = dirs.pop() ?? break
+        std.sys.Fs.make_dir_all("$target/$dir")?
+        for entry in std.sys.Fs.list("$source/$dir")? {
+            if entry.name.starts_with(".") { continue }
+            let path = "$dir/${entry.name}"
+            if entry.kind is .Dir { dirs.push(path) }
+            else if entry.kind is .File { copy(source, target, path)? }
+        }
+    }
+}
+
+priv fn Check.command(c: Check, args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("${c.root}/.senketsu/bin/senketsu")
+    cmd.cwd = "${c.root}/examples/cron/jobs"
+    cmd.args = args.clone()
+    cmd.timeout_ns = 300_000_000_000
+    let owner = args == ["daemon"]
+    let vars: Vec<str> = ["XDG_DATA_HOME=${c.data}", "XDG_CONFIG_HOME=${c.config}", "BLOOD_TOOLCHAIN=local",
+        "SENKETSU_CATALOG=stale", if owner { "OBS_CRON_SOURCE=daemon" } else { "OBS_CRON_SOURCE=client" }]
+    if !c.database.is_empty() { vars.push("JOBS_DATABASE_URL=${c.database}") }
+    if !c.clock.is_empty() && owner {
+        vars.push("LD_PRELOAD=${c.clock}")
+        vars.push("FAKETIME_TIMESTAMP_FILE=${c.data}/shift")
+        vars.push("FAKETIME_DONT_FAKE_MONOTONIC=1")
+        vars.push("NO_FAKE_STAT=1")
+        vars.push("FAKETIME_CACHE_DURATION=1")
+    }
+    if c.idle {
+        vars.push("SENKETSU_SERVICE_IDLE_SECS=2")
+        vars.push("SENKETSU_WORKSPACE_IDLE_SECS=4")
+    }
+    for key in ["HOME", "PATH", "TMPDIR", "XDG_CACHE_HOME", "BLOOD_DB", "BLOOD_CPU", "BLOOD_CC"] {
+        if std.sys.Env.var(key) is .Some(value) { vars.push("$key=$value") }
+    }
+    cmd.env = .Some(vars)
+    cmd
+}
+
+priv fn Check.call(c: Check, args: Vec<str>, failure: str = "") -> str needs { Host } fails { std.sys.IoError } {
+    let result = std.sys.Process.run_status(c.command(args))?
+    let ok = if failure.is_empty() { result.status is .Code { code: 0 } }
+        else { result.status is .Code { code: 1 } && result.stderr.contains(failure) }
+    if args[0] != "status" || !ok { log("${std.json.encode(args)} ${result.stdout}${result.stderr}") }
+    require(ok, "unexpected CLI result for ${args[0]}")?
+    "${result.stdout}${result.stderr}"
+}
+
+priv fn Check.status(c: Check) -> Status needs { Host } fails { std.sys.IoError } {
+    let status = std.json.decode<Status>(c.call(["status", "--json"])?) ?? fail std.sys.io(.Invalid, "invalid status")
+    if status.owner != 0 {
+        require(std.sys.Fs.read_link("/proc/${status.owner}/exe")? == "${c.root}/.senketsu/bin/pubsubd", "foreign owner")?
+    }
+    require(status.nsq.is_none(), "HTTP-only service created a broker")?
+    status
+}
+
+priv fn Check.open(mut c: Check) needs { Host } fails { std.sys.IoError } {
+    let _ = c.call(["daemon"])?
+    let status = c.status()?
+    require(!status.open && status.mcp.starts_with("http://127.0.0.1:") && status.mcp.ends_with("/mcp"), "expected closed Run")?
+    c.api = status.mcp[..status.mcp.len() - 4].clone()
+}
+
+priv fn Check.git(c: Check, args: Vec<str>) needs { Host } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.which("git", .BinaryOnly) ?? fail std.sys.io(.Invalid, "git not installed"))
+    cmd.args = args.clone()
+    cmd.cwd = c.root.clone()
+    let out = std.sys.Process.run_status(cmd)?
+    require(out.status is .Code { code: 0 }, "git failed: ${out.stderr}")?
+}
+
+priv fn Check.stop(c: Check) needs { Host } fails { std.sys.IoError } {
+    let _ = c.call(["daemon", "stop"])?
+    require(c.status()?.owner == 0, "owner survived shutdown")?
+}
+
+priv fn request(req: http.ClientRequest, expected: u16 = 200) -> str needs { http.Client } fails { std.sys.IoError } {
+    let observed = req.clone().with_timeout(.{ headers_ms: 120_000, total_ms: 120_000 })
+    let response = http.Client.execute(observed) ?? fail std.sys.io(.Invalid, "HTTP request failed")
+    let text = response.text() ?? fail std.sys.io(.Invalid, "invalid response")
+    require(response.status == expected, "unexpected HTTP ${response.status}: $text")?
+    text
+}
+
+priv fn Check.rpc(c: Check, method: str, fields: str = "", status: u16 = 200) -> str needs { Host } fails { std.sys.IoError } {
+    let service = if method == "RequestFeed" { "senketsu.Workspaces" } else { "encore.daemon.v3.Workspaces" }
+    let extra = if fields.is_empty() { "" } else { ",$fields" }
+    let body = "{\"workspace\":{\"appRoot\":${std.json.encode("${c.root}/examples/cron")},\"testSession\":true,\"namespace\":\"different\"}$extra}"
+    let req = http.ClientRequest.post("${c.api}/$service/$method").with_json_body(body)
+    let text = request(req, status)?
+    log("$method $text")
+    text
+}
+
+priv fn Check.mcp(c: Check, name: str, fields: str = "", failed: bool = false) -> str needs { Host } fails { std.sys.IoError } {
+    let extra = if fields.is_empty() { "" } else { ",$fields" }
+    let args = "{\"app\":${std.json.encode("${c.root}/examples/cron/jobs")}$extra}"
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
+    let text = request(http.ClientRequest.post("${c.api}/mcp").with_json_body(body))?
+    log("$name $text")
+    require(text.starts_with("event: message\ndata: ") && text.contains("\"isError\":$failed"), "MCP error state")?
+    text
+}
+
+priv fn Check.protocol(c: Check) needs { Host } fails { std.sys.IoError } {
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+    let req = http.ClientRequest.post("${c.api}/mcp").with_json_body(list)
+    let _ = request(req, 400)?
+    req.headers.set("Mcp-Method", "tools/list") ?? fail std.sys.io(.Invalid, "method")
+    req.headers.set("MCP-Protocol-Version", "2026-07-28") ?? fail std.sys.io(.Invalid, "protocol")
+    let tools = request(req)?
+    for name in ["cron_list", "cron_set", "cron_trigger"] { require(tools.contains(name), "missing $name")? }
+    req.headers.set("Origin", "https://invalid.example") ?? fail std.sys.io(.Invalid, "origin")
+    let _ = request(req, 403)?
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"croncheck"}}}"#
+    let result = http.Client.execute(http.ClientRequest.post("${c.api}/mcp").with_json_body(init)) ??
+        fail std.sys.io(.Invalid, "legacy MCP initialization")
+    let id = result.header("Mcp-Session-Id") ?? fail std.sys.io(.Invalid, "missing MCP session")
+    let end = http.ClientRequest.new(.Delete, "${c.api}/mcp")
+    end.headers.set("Mcp-Session-Id", id) ?? fail std.sys.io(.Invalid, "session")
+    let _ = request(end, 204)?
+    let _ = request(end, 404)?
+    log("modern MCP list, missing headers, origin rejection and legacy session lifecycle passed")
+}
+
+priv fn Check.rpc_environment(c: Check) needs { Host } fails { std.sys.IoError } {
+    let root = "${c.root}/examples/cron"
+    let key = std.enc.hex_str(std.crypto.sha256(root))
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("${c.data}/senketsu/pubsub/workspace-$key/cron-client", 128)?
+    let body = "{\"workspace\":{\"appRoot\":${std.json.encode(root)}},\"job\":\"nightly\",\"environ\":[\"OBS_CRON_SOURCE=rpc\",\"SENKETSU_ROOT=/stale\"]}"
+    let req = http.ClientRequest.post("${c.api}/encore.daemon.v3.Workspaces/TriggerCronJob").with_json_body(body)
+    let _ = request(req, 403)?
+    require(!c.status()?.open, "unverified environment opened a session")?
+    req.headers.set("X-Senketsu-Client", raw.to_str() ?? "") ?? fail std.sys.io(.Invalid, "missing client key")
+    require(request(req)?.contains("\"status\":200"), "private RPC environment")?
+    c.marker("rpc")?
+    let _ = c.call(["run", "stop"])?
+}
+
+priv fn Check.setting(c: Check, job: str, local: Option<bool>) needs { Host } fails { std.sys.IoError } {
+    let value = if local is .Some(on) { ",\"runLocally\":$on" } else { "" }
+    let result = c.rpc("SetCronJobOverride", "\"job\":\"$job\"$value")?
+    require(result.contains("\"overrideLocal\":") == local.is_some(), "override presence")?
+    if local is .Some(enabled) { require(result.contains("\"runLocally\":$enabled"), "effective local mismatch")? }
+}
+
+priv fn Check.base(c: Check) -> str needs { Host } fails { std.sys.IoError } {
+    c.status()?.app_port ?? fail std.sys.io(.Invalid, "Run not serving")
+}
+
+priv fn Check.rows(c: Check) -> str needs { Host } fails { std.sys.IoError } {
+    let rows = request(http.ClientRequest.get("${c.base()?}/jobs/runs"))?
+    log("rows $rows")
+    rows
+}
+
+priv fn Check.schema(c: Check, restore: bool) needs { Host } fails { std.sys.IoError } {
+    let db = bsqlite.Database.open_rw("${c.config}/senketsu/senketsu.db") ?? fail std.sys.io(.Invalid, "management store")
+    defer db.close()
+    let sql = if restore { r"CREATE TABLE cron_job_override (
+        app_id TEXT NOT NULL, workspace TEXT NOT NULL, job TEXT NOT NULL,
+        run_locally INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(app_id, workspace, job))" }
+        else { "DROP TABLE cron_job_override" }
+    let _ = db.exec(sql) ?? fail std.sys.io(.Invalid, "cannot change scratch schema")
+    log("override schema restored=$restore")
+}
+
+priv fn Check.worktrees(mut c: Check) needs { Host } fails { std.sys.IoError } {
+    let other = Check { root: "${c.root}-second", data: c.data.clone(), config: c.config.clone() }
+    c.git(["init", "-q"])?
+    c.git(["worktree", "add", "--orphan", "-b", "separate", other.root.clone()])?
+    checkout(c.root, other.root)?
+    c.open()?
+    other.open()?
+    errdefer { let _ = other.stop() ?? () }
+    c.setting("nightly", .Some(true))?
+    other.setting("nightly", .Some(false))?
+    let first = c.rpc("ListCronJobs")?
+    let second = other.rpc("ListCronJobs")?
+    require(first.contains("\"overrideLocal\":true") && second.contains("\"overrideLocal\":false"), "shared override")?
+    let action = "encore.daemon.v3.Workspaces/ListCronJobs"
+    let body = r#"{"workspace":{"ref":"cron#checkout-second"}}"#
+    for invalid in [r#"{"workspace":{}}"#, r#"{"workspace":{"ref":"cron","namespace":"a/b"}}"#,
+        r#"{"workspace":{"ref":"cron","appRoot":"/other"}}"#] {
+        let _ = request(http.ClientRequest.post("${c.api}/$action").with_json_body(invalid), 400)?
+    }
+    let _ = request(http.ClientRequest.post("${c.api}/$action").with_json_body(body), 404)?
+    require(request(http.ClientRequest.post("${other.api}/$action").with_json_body(body))? == second, "worktree mismatch")?
+    other.stop()?
+    other.open()?
+    require(other.rpc("ListCronJobs")? == second, "checkout lost false on daemon restart")?
+    other.setting("nightly", .None)?
+    require(c.rpc("ListCronJobs")? == first, "clear affected another checkout")?
+    require(!c.status()?.open && !other.status()?.open, "worktree controls opened Run")?
+    other.stop()?
+    c.schema(false)?
+    let _ = c.rpc("ListCronJobs", "", 500)?
+    let _ = c.rpc("SetCronJobOverride", r#""job":"nightly""#, 500)?
+    let _ = c.mcp("cron_trigger", r#""job":"nightly""#)?
+    c.marker("daemon")?
+    c.schema(true)?
+    require(!c.rpc("ListCronJobs")?.contains("overrideLocal"), "schema repair resurrected lost rows")?
+    let generation = c.status()?.session ?? fail std.sys.io(.Invalid, "missing Run")
+    let base = c.base()?
+    let _ = c.call(["run", "stop"])?
+    let _ = c.call(["cron", "trigger", "nightly"])?
+    require(c.status()?.session != .Some(generation.clone()) && c.base()? == base, "port reuse did not replace generation")?
+    let late = http.ClientRequest.post("$base/jobs/jobs/nightly")
+    late.headers.set("X-Senketsu-Run", generation) ?? fail std.sys.io(.Invalid, "generation")
+    let _ = request(late, 409)?
+    require(c.status()?.clients.is_empty(), "old generation retained")?
+    c.stop()?
+    c.config.push("/unavailable")
+    std.sys.Fs.create_dir_mode(c.config, 0o700)?
+    std.sys.Fs.create_dir_mode("${c.config}/senketsu", 0o700)?
+    std.sys.Fs.create_dir_mode("${c.config}/senketsu/senketsu.db", 0o700)?
+    c.idle = true
+    c.open()?
+    require(!c.rpc("ListCronJobs")?.contains("overrideLocal"), "no-store defaults")?
+    let _ = c.rpc("SetCronJobOverride", r#""job":"nightly","runLocally":true"#, 503)?
+    let _ = c.call(["cron", "trigger", "nightly"])?
+    let status = c.status()?
+    require(status.services[0].state == "active" && status.clients.is_empty(), "idle test not started")?
+    std.sys.Clock.sleep(std.time.seconds(3))
+    let cold = c.status()?
+    require(cold.open && cold.services[0].state == "cold", "unpinned service not idle")?
+    log("service idle ${std.json.encode(cold)}")
+    std.sys.Clock.sleep(std.time.seconds(4))
+    require(!c.status()?.open, "empty Run failed to expire")?
+    log("workspace idle")
+    c.stop()?
+}
+
+priv fn observe() needs { Host } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("SENKETSU_TEST_APP_PORT") ?? fail std.sys.io(.Invalid, "missing Test port")
+    require(base.starts_with("http://127.0.0.1:"), "unexpected Test port")?
+    for n in 0..3 {
+        if n != 0 { std.sys.Clock.sleep(std.time.seconds(70)) }
+        let rows = request(http.ClientRequest.get("$base/jobs/runs"))?
+        log("Test $n $base $rows")
+        require(rows == r#"{"runs":[]}"#, "Test received a cron trigger")?
+    }
+}
+
+priv fn Check.sibling(mut c: Check) needs { Host } fails { std.sys.IoError } {
+    let path = "${c.root}/examples/cron/jobs/main.blood"
+    let original = std.sys.Fs.read_text(path) ?? fail std.sys.io(.Invalid, "missing fixture")
+    let changed = original.replace(r#".Every("1h")).title("Record a run")"#, r#".Every("1m")).title("Record a run").run_in_local(true)"#)
+    std.sys.Fs.write(path, std.bytes.of_str(changed))?
+    let _ = c.call(["test"])?
+    c.open()?
+    let exe = std.sys.Fs.resolve("/proc/self/exe")?
+    let child = std.sys.spawn_io(c.command(["test", "--", exe, "observe"]),
+        .{ stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+    {
+        errdefer child.abort()
+        let data = std.bytes.Bytes.new()
+        while data.len() < 65536 {
+            if child.read_stdout_within(mut data, 180_000_000_000)? == 0 { break }
+            if (data.to_str() ?? "").contains("Test 1 ") { break }
+        }
+        let before = data.to_str() ?? ""
+        log(before)
+        require(before.contains("Test 0 ") && before.contains("Test 1 "), "missing Test observer")?
+        let jobs = c.rpc("ListCronJobs")?
+        require(!c.status()?.open && jobs.contains("\"declaredLocal\":true") &&
+            jobs.split("\"nextRunUnixMs\":\"0\"").len() == 4, "Test enabled Run scheduling")?
+        let _ = c.rpc("TriggerCronJob", r#""job":"record-run","executionId":"alongside""#)?
+        require(!before.contains(c.base()?) && c.rows()?.contains("alongside"), "manual request targeted Test")?
+        require(child.wait_within(100_000_000_000)?.is_some(), "observer failed to finish")?
+    }
+    let reply = child.close()?
+    log(reply.stdout)
+    require(reply.status is .Code { code: 0 } && reply.stdout.contains("Test 2 "), "Test observer failed")?
+    require(c.rows()?.contains("scheduled"), "Run sibling did not fire")?
+    c.stop()?
+}
+
+priv fn Check.signal(c: Check, signal: i32) -> u64 needs { Host } fails { std.sys.IoError } {
+    let status = c.status()?
+    require(status.open && status.services.len() == 1, "no service")?
+    let pid = status.services[0].pid ?? fail std.sys.io(.Invalid, "worker cold")
+    let path = std.sys.Fs.read_link("/proc/$pid/exe")?
+    require(path.starts_with("${c.data}/") && path.ends_with("/service"), "foreign service")?
+    std.sys.Process.kill(pid.to_u64(), signal) ?? fail std.sys.io(.Invalid, "cannot signal service")
+    pid.to_u64()
+}
+
+priv fn Check.marker(c: Check, wanted: str) needs { Host } fails { std.sys.IoError } {
+    let status = c.status()?
+    require(status.open && status.services.len() == 1, "no service")?
+    let pid = status.services[0].pid ?? fail std.sys.io(.Invalid, "worker cold")
+    require(std.sys.Fs.read_link("/proc/$pid/exe")?.starts_with("${c.data}/"), "foreign service")?
+    let data = std.sys.Fs.read("/proc/$pid/environ")?
+    let vars = (std.bytes.to_str(data) ?? "").split("\0")
+    require(vars.contains("OBS_CRON_SOURCE=$wanted") &&
+        vars.contains("SENKETSU_ROOT=${c.root}/examples/cron"), "unexpected service environment")?
+    if std.sys.Fs.exists("${c.root}/examples/cron/.env") ?? false {
+        require(vars.contains("OBS_FROM_ROOT=app") && vars.contains("OBS_FROM_SERVICE=jobs-local") &&
+            vars.contains("OBS_ID=jobs-local-1"), "dotenv layering")?
+    }
+    log("service $pid uses $wanted environment")
+}
+
+priv fn Check.attach(c: Check) -> std.sys.IoChild needs { Host } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(c.command(["run", "--services", "none()"]), .{
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+    errdefer child.abort()
+    let data = std.bytes.Bytes.new()
+    while data.len() < 65536 {
+        if child.read_stdout_within(mut data, 180_000_000_000)? == 0 { break }
+        let text = data.to_str() ?? continue
+        if text.contains("Session ") { log(text); return move child }
+    }
+    fail std.sys.io(.Invalid, "client not ready")
+}
+
+priv fn detach(move child: std.sys.IoChild) needs { Host } fails { std.sys.IoError } {
+    {
+        errdefer child.abort()
+        std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Int.number()) ?? fail std.sys.io(.Invalid, "cannot signal client")
+        require(child.wait_within(15_000_000_000)?.is_some(), "client did not detach")?
+    }
+    let out = child.close()?
+    require(out.status is .Code { code: 0 } && out.stdout.contains("detached:"), "detach confirmation")?
+    log(out.stdout)
+}
+
+priv fn Check.manual(mut c: Check) needs { Host } fails { std.sys.IoError } {
+    let root = "${c.root}/examples/cron"
+    std.sys.Fs.write("$root/.env", std.bytes.of_str("OBS_FROM_ROOT=app\nOBS_FROM_SERVICE=app\nOBS_CRON_SOURCE=app\n"))?
+    std.sys.Fs.write("$root/jobs/.env", std.bytes.of_str("OBS_FROM_SERVICE=jobs\nOBS_CRON_SOURCE=jobs\n"))?
+    std.sys.Fs.write("$root/jobs/.env.local", std.bytes.of_str(r"OBS_FROM_SERVICE=$OBS_FROM_SERVICE-local
+OBS_ID=${OBS_FROM_SERVICE}-1"))?
+    c.open()?
+    c.protocol()?
+    let list = c.rpc("ListCronJobs")?
+    require(list.split("\"nextRunUnixMs\":\"0\"").len() == 4 && !list.contains("\"runLocally\":true"), "defaults")?
+    let _ = c.call(["cron", "trigger", "missing"], "available cron jobs: failing, nightly, record-run")?
+    let _ = c.mcp("cron_set", r#""job":"nightly","run_locally":true"#, true)?
+    let _ = c.mcp("cron_set", r#""job":"nightly","run_locally":"on""#)?
+    c.setting("record-run", .Some(false))?
+    require(!c.status()?.open, "controls opened Run")?
+    c.stop()?
+    c.open()?
+    let persisted = c.rpc("ListCronJobs")?
+    require(persisted.contains("\"overrideLocal\":false") && persisted.contains("\"overrideLocal\":true"), "overrides lost")?
+    let _ = c.mcp("cron_set", r#""job":"nightly","run_locally":"declared""#)?
+    c.setting("record-run", .None)?
+    c.rpc_environment()?
+    let _ = c.call(["cron", "trigger", "record-run", "--execution-id", "  run-1  "])?
+    c.marker("client")?
+    let base = c.base()?
+    for id in ["run-2", "run-1"] { let _ = c.call(["cron", "trigger", "record-run", "--execution-id", id.clone()])? }
+    require(c.rows()? == r#"{"runs":[{"execution":"run-1","trigger":"manual"},{"execution":"run-2","trigger":"manual"}]}"#, "replay")?
+    let missing = http.ClientRequest.post("$base/jobs/jobs/record")
+    require(request(missing, 400)?.contains("execution"), "missing execution")?
+    missing.headers.set("x-encore-cron-execution", "direct") ?? fail std.sys.io(.Invalid, "header")
+    require(request(missing, 400)?.contains("trigger"), "missing trigger")?
+    let _ = c.call(["cron", "trigger", "failing", "--execution-id", "run-3"], "HTTP 500")?
+    let failed = c.rpc("TriggerCronJob", r#""job":"failing","client":"dashboard","executionId":"rpc-fail""#)?
+    require(failed.contains("\"status\":500") && failed.contains("REQUEST_SOURCE_CRON") && failed.contains("parentSpanId"), "RPC status")?
+    require(c.mcp("cron_trigger", r#""job":"failing","rebuild":false"#)?.contains("HTTP 500"), "MCP status")?
+    let _ = c.call(["cron", "trigger", "nightly", "--execution-id", "bad\nid"], "Unavailable")?
+    let _ = c.call(["cron", "trigger", "nightly", "--execution-id", "   "])?
+    let pid = c.signal(19)?
+    {
+        defer std.sys.Process.kill(pid, 18) ?? ()
+        let _ = c.rpc("TriggerCronJob", r#""job":"nightly","timeoutSeconds":1"#, 504)?
+        require(c.status()?.clients.is_empty(), "timeout leaked a client")?
+    }
+    let _ = c.call(["cron", "trigger", "nightly", "--execution-id", "recovered"] )?
+    let feed = c.rpc("RequestFeed")?
+    require(feed.contains("\"clientKind\":\"mcp\"") && feed.contains("\"clientKind\":\"dashboard\"") &&
+        feed.contains("\"failure\":\"timeout\"") && feed.contains("\"failure\":\"500\""), "missing client trace")?
+    let session = c.status()?.session
+    let client = c.attach()?
+    detach(move client)?
+    let live = c.status()?
+    require(live.session == session && live.clients.is_empty() && live.open && live.app_port == .Some(base), "detach changed Run")?
+    let pid = live.services[0].pid ?? fail std.sys.io(.Invalid, "service vanished")
+    let _ = c.call(["run", "stop"])?
+    require(!c.status()?.open, "Run not stopped")?
+    require(!(std.sys.Fs.exists("/proc/$pid/exe") ?? false), "service survived Run stop")?
+    c.stop()?
+}
+
+priv fn Check.edits(mut c: Check) needs { Host } fails { std.sys.IoError } {
+    c.open()?
+    let _ = c.call(["cron", "trigger", "nightly"])?
+    let before = c.status()?
+    let jobs = "${c.root}/examples/cron/jobs"
+    let extra = "$jobs/addition.blood"
+    let declaration = r#"namespace cronjobs
+const ADDITION: senketsu.cron.Job = senketsu.cron.Job.new("refresh-rates", "/internal/rates", .Every("30m"))
+    .run_in_local(true).tag("team", "ops")
+"#
+    std.sys.Fs.write(extra, std.bytes.of_str(declaration))?
+    let stale = c.call(["cron", "trigger", "refresh-rates", "--no-rebuild"], "HTTP 404")?
+    require(stale.contains("older than") && c.status()?.services[0].pid == before.services[0].pid, "stale binary not retained")?
+    let rebuilt = c.call(["cron", "trigger", "nightly"])?
+    require(!rebuilt.contains("older than") && c.status()?.services[0].pid != before.services[0].pid, "rebuild not applied")?
+    let main = "$jobs/main.blood"
+    let original = std.sys.Fs.read_text(main) ?? fail std.sys.io(.Invalid, "unreadable service")
+    std.sys.Fs.write(main, std.bytes.of_str(original.replace("pub fn main()", "pub fn missing()")))?
+    let failed = c.call(["cron", "trigger", "nightly", "--execution-id", "old-build"])?
+    require(failed.contains("problem:") && failed.contains("older than"), "build failed without stale response")?
+    std.sys.Fs.write(main, std.bytes.of_str(original))?
+    std.sys.Fs.write(extra, std.bytes.of_str(declaration.replace("30m", "7h")))?
+    let _ = c.call(["cron", "trigger", "record-run"], "ENC0007")?
+    let _ = c.rpc("ListCronJobs", "", 400)?
+    let _ = c.rows()?
+    std.sys.Fs.remove(extra)?
+    let _ = c.call(["cron", "trigger", "nightly", "--execution-id", "after-parse"])?
+    let _ = c.call(["run", "stop"])?
+    let app = "${c.root}/examples/cron/senketsu.app.json"
+    let manifest = std.sys.Fs.read_text(app) ?? fail std.sys.io(.Invalid, "unreadable manifest")
+    for (field, code) in [(r#""api":false"#, "ENC0053"), (r#""gateway":{}"#, "ENC0042")] {
+        std.sys.Fs.write(app, std.bytes.of_str(manifest.replace(r#""name": "jobs""#, "\"name\":\"jobs\",$field")))?
+        let _ = c.call(["cron", "trigger", "nightly"], code)?
+    }
+    std.sys.Fs.write(app, std.bytes.of_str(manifest))?
+    let _ = c.rpc("ListCronJobs")?
+    require(!c.status()?.open, "invalid declaration opened an app")?
+    c.stop()?
+}
+
+priv fn Check.shift(c: Check, offset: i64) needs { Host } fails { std.sys.IoError } {
+    let file = "${c.data}/shift"
+    std.sys.Fs.write("$file.next", std.bytes.of_str("+$offset\n"))?
+    std.sys.Fs.rename("$file.next", file)?
+    log("daemon wall offset +$offset s")
+}
+
+priv fn at(second: i64) needs { Host } {
+    let wait = second * 1_000_000_000 - std.sys.Clock.wall().ns
+    if wait > 0 { std.sys.Clock.sleep(std.time.nanos(wait.to_u64())) }
+}
+
+priv fn Check.wait_calls(c: Check, n: u64) -> Status needs { Host } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 65_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let status = c.status()?
+        if status.clients.len() == n {
+            require(status.clients.all({ client => client.services.is_empty() }), "cron attachment pinned the service")?
+            log(std.json.encode(status))
+            return status
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    fail std.sys.io(.TimedOut, "expected $n clients")
+}
+
+priv fn Check.timers(mut c: Check) needs { Host } fails { std.sys.IoError } {
+    c.clock = std.sys.Env.var("CRONCHECK_FAKETIME") ?? fail std.sys.io(.Invalid, "set CRONCHECK_FAKETIME to libfaketimeMT")
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let target = (now / 86_400 + 1) * 86_400 + 3 * 3600
+    let first = now + 150
+    let offset = target - first
+    c.shift(offset)?
+    c.open()?
+    c.setting("record-run", .Some(true))?
+    c.setting("nightly", .Some(true))?
+    let client = c.attach()?
+    detach(move client)?
+    let cold = c.wait_calls(0)?
+    require(cold.open && cold.services[0].state == "cold", "detached Run not cold")?
+    let predicted = c.rpc("ListCronJobs")?
+    require(predicted.split("\"nextRunUnixMs\":\"${target * 1000}\"").len() == 3, "UTC prediction before first tick")?
+    at(first + 3)
+    let _ = c.wait_calls(0)?
+    c.marker("daemon")?
+    let feed = c.rpc("RequestFeed")?
+    require(feed.split("ran cron job on schedule: HTTP 200").len() == 3, "two cold jobs expected")?
+    require(c.rows()?.split("scheduled").len() == 2, "one cold scheduled record expected")?
+    offset += 59 * 60
+    c.shift(offset)?
+    c.setting("failing", .Some(true))?
+    at(first + 60 + 3)
+    let failures = c.rpc("RequestFeed")?
+    require(failures.split("ran cron job on schedule: HTTP 500").len() == 2, "one scheduled failure")?
+    require(c.rows()?.split("scheduled").len() == 3, "sibling success")?
+    c.setting("failing", .None)?
+    offset += 59 * 60
+    c.shift(offset)?
+    let pid = c.signal(19)?
+    {
+        defer std.sys.Process.kill(pid, 18) ?? ()
+        at(first + 120 + 2)
+        let held = c.wait_calls(1)?
+        require(held.clients[0].name == "cron", "unattributed scheduled client")?
+        offset += 59 * 60
+        c.shift(offset)?
+        at(first + 160)
+        let manual = std.sys.spawn_io(c.command(["cron", "trigger", "record-run", "--execution-id", "overlap", "--no-rebuild"]),
+            .{ stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+        {
+            errdefer manual.abort()
+            let _ = c.wait_calls(2)?
+            at(first + 180 + 2)
+            let overlap = c.wait_calls(3)?
+            require(overlap.session == cold.session && overlap.services[0].pid == .Some(pid.to_u32()), "session replaced under demand")?
+            std.sys.Process.kill(pid, 18) ?? fail std.sys.io(.Invalid, "cannot resume fixture")
+            require(manual.wait_within(20_000_000_000)?.is_some(), "overlapping CLI stuck")?
+        }
+        let reply = manual.close()?
+        require(reply.status is .Code { code: 0 } && reply.stdout.contains("HTTP 200"), "overlapping manual failed")?
+    }
+    let _ = c.wait_calls(0)?
+    let rows = c.rows()?
+    require(rows.split("scheduled").len() == 5 && rows.contains("overlap"), "overlapping schedule outcomes")?
+    offset -= 60
+    c.shift(offset)?
+    at(first + 240 + 3)
+    require(c.rows()? == rows, "a repeated UTC minute ran twice")?
+    offset += 119 * 60
+    c.shift(offset)?
+    let extra = "${c.root}/examples/cron/jobs/addition.blood"
+    let declaration = r#"namespace cronjobs
+const REFRESH_RATES: senketsu.cron.Job = senketsu.cron.Job.new("refresh-rates", "/internal/rates", .Every("1h"))
+    .run_in_local(true)
+"#
+    std.sys.Fs.write(extra, std.bytes.of_str(declaration))?
+    at(first + 300 + 25)
+    let after = c.rows()?
+    require(after.split("scheduled").len() == 6, "a skipped hour was replayed")?
+    let stale = c.rpc("RequestFeed")?
+    require(stale.contains("ran cron job on schedule: HTTP 404") && c.status()?.services[0].pid == .Some(pid.to_u32()),
+        "a newly discovered job did not hit the running build")?
+    offset += 59 * 60
+    c.shift(offset)?
+    std.sys.Fs.write(extra, std.bytes.of_str(declaration.replace("1h", "7h")))?
+    at(first + 360 + 25)
+    require(c.rpc("RequestFeed")?.contains("no metadata:") && c.rows()? == after, "invalid metadata dispatch")?
+    offset += 59 * 60
+    c.shift(offset)?
+    std.sys.Fs.write(extra, std.bytes.of_str(declaration))?
+    c.schema(false)?
+    at(first + 420 + 4)
+    require(c.rpc("RequestFeed")?.contains("reading the overrides failed") && c.rows()? == after, "broken settings dispatch")?
+    c.schema(true)?
+    offset += 59 * 60
+    c.shift(offset)?
+    at(first + 480 + 4)
+    require(c.rpc("RequestFeed")?.split("ran cron job on schedule: HTTP 404").len() == 3 && c.rows()? == after,
+        "schema recovery did not restore only the declared job")?
+    c.setting("record-run", .Some(true))?
+    let _ = c.call(["run", "stop"])?
+    require(!(std.sys.Fs.exists("/proc/$pid/exe") ?? false), "job service survived stop")?
+    let closed = c.rpc("ListCronJobs")?
+    require(closed.split("\"nextRunUnixMs\":\"0\"").len() == 5, "closed workspace advertised a run")?
+    offset += 59 * 60
+    c.shift(offset)?
+    at(first + 540 + 3)
+    require(!c.status()?.open, "scheduled job revived Run")?
+    let events = c.rpc("RequestFeed")?
+    require(events.split("ran cron job on schedule: HTTP 500").len() == 2, "failed job retried")?
+    c.stop()?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, http.LiteralLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+        let mode = std.sys.Env.arg(0) ?? "manual"
+        if mode == "observe" { observe()?; return 0 }
+        let root = std.sys.Fs.resolve(".")?
+        let temp = "/tmp/senketsu-cron-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+        std.sys.Fs.create_dir_mode(temp, 0o700)?
+        defer std.sys.Fs.remove_tree(temp)?
+        let c = Check { root: "$temp/checkout", data: "$temp/data", config: "$temp/config",
+            database: std.sys.Env.var("CRONCHECK_PG") ?? "" }
+        checkout(root, c.root)?
+        std.sys.Fs.make_dir_all(c.data)?
+        errdefer { let _ = c.stop() ?? () }
+        try {
+            match mode {
+                "manual" => c.manual()?,
+                "edits" => c.edits()?,
+                "timers" => c.timers()?,
+                "worktrees" => c.worktrees()?,
+                "sibling" => c.sibling()?,
+                _ => fail std.sys.io(.Invalid, "unknown acceptance mode"),
+            }
+        } catch { e => { log(e.path); fail e } }
+        0
+    }
+}
