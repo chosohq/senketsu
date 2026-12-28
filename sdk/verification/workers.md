@@ -33,6 +33,6 @@ those boundaries separately on Linux with a private namespace.
 | workers-clean | cli/pubsub/daemon/units.blood:215 | A worker that exited cleanly before readiness is cold and not ready, not a failed unit eligible for retry. |
 | workers-batch | cli/pubsub/daemon/reload.blood:171 | A completion matches the requested unit and ticket, not just its parent service. |
 | workers-exclusive | cli/pubsub/daemon/units.blood:172 | A replacement worker waits for its predecessor to leave, including post-hook completion. |
-| workers-deadline | cli/pubsub/daemon/guard.blood:86 | Supervisor escalation and SDK timeout are distinct, including direct signals without a manager stop. |
+| workers-deadline | cli/pubsub/daemon/guard.blood:87 | Supervisor escalation and SDK timeout are distinct, including direct signals without a manager stop. |
 | workers-outcome | cli/pubsub/daemon/session.blood:509 | Joined stop completion does not imply child success or broker acknowledgment. |
 | workers-storage | cli/pubsub/daemon/operator.blood:174 | Removing a subscription hides queue selection without removing fan-out or stored attempts. |

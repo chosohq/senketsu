@@ -59,7 +59,7 @@ the compiler, HTTP, signal timing, or eventual delivery. The installed
 | signups-idle | cli/pubsub/daemon/session.blood:353 | Reap quiet unpinned services but not work in flight; expire only a run without clients or running service. |
 | signups-replace | cli/pubsub/daemon/session.blood:288 | Replacement ends the old clients and listeners before admitting the new generation without erasing the namespace. |
 | signups-offline | cli/pubsub/daemon/workspace.blood:18 | Stop leaves the store available for authorized offline operations without starting a service or binding an app port. |
-| signups-guard | cli/pubsub/daemon/guard.blood:50 | A lost owner ends the guard's subscriber; a service failure cannot close the workspace or charge an interrupted attempt. |
+| signups-guard | cli/pubsub/daemon/guard.blood:51 | A lost owner ends the guard's subscriber; a service failure cannot close the workspace or charge an interrupted attempt. |
 | signups-control | cli/pubsub/daemon/control.blood:63 | A socket alone is not authority: require a current owner, same user and matching workspace executable. |
 | signups-port | cli/pubsub/daemon/port.blood:3 | Opening prefers an explicit port, then a free remembered one, then the first available default candidate. Conflicting attach never relocates a live port. |
 | signups-choice | cli/pubsub/daemon/session.blood:290 | Existing-only attach and stale stop cannot open or replace; catalog or namespace mismatch cannot join the active Pub/Sub service. |
