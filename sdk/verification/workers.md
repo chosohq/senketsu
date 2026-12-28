@@ -24,15 +24,15 @@ those boundaries separately on Linux with a private namespace.
 | workers-event | sdk/pubsub/local.blood:19 | Consumer observations carry service, worker, incarnation and attempt. A Test attribution is visible only in the Test execution. |
 | workers-receiver | sdk/pubsub/binding.blood:102 | Subscription selection requires matching declaration, owner, full pair and role metadata. |
 | workers-pickup | sdk/pubsub/subscriber.blood:199 | Only the assigned process consumes, even if a sibling links the same declaration. |
-| workers-demand | cli/pubsub/daemon/session.blood:326 | Only unpaused consumerless assigned work wakes eligible workers instead of the main. |
+| workers-demand | cli/pubsub/daemon/session.blood:337 | Only unpaused consumerless assigned work wakes eligible workers instead of the main. |
 | workers-hold | sdk/internal/processplan/lifecycle.blood:15 | Individual stop suppresses demand, retry and replacement until explicit restart or group stop. |
 | workers-retry | sdk/internal/processplan/lifecycle.blood:15 | Retry requires failure; fresh demand and explicit restart can start a cold unit. |
 | workers-join | sdk/internal/processplan/lifecycle.blood:15 | A second restart joins a pending restart; a later stop cancels it. |
 | workers-ready | sdk/internal/processplan/lifecycle.blood:36 | A superseded or cancelled readiness result cannot install an old candidate. |
 | workers-exit | sdk/internal/processplan/lifecycle.blood:43 | Late exits cannot clear the live instance, and failed candidates cannot replace the prior serving main. |
-| workers-clean | cli/pubsub/daemon/units.blood:215 | A worker that exited cleanly before readiness is cold and not ready, not a failed unit eligible for retry. |
+| workers-clean | cli/pubsub/daemon/units.blood:222 | A worker that exited cleanly before readiness is cold and not ready, not a failed unit eligible for retry. |
 | workers-batch | cli/pubsub/daemon/reload.blood:171 | A completion matches the requested unit and ticket, not just its parent service. |
-| workers-exclusive | cli/pubsub/daemon/units.blood:172 | A replacement worker waits for its predecessor to leave, including post-hook completion. |
+| workers-exclusive | cli/pubsub/daemon/units.blood:180 | A replacement worker waits for its predecessor to leave, including post-hook completion. |
 | workers-deadline | cli/pubsub/daemon/guard.blood:87 | Supervisor escalation and SDK timeout are distinct, including direct signals without a manager stop. |
-| workers-outcome | cli/pubsub/daemon/session.blood:509 | Joined stop completion does not imply child success or broker acknowledgment. |
+| workers-outcome | cli/pubsub/daemon/session.blood:520 | Joined stop completion does not imply child success or broker acknowledgment. |
 | workers-storage | cli/pubsub/daemon/operator.blood:174 | Removing a subscription hides queue selection without removing fan-out or stored attempts. |

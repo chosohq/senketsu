@@ -35,9 +35,9 @@ service processes, clock, TCP and durable history.
 | named-history | cli/pubsub/daemon/operator.blood:207 | Filter by the requested topic and pair, retaining publication order and all applicable delivery identities without cross-topic duplication. |
 | named-readiness | cli/pubsub/daemon/process.blood:52 | A publisher-only main can start without a subscriber. Every assigned receiver must be connected before declaring subscriber readiness. |
 | named-scopes | cli/pubsub/daemon/test_sessions.blood:13 | Explicit-instance and system test sends use the granted producer, never the consuming service’s identity. |
-| named-demand | cli/pubsub/daemon/session.blood:334 | Pins, direct demand and eligible waiting deliveries start only their own units; a busy receiver stays up. |
+| named-demand | cli/pubsub/daemon/session.blood:345 | Pins, direct demand and eligible waiting deliveries start only their own units; a busy receiver stays up. |
 | named-routing | cli/pubsub/daemon/port.blood:67 | Host and service path reach only their own route; a stale generation cannot make a service request. |
 | named-cron | cli/pubsub/daemon/cron.blood:136 | Manual and scheduled callers address the declared service without a consumer, publication assignment or pin; only manual callers can open Run. |
 | named-build | cli/pubsub/daemon/units.blood:129 | A changed source must still match the checked registration; only a successful, stable staged build may replace the current executable. |
-| named-interrupt | cli/pubsub/daemon/units.blood:215 | A subscriber exit or lost owner never turns an open delivery into an ACK or consumes a retry. |
+| named-interrupt | cli/pubsub/daemon/units.blood:222 | A subscriber exit or lost owner never turns an open delivery into an ACK or consumes a retry. |
 | named-reopen | cli/pubsub/daemon/workspace.blood:18 | An unlinked handler cannot consume queued work. Repair and reopening preserve the message and a terminal ACK. |
