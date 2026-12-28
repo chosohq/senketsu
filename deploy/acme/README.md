@@ -27,4 +27,6 @@ To return to private mode, `stop` with the current settings, remove public DNS/r
 
 ## Offline check
 
-`bash tests/acme.sh` checks both directory selections without network access, then runs Caddy with [Pebble](https://github.com/letsencrypt/pebble), a disposable local ACME server. The test uses a test CA, short validity and faster renewal checks. It verifies HTTP-01, both mTLS hops, anonymous rejection, certificate reuse across restart and automatic replacement without another restart. It does not request a public certificate, validate a site's DNS or exercise the real CA's rate limits.
+`bash tests/acme.sh` checks both directory selections without network access, then runs Caddy with [Pebble](https://github.com/letsencrypt/pebble), a disposable local ACME server. It verifies HTTP-01, both mTLS hops and anonymous rejection. It does not request a public certificate, validate a site's DNS or exercise the real CA's rate limits.
+
+Pebble's suggested renewal window can span the whole lifetime of a short-lived certificate. To distinguish reuse from early renewal, the fixture starts with the normal 10-minute maintenance interval, then pauses Pebble. It restarts Caddy with the same data volume and a 2-second check interval. An authenticated request must return the original serial while issuance is impossible. Only then does the test resume Pebble and require a different trusted serial without restarting Caddy again. The 105-second test lifetime leaves time for the restart and puts Caddy's usual two-thirds renewal point (70 seconds) inside the 90-second wait.

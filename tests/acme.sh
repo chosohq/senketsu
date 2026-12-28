@@ -66,7 +66,7 @@ issue() {
     docker run --rm -v "$pki/acme:/mount" --entrypoint sh "$openssl_image" -ec 'chown 65530:65530 /mount/*'
     jq -n '{pebble:{listenAddress:"0.0.0.0:14000",managementListenAddress:"0.0.0.0:15000",
         certificate:"/issuer/server.crt",privateKey:"/issuer/server.key",httpPort:80,tlsPort:443,
-        keyAlgorithm:"ecdsa",profiles:{default:{description:"renewal test",validityPeriod:48}}}}' > issuer/pebble.json
+        keyAlgorithm:"ecdsa",profiles:{default:{description:"renewal test",validityPeriod:105}}}}' > issuer/pebble.json
 )
 docker network create "$net" >/dev/null
 docker run -d --network "$net" --name "$net-ca" --network-alias pebble -p 127.0.0.1::15000 \
@@ -78,12 +78,13 @@ docker run -d --network "$net" --name "$net-edge" --network-alias edge \
 admin=$(docker port "$net-ca" 15000/tcp)
 curl -qfsS --retry 5 --retry-connrefused --max-time 10 --noproxy '*' --cacert "$pki/ca.crt" \
     --resolve "pebble:${admin##*:}:127.0.0.1" "https://pebble:${admin##*:}/roots/0" -o "$pki/root.crt"
+install -m 644 /dev/null "$pki/renew.env"
 docker run -d --name "$net-client" --user 65530:65530 --cap-drop ALL --security-opt no-new-privileges \
     --read-only --network "$net" --network-alias "$site" -p 127.0.0.1::443 \
     -v "$net-certs:/data" -v "$pki/acme:/run/tls:ro" -v "$PWD/deploy/acme/Caddyfile:/etc/caddy/Caddyfile:ro" \
     -e SSL_CERT_FILE=/run/tls/edge-ca.crt -e SENKETSU_DOMAIN -e SENKETSU_ACME_EMAIL \
-    -e SENKETSU_RENEW_CHECK=2s -e SENKETSU_DIRECTORY=https://pebble:14000/dir \
-    "$caddy" caddy run --config /etc/caddy/Caddyfile >/dev/null
+    -v "$pki/renew.env:/run/renew.env:ro" -e SENKETSU_DIRECTORY=https://pebble:14000/dir \
+    "$caddy" caddy run --config /etc/caddy/Caddyfile --envfile /run/renew.env >/dev/null
 
 endpoint() {
     local address
@@ -99,7 +100,10 @@ serial() {
 wait_for_serial() {
     local old=$1 deadline=$((SECONDS+90))
     until current=$(serial) && [[ $current != "$old" && -n $current ]]; do
-        (( SECONDS < deadline )) || return 1
+        if (( SECONDS >= deadline )); then
+            printf 'Timed out waiting for a trusted certificate%s\n' "${old:+ replacing $old}" >&2
+            return 1
+        fi
         sleep 1
     done
 }
@@ -111,9 +115,16 @@ if curl -qfs --max-time 5 --noproxy '*' --cacert "$pki/root.crt" \
     echo "Managed ingress did not require client authentication" >&2
     exit 1
 fi
+docker pause "$net-ca" >/dev/null
+printf 'SENKETSU_RENEW_CHECK=2s\n' > "$pki/renew.env"
 docker restart "$net-client" >/dev/null
 endpoint
 wait_for_serial ""
-[[ $current == "$first" ]]
+if [[ $current != "$first" ]]; then
+    printf 'Restart served %s instead of %s with Pebble paused\n' "$current" "$first" >&2
+    exit 1
+fi
+printf 'Restart reused %s with Pebble paused\n' "$current"
+docker unpause "$net-ca" >/dev/null
 wait_for_serial "$first"
 printf 'Verified HTTP-01, mTLS, restart persistence and automatic renewal (%s -> %s)\n' "$first" "$current"
