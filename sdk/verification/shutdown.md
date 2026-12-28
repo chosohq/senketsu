@@ -21,7 +21,7 @@ and `workloads-stop-fence`.
 | shutdown-clock | sdk/shutdown.blood:57 | Remaining nanoseconds decrease from the first stop; exact expiry, regression and late completion cannot earn more time. |
 | shutdown-dispatch | sdk/server.blood:174 | New requests, including requests on existing connections and probes, are refused before dispatch after either watched signal or programmatic stop. |
 | shutdown-watcher | sdk/shutdown.blood:167 | A watcher without a pollable descriptor fails startup and releases the acquired watcher; normal close releases it too. |
-| shutdown-listener | sdk/shutdown.blood:201 | Only an attached native Linux listener can be shut down by the monitor. Detach clears the descriptor before close, and registration after stop is refused. |
+| shutdown-listener | sdk/shutdown.blood:209 | Only an attached native Linux listener can be shut down by the monitor. Detach clears the descriptor before close, and registration after stop is refused. |
 | shutdown-embedded | examples/storefront/runtime.blood:89 | A shared API tick checks the stop gate before each of its eight possible receipt claims, including after an earlier claim completes. |
 | shutdown-otlp | sdk/export/shutdown.blood:3 | Completion requires no queued, rejected, dropped or errored spans and all enqueued spans accounted for as exported. |
 | shutdown-first-stop | sdk/shutdown.blood:50 | Repeated signals, programmatic shutdown or application return never restart the deadline or reopen intake. |

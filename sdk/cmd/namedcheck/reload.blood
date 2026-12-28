@@ -1,0 +1,156 @@
+namespace namedcheck
+
+priv fn Check.observed(c: Check, phase: str) -> Status needs { Host } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 180_000_000_000
+    loop {
+        let result = std.sys.Process.run_status(c.cmd(["status", "--json"]))?
+        let s = std.json.decode<Status>(result.stdout) ?? fail std.sys.io(.Invalid, "missing status")
+        let parent = s.unit("mailer")?
+        let yes = match phase {
+            "stale" => parent.stale,
+            "broken" => s.structural_error.contains("ENC0052"),
+            "retired" => s.services.all({ u => u.name != STANDBY }),
+            "fallback" => parent.state == "active" && !parent.problem.is_empty() && parent.previous_build,
+            "restored" => s.structural_error.is_empty() && !parent.stale && !parent.previous_build && parent.problem.is_empty(),
+            _ => false,
+        }
+        if yes { std.sys.Stdio.eprintln("$phase ${result.stdout}"); return s }
+        require(std.sys.Clock.now() < until, "missing $phase: ${result.stdout}")?
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+priv fn Check.suppressed(c: Check, current: Unit) needs { Host } fails { std.sys.IoError } {
+    let _ = c.call(["run", "stop-unit", DISPATCH])?
+    require(c.await_unit(DISPATCH, "cold")?.held, "stop not retained")?
+    let id = c.http_send("pending")?
+    let path = "${c.app()}/mailer/dispatch/main.blood"
+    let src = read(path)?
+    write(path, "$src\n")?
+    let stale = c.observed("stale")?
+    require(!stale.unit(STANDBY)?.stale && stale.unit(DISPATCH)?.held, "qualified stale or lost hold")?
+    let reply = c.call(["run", "rebuild", "mailer", "--wait"])?
+    require(reply.stdout.contains("\"started\":true") && !reply.stdout.contains("stale"), "stale build did not run")?
+    let active = c.await_unit(STANDBY, "active", current.process()?)?
+    let _ = c.call(["run", "retry", DISPATCH])?
+    c.show(id, "signups", "waiting", 0)?
+    let _ = c.call(["run", "restart", DISPATCH])?
+    c.show(id, "signups", "acked")?
+    require(c.status()?.unit(STANDBY)?.pid == active.pid, "owner restart replaced sibling")?
+}
+
+priv fn Check.supersede(c: Check) needs { Host } fails { std.sys.IoError } {
+    let path = "${c.app()}/mailer/dispatch/main.blood"
+    let src = read(path)?
+    let first = c.await_unit(DISPATCH, "active")?
+    c.mark("mode", "delayed")?
+    write(path, "$src\n")?
+    let _ = c.observed("stale")?
+    let waiter = c.spawn(["run", "rebuild", "--wait", "mailer"])?
+    let newer = {
+        errdefer waiter.abort()
+        let start = std.sys.Clock.now()
+        while (read("${c.app()}/mailer/.before") ?? "") == "${first.instance}:none" {
+            require(std.sys.Clock.now() - start < 60_000_000_000, "hook did not delay A")?
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        require(waiter.try_wait()?.is_none(), "A completed before its held hook")?
+        write(path, src.replace("mailer.send_welcome(msg)", "std.sys.Stdio.eprintln(\"version-b\")\n    mailer.send_welcome(msg)"))?
+        c.spawn(["run", "rebuild", "--wait", "mailer"])?
+    }
+    {
+        errdefer newer.abort()
+        joined(move waiter, "\"stale\":[\"mailer\"]")?
+        require(newer.try_wait()?.is_none(), "B settled on A's completion")?
+        c.mark("mode", "normal")?
+    }
+    joined(move newer, "\"started\":true")?
+    let next = c.observed("restored")?
+    require(next.unit(DISPATCH)?.pid != first.pid, "A attributed as B")?
+    let id = c.http_send("current")?
+    c.show(id, "signups", "acked")?
+}
+
+priv fn Check.rolling(c: Check) needs { Host } fails { std.sys.IoError } {
+    let config = with_hooks("12s")?.replace("\"api\":false", "\"bin\":\"mailer\"")
+    c.manifest(config)?
+    let client = c.start("all()")?
+    {
+        errdefer client.abort()
+        let _ = c.await_unit(DISPATCH, "active")?
+        let initial = c.status()?
+        let base = initial.app_port ?? fail std.sys.io(.Invalid, "no app")
+        let old = initial.unit("mailer")?
+        let users = initial.unit("users")?
+        c.manifest(config.replace("fulfillment", "unknown"))?
+        let broken = c.observed("broken")?
+        require(broken.unit("mailer")?.pid == old.pid && broken.unit(DISPATCH)?.pid == initial.unit(DISPATCH)?.pid, "bad graph installed")?
+        let bad = config.replace("\"bin\":\"mailer\"", "\"bin\":\"mailer\",\"dev\":{\"cmd\":[\"./absent\"]}")
+        c.manifest(bad)?
+        let fallback = c.observed("fallback")?
+        require(fallback.unit("mailer")?.pid == old.pid && http_call(http.ClientRequest.get("$base/mailer/health"))? == "mailer",
+            "failed candidate replaced serving main")?
+        let updated = c.await_unit(DISPATCH, "active", initial.unit(DISPATCH)?.process()?)?
+        c.manifest(config)?
+        let _ = c.await_unit("mailer", "active", old.process()?)?
+        let _ = c.await_unit(DISPATCH, "active", updated.process()?)?
+        let repaired = c.observed("restored")?
+        require(repaired.unit("users")?.pid == users.pid && repaired.session == initial.session, "unrelated replacement")?
+        let _ = c.call(["run", "stop-unit", STANDBY])?
+        let _ = c.await_unit(STANDBY, "cold")?
+        c.manifest(config.replace("\"reconciler\":{\"bin\":\"standby\",\"instances\":\"one\"},", ""))?
+        let _ = c.observed("retired")?
+        let _ = c.rpc("Restart", STANDBY, 404)?
+        c.manifest(config)?
+        let _ = c.observed("restored")?
+        let _ = c.call(["run", "ready", "mailer"])?
+        require(!c.await_unit(STANDBY, "active")?.held, "removed worker inherited suppression")?
+    }
+    let _ = c.stop(move client)?
+}
+
+fn Check.reload(c: Check) needs { Host } fails { std.sys.IoError } {
+    c.holding()?
+    let dispatch = "${c.app()}/mailer/dispatch/main.blood"
+    let source = read(dispatch)?
+    let probe = r#"let meta = senketsu.env.app_meta() ?? fail senketsu.pubsub.Error.Invalid("missing metadata")
+        let api = senketsu.env.service("users") ?? fail senketsu.pubsub.Error.Invalid("missing users")
+        let here = senketsu.env.service("mailer") ?? fail senketsu.pubsub.Error.Invalid("missing mailer")
+        if meta.deploy.worker != .Some("fulfillment") || meta.deploy.service != "mailer" || meta.app != "onboarding" ||
+            !api.url.ends_with("/users") || !here.url.ends_with("/mailer") || api.url == here.url {
+            fail senketsu.pubsub.Error.Invalid("wrong launch metadata")
+        }
+        std.sys.Stdio.eprintln("service discovery ${meta.deploy.instance} ${api.url} ${here.url}")
+        senketsu.pubsub.run_worker"#
+    write(dispatch, source.replace("senketsu.pubsub.run_worker", probe))?
+    c.manifest(with_hooks("12s")?)?
+    c.mark("mode", "before")?
+    let client = c.start("all()", true, "default", .Off)?
+    {
+        errdefer client.abort()
+        let failure = c.await_unit(DISPATCH, "failed")?
+        let sibling = c.await_unit(STANDBY, "active")?
+        require(failure.problem.contains("42") && failure.after.is_empty() && failure.pid.is_none(), "before hook did not fail")?
+        let _ = c.rpc("Retry", DISPATCH)?
+        require(c.await_unit(DISPATCH, "failed")?.starts == failure.starts + 1, "failed retry count")?
+        c.mark("mode", "after")?
+        let _ = c.rpc("Retry", DISPATCH)?
+        let old = c.await_unit(DISPATCH, "active")?
+        let _ = c.rpc("Restart", DISPATCH)?
+        let next = c.await_unit(DISPATCH, "active", old.process()?)?
+        require(next.after == "exit 43" && next.last_exit == "exit 0", "post hook outcome replaced service exit")?
+        c.mark("mode", "hang")?
+        let start = std.sys.Clock.now()
+        let _ = c.rpc("Restart", DISPATCH)?
+        let _ = c.await_unit(DISPATCH, "stopping")?
+        let latest = c.await_unit(DISPATCH, "active", next.process()?)?
+        require(latest.after.contains("timed out") && std.sys.Clock.now() - start >= 10_000_000_000, "post hook deadline")?
+        c.mark("mode", "normal")?
+        c.suppressed(sibling)?
+        c.supersede()?
+    }
+    let logs = c.stop(move client)?
+    require(logs.contains("version-b") && logs.contains("welcome, current") && logs.contains("service discovery "),
+        "old service handled the message")?
+    c.rolling()?
+}

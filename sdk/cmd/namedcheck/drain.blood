@@ -1,0 +1,322 @@
+namespace namedcheck
+
+priv const HELD: str = r#"
+fn held(msg: senketsu.pubsub.Message<onboarding.SignupEvent>) -> Result<(), senketsu.pubsub.Error>
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if std.sys.Fs.exists(".hold") ?? false {
+        let marker = "${msg.id} ${std.sys.Process.pid()} ${msg.delivery_attempt}"
+        std.sys.Fs.write(".entered", std.bytes.of_str(marker)) ?? return .Err(.Handler("marker failed"))
+        while std.sys.Fs.exists(".hold") ?? false { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    mailer.send_welcome(msg)
+}
+"#
+
+fn hook() -> u8 needs { Host } fails { std.sys.IoError } {
+    let phase = std.sys.Env.var("WORKER_HOOK") ?? fail std.sys.io(.Invalid, "phase")
+    let exit = std.sys.Env.var("SENKETSU_EXIT_CODE") ?? "none"
+    let mode = std.sys.Fs.read_text(".mode") ?? ""
+    let instance = std.sys.Env.var("SENKETSU_SERVICE_INSTANCE_ID") ?? ""
+    require(!instance.is_empty() && std.sys.Env.var("SENKETSU_WORKER") == .Some("fulfillment") &&
+        std.sys.Env.var("SENKETSU_SERVICE") == .Some("mailer"), "hook identity")?
+    write(".$phase", "$instance:$exit")?
+    if phase == "before" && mode == "before" { return 42 }
+    if phase == "before" && mode == "delayed" {
+        while (std.sys.Fs.read_text(".mode") ?? "") == "delayed" { std.sys.Clock.sleep(std.time.millis(25)) }
+    }
+    if phase == "after" && mode == "after" { return 43 }
+    if phase == "after" && mode == "hang" { std.sys.Clock.sleep(std.time.seconds(30)) }
+    0
+}
+
+fn with_hooks(timeout: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exe = std.sys.Fs.read_link("/proc/self/exe")?
+    let dev = "\"dev\":{\"before\":{\"command\":\"$exe\",\"env\":{\"WORKER_HOOK\":\"before\"}},\"after\":{\"command\":\"$exe\",\"env\":{\"WORKER_HOOK\":\"after\"}}},"
+    ONLY.replace("\"args\":", "${dev}\"args\":").replace("12s", timeout)
+}
+
+fn Check.holding(c: Check) needs { Host } fails { std.sys.IoError } {
+    c.assign()?
+    let dispatch = "${c.app()}/mailer/dispatch/main.blood"
+    let body = read(dispatch)?.replace("mailer.send_welcome", "held")
+    write(dispatch, "$body\n$HELD")?
+}
+
+fn Check.mark(c: Check, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write("${c.app()}/mailer/.$name", text)?
+}
+
+fn Check.release(c: Check) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove("${c.app()}/mailer/.hold")?
+}
+
+fn Check.hold(c: Check, name: str, owner: Unit) -> str needs { Host } fails { std.sys.IoError } {
+    c.mark("hold", name)?
+    let id = c.http_send(name)?
+    let pid = owner.process()?
+    let expected = "$id $pid 1"
+    let end = std.sys.Clock.now() + 30_000_000_000
+    while (read("${c.app()}/mailer/.entered") ?? "") != expected {
+        require(std.sys.Clock.now() < end, "active callback not entered: $expected")?
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Stdio.eprintln("in handler $name $expected")
+    std.sys.Clock.sleep(std.time.millis(100))
+    id
+}
+
+fn Check.http_send(c: Check, name: str) -> str needs { Host } fails { std.sys.IoError } {
+    let app = c.status()?.app_port ?? fail std.sys.io(.Invalid, "no app")
+    let id = http_call(http.ClientRequest.post("$app/users/signup/$name"))?
+    require(id.len() == 20, "HTTP send")?
+    std.sys.Stdio.eprintln("sent $name $id")
+    id
+}
+
+fn Check.spawn(c: Check, args: Vec<str>) -> std.sys.IoChild needs { Host } fails { std.sys.IoError } {
+    std.sys.spawn_io(c.cmd(args), .{ stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+}
+
+fn joined(move client: std.sys.IoChild, expected: str) needs { Host } fails { std.sys.IoError } {
+    let output = client.close()?
+    std.sys.Stdio.eprintln(output.stdout)
+    require(output.status is .Code { code: 0 } && output.stdout.contains(expected), "unexpected command reply $expected")?
+}
+
+fn Check.broker(c: Check, owner: Unit) -> nsq.Broker needs { Host } fails { std.sys.IoError } {
+    let pid = owner.process()?
+    let path = std.sys.Fs.read_link("/proc/$pid/exe")?
+    let suffix = "/service-mailer/service-fulfillment/service"
+    require(path.starts_with("${c.data}/") && path.ends_with(suffix), "foreign worker")?
+    nsq.Broker.manage(.{ dir: path[..path.len() - suffix.len()].clone() })?
+}
+
+fn stored(b: nsq.Broker, id: str, state: nsq.DeliveryState, ordinal: u64) needs { Host } fails { std.sys.IoError } {
+    let key = b.resolve(id)? ?? fail std.sys.io(.Invalid, "unknown ID")
+    let end = std.sys.Clock.now() + 25_000_000_000
+    loop {
+        let m = b.message(key)? ?? fail std.sys.io(.Invalid, "missing delivery")
+        let d = m.summary.deliveries[0]
+        if d.state == state {
+            require(d.attempt_log.len() == ordinal && d.attempts == (if state == .Waiting { 0 } else { 1 }) &&
+                d.attempt_log.all({ attempt => attempt.attempt == 1 }) && (ordinal < 2 && state != .Waiting ||
+                    d.attempt_log[0].outcome == .Some(.Interrupted)) &&
+                (state != .Acked || d.attempt_log[ordinal - 1].outcome == .Some(.Acked)), "wrong history $id")?
+            std.sys.Stdio.eprintln("broker $id $state ordinal $ordinal charged ${d.attempts}")
+            return
+        }
+        require(std.sys.Clock.now() < end, "missing $state for $id, got ${d.state}")?
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+priv fn Check.interrupt(c: Check, daemon: bool) needs { Host } fails { std.sys.IoError } {
+    let client = c.start("all()")?
+    let (id, first) = {
+        errdefer client.abort()
+        let owner = c.await_unit(DISPATCH, "active")?
+        let sibling = c.await_unit(STANDBY, "active")?
+        let broker = c.broker(owner)?
+        defer nsq.Broker.close(move broker)
+        let id = c.hold(if daemon { "daemon" } else { "role" }, owner)?
+        stored(broker, id, .InFlight, 1)?
+        broker.pause("signups", .Some("send-welcome"))?
+        let pid = if daemon { c.status()?.owner } else { owner.process()? }
+        std.sys.Process.kill(pid.to_u64(), 9) ?? fail std.sys.io(.Invalid, "crash failed")
+        if !daemon {
+            stored(broker, id, .Waiting, 1)?
+            let failed = c.await_unit(DISPATCH, "failed")?
+            require(failed.last_exit == "signal 9" && c.status()?.unit(STANDBY)?.pid == sibling.pid, "failed worker")?
+            c.release()?
+            broker.resume("signups", .Some("send-welcome"))?
+            stored(broker, id, .Acked, 2)?
+            let replacement = c.await_unit(DISPATCH, "active", pid)?
+            require(replacement.instance != owner.instance, "incarnation reused")?
+            (id, replacement)
+        } else { (id, owner) }
+    }
+    let text = c.stop(move client, daemon)?
+    if !daemon { processed(text, id, "send-welcome", first)?; return }
+    c.show(id, "signups", "waiting", 1)?
+    c.release()?
+    c.pause("send-welcome", false)?
+    let resumed = c.start("none()")?
+    let owner = {
+        errdefer resumed.abort()
+        c.show(id, "signups", "acked", 2)?
+        c.await_unit(DISPATCH, "active", first.process()?)?
+    }
+    processed(c.stop(move resumed)?, id, "send-welcome", owner)?
+}
+
+priv fn Check.deadlines(c: Check, timeout: str, expected: str, seconds: u64) needs { Host } fails { std.sys.IoError } {
+    c.manifest(with_hooks(timeout)?)?
+    let client = c.start("all()")?
+    let (id, later) = {
+        errdefer client.abort()
+        let owner = c.await_unit(DISPATCH, "active")?
+        let broker = c.broker(owner)?
+        defer nsq.Broker.close(move broker)
+        let id = c.hold("stopping", owner)?
+        let began = std.sys.Clock.now()
+        let _ = c.call(["run", "stop-unit", DISPATCH])?
+        let _ = c.await_unit(DISPATCH, "stopping")?
+        let later = c.http_send("later")?
+        stored(broker, later, .InFlight, 1)?
+        let stopped = c.await_unit(DISPATCH, "cold")?
+        let elapsed = (std.sys.Clock.now() - began) / 1_000_000
+        std.sys.Stdio.eprintln("timeout $timeout $elapsed ms ${stopped.last_exit}")
+        require(elapsed >= seconds * 1000 && elapsed < seconds * 1000 + 3000 && stopped.last_exit == expected &&
+            read("${c.app()}/mailer/.after")? == "${owner.instance}:", "supervisor or hook outcome")?
+        stored(broker, id, .Waiting, 1)?
+        stored(broker, later, .Waiting, 1)?
+        c.release()?
+        let _ = c.call(["run", "restart", DISPATCH])?
+        stored(broker, id, .Acked, 2)?
+        stored(broker, later, .Acked, 2)?
+        (id, later)
+    }
+    let logs = c.stop(move client)?
+    require(logs.contains("handler drain deadline exceeded") == (expected == "exit 1") &&
+        logs.contains(id) && logs.contains(later), "SDK result did not match child exit")?
+}
+
+priv fn Check.whole(c: Check, release: bool) needs { Host } fails { std.sys.IoError } {
+    let client = c.start("all()")?
+    let (id, session) = {
+        errdefer client.abort()
+        let owner = c.await_unit(DISPATCH, "active")?
+        let id = c.hold("whole", owner)?
+        let session = c.status()?.session ?? fail std.sys.io(.Invalid, "missing session")
+        let first = c.spawn(["run", "stop", session.clone()])?
+        let second = {
+            errdefer first.abort()
+            std.sys.Clock.sleep(std.time.millis(300))
+            let second = c.spawn(["run", "stop", session.clone()])?
+            errdefer second.abort()
+            std.sys.Clock.sleep(std.time.millis(300))
+            require(first.try_wait()?.is_none() && second.try_wait()?.is_none(), "stop did not join")?
+            if release { c.release()? }
+            move second
+        }
+        {
+            errdefer second.abort()
+            joined(move first, "stopped session $session")?
+        }
+        joined(move second, "stopped session $session")?
+        (id, session)
+    }
+    joined(move client, "stopped session $session")?
+    let _ = c.call(["daemon", "stop"])?
+    if release { c.show(id, "signups", "acked")?; return }
+    c.show(id, "signups", "waiting", 1)?
+    c.release()?
+    let resumed = c.start("none()")?
+    {
+        errdefer resumed.abort()
+        let _ = c.call(["run", "stop", session], "unknown session")?
+        c.show(id, "signups", "acked", 2)?
+    }
+    let _ = c.stop(move resumed)?
+}
+
+priv fn Check.direct(c: Check) needs { Host } fails { std.sys.IoError } {
+    let client = c.start("all()")?
+    let (id, later, next) = {
+        errdefer client.abort()
+        let owner = c.await_unit(DISPATCH, "active")?
+        let pid = owner.process()?
+        let broker = c.broker(owner)?
+        defer nsq.Broker.close(move broker)
+        let id = c.hold("direct", owner)?
+        let start = std.sys.Clock.now()
+        std.sys.Process.kill(pid.to_u64(), 15) ?? fail std.sys.io(.Invalid, "direct TERM")
+        std.sys.Clock.sleep(std.time.millis(420))
+        std.sys.Process.kill(pid.to_u64(), 15) ?? fail std.sys.io(.Invalid, "second TERM")
+        let later = c.http_send("direct-later")?
+        stored(broker, later, .InFlight, 1)?
+        broker.pause("signups", .Some("send-welcome"))?
+        let down = c.await_unit(DISPATCH, "failed")?
+        let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+        std.sys.Stdio.eprintln("direct double TERM $elapsed ms ${down.last_exit}")
+        require(elapsed >= 12000 && elapsed < 15000 && down.last_exit == "exit 1" &&
+            read("${c.app()}/mailer/.after")? == "${owner.instance}:1", "direct SDK deadline or exit code")?
+        stored(broker, id, .Waiting, 1)?
+        stored(broker, later, .Waiting, 1)?
+        c.release()?
+        broker.resume("signups", .Some("send-welcome"))?
+        stored(broker, id, .Acked, 2)?
+        stored(broker, later, .Acked, 2)?
+        (id, later, c.await_unit(DISPATCH, "active", pid)?)
+    }
+    let logs = c.stop(move client)?
+    processed(logs, id, "send-welcome", next)?
+    processed(logs, later, "send-welcome", next)?
+}
+
+priv fn marker(u: Unit, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let vars = (std.sys.Fs.read_text("/proc/${u.process()?}/environ") ?? fail std.sys.io(.Invalid, "environment")).split("\0")
+    require(vars.contains("CLIENT_MARKER=$value"), "unexpected client environment for ${u.name}")?
+}
+
+priv fn Check.coalesce(c: Check) needs { Host } fails { std.sys.IoError } {
+    let client = c.start("mailer", true, "default", .Off, "first")?
+    let second = {
+        errdefer client.abort()
+        let owner = c.await_unit(DISPATCH, "active")?
+        let sibling = c.await_unit(STANDBY, "active")?
+        let broker = c.broker(owner)?
+        defer nsq.Broker.close(move broker)
+        let second = c.start("mailer", true, "default", .Off, "second")?
+        errdefer second.abort()
+        marker(owner, "first")?
+        let id = c.hold("joined", owner)?
+        let _ = c.rpc("Restart", DISPATCH)?
+        let _ = c.await_unit(DISPATCH, "stopping")?
+        let later = c.http_send("joined-later")?
+        stored(broker, later, .InFlight, 1)?
+        let _ = c.rpc("Restart", DISPATCH)?
+        c.release()?
+        stored(broker, id, .Acked, 1)?
+        stored(broker, later, .Acked, 2)?
+        let next = c.await_unit(DISPATCH, "active", owner.process()?)?
+        require(next.starts == owner.starts + 1, "more than one fresh start")?
+        marker(next, "second")?
+        marker(sibling, "first")?
+        let cancel = c.hold("cancel", next)?
+        let _ = c.rpc("Restart", DISPATCH)?
+        let _ = c.await_unit(DISPATCH, "stopping")?
+        let waiting = c.http_send("cancel-later")?
+        stored(broker, waiting, .InFlight, 1)?
+        let _ = c.rpc("Stop", DISPATCH)?
+        c.release()?
+        let down = c.await_unit(DISPATCH, "cold")?
+        require(down.held && down.starts == next.starts && down.last_exit == "exit 0", "queued start survived Stop")?
+        stored(broker, cancel, .Acked, 1)?
+        stored(broker, waiting, .Waiting, 1)?
+        let _ = c.rpc("Retry", DISPATCH)?
+        require(c.status()?.unit(DISPATCH)?.held, "retry cleared hold")?
+        let _ = c.rpc("Restart", DISPATCH)?
+        stored(broker, waiting, .Acked, 2)?
+        require(c.status()?.unit(STANDBY)?.pid == sibling.pid, "changed sibling")?
+        move second
+    }
+    {
+        errdefer second.abort()
+        let _ = c.stop(move client)?
+    }
+    joined(move second, "stopped session")?
+}
+
+fn Check.drain(c: Check) needs { Host } fails { std.sys.IoError } {
+    c.holding()?
+    c.interrupt(false)?
+    c.interrupt(true)?
+    c.deadlines("2s", "exit 1", 2)?
+    c.whole(false)?
+    c.deadlines("12s", "signal 9", 10)?
+    c.direct()?
+    c.coalesce()?
+    c.whole(true)?
+    c.whole(false)?
+}

@@ -1,0 +1,83 @@
+namespace pubsubd
+
+fn Plan.test_placement(plan: Plan, programs: Programs, r: Registration, dir: str) needs { Host } fails { Error } {
+    let path = "$dir/placement"
+    private_dir(path)?
+    let broker = nsq.Broker.open(.{ dir: path.clone() }) ?? fail problem("cannot open Test broker")
+    let store = Store { state: State { path, fingerprint: "test" }, brokers: Vec.new_linear<nsq.Broker>() }
+    store.brokers.push(move broker)
+    defer store.close()
+    for topic in plan.topics { store.brokers[0].create_topic(topic) ?? fail problem("Test topic") }
+    for sub in plan.registrations { sub.configure(store.brokers[0])? }
+    let server = nsq.Server.bind(0) ?? fail problem("cannot bind Test broker")
+    defer nsq.Server.close(move server)
+    let listener = http.listen(0) ?? fail problem("cannot bind Test app")
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? fail problem("cannot locate Test port")
+    let routes = plan.routes()
+    let history = feed()
+    defer { let _ = std.sync.Mutex.into_inner(move history.state) }
+    let stop = std.sync.Atomic.new(false)
+    let session = plan.session("test", "test", port, server.endpoint(), true)
+    session.testing = true
+    defer {
+        let Session { clients, workers, waiters, .. } = move session
+        for c in move clients { std.sys.Net.close_quiet(move c.socket) }
+        for w in move workers { let _ = try w.stop() }
+        for waiter in move waiters { complete(move waiter.call, .Err(problem("Test closed"))) }
+    }
+    session.layout(routes)?
+    let result = scope {
+        let transport = fork { try server.serve(store.brokers[0], stop, .Some(senketsu.pubsub.describe)) }
+        let proxy = fork { try serve_app(listener, port, "test", routes, history) }
+        let result = try session.test_publish(programs, r, store, routes)
+        routes.closing.store(true, .Release)
+        for i in 0..session.slots.len() { session.group(i, .Stop, routes) }
+        while !session.workers.is_empty() {
+            if (try session.progress(store, routes)).is_err() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        stop.store(true, .Release)
+        let broker_result = transport.join_ok()
+        let proxy_result = proxy.join_ok()
+        if broker_result.is_err() || proxy_result.is_err() { fail problem("Test server failure") }
+        result
+    }
+    result?
+}
+
+priv fn Session.test_publish(mut session: Session, programs: Programs, r: Registration, store: Store, routes: Routes)
+    needs { Host } fails { Error } {
+    for i in 0..session.slots.len() { session.group(i, .Demand, routes) }
+    let deadline = std.sys.Clock.now() + 600_000_000_000
+    while session.units.any({ m => m.state.pending != 0 }) {
+        session.progress(store, routes)?
+        if std.sys.Clock.now() > deadline { fail problem("timed out starting Test processes") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if session.units.any({ m => (!m.main() || !m.spec.entry.is_empty()) && m.state.serving == 0 }) {
+        fail problem("a Test process did not start")
+    }
+    let binding = programs.sender(r, session.endpoint)?
+    binding.system = true
+    binding.test_id = identifier(8)?
+    let event = programs.publish(binding, false)?
+    let end = std.sys.Clock.now() + 30_000_000_000
+    loop {
+        session.progress(store, routes)?
+        let pending = store.brokers[0].pending(.Some(binding.test_id.clone())) ?? fail problem("Test broker unavailable")
+        if pending.is_empty() { break }
+        if std.sys.Clock.now() > end { fail problem("Test work did not settle") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let key = (store.brokers[0].resolve(event.id) ?? .None) ?? fail problem("missing Test publication")
+    let message = (store.brokers[0].message(key) ?? .None) ?? fail problem("missing Test outcome")
+    for sub in session.plan.registrations {
+        if sub.topic != r.topic { continue }
+        if !message.summary.deliveries.any({ d => d.channel == sub.subscription && d.state == .Acked &&
+            d.attempts == 1 && d.attempt_log.len() == 1 && d.attempt_log[0].outcome == .Some(.Acked) }) {
+            fail problem("unacknowledged Test delivery on ${r.topic}.${sub.subscription}")
+        }
+        std.sys.Stdio.eprintln("Test ${event.id} ${r.topic}.${sub.subscription} worker ${sub.worker ?? "main"} acked")
+    }
+}

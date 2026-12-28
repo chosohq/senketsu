@@ -14,6 +14,7 @@ struct Registration {
     handler: str,
     entry: str,
     payload: str,
+    worker: Option<str> = .None,
     ack_deadline_ms: u64,
     message_retention_ms: u64,
     min_retry_backoff_ms: u64,
@@ -64,6 +65,7 @@ fn Registration.assign(r: Registration, endpoint: str) -> senketsu.pubsub.Bindin
     senketsu.pubsub.Binding {
         endpoint: endpoint.clone(), topic: r.topic.clone(), service: r.service.clone(),
         subscription: r.subscription.clone(), policy: r.policy(),
+        assigned_worker: r.worker.clone() ?? "", worker: r.worker.clone() ?? "",
     }
 }
 
@@ -94,7 +96,7 @@ fn Plan.assignment(plan: Plan, unit: appcli.Main, endpoint: str, observe: bool, 
             if r.service != unit.name { continue }
             if move result.take() is .Some(b) {
                 b.receivers.push(senketsu.pubsub.Receiver { topic: r.topic.clone(), subscription: r.subscription.clone(),
-                    policy: r.policy() })
+                    policy: r.policy(), worker: r.worker.clone() ?? "" })
                 result = .Some(b)
             } else { result = .Some(r.assign(endpoint)) }
         }
@@ -104,6 +106,7 @@ fn Plan.assignment(plan: Plan, unit: appcli.Main, endpoint: str, observe: bool, 
         senketsu.pubsub.Binding { endpoint: endpoint.clone(), service: unit.name.clone(), topic: unit.topics[0].clone() }
     }
     binding.observe = observe
+    binding.worker = ""
     binding.publish = unit.topics.contains(binding.topic)
     for topic in unit.topics { if binding.topic != topic { binding.publishers.push(topic.clone()) } }
     .Some(binding)
@@ -145,7 +148,7 @@ fn load_plan(infer: bool = false) -> Plan needs { std.sys.Env, std.sys.Fs, std.s
     if catalog.len() > 122880 { fail problem("catalog exceeds process environment limit") }
     let missing = entry.is_empty()
     let plan = parse_plan(Scope { root, compiler, source, entry }, catalog)?
-    if missing && !infer && plan.mains.len() == 1 { fail problem("missing SENKETSU_ENTRY") }
+    if missing && !infer && !plan.entry.is_empty() { fail problem("missing SENKETSU_ENTRY") }
     if revision != plan.revision()? { fail problem("source changed during discovery") }
     plan.checked_revision = revision
     plan.policy = move policy
@@ -206,15 +209,19 @@ fn Plan.command(plan: Plan, args: Vec<str>) -> std.sys.Command needs { std.sys.E
     cmd.cwd = plan.root.clone()
     cmd.args = ["--frozen"]
     for arg in args { cmd.args.push(arg.clone()) }
-    let env: Vec<str> = ["BLOOD_TOOLCHAIN=local", "BLOOD_NO_VERDICT_CACHE=1"]
-    for key in ["HOME", "PATH", "TMPDIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "BLOOD_DB", "BLOOD_CPU", "BLOOD_CC"] {
-        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
-    }
-    cmd.env = .Some(move env)
+    cmd.env = .Some(compiler_env())
     cmd.stderr = .Inherit
     cmd.stdout = .Inherit
     cmd.timeout_ns = 300_000_000_000
     move cmd
+}
+
+fn compiler_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["BLOOD_TOOLCHAIN=local", "BLOOD_NO_VERDICT_CACHE=1"]
+    for key in ["HOME", "PATH", "TMPDIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "BLOOD_DB", "BLOOD_CPU", "BLOOD_CC", "BLOOD_QUERY_CACHE_MB"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    env
 }
 
 fn Plan.build(plan: Plan, entry: str, path: str) needs { std.sys.Process, std.sys.Env } fails { Error } {
@@ -226,11 +233,19 @@ fn Plan.revision(plan: Plan) -> str needs { std.sys.Fs } fails { Error } {
     source_revision(plan.root, plan.source)?
 }
 
-fn Plan.binary_revision(plan: Plan) -> str needs { std.sys.Fs } fails { Error } {
-    source_revision(plan.root, plan.source, true)?
+fn Plan.service_version(plan: Plan, i: u64) -> str needs { std.sys.Fs } fails { Error } {
+    let unit = plan.mains[i]
+    let skip: Vec<str> = []
+    for other in plan.mains {
+        if other.name != unit.name { skip.push("${plan.root}/${other.root}") }
+    }
+    let code = source_revision(plan.root, plan.source, true, skip)?
+    let model = std.json.encode(unit)
+    for r in plan.registrations { if r.service == unit.name { model.push(std.json.encode(r)) } }
+    std.enc.hex_str(std.crypto.sha256("$code:$model"))
 }
 
-priv fn source_revision(root: str, source: str, binary: bool = false) -> str needs { std.sys.Fs } fails { Error } {
+fn source_revision(root: str, source: str, binary: bool = false, skip: Vec<str> = []) -> str needs { std.sys.Fs } fails { Error } {
     let path = "$root/$source"
     if source.is_empty() || source.starts_with("/") || source.split("/").contains("..") ||
         (std.sys.Fs.resolve(path) ?? "") != std.path.normalize(path) { fail problem("invalid application source") }
@@ -240,11 +255,13 @@ priv fn source_revision(root: str, source: str, binary: bool = false) -> str nee
     while !dirs.is_empty() {
         let dir = dirs.pop() ?? fail bad
         for e in std.sys.Fs.list(dir) ?? fail bad {
-            if e.name.starts_with(".") { continue }
+            let dotenv = e.name == ".env" || e.name == ".env.local"
+            if e.name.starts_with(".") && !dotenv { continue }
             let path = "$dir/${e.name}"
+            if skip.contains(path) { continue }
             if e.kind is .Dir { dirs.push(move path); continue }
-            if binary && (e.name == "senketsu.app.json" || e.name == "senketsu.domain.json") { continue }
-            if !(e.kind is .File) || (!e.name.ends_with(".blood") && !e.name.ends_with(".json")) { continue }
+            if binary && (e.name == "senketsu.app.json" || e.name == "senketsu.domain.json" || e.name == "senketsu.service.json") { continue }
+            if !(e.kind is .File) || (!dotenv && !e.name.ends_with(".blood") && !e.name.ends_with(".json")) { continue }
             let contents = std.sys.Fs.read_regular_bounded_nofollow(path, 16_777_216) ?? fail bad
             inputs.push("$path:${std.enc.hex_str(std.crypto.sha256(contents))}")
         }

@@ -63,6 +63,8 @@ struct Binding {
     tags: Vec<apppolicy.Tag> = [],
     @std.Json(omit_empty)
     doc: str = "",
+    @std.Json(omit_empty)
+    worker: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -89,6 +91,7 @@ struct Start {
     at: str,
     column: u64,
     handler_at: str,
+    entry: str,
 }
 
 @derive(std.Json)
@@ -133,6 +136,9 @@ fn Graph.declare(mut g: Graph, app: App, def: Definition, kind: str) fails { Err
     let topic = kind == "topic" || named
     let service = app.owner(def.caller.file) catch {
         e => {
+            if def.edges.contains("senketsu.pubsub.Subscription.worker") {
+                fail s.error("ENC0052: worker subscription outside any service")
+            }
             if !topic { fail e }
             "shared"
         }
@@ -159,7 +165,19 @@ fn Graph.declare(mut g: Graph, app: App, def: Definition, kind: str) fails { Err
     let at = s.at()
     let column = s.tokens.get(s.pos) ?? fail s.error("missing name")
     let name = s.literal()?
-    let tags = s.finish(app.root, !named && def.edges.contains("$identity.tag"))?
+    let (tags, worker) = s.finish(app.root, DeclarationOptions { tags: !named && def.edges.contains("$identity.tag"),
+        worker: !topic && def.edges.contains("$identity.worker") })?
+    if !topic {
+        let .Some(c) = app.components.find({ it => it.name == service }) else { fail s.error("unknown service") }
+        if worker is .Some(role) && !c.workers.any({ p => p.name == role }) {
+            let names: Vec<str> = []
+            for p in c.workers { names.push(p.name.clone()) }
+            fail problem("$at:${column.column}", "ENC0052: unknown worker '$role' in $service; available: ${std.json.encode(names)}")
+        }
+        if worker.is_none() && c.role == "worker" {
+            fail problem("$at:${column.column}", "ENC0053: subscription '$name' requires a worker in $service")
+        }
+    }
     if named {
         for (symbol, binding) in g.bindings.entries() {
             if binding.resource.kind != "topic" || !binding.target.is_empty() || binding.resource.name != name { continue }
@@ -181,7 +199,7 @@ fn Graph.declare(mut g: Graph, app: App, def: Definition, kind: str) fails { Err
     if !topic { g.queues.insert(name.clone(), (g.queues.lookup(name) ?? 0) + 1) }
     let record = Resource { kind: kind.clone(), service: service.clone(), name, detail }
     g.bindings.insert(def.caller.name.clone(), Binding { symbol: def.caller.name.clone(),
-        at, column: column.column, service, payload, resource: record, tags, doc: doc_text(def.text) ?? "" })
+        at, column: column.column, service, payload, resource: record, tags, worker, doc: doc_text(def.text) ?? "" })
 }
 
 fn Graph.consumers(mut g: Graph) fails { Error } {
@@ -273,7 +291,7 @@ priv fn Graph.check_references(g: Graph, def: Definition) fails { Error } {
 fn Graph.start(mut g: Graph, app: App, def: Definition, defs: Map<str, Definition>) fails { Error } {
     let s = source(def.caller, def.text)?
     let entry = def.caller.name
-    if !app.packages.any({ p => p.entry == entry && within(def.caller.file, p.root) }) {
+    if !app.packages.any({ p => (p.entry == entry || p.binaries.contains(entry)) && within(def.caller.file, p.root) }) {
         fail s.error("subscription registration must be in the package entrypoint")
     }
     let count: u64 = 0
@@ -282,19 +300,17 @@ fn Graph.start(mut g: Graph, app: App, def: Definition, defs: Map<str, Definitio
         s.pos = i
         if !s.take("senketsu") || !s.take(".") || !s.take("pubsub") || !s.take(".") { continue }
         let subscribe = s.take("subscribe")
-        if !subscribe && !s.take("run") { continue }
-        let method = if subscribe { "subscribe" } else { "run" }
+        let background = !subscribe && s.take("run_worker")
+        if !subscribe && !background && !s.take("run") { continue }
+        let method = if subscribe { "subscribe" } else if background { "run_worker" } else { "run" }
         if !def.edges.contains("senketsu.pubsub.$method") { fail s.error("unverified subscription start") }
         count += 1
         let at = "${def.caller.file}:${s.tokens[i].line}"
         s.expect("(")?
         let service = s.literal()?
-        for c in app.components {
-            if c.name != service { continue }
-            if !c.role.is_empty() || !c.entry.is_empty() && c.entry != entry ||
-                app.packages.len() > 1 && !within(def.caller.file, c.root) {
-                fail s.error("ENC0053: registration must run in the main entry of $service")
-            }
+        let .Some(c) = app.components.find({ it => it.name == service }) else { fail s.error("unknown service") }
+        if c.role == "gateway" || app.packages.len() > 1 && !within(def.caller.file, c.root) {
+            fail s.error("ENC0053: registration must run in the service package of $service")
         }
         s.expect(",")?
         let path = s.path()?
@@ -319,13 +335,24 @@ fn Graph.start(mut g: Graph, app: App, def: Definition, defs: Map<str, Definitio
             callback.caller.kind != "fn" || app.owner(callback.caller.file)? != service {
             fail s.error("handler must resolve to a typed callback in $service")
         }
+        let selected = if binding.worker is .Some(role) {
+            c.workers.any({ p => p.name == role && p.entry == entry && p.cmd.is_empty() })
+        } else {
+            !(c.main is .Some(spec) && !spec.cmd.is_empty()) &&
+                (c.entry == entry || c.entry.is_empty() && c.role.is_empty() &&
+                    app.packages.any({ p => p.entry == entry && within(def.caller.file, p.root) }))
+        }
+        if !selected { continue }
         for start in g.starts {
             if start.binding == symbol { fail s.error("ENC0005: duplicate registration, first started at ${start.at}") }
         }
+        if !subscribe && background != binding.worker.is_some() {
+            fail s.error("ENC0053: run_worker requires a worker entry and run requires a main")
+        }
         g.registrations.push(Registration { service, topic: binding.resource.detail.clone(),
             subscription: binding.resource.name.clone(), binding: symbol.clone(), handler: handler.clone(),
-            entry: entry.clone(), payload: binding.payload.clone() })
-        g.starts.push(Start { binding: symbol, handler, at, column: s.tokens[i].column, handler_at: callback.caller.at() })
+            entry: entry.clone(), payload: binding.payload.clone(), worker: binding.worker.clone() })
+        g.starts.push(Start { binding: symbol, handler, entry: entry.clone(), at, column: s.tokens[i].column, handler_at: callback.caller.at() })
     }
     if count == 0 { fail s.error("expected a direct, typed subscription registration") }
 }
@@ -334,6 +361,18 @@ fn analyze(app: App, defs: Map<str, Definition>, locations: bool) -> Report fail
     let graph = Graph {}
     let names = defs.keys()
     names.sort()
+    for name in names {
+        let def = defs.lookup(name) ?? fail problem(name, "missing definition")
+        if def.edges.contains("senketsu.pubsub.Topic.tag") && !def.edges.contains("senketsu.pubsub.Topic.new") ||
+            (def.edges.contains("senketsu.pubsub.Subscription.worker") || def.edges.contains("senketsu.pubsub.Subscription.tag")) &&
+                !def.edges.contains("senketsu.pubsub.Subscription.new") {
+            fail problem(def.caller.at(), "ENC0003: tags and workers belong on a resource declaration, not a handle")
+        }
+        if def.edges.contains("senketsu.cron.Job.new") { graph.declare_cron(app, def)? }
+    }
+    for c in app.components {
+        if c.role == "worker" && c.workers.is_empty() { fail problem(c.at, "ENC0010: api:false requires at least one worker") }
+    }
     for kind in ["topic", "named", "subscription"] {
         let identity = if kind == "subscription" { "senketsu.pubsub.Subscription" } else { "senketsu.pubsub.Topic" }
         for name in names {
@@ -344,14 +383,6 @@ fn analyze(app: App, defs: Map<str, Definition>, locations: bool) -> Report fail
             }
         }
     }
-    for name in names {
-        let def = defs.lookup(name) ?? fail problem(name, "missing definition")
-        if def.edges.contains("senketsu.pubsub.Topic.tag") && !def.edges.contains("senketsu.pubsub.Topic.new") ||
-            def.edges.contains("senketsu.pubsub.Subscription.tag") && !def.edges.contains("senketsu.pubsub.Subscription.new") {
-            fail problem(def.caller.at(), "ENC0003: tags belong on a resource declaration, not a handle")
-        }
-        if def.edges.contains("senketsu.cron.Job.new") { graph.declare_cron(app, def)? }
-    }
     graph.consumers()?
     for name in names {
         let def = defs.lookup(name) ?? fail problem(name, "missing definition")
@@ -360,7 +391,8 @@ fn analyze(app: App, defs: Map<str, Definition>, locations: bool) -> Report fail
             def.edges.contains("senketsu.pubsub.Topic.publish_batch") || def.edges.contains("senketsu.pubsub.Topic.reference") {
             graph.publishers(app, def)?
         }
-        if def.edges.contains("senketsu.pubsub.run") || def.edges.contains("senketsu.pubsub.subscribe") {
+        if def.edges.contains("senketsu.pubsub.run") || def.edges.contains("senketsu.pubsub.run_worker") ||
+            def.edges.contains("senketsu.pubsub.subscribe") {
             graph.start(app, def, defs)?
         }
     }

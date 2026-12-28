@@ -65,14 +65,14 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-hook-callback | sdk/routing/edge.blood:187 | A fallible response callback runs instead of the ordinary callback. No edit is success. Strict, the default, stops on Failed with 500 or Unavailable and TimedOut with 503. |
 | ingress-hook-preserve | sdk/routing/edge.blood:195 | DropFailedEdits preserves the original status, body and unrelated headers of target replies and short-circuits through one or more failed edits, without replay. |
 | ingress-hook-diagnostic | sdk/routing/edge.blood:197 | DropFailedEdits records a fixed diagnostic per discarded annotation or response failure, without header names, values or request data, within the trace span budget. |
-| ingress-client-edge | sdk/gateway.blood:52 | Neither explicit nor discovered service clients can be constructed for an undeclared caller-to-target edge. |
+| ingress-client-edge | sdk/gateway.blood:55 | Neither explicit nor discovered service clients can be constructed for an undeclared caller-to-target edge. |
 | ingress-client-discovery | sdk/gateway.blood:40 | Discovery requires valid security settings and the target's environment binding, restricted under external security to an exact loopback provider origin. |
-| ingress-client-base | sdk/gateway.blood:58 | Service bases require an HTTP or HTTPS origin with a valid host and optional valid prefix, excluding userinfo, query, fragment and trailing slash. |
-| ingress-client-target | sdk/gateway.blood:71 | Unsupported verbs and invalid relative targets fail before transport, and either leading-slash form preserves the configured authority and prefix. |
+| ingress-client-base | sdk/gateway.blood:61 | Service bases require an HTTP or HTTPS origin with a valid host and optional valid prefix, excluding userinfo, query, fragment and trailing slash. |
+| ingress-client-target | sdk/gateway.blood:74 | Unsupported verbs and invalid relative targets fail before transport, and either leading-slash form preserves the configured authority and prefix. |
 | ingress-client-context | sdk/routing/redirect.blood:65 | Outgoing calls propagate the active trace parent, but only discovered clients send request-local field headers. |
-| ingress-client-request | sdk/gateway.blood:93 | GET and HEAD send no body and other supported verbs send the JSON input with the selected method. |
-| ingress-client-limits | sdk/gateway.blood:91 | Outgoing service calls use a five-second total timeout and a one-MiB response limit per request. |
-| ingress-client-result | sdk/gateway.blood:97 | A call succeeds only on decodable typed 2xx output, terminates on transport errors or unfollowed redirects and closes its client span with the result. |
+| ingress-client-request | sdk/gateway.blood:96 | GET and HEAD send no body and other supported verbs send the JSON input with the selected method. |
+| ingress-client-limits | sdk/gateway.blood:94 | Outgoing service calls use a five-second total timeout and a one-MiB response limit per request. |
+| ingress-client-result | sdk/gateway.blood:100 | A call succeeds only on decodable typed 2xx output, terminates on transport errors or unfollowed redirects and closes its client span with the result. |
 | ingress-redirect-policy | sdk/routing/redirect.blood:3 | Following is opt-in; reject provider profiles, malformed external bases, same-origin scope extensions and HTTPS downgrades. |
 | ingress-redirect-location | sdk/routing/redirect.blood:91 | Resolve one valid Location against the current URL without escaping configured origins and path prefixes; refuse malformed or ambiguous destinations and downgrades. |
 | ingress-redirect-method | sdk/routing/redirect.blood:94 | Only POST on 301/302 or non-GET/HEAD on 303 becomes a bodyless GET without representation headers; otherwise preserve method and body on the five redirect codes. |

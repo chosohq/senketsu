@@ -123,10 +123,80 @@ syntax, command results and safety limits.
   Like the [later validator](https://github.com/encoredev/encore/blob/60eb09d2ff79e6b3ffa8f5e5bea8af5480fc3f76/crates/encore_parser/src/validate.rs#L802),
   reject unresolved targets and mixed-spelling duplicates rather than
   emitting an empty target or silently replacing a channel. Blood also
-  requires a matching payload type and a linked main. A missing callback
+  requires a matching payload type and a linked target. A missing callback
   fails admission rather than leaving an apparently ready subscriber.
   Restore the source and use `run new` for a changed catalog. The namespace
   is not keyed by the first subscriber or by the handler version.
+
+## Worker placement
+
+The default example remains main-only. To run the same callback in its own
+process instead, use this `mailer/senketsu.service.json` and add
+`.worker("fulfillment")` to `Subscription.new(new_users(), "send-welcome")`
+in [mailer/events.blood](mailer/events.blood):
+
+```json
+{
+  "name": "mailer",
+  "api": false,
+  "workers": {
+    "fulfillment": { "bin": "dispatch", "args": ["delivery"], "shutdown_timeout": "12s" },
+    "reconciler": { "bin": "standby", "instances": "one" }
+  }
+}
+```
+
+`bin` selects a public entry in the service package: `dispatch` means
+[`mailer.dispatch.main`](mailer/dispatch/main.blood), and `standby` means
+[`mailer.standby.main`](mailer/standby/main.blood). Both link the handler.
+Only `mailer.fulfillment` consumes it. An omitted assignment is **main**,
+not an arbitrary available worker. Omitting `api: false` enables the
+package’s default entry (or use `"bin":"mailer"`). An HTTP request can
+wake workers but gets 502 without a main. Cron cannot target workers.
+`instances` is `any` or `one`; it is not a lock or a local replica count.
+Worker names are unique, case-sensitive lowercase labels up to 63 bytes.
+`api:false` requires at least one and forbids main process settings.
+
+Use `senketsu.pubsub.run_worker` for a typed subscription, or
+`senketsu.run_worker()` with the SDK's `Managed` and `FinalExport` layers
+for your own cooperative loop. `senketsu.env.app_meta().deploy.worker`
+identifies the role. `senketsu.env.service("users")` looks up the service
+URL, not a worker address. Calls contribute service links to policy.
+
+On a trusted Linux checkout `dev.cmd` is an argv array replacing normal
+build and launch. It receives no implicit `args`. The two `dev` hooks take
+an existing command line, or `{"command":"…","env":{"KEY":"value"}}`.
+As in the [Rust reference](https://encore.dev/docs/rs/primitives/workers),
+these run through the system shell in the service directory. Only run a
+trusted checkout. `before` runs before the build and can fail the start;
+`after` runs once the child exits, is best-effort and has a separate 10s
+limit. `SENKETSU_EXIT_CODE` is empty for manager stops and signals.
+`start` is launch metadata for releases, not used locally. The checked
+subscription path requires a directly linked Blood entry, not arbitrary
+`dev.cmd` code. Unlinked and mistyped assignments fail discovery, unlike
+the stable Rust case where an unlinked worker could appear healthy.
+
+Launches have `SENKETSU_SERVICE`, `SENKETSU_SERVICE_INSTANCE_ID`,
+service discovery URLs and service-scoped topic privileges. Workers get
+`SENKETSU_WORKER`, not a listen address. Only the service main has an HTTP
+port. The worker readiness probe measures 250ms of process survival, not a
+subscriber handshake. `status --json` distinguishes the parent, workers,
+instance, PID, hold, last exit and hook result. Check broker history and
+actual handler events separately. After TERM the SDK stops intake and
+drains outstanding work (local default 10s). The supervisor independently
+forces termination after 10s. A successful `run stop` is **not** an ACK.
+
+With worker declarations, attached `run` clients request replacement for
+affected services after a checked edit. Use `--watch=false` to keep the
+old build and inspect `stale` before `run rebuild --wait`. Invalid edits
+leave the last valid graph installed. Workers stop before replacement;
+an HTTP candidate can fail while the previous main keeps serving. After a
+catalog change, renew private operator consent explicitly by attaching with
+`SENKETSU_PUBSUB=1` or opening a new Run. `pubsub list` and `queue` select
+current declarations. `show` and `history` report stored attempts, even for
+an undeclared channel on a declared topic. Removing a subscription does
+**not** stop durable fan-out. Reintroducing it may expose a backlog; no
+automatic purge or republish occurs.
 
 ## Installed acceptance
 
@@ -135,6 +205,11 @@ After bootstrap, from the checkout root:
 ```text
 blood --frozen run --dev namedcheck.main
 blood --frozen run --dev namedcheck.main -- policy
+blood --frozen run --dev namedcheck.main -- workers
+blood --frozen run --dev namedcheck.main -- drain
+blood --frozen run --dev namedcheck.main -- reload
+blood --frozen run --dev namedcheck.main -- commands
+blood --frozen run --dev namedcheck.main -- authority
 ```
 
 The native driver copies the installed programs and sources into a private
