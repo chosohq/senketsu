@@ -1,0 +1,399 @@
+namespace senketsu
+
+priv fn op_scope(capture: bool = false) -> OperatorScope {
+    OperatorScope {
+        database: "events", workspace: std.text.repeat("a", 64), epoch: std.text.repeat("c", 32),
+        topics: [
+            .{ name: "order.created", ordered: true, subscriptions: [
+                .{ name: "notify", service: "orders" }, .{ name: "archive", service: "orders" }],
+                capture: if capture { .Some(BrokerProjection { fields: ["number"] }) } else { .None } },
+            .{ name: "order.paid", subscriptions: [.{ name: "notify", service: "orders" }] },
+        ],
+    }
+}
+
+priv fn op_local(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        if i != 1 { std.sys.Env.Test.set("SENKETSU_DEV", "1") }
+        if i != 2 { std.sys.Env.Test.set("SENKETSU_PUBSUB", "1") }
+        if i >= 11 {
+            let mounted = ["SENKETSU_RUNTIME_SHA256", "SENKETSU_RUNTIME_SCOPE", "ENCORE_INFRA_CONFIG_PATH",
+                "ENCORE_RUNTIME_CONFIG", "ENCORE_RUNTIME_CONFIG_PATH"]
+            std.sys.Env.Test.set(mounted[i-11], "")
+        } else if i >= 3 {
+            let names = ["PREVIEW_HOST", "BIND_ALL", "SQL", "REDACT", "RUNTIME", "TARGET", "SECURITY_PROFILE", "DATA_MODE"]
+            let values = ["", "1", "1", "1", "worker", "aws", "external", "managed"]
+            std.sys.Env.Test.set("SENKETSU_${names[i-3]}", values[i-3])
+        }
+        observe(operator_local() == (i == 0), i != 0)
+    }
+}
+
+priv fn op_namespace(i: u64) -> Observation {
+    let checkout = i & 1
+    let registered = i / 2 % 2
+    let related = i & 4 != 0
+    let owner = i & 8 != 0
+    let local = i & 16 != 0
+    let complete = i & 32 != 0
+    let expected = i & 64 != 0
+    let stopped = i & 128 != 0
+    let use_other = checkout == 1 && related
+    let opened: u64 = if (checkout == 0 || use_other) && owner && local && complete && expected && checkout == registered {
+        if stopped { 2 } else { 1 }
+    } else { 0 }
+    observe((opened != 0) == ((i & 120) == 120 && (i%4 == 0 || i%8 == 7)) && (opened != 2 || stopped), opened == 0)
+}
+
+priv fn op_binding(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_DEV", "1")
+        std.sys.Env.Test.set("SENKETSU_PUBSUB", "1")
+        let original = op_scope()
+        let current = op_scope()
+        match i {
+            1 => current.database = "other",
+            2 => current.epoch = std.text.repeat("d", 32),
+            3 => current.workspace = std.text.repeat("e", 64),
+            4 => current.topics[0].subscriptions[0].name = "other",
+            5 => current.topics[0].subscriptions[0].name = "archive",
+            6 => current.topics[1].name = "order.created",
+            7 => current.topics[1].name = "../other",
+            8 => current.epoch = "",
+            _ => (),
+        }
+        let text = std.json.encode(current)
+        let valid = (try operator_scope(text)).is_ok()
+        let granted = valid && text == std.json.encode(original) && i != 9 && i != 10
+        observe(valid == (i<5 || i >= 9) && granted == (i == 0), !granted)
+    }
+}
+
+priv fn op_command(i: u64, consent: bool) -> BrokerCommand {
+    let action = ["list", "queue", "history", "show", "publish", "pause", "resume", "discard", "release", "purge", "unknown"][i]
+    let q = BrokerCommand { action: action.clone(), confirm: consent }
+    if i == 1 || (i >= 4 && i <= 8) { q.topic = "order.paid" }
+    if i == 1 { q.subscription = "notify" }
+    if i == 3 { q.id = "1" }
+    if i == 4 { q.message = "{}" }
+    if i == 7 { q.all = true }
+    q
+}
+
+priv fn op_consent(i: u64) -> Observation {
+    let q = op_command(i%11, i >= 11)
+    let allow = i<4 || i >= 15 && i <= 20
+    observe(operator_valid(q, op_scope(), false) == allow, !allow)
+}
+
+priv fn op_mcp(i: u64) -> Observation {
+    let tool = i%11
+    let operator = i & 32 != 0
+    let grant = i & 16 != 0
+    let q = op_command(tool, grant)
+    let allowed: Vec<str> = ["list", "history", "show", "publish", "pause", "resume", "discard", "release"]
+    let exposed = operator && allowed.contains(q.action)
+    let run = exposed && operator_valid(q, op_scope(), false)
+    observe(run == (operator && (if grant { tool >= 4 && tool <= 8 } else { tool == 0 || tool == 2 || tool == 3 })), !run)
+}
+
+priv fn op_bounds(i: u64) -> Observation {
+    let incoming = [1u64, 65536, 65537][i%3]
+    let body = [1u64, 262144, 524288][i/3%3]
+    let copies: u64 = if i >= 9 { 2 } else { 1 }
+    let delivered = incoming <= 65536 && body<524288 && body*copies+64<524288
+    let second = op_command(5, false)
+    observe(delivered == (i%3 != 2 && (i/3%3 == 0 || i/3 == 1)) && !operator_valid(second, op_scope(), false), !delivered)
+}
+
+priv fn op_target(i: u64) -> Observation {
+    let action = i%4
+    let topic = i/4%4
+    let sub = i/16
+    let q = BrokerCommand { action: ["list", "history", "queue", "pause"][action].clone(),
+        topic: ["", "order.created", "order.paid", "missing"][topic].clone(),
+        subscription: ["", "notify", "archive", "other"][sub].clone(), confirm: action == 3 }
+    let pair = topic == 1 && (sub == 1 || sub == 2) || topic == 2 && sub == 1
+    let allow = pair || (sub == 0 && topic<3 && (action <= 1 || action == 3 && topic != 0))
+    observe(operator_valid(q, op_scope(), false) == allow, !allow)
+}
+
+priv fn op_resolution(i: u64) -> Observation {
+    let binding = if i == 3 { "invalid" } else { std.json.encode(op_scope()) }
+    let name = ["archive", "notify", "missing", "archive"][i]
+    let selected = broker_queue_topic(binding, name)
+    observe(selected == (if i == 0 { .Some("order.created") } else { .None }), i != 0)
+}
+
+priv fn op_selectors(i: u64) -> Observation {
+    let op = i%3
+    let state = i/3%5
+    let ids = i/15%2 == 1
+    let all = i >= 30
+    let q = BrokerCommand { action: ["queue", "discard", "release"][op].clone(), topic: "order.created",
+        subscription: "archive", confirm: op != 0, all }
+    if ids { q.ids = ["7", "8", "7"] }
+    if state != 0 { q.states = ["dead", ["", "retrying", "in-flight", "waiting", "acked"][state].clone()] }
+    let allow = match op {
+        0 => !all && !ids && state != 4,
+        1 => state != 4 && (if all { !ids && state == 0 } else { ids || state != 0 }),
+        _ => !all && state <= 1,
+    }
+    observe(operator_valid(q, op_scope(), false) == allow, !allow)
+}
+
+priv fn op_ids(i: u64) -> Observation {
+    let which = i%8
+    let id = ["1", "9223372036854775807", "0", "01", "-1", " 1", "9223372036854775808", "not-an-id"][which]
+    let cmd = match i/8 {
+        0 => BrokerCommand { action: "history", before: id.clone() },
+        1 => BrokerCommand { action: "show", id: id.clone() },
+        _ => BrokerCommand { action: "discard", topic: "order.created", ids: ["1", id.clone()], confirm: true },
+    }
+    let ok = operator_valid(cmd, op_scope(), false)
+    let applied = ok && (i/8 != 2 || id == "1")
+    observe(ok == (which<2) && applied == (which == 0 || i == 1 || i == 9), !applied)
+}
+
+priv fn op_publish(i: u64) -> Observation {
+    let ordered = i%2 == 1
+    let key = i/2%4
+    let data = i/8%3
+    let q = BrokerCommand { action: "publish", topic: if ordered {"order.created"} else {"order.paid"}, confirm: true,
+        message: ["{}", "{", "{}[]"][data].clone(), ordering_key: ["", "k", "x\0", std.text.repeat("x", 513)][key].clone() }
+    if i >= 24 { q.attributes.insert("senketsu-private", "value") }
+    let allow = i == 0 || i == 3
+    observe(operator_valid(q, op_scope(), false) == allow, !allow)
+}
+
+priv fn op_projection(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_DEV", "1")
+        std.sys.Env.Test.set("SENKETSU_PUBSUB", "1")
+        let field = ["number", "token", "password", "senketsu-internal", "nested.key"][i%5]
+        let enabled = i/5%2 == 1
+        let read = i >= 10
+        let scope = op_scope(enabled)
+        if enabled { scope.topics[0].capture = .Some(BrokerProjection { fields: [field.clone()] }) }
+        let permitted = (try operator_scope(std.json.encode(scope))).is_ok()
+        let q = op_command(3, false)
+        let disclosed = permitted && read && operator_valid(q, scope, read)
+        observe(disclosed == (i == 15) && permitted == (!enabled || i%5 == 0), !disclosed)
+    }
+}
+
+test "proof operator-local" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("operator-local", 16, op_local)
+        assert_inputs("operator-namespace", 256, op_namespace)
+        assert_inputs("operator-binding", 11, op_binding)
+        assert_inputs("operator-consent", 22, op_consent)
+        assert_inputs("operator-mcp", 64, op_mcp)
+        assert_inputs("operator-bounds", 18, op_bounds)
+        assert_inputs("operator-target", 64, op_target)
+        assert_inputs("operator-resolution", 4, op_resolution)
+        assert_inputs("operator-selectors", 60, op_selectors)
+        assert_inputs("operator-identifiers", 24, op_ids)
+        assert_inputs("operator-publish", 48, op_publish)
+        assert_inputs("operator-projection", 20, op_projection)
+    }
+}
+
+priv fn op_page(i: u64) -> Observation {
+    let limit = [1u64, 2, 20, 200, 201][i%5]
+    let before = ["", "8", "6", "99"][i/5%4]
+    let selected = i >= 20
+    let request = BrokerCommand { action: "history", topic: if selected {"order.created"} else {""},
+        before: before.clone(), limit }
+    if !operator_valid(request, op_scope(), false) { return observe(limit>200, true) }
+    let page: Vec<u64> = []
+    let cursor: u64 = if before.is_empty() { 10 } else if before == "99" { 0 } else { std.num.parse_u64(before) ?? return .Violation }
+    for id in [9u64, 8, 6] {
+        if id<cursor && (!selected || id != 8) && page.len()<limit { page.push(id) }
+    }
+    let expected: Vec<u64> = match before {
+        "8" => [6],
+        "" if limit == 1 => [9],
+        "" if selected => [9, 6],
+        "" if limit == 2 => [9, 8],
+        "" => [9, 8, 6],
+        _ => [],
+    }
+    observe(page == expected && limit <= 200, page.is_empty())
+}
+
+priv fn op_depth(i: u64) -> Observation {
+    let lease = i%3
+    let discarded = i&4 != 0
+    let dead = i&8 != 0
+    let expired = i&16 != 0
+    let delayed = i&32 != 0
+    let state = if lease>1 { "in-flight" } else if discarded { "discarded" } else if dead { "dead" }
+        else if expired { "expired" } else if delayed { "retrying" } else { "waiting" }
+    let categories: Vec<str> = ["waiting", "retrying", "in-flight", "dead"]
+    let counted = categories.contains(state)
+    let eligible = lease<2 && !discarded && !dead && !expired
+    observe(counted == (lease>1 || !discarded && (dead || !expired)) &&
+        (state == "waiting")== (eligible && !delayed) && (state == "retrying")== (eligible && delayed) &&
+        (state == "dead")== (lease<2 && !discarded && dead) && (state == "in-flight")== (lease>1), !counted)
+}
+
+priv fn op_retention(i: u64) -> Observation {
+    let payload_age = [3599u64, 3600, 3601][i%3]
+    let bytes = [8388607u64, 8388608, 8388609][i/3%3]
+    let rank = [999u64, 1000, 1001][i/9%3]
+    let age = i/27%2
+    let live = i >= 54
+    let expired = payload_age >= 3600 || bytes>8388608 || rank>1000
+    let keep = live || (age == 0 && rank <= 1000)
+    let show = keep && !expired
+    observe((!keep) == (!live && (i/9%3 == 2 || age == 1)) &&
+        show == (i%3 == 0 && i/3%3 != 2 && i/9%3 != 2 && (age == 0 || live)), expired || !keep)
+}
+
+priv fn op_intersection(i: u64) -> Observation {
+    let topic = i%2
+    let subscription = i/2%2
+    let state = i/4%4
+    let id = i/16%2
+    let q = BrokerCommand { action: if i&32 == 0 {"discard"} else {"release"}, confirm: true, topic: "order.created",
+        subscription: if i&64 == 0 {"notify"} else {""} }
+    if i&128 == 0 { q.ids = ["1", "2", "1"] }
+    if i&256 == 0 { q.states = ["dead", "retrying"] }
+    q.all = q.action == "discard" && q.ids.is_empty() && q.states.is_empty()
+    let key = ["1", "3"][id]
+    let current = ["waiting", "in-flight", "retrying", "dead"][state]
+    let matches = topic == 0 && (q.subscription.is_empty() || subscription == 0) &&
+        (q.ids.is_empty() || q.ids.contains(key)) && (q.states.is_empty() || q.states.contains(current)) &&
+        (q.action == "discard" || current == "retrying" || current == "dead")
+    let expected = i%2 == 0 && (i&64 != 0 || i&2 == 0) && (i&128 != 0 || i&16 == 0) &&
+        (i&8 != 0 || i&32 == 0 && i&256 != 0)
+    observe(operator_valid(q, op_scope(), false) && matches == expected, !matches)
+}
+
+priv fn op_reset(i: u64) -> Observation {
+    let positions: Vec<u64> = [1u64, 2, 3]
+    let attempts: Vec<u64> = [4u64, 4, 0]
+    let next: u64 = 4
+    let failed = false
+    for j in 0..2 {
+        let decision: u64 = if j == 0 { i%3 } else { i/3%3 }
+        if decision == 2 { failed = true; break }
+        if decision == 1 { positions[j] = 0; continue }
+        if i/9 & (1<<j) != 0 { positions[j] = next; next += 1 }
+        attempts[j] = 0
+    }
+    if failed { positions = [1u64, 2, 3]; attempts = [4u64, 4, 0] }
+    if i%3 == 2 || i/3%3 == 2 { return observe(positions == [1u64, 2, 3] && attempts == [4u64, 4, 0], true) }
+    for j in 0..2 {
+        let invalid = if j == 0 {i%3 == 1} else {i/3%3 == 1}
+        if invalid {
+            if positions[j] != 0 { return .Violation }
+        } else if attempts[j] != 0 || (positions[j]>3) != (i/9 & (1<<j) != 0) ||
+            positions[j] <= 3 && positions[j] != j+1 { return .Violation }
+    }
+    observe(positions[2] == 3 && (positions[0] <= 3 || positions[1] <= 3 || positions[0]<positions[1]), false)
+}
+
+test "proof operator-page" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("operator-page", 40, op_page)
+        assert_inputs("operator-depth", 64, op_depth)
+        assert_inputs("operator-retention", 108, op_retention)
+        assert_inputs("operator-intersection", 512, op_intersection)
+        assert_inputs("operator-reset", 36, op_reset)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum OpDelivery { Waiting, Active, Marked, Retry, Dead, Ack, Discard }
+
+@derive(Copy, Eq, Hash)
+priv enum OpStep { Topic, Channel, Publish, Claim, Discard, Ack, Fail, Timeout, Peer, Restart, Purge }
+
+@derive(Copy, Eq, Hash)
+priv struct OpState {
+    topic: bool = false, channel: bool = false, published: bool = false, delivery: OpDelivery = .Waiting,
+    peer: bool = false, receipt: bool = false, history: bool = true, log: u64 = 0,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct OpTransition { before: OpState, after: OpState, action: OpStep }
+
+@derive(Copy)
+priv enum OpProtocol { Pause, Deferred, Log, Purge }
+
+impl SafetyRule<OpTransition, OpStep> for OpProtocol {
+    fn init(_m: Self, mut out: Vec<OpTransition>) {
+        out.push(.{ before: OpState {}, after: OpState {}, action: .Restart })
+    }
+    fn actions(_m: Self, s: OpTransition, mut out: Vec<OpStep>) {
+        if !s.after.history { return }
+        for a in [OpStep.Topic, .Channel, .Publish, .Claim, .Discard, .Ack, .Fail, .Timeout, .Peer, .Restart, .Purge] { out.push(a) }
+    }
+    fn step(_m: Self, s: OpTransition, a: OpStep) -> Option<OpTransition> {
+        let x = s.after
+        let y = x
+        let live = x.delivery is .Active || x.delivery is .Marked
+        match a {
+            .Topic => y.topic = !x.topic,
+            .Channel => y.channel = !x.channel,
+            .Publish => y.published = true,
+            .Claim if x.published && x.delivery is .Waiting && !x.topic && !x.channel => y.delivery = .Active,
+            .Discard if x.published && !(x.delivery is .Ack) => y.delivery = if live { .Marked } else { .Discard },
+            .Ack | .Fail | .Timeout if live => {
+                y.receipt = a is .Ack
+                y.log = if a is .Ack {1} else if a is .Fail {2} else {3}
+                y.delivery = if x.delivery is .Marked {.Discard} else if a is .Ack {.Ack} else if a is .Fail {.Retry} else {.Dead}
+            },
+            .Peer if x.published => y.peer = true,
+            .Purge if x.peer && (x.delivery is .Ack || x.delivery is .Discard) => { y.history = false; y.log = 0 },
+            _ => (),
+        }
+        .Some(.{before: x, after: y, action: a})
+    }
+    fn audit(m: Self, s: OpTransition) -> Observation {
+        let x = s.before
+        let y = s.after
+        let a = s.action
+        if a is .Restart && x != y { return .Violation }
+        if x.receipt && !y.receipt { return .Violation }
+        match m {
+            .Pause => {
+                if y.topic != (if a is .Topic {!x.topic} else {x.topic}) ||
+                    y.channel != (if a is .Channel {!x.channel} else {x.channel}) ||
+                    a is .Publish && !y.published { return .Violation }
+                if !(a is .Claim) || !x.published || !(x.delivery is .Waiting) { return .Pending }
+                observe((y.delivery is .Active) == (!x.topic && !x.channel), x.topic || x.channel)
+            },
+            .Deferred => {
+                if a is .Discard && x.delivery is .Active && !(y.delivery is .Marked) { return .Violation }
+                if !(x.delivery is .Marked) { return .Pending }
+                let ends = a is .Ack || a is .Fail || a is .Timeout
+                observe(y.delivery == (if ends { .Discard } else { .Marked }), !ends || !(a is .Ack))
+            },
+            .Log => {
+                if !(x.delivery is .Active || x.delivery is .Marked) { return .Pending }
+                if !(a is .Ack || a is .Fail || a is .Timeout) { return if y.log == 0 {.Pending} else {.Violation} }
+                observe((y.log == 1) == (a is .Ack) && (y.log == 2) == (a is .Fail) && (y.log == 3) == (a is .Timeout) &&
+                    y.receipt == (a is .Ack), y.delivery is .Discard)
+            },
+            .Purge => {
+                if !(a is .Purge) { return if !y.history {.Violation} else {.Pending} }
+                let unfinished = !x.peer || x.delivery is .Active || x.delivery is .Marked || x.delivery is .Waiting ||
+                    x.delivery is .Retry || x.delivery is .Dead
+                observe(y.history == unfinished && y.receipt == x.receipt && y.delivery == x.delivery &&
+                    y.log == (if unfinished {x.log} else {0}), unfinished)
+            },
+        }
+    }
+}
+
+test "proof operator-pause" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<OpProtocol, OpTransition, OpStep>("operator-pause", OpProtocol.Pause)
+        assert_rule<OpProtocol, OpTransition, OpStep>("operator-deferred", OpProtocol.Deferred)
+        assert_rule<OpProtocol, OpTransition, OpStep>("operator-log", OpProtocol.Log)
+        assert_rule<OpProtocol, OpTransition, OpStep>("operator-purge", OpProtocol.Purge)
+    }
+}

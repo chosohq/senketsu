@@ -105,7 +105,7 @@ DELETE, HEAD and OPTIONS.
 | declaration-use-action | sdk/catalog.blood:49 | Each declared action must be valid for its resource kind under the action matrix. |
 | declaration-use-resolution | sdk/catalog.blood:190 | Uses must resolve a declared key; private secret and config uses are confined to their service. |
 | declaration-use-identity | sdk/catalog.blood:193 | No service may repeat a use of the same kind, name and action. |
-| declaration-source-isolation | bin/senketsu:219 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
+| declaration-source-isolation | bin/senketsu:222 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
 | declaration-source-package | bin/discover.mjs:90 | Discovery needs successful frozen checks, resolved symbols and at least one local production workspace member other than the SDK at or below the selected root. |
 | declaration-source-dependencies | bin/discover.mjs:93 | Analysis includes the transitive closure of local production dependencies, not unrelated workspace apps, downloaded packages, test-only members or the SDK. |
 | declaration-source-manifest | bin/discover.mjs:104 | Each app or member service manifest must be a canonical local file containing a single duplicate-free JSON object no larger than 1 MiB. |
@@ -139,12 +139,12 @@ DELETE, HEAD and OPTIONS.
 | declaration-source-option-diagnostic | bin/discover.mjs:42 | Duplicate literal fields must fail discovery with the compiler location and first occurrence, without echoing source text. |
 | declaration-source-drift-diagnostic | bin/discover.mjs:391 | Catalog mismatches must fail at the affected service, declaration or use site, or the app manifest for app, shape or excess-row errors. |
 | declaration-source-agreement | bin/discover.mjs:384 | Source checks require order-independent equality of app, services, calls, resource keys and owners, topic, subscription and cron details, and uses. |
-| declaration-source-gate | bin/senketsu:306 | With source checking enabled, failure must block plan publication, infrastructure startup and adoption of a rebuilt plan. |
+| declaration-source-gate | bin/senketsu:309 | With source checking enabled, failure must block plan publication, infrastructure startup and adoption of a rebuilt plan. |
 | declaration-local-manifest | bin/resources.jq:11 | The runner accepts one plan with a valid app and resource array and extracts only valid managed database and cache names. |
 | declaration-local-keys | bin/resources.jq:15 | Managed keys must be unique after kind prefixing, uppercasing and hyphen-to-underscore conversion, independent of declaration order. |
-| declaration-local-provision | bin/senketsu:453 | A supplied nonempty URL suppresses provisioning for that managed key and PostgreSQL template databases must never be provisioned. |
-| declaration-local-test-keys | bin/senketsu:450 | Test catalogs cannot claim the SDK test database or cache variable. |
-| declaration-local-reload | bin/senketsu:520 | A rebuilt app must not inherit old managed bindings if the app name or database and cache manifest changed. |
+| declaration-local-provision | bin/senketsu:458 | A supplied nonempty URL suppresses provisioning for that managed key and PostgreSQL template databases must never be provisioned. |
+| declaration-local-test-keys | bin/senketsu:455 | Test catalogs cannot claim the SDK test database or cache variable. |
+| declaration-local-reload | bin/senketsu:525 | A rebuilt app must not inherit old managed bindings if the app name or database and cache manifest changed. |
 | declaration-policy-input | bin/policy.jq:10 | Policy, catalog and optional baseline must each be a single readable JSON document without duplicate keys. |
 | declaration-policy-catalog | bin/policy.jq:97 | Policy independently checks catalog identity, service bounds and uniqueness, resource keys, owners, subscription references and explicit, well-formed unique uses. |
 | declaration-policy-schema | bin/policy.jq:101 | Policy must match the catalog app and contain only app, a required rules array and optional workloads. |
