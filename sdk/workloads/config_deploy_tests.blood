@@ -1,0 +1,133 @@
+namespace senketsu
+
+priv const DEPLOY_LIMIT: str = r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":10}},"required":["limit"],"additionalProperties":false}"#
+
+priv fn config_deploy_plan() -> Catalog {
+    let c = Catalog { app: "shop", services: [Service { name: "orders" }, Service { name: "billing" }] }
+    for service in c.services {
+        c.resources.push(Resource { service: service.name.clone(), kind: "config", name: "Limits", config_schema: DEPLOY_LIMIT })
+        c.uses.push(ResourceUse { service: service.name.clone(), kind: "config", name: "Limits", action: "read" })
+    }
+    c.resources.push(Resource { kind: "config", name: "Flags", service: "", config_scope: "shared", config_schema: DEPLOY_LIMIT })
+    c.uses.push(ResourceUse { service: "orders", kind: "config", name: "Flags", action: "read" })
+    c.resources.push(Resource { kind: "config", name: "Banner", service: "", config_scope: "global", config_schema: DEPLOY_LIMIT })
+    move c
+}
+
+priv fn config_deploy_image(c: Catalog) -> ImagePlacement {
+    ImagePlacement { app: "shop", workload: "api", services: c.services.clone(), uses: c.uses.clone(),
+        configs: c.resources.clone(), hosted_workers: [], hosted_gateways: [] }
+}
+
+@derive(std.Json, ConfigType)
+priv struct DeployedBanner {
+    @ConfigType(min: 1, max: 10)
+    limit: u64,
+    wide: u64,
+    label: str = "default",
+    @ConfigType(secret: "BannerKey")
+    token: ConfigSecret,
+}
+
+test "global typed deployment keeps exact integers and resolves defaults and credentials only at read time" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, OpenSsl, SecretSource.Environment } {
+        let key = TypedConfig<DeployedBanner> { name: "Banner", scope: .Global }
+        let secret = Secret { name: "BannerKey", scope: .Global }
+        let plan = Catalog { app: "shop", services: [Service { name: "web" }, Service { name: "data" }],
+            resources: [key.resource(), secret.resource()] }
+        let source = r#"{"config":{"all":{"Banner":{"limit":8,"wide":18446744073709551615}}}}"#
+        let values = config_deploy(std.json.encode(plan), source, false)?
+        let entries = std.json.encode(values)
+        assert !entries.contains("token") && !entries.contains("BannerKey") && !entries.contains("label")
+        let config = RuntimeConfig { environment: RuntimeIdentity { app_slug: "shop", env_name: "development" },
+            deployment: RuntimeDeployment { hosted_services: [RuntimeService { name: "data" }, RuntimeService { name: "web" }] } }
+        let w = deployed_workload(config, app_meta(config)?, config_deploy_image(plan))?
+        let raw = std.json.encode(w).replace("\"colocated\":", "\"app_configs\":$entries,\"colocated\":")
+        std.sys.write_text("runtime.json", raw)?
+        let selected = Deployment.load(plan, "runtime.json")?
+        std.sys.Env.Test.set("SENKETSU_SECRET_GLOBAL__BannerKey", "synthetic")
+        let store = selected.workload.secrets(plan)?
+        defer store.close()
+        for service in selected.workload.hosted_services {
+            let reader = store.service(service)?
+            let cell = key.deployed(plan, reader, selected)?
+            defer cell.close()
+            let value = cell.reader().read({ item => item.clone() })
+            assert value.limit == 8 && value.wide == std.u64.MAX && value.label == "default"
+            assert value.token.value(reader)?.eq_str("synthetic")
+        }
+    }
+}
+
+test "native deployment and service startup reject config drift and admit a corrected package" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, OpenSsl } {
+        let plan = config_deploy_plan()
+        let image = config_deploy_image(plan)
+        let config = RuntimeConfig { environment: RuntimeIdentity { app_slug: "shop", env_name: "development" },
+            deployment: RuntimeDeployment { hosted_services: [RuntimeService { name: "orders" }, RuntimeService { name: "billing" }] } }
+        let w = deployed_workload(config, app_meta(config)?, image)?
+        let source = r#"{"config":{"orders":{"Limits":{"limit":3}},"billing":{"Limits":{"limit":7}},"shared":{"Flags":{"limit":1}},"all":{"Banner":{"limit":5}}}}"#
+        let values = config_deploy(std.json.encode(plan), source, false)?
+        let raw = std.json.encode(w).replace("\"colocated\":", "\"app_configs\":${std.json.encode(values)},\"colocated\":")
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/placement.json", std.json.encode(image))?
+        std.sys.Env.Test.set("SENKETSU_RUNTIME", "/app/runtime.json")
+        for bad in [
+            raw.replace("\"limit\":3", "\"limit\":0"),
+            raw.replace("\"limit\":7", "\"limit\":\"never-output\""),
+            raw.replace("\"Flags\":", "\"Other\":"),
+            raw.replace("\"limit\":3", "\"limit\":3,\"l\\u0069mit\":1"),
+            raw.replace("\"limit\":5", "\"unknown\":5"),
+            std.json.encode(w),
+        ] {
+            std.sys.write_text("/app/runtime.json", bad)?
+            std.sys.Env.Test.set("SENKETSU_RUNTIME_SHA256", secure_digest(bad)?)
+            assert (try validate_mounted_workload()).is_err()
+            assert (try Workload.load(plan, "/app/runtime.json")).is_err()
+            let .Err(error) = try Deployment.load(plan) else { assert false; return }
+            assert !error.reason.contains("never-output")
+        }
+        std.sys.write_text("/app/runtime.json", raw)?
+        std.sys.Env.Test.set("SENKETSU_RUNTIME_SHA256", secure_digest(raw)?)
+        validate_mounted_workload()?
+        assert Workload.load(plan, "/app/runtime.json")?.hosts("orders")
+        let deployed = Deployment.load(plan)?
+        assert deployed.app_configs.get("billing")?.get("Limits")?.get("limit")?.as_u64() == .Some(7)
+        assert deployed.app_configs.get("orders")?.get("Limits")?.get("limit")?.as_u64() == .Some(3)
+        assert !deployed.app_configs.get("billing")?.contains("Flags")
+    }
+}
+
+test "mounted infra settings use the image schema and expand only to their declared readers" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, OpenSsl } {
+        let plan = config_deploy_plan()
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/placement.json", std.json.encode(config_deploy_image(plan)))?
+        std.sys.Env.Test.set("SENKETSU_RUNTIME", "/app/runtime.json")
+        std.sys.Env.Test.set(INFRA_PATH, "/app/infra.json")
+        let raw = r#"{"metadata":{"app_id":"shop","env_name":"staging"},"hosted_services":["orders","billing"],"app_configs":[{"name":"Limits","service":"orders","value":{"limit":2}},{"name":"Limits","service":"billing","value":{"limit":6}},{"name":"Flags","value":{"limit":7}},{"name":"Banner","value":{"limit":8}}]}"#
+        for bad in [
+            raw.replace("\"service\":\"orders\",", ""),
+            raw.replace("\"limit\":7", "\"limit\":11"),
+            raw.replace("\"name\":\"Flags\"", "\"name\":\"Flags\",\"service\":\"billing\""),
+            raw.replace("\"name\":\"Banner\"", "\"name\":\"Flags\""),
+        ] {
+            std.sys.write_text("/app/infra.json", bad)?
+            std.sys.Env.Test.set("SENKETSU_RUNTIME_SHA256", secure_digest(bad)?)
+            assert (try mounted_environment()).is_err()
+            assert (try Deployment.load(plan)).is_err()
+        }
+        std.sys.write_text("/app/infra.json", raw)?
+        std.sys.Env.Test.set("SENKETSU_RUNTIME_SHA256", secure_digest(raw)?)
+        let child = mounted_environment()?
+        let deployed = provide { std.sys.Env.Fixed(child) } {
+            let _ = Workload.load(plan, "/app/runtime.json")?
+            Deployment.load(plan)?
+        }
+        let orders = deployed.app_configs.get("orders")?
+        let billing = deployed.app_configs.get("billing")?
+        assert orders.get("Banner")? == billing.get("Banner")? && orders.get("Banner")?.get("limit")?.as_u64() == .Some(8)
+        assert orders.get("Limits")? != billing.get("Limits")?
+        assert orders.contains("Flags") && !billing.contains("Flags")
+    }
+}

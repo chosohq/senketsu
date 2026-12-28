@@ -29,7 +29,9 @@ builds and tests run with `--frozen`.
 
 ## Local development
 
-`bin/senketsu run --settings examples/storefront --watch` opts into [layered app and service variables and local secrets](../docs/settings.md). A valid file change restarts the app, not the databases. The same flag works before `--detach`.
+`bin/senketsu run --settings examples/storefront --watch` opts into [layered app and service variables and local secrets](../docs/settings.md). A valid environment or secret change restarts the app, not the databases. The same flag works before `--detach`.
+
+For [typed config](../sdk/storage/CONFIG.md), set `SENKETSU_ENTRY=configured.main` and use `bin/senketsu config list --settings examples/configured` or `bin/senketsu run --settings examples/configured --watch`. Config edits update the running readers in place. See [commands and file editing](../docs/config-cli.md).
 
 Use `bin/senketsu secret list --settings examples/storefront --missing` to find unconfigured names. `bin/senketsu secret set reports.ReportsKey --settings examples/storefront` reads from a pipe or file and updates the private, Git-ignored `secrets.user.toml`. It does not contact a cloud service.
 

@@ -15,7 +15,7 @@ function fail(at, reason) {
   throw new Invalid(`${at}: ${reason}`)
 }
 
-function read(path, at, max = limit) {
+export function read(path, at, max = limit) {
   let fd
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
@@ -44,7 +44,7 @@ function read(path, at, max = limit) {
   }
 }
 
-function services(root, plan) {
+export function services(root, plan) {
   const all = new Map()
   for (const {name} of plan.services) {
     if (!slug(name) || ["all", "shared"].includes(name) || all.has(name)) fail("catalog", "invalid service")
@@ -69,7 +69,7 @@ function services(root, plan) {
     if (shared.secrets.size) all.set("shared", shared)
     return all
   }
-  if (action === "check") return declarations()
+  if (import.meta.main && action === "check") return declarations()
   const manifest = read(join(root, "senketsu.app.json"), "senketsu.app.json")
   if (manifest === undefined) return declarations()
   const doc = JSON.parse(manifest)
@@ -250,11 +250,17 @@ function layers(dir, values, service) {
   return values
 }
 
-function load() {
+export function settingsRoot(directory) {
   const root = resolve(directory)
   if ((root !== process.cwd() && !root.startsWith(process.cwd() + "/")) ||
       realpathSync(root) !== root || !lstatSync(root).isDirectory()) fail("root", "expected a checkout directory")
-  const all = services(root, JSON.parse(read(catalog, "catalog", 4194304)))
+  return root
+}
+
+function load() {
+  const root = settingsRoot(directory)
+  const plan = JSON.parse(read(catalog, "catalog", 4194304))
+  const all = services(root, plan)
   if (action === "check") return listSecrets(all)
   const path = join(root, "secrets.user.toml")
   const original = read(path, "secrets.user.toml")
@@ -265,7 +271,9 @@ function load() {
     for (const file of ["secrets.test.toml", "secrets.test.user.toml"]) secrets(read(join(root, file), file), all, file)
   } else if (action !== undefined) fail("action", "unknown operation")
   const app = action === "test" ? new Map() : layers(root, new Map())
+  const typed = plan.resources.some(r => r.kind === "config" && r.config_schema)
   const output = []
+  const directories = new Map([["", root]])
   let total = 0
   function add(key, value) {
     if (process.env[key] !== undefined) return
@@ -278,17 +286,22 @@ function load() {
   for (const service of all.values()) {
     const {name, folder, values} = service
     for (const [key, value] of values) add(service.secrets.get(key).key, value)
-    if (name === "shared" || action === "test") continue
+    if (name === "shared" || (action === "test" && !typed)) continue
     const dir = join(root, folder ?? name)
     const info = lstatSync(dir, {throwIfNoEntry:false})
     if (info ? !info.isDirectory() || realpathSync(dir) !== dir : folder) fail(name, "invalid service directory")
+    if (info) directories.set(name, dir)
+    if (action === "test") continue
     const scoped = info ? layers(dir, new Map(app), service) : app
     for (const [key, value] of scoped) add(`SENKETSU_ENV_SERVICE_${tag(name)}__${key}`, process.env[key] ?? value)
+  }
+  if (typed) {
+    add("SENKETSU_CONFIG_DIRS", JSON.stringify(Object.fromEntries(directories)))
   }
   writeFileSync(3, output.join(""))
 }
 
-try {
+if (import.meta.main) try {
   load()
 } catch (error) {
   console.error("senketsu settings:", error instanceof Invalid ? error.message : "invalid settings file, directory or catalog")

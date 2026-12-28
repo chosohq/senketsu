@@ -1,0 +1,113 @@
+namespace senketsu
+
+pub struct TypedConfig<T> {
+    pub name: str,
+    pub service: str = "",
+    pub scope: SecretScope = .Private,
+    pub description: str = "",
+    pub tags: Vec<str> = [],
+}
+
+pub fn TypedConfig.resource<T: ConfigType + std.Json>(key: TypedConfig<T>) -> Resource {
+    Resource {
+        kind: "config", name: key.name.clone(), service: key.service.clone(), detail: key.description.clone(),
+        config_scope: scope_name(key.scope), config_schema: config_schema<T>(), config_tags: key.tags.clone(),
+    }
+}
+
+priv fn config_grant(plan: Catalog, service: str, kind: str, name: str) -> bool {
+    plan.uses.any({ edge => edge.kind == kind && edge.service == service && edge.name == name && edge.action == "read" })
+}
+
+priv fn validate_config_refs(plan: Catalog, r: Resource) fails { InvalidPlan } {
+    let refs = config_references(r.config_schema) ?? fail InvalidPlan { reason: "Invalid config schema" }
+    for key in refs {
+        if !plan.resources.any({ secret => secret.kind == "secret" && secret.name == key.name &&
+            secret.service == r.service && secret.secret_scope == r.config_scope &&
+            (key.optional || secret.required_in.is_none()) }) {
+            fail InvalidPlan { reason: "Invalid config secret binding: ${r.name}" }
+        }
+        for edge in plan.uses {
+            if edge.kind == "config" && edge.name == r.name && (r.service.is_empty() || r.service == edge.service) &&
+                !config_grant(plan, edge.service, "secret", key.name) {
+                fail InvalidPlan { reason: "Missing secret grant for ${edge.service}.${r.name}" }
+            }
+        }
+    }
+}
+
+priv fn validate_configs(plan: Catalog) -> Set<str> fails { InvalidPlan } {
+    let app = Set.new<str>()
+    let owned = Set.new<str>()
+    let shared = Set.new<str>()
+    for r in plan.resources {
+        if r.kind != "config" {
+            if !r.config_schema.is_empty() || !r.config_scope.is_empty() || !r.config_tags.is_empty() {
+                fail InvalidPlan { reason: "Config options on non-config resource" }
+            }
+            continue
+        }
+        if r.config_scope.is_empty() {
+            if app.contains(r.name) { fail InvalidPlan { reason: "Config name has multiple scopes" } }
+            let _ = owned.insert(r.name.clone())
+        } else {
+            if !r.service.is_empty() || (r.config_scope != "shared" && r.config_scope != "global") ||
+                owned.contains(r.name) || !app.insert(r.name.clone()) || r.config_schema.is_empty() {
+                fail InvalidPlan { reason: "Invalid or conflicting app config scope" }
+            }
+            if r.config_scope == "shared" { let _ = shared.insert(r.name.clone()) }
+        }
+        validate_settings_tags(r.config_tags)?
+        if !r.config_schema.is_empty() { validate_config_refs(plan, r)? }
+    }
+    move shared
+}
+
+@derive(std.Show, std.Eq)
+pub struct ConfigSecret { priv binding: str }
+
+@derive(std.Show, std.Eq)
+pub struct ConfigOptionalSecret { priv binding: str }
+
+impl std.Json for ConfigSecret {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_raw_or_null(mut out, mut at, "null") }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ConfigSecret { binding: std.Json.from_json(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        ConfigSecret { binding: std.Json.from_json_at(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { ConfigSecret { binding: "" } }
+}
+
+impl std.Json for ConfigOptionalSecret {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_raw_or_null(mut out, mut at, "null") }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ConfigOptionalSecret { binding: std.Json.from_json(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        ConfigOptionalSecret { binding: std.Json.from_json_at(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { ConfigOptionalSecret { binding: "" } }
+}
+
+priv fn config_secret(reader: SecretReader, binding: str) -> Option<std.Redacted<str>>
+    needs { SecretSource } fails { SecretError } {
+    let parts = binding.split(":")
+    if parts.len() != 2 { fail .InvalidName }
+    for variable in reader.keys.keys_view() {
+        let .Some(r) = reader.keys.get_view(variable) else { continue }
+        if r.service == parts[0] && r.name == parts[1] { return reader.lookup(r)? }
+    }
+    fail .Denied { variable: "config" }
+}
+
+pub fn ConfigSecret.value(key: ConfigSecret, reader: SecretReader) -> std.Redacted<str>
+    needs { SecretSource } fails { SecretError } {
+    config_secret(reader, key.binding)? ?? std.Redacted.new("")
+}
+
+pub fn ConfigOptionalSecret.value(key: ConfigOptionalSecret, reader: SecretReader) -> Option<std.Redacted<str>>
+    needs { SecretSource } fails { SecretError } {
+    config_secret(reader, key.binding)?
+}

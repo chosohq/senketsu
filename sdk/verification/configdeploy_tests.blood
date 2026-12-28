@@ -1,0 +1,236 @@
+namespace senketsu
+
+priv fn cd_catalog(scope: u64, readers: u64) -> Catalog {
+    let plan = Catalog { app: "shop", services: [Service { name: "orders" }, Service { name: "billing" }],
+        resources: [Resource { kind: "config", name: "Limits", service: if scope == 0 { "orders" } else { "" },
+            config_scope: ["", "shared", "global"][scope].clone(), config_schema: DEPLOY_LIMIT }] }
+    for i in 0..2 {
+        if (readers >> i) % 2 == 1 {
+            plan.uses.push(ResourceUse { service: plan.services[i].name.clone(), kind: "config", name: "Limits", action: "read" })
+        }
+    }
+    move plan
+}
+
+priv fn cd_audience(i: u64) -> Observation {
+    let scope = i % 3
+    let readers = i / 3 % 4
+    let plan = cd_catalog(scope, readers)
+    let hosts: Vec<str> = match i / 12 {
+        0 => ["orders"], 1 => ["billing"], _ => ["orders", "billing"],
+    }
+    let targets = config_audiences(plan.resources, plan.uses, hosts) ?? return .Violation
+    let expected = Vec.new<str>()
+    if hosts.contains("orders") && (scope == 2 || readers % 2 == 1) { expected.push("orders") }
+    if hosts.contains("billing") && (scope == 2 || (scope == 1 && readers >= 2)) { expected.push("billing") }
+    if expected.is_empty() { return observe(targets.is_empty(), true) }
+    observe(targets.len() == 1 && targets[0].readers == expected && targets[0].owner == ["orders", "shared", "all"][scope], false)
+}
+
+priv fn cd_policy(i: u64) -> Observation {
+    let global = i % 2 == 1
+    let grouped = i / 2 % 2 == 1
+    let workload = i / 4 % 2 == 1
+    let allowed = i / 8 == 1
+    let plan = cd_catalog(if global { 2 } else { 1 }, if global { 0 } else { 1 })
+    let members: Vec<str> = if grouped { ["billing", "orders"] } else { ["billing"] }
+    let targets = config_audiences(plan.resources, plan.uses, members) ?? return .Violation
+    let denied = !allowed && targets.any({ t => workload || t.readers.contains("billing") })
+    let expected = !allowed && (global || (grouped && workload))
+    let owner = if global { "all" } else { "shared" }
+    observe(denied == expected && targets.all({ t => t.owner == owner }) && plan.uses.is_empty() == global, expected)
+}
+
+priv fn cd_fanout(i: u64) -> Observation {
+    let global = Resource { kind: "config", name: "Banner", service: "", config_scope: "global", config_schema: "{}" }
+    let other = Resource { name: "Flags", ..global.clone() }
+    let hosts = Vec.filled<str>(32767 + i, "host")
+    let targets = try config_audiences([global, other], [], hosts)
+    observe(targets.is_ok() == (i < 2), i >= 2)
+}
+
+priv fn cd_owner(i: u64) -> Observation {
+    let scope = i % 3
+    let plan = cd_catalog(scope, if scope == 2 { 0 } else { 1 })
+    let owner = ["orders", "shared", "all", "billing", "unknown", ""][i / 3]
+    let text = "{\"config\":{\"$owner\":{\"Limits\":{\"limit\":4}}}}"
+    let result = try config_deploy(std.json.encode(plan), text, false)
+    if scope != i / 3 { return observe(result.is_err(), true) }
+    let .Ok(map) = result else { return .Violation }
+    observe(map.contains("orders") && map.contains("billing") == (scope == 2), false)
+}
+
+priv fn cd_legacy(i: u64) -> Observation {
+    let plan = cd_catalog(0, 1)
+    plan.resources[0].config_schema = ""
+    let n = ["0", "1", "2147483647", "-1", "2147483648", "1.5", "true", "\"42\"", "null", "{}"][i % 10]
+    let layer = "{\"config\":{\"orders\":{\"Limits\":$n}}}"
+    let text = if i < 10 { layer.clone() } else { "{\"preview\":$layer}" }
+    let result = try config_deploy(std.json.encode(plan), text, i >= 20)
+    if i % 10 > 2 { return observe(result.is_err(), true) }
+    let .Ok(map) = result else { return .Violation }
+    if i >= 10 && i < 20 { return observe(map.is_empty(), false) }
+    let values = map.get("orders") ?? return .Violation
+    let value = values.get("Limits") ?? return .Violation
+    observe(value.encode() == n, false)
+}
+
+priv fn cd_overlay(i: u64) -> Observation {
+    let base = i % 3
+    let patch = i / 3 % 4
+    let preview = i / 12 == 1
+    let old = ["{}", "{\"limit\":4}", "{\"limit\":0}"][base]
+    let change = ["{}", "{\"limit\":6}", "{\"limit\":null}", "{\"limit\":11}"][patch]
+    let text = "{\"config\":{\"orders\":{\"Limits\":$old}},\"preview\":{\"config\":{\"orders\":{\"Limits\":$change}}}}"
+    let result = try config_deploy(std.json.encode(cd_catalog(0, 1)), text, preview)
+    let valid = patch < 2 && (base == 1 || (base == 0 && preview && patch == 1))
+    if !valid { return observe(result.is_err(), true) }
+    let .Ok(map) = result else { return .Violation }
+    let values = map.get("orders") ?? return .Violation
+    let value = values.get("Limits") ?? return .Violation
+    observe(value.encode() == (if preview && patch == 1 { change } else { old }), false)
+}
+
+priv fn cd_precision(i: u64) -> Observation {
+    let plan = cd_catalog(2, 0)
+    plan.resources[0].config_schema = r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#
+    let number = ["-9223372036854775808", "9007199254740993", "9223372036854775807", "18446744073709551615",
+        "-9223372036854775809", "18446744073709551616", "1.01"][i % 7]
+    let layer = "{\"config\":{\"all\":{\"Limits\":{\"n\":$number}}}}"
+    let source = if i < 7 { layer.clone() } else { "{\"preview\":$layer}" }
+    let result = try config_deploy(std.json.encode(plan), source, i >= 7)
+    if i % 7 >= 4 { return observe(result.is_err(), true) }
+    let .Ok(map) = result else { return .Violation }
+    for name in ["billing", "orders"] {
+        let entries = map.get(name) ?? return .Violation
+        let value = entries.get("Limits") ?? return .Violation
+        let n = value.get("n") ?? return .Violation
+        if n.encode() != number { return .Violation }
+    }
+    .Normal
+}
+
+priv fn cd_secret(i: u64) -> Observation {
+    let global = i % 2 == 1
+    let plan = cd_catalog(if global { 2 } else { 1 }, if global { 0 } else { 1 })
+    let owner = if global { "all" } else { "shared" }
+    plan.resources[0].config_schema = r#"{"type":"object","properties":{"token":{"x-encore-secret":"Key"}}}"#
+    if i / 2 != 1 {
+        plan.resources.push(Resource { kind: "secret", name: "Key", service: "", secret_scope: plan.resources[0].config_scope.clone() })
+    }
+    if !global { plan.uses.push(ResourceUse { service: "orders", kind: "secret", name: "Key", action: "read" }) }
+    let value = if i / 2 == 2 { "{\"token\":\"synthetic\"}" } else { "{}" }
+    let text = "{\"config\":{\"$owner\":{\"Limits\":$value}}}"
+    let result = try config_deploy(std.json.encode(plan), text, false)
+    if i >= 2 { return observe(result.is_err(), true) }
+    let .Ok(map) = result else { return .Violation }
+    let entries = map.get("orders") ?? return .Violation
+    let value = entries.get("Limits") ?? return .Violation
+    observe(value.encode() == "{}", false)
+}
+
+test "proof configdeploy-audience" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("configdeploy-audience", 36, cd_audience)
+        assert_inputs("configdeploy-fanout", 3, cd_fanout)
+        assert_inputs("configdeploy-policy", 16, cd_policy)
+        assert_inputs("configdeploy-owner", 18, cd_owner)
+        assert_inputs("configdeploy-legacy", 30, cd_legacy)
+        assert_inputs("configdeploy-overlay", 24, cd_overlay)
+        assert_inputs("configdeploy-precision", 14, cd_precision)
+        assert_inputs("configdeploy-secret", 6, cd_secret)
+    }
+}
+
+priv fn cd_single(i: u64) -> Observation {
+    let plan = if i % 2 == 0 { cd_catalog(1, 3) } else { cd_catalog(2, 0) }
+    let targets = config_audiences(plan.resources, plan.uses, ["orders", "billing"]) ?? return .Violation
+    let a = ["{\"limit\":1}", "{\"limit\":2}", "{}"][i / 2 % 3]
+    let b = ["{\"limit\":1}", "{\"limit\":2}", "{}"][i / 6 % 3]
+    let values = "{\"orders\":{\"Limits\":$a},\"billing\":{\"Limits\":$b}}"
+    if i >= 18 { values = "{\"orders\":{\"Limits\":$a}}" }
+    if i >= 24 { values = "{\"orders\":{\"Limits\":$a},\"billing\":{\"Limits\":$a},\"outsider\":{\"Limits\":$a}}" }
+    let map = config_json<Map<str, Map<str, std.json.Value>>>(values) ?? return .Violation
+    let result = try check_app_configs(targets, map)
+    let valid = i < 18 && a == b && a != "{}"
+    observe(result.is_ok() == valid, !valid)
+}
+
+priv fn cd_wire(i: u64) -> Observation {
+    let private = i % 2 == 0
+    let plan = if private { cd_catalog(0, 1) } else { cd_catalog(1, 3) }
+    if private {
+        plan.resources.push(Resource { kind: "config", name: "Limits", service: "billing", config_schema: DEPLOY_LIMIT })
+        plan.uses.push(ResourceUse { service: "billing", kind: "config", name: "Limits", action: "read" })
+    }
+    let case = i / 2
+    let services: Vec<str> = match case {
+        0 => [], 1 => ["*"], 2 => ["orders"], 3 => ["billing"], 4 => ["billing", "orders"],
+        5 => ["orders", "orders"], 6 => ["outsider"], _ => [],
+    }
+    let item = RuntimeSetting { encore_name: "Limits", services, value: std.enc.base64_str("{\"limit\":4}", .Standard) }
+    let cfg = RuntimeConfig {}
+    cfg.infra.resources.app_configs.push(item.clone())
+    if private && (case == 2 || case == 3) {
+        item.services = if case == 2 { ["billing"] } else { ["orders"] }
+        cfg.infra.resources.app_configs.push(item.clone())
+    }
+    if case == 7 { cfg.infra.resources.app_configs.push(move item) }
+    let result = try deployed_settings(cfg, config_deploy_image(plan))
+    let valid = if private { case == 2 || case == 3 } else { case < 2 || case == 4 }
+    observe(result.is_ok() == valid, !valid)
+}
+
+priv fn cd_authority(i: u64) -> Observation {
+    let image = config_deploy_image(cd_catalog(2, 0))
+    let optional = i % 2 == 1
+    if optional { image.configs[0].config_schema = DEPLOY_LIMIT.replace(",\"required\":[\"limit\"]", "") }
+    let cfg = RuntimeConfig {}
+    let case = i / 2 % 5
+    let value = ["{\"limit\":1}", "{\"limit\":11}", "{\"limit\":\"bad\"}", "{\"limit\":2,\"limit\":3}", "{}"][case]
+    if case != 4 {
+        cfg.infra.resources.app_configs.push(RuntimeSetting { encore_name: "Limits", value: std.enc.base64_str(value, .Standard),
+            json_schema: if i >= 10 { "{\"type\":\"number\"}" } else { "{}" } })
+    }
+    let result = try deployed_settings(cfg, image)
+    let valid = case == 0 || (optional && case == 4)
+    observe(result.is_ok() == valid, !valid)
+}
+
+priv fn cd_budget(i: u64) -> Observation {
+    let target = ConfigAudience { owner: "all", schema: "{}", name: "Key", readers: ["orders", "billing"] }
+    let values = WorkloadSettings {}
+    let limits: Vec<u64> = [0, 8, 15, 16, 17]
+    let budget = limits[i]
+    let outcome = try deliver_config(target, std.json.Value.from_u64(0), mut values, mut budget)
+    if i < 3 { return observe(outcome.is_err(), true) }
+    observe(outcome.is_ok() && values.app_configs.len() == 2 && budget == i - 3, false)
+}
+
+priv fn cd_startup(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let plan = cd_catalog(2, 0)
+        let w = Workload { metadata: WorkloadMetadata { app: "shop", workload: "api", target: "self-hosted",
+                environment: WorkloadEnvironment { name: "development", type: "development" } },
+            hosted_services: ["orders"], hosted_workers: [], hosted_gateways: [],
+            colocated: [], service_grants: Map.new(), service_discovery: Map.new() }
+        w.service_grants.insert("orders", [])
+        let settings = [r#"{"orders":{"Limits":{"limit":4}}}"#, r#"{"orders":{"Limits":{"limit":0}}}"#,
+            r#"{"orders":{"Limits":{"limit":"3"}}}"#, r#"{"orders":{"Limits":{"limit":2,"limit":3}}}"#,
+            r#"{"billing":{"Limits":{"limit":4}}}"#, r#"{"orders":{"Other":{"limit":4}}}"#, "{}", "false"][i]
+        let raw = std.json.encode(w).replace("\"colocated\":", "\"app_configs\":$settings,\"colocated\":")
+        std.sys.write_text("runtime.json", raw) ?? return .Violation
+        let result = try Workload.load(plan)
+        observe(result.is_ok() == (i == 0), i != 0)
+    }
+}
+
+test "proof configdeploy-single" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("configdeploy-single", 30, cd_single)
+        assert_inputs("configdeploy-wire", 16, cd_wire)
+        assert_inputs("configdeploy-authority", 20, cd_authority)
+        assert_inputs("configdeploy-budget", 5, cd_budget)
+        assert_inputs("configdeploy-startup", 8, cd_startup)
+    }
+}

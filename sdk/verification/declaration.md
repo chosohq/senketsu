@@ -78,134 +78,134 @@ DELETE, HEAD and OPTIONS.
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| declaration-app-name | sdk/catalog.blood:115 | The application name must be an ordinary label. |
-| declaration-service-count | sdk/catalog.blood:115 | A catalog must contain 1–65535 services. |
-| declaration-service-name | sdk/catalog.blood:121 | Service names must be components. |
-| declaration-service-identity | sdk/catalog.blood:121 | No two services may have the same name, even in different domains or folders. |
-| declaration-route-capacity | sdk/catalog.blood:124 | A service may declare at most 65536 routes, preserving distinct packed route IDs. |
-| declaration-route-form | sdk/catalog.blood:127 | A declared route needs a supported HTTP method and an absolute path with no query, fragment, space or doubled slash. |
-| declaration-route-identity | sdk/catalog.blood:132 | The same service cannot repeat a method and path even at different visibility levels. |
-| declaration-public-identity | sdk/catalog.blood:136 | Public method and path pairs must be unique across services. |
-| declaration-public-reservations | sdk/catalog.blood:135 | Public declarations may not claim /healthz, /readyz, /dev or its descendants. |
-| declaration-public-patterns | sdk/catalog.blood:205 | Public routes must compile together without malformed patterns or ambiguous captures. |
-| declaration-call-target | sdk/catalog.blood:144 | A service may call only a different declared service. |
-| declaration-call-identity | sdk/catalog.blood:144 | Each caller may declare a target at most once. |
-| declaration-call-direction | sdk/catalog.blood:109 | Call permission requires a direct edge from the requested caller to the target, never its reverse or a transitive path. |
-| declaration-resource-kind | sdk/catalog.blood:181 | A resource must have a kind in the action matrix even if no service uses it. |
-| declaration-resource-name | sdk/catalog.blood:77 | Resource names use ordinary labels except for topics allowing interior dots, databases using interior underscores instead of hyphens and excluding the senketsu_ prefix, and secret or config using 1–63 character ASCII identifiers. |
-| declaration-resource-owner | sdk/catalog.blood:165 | Each resource names a declared service except explicitly shared and global secrets, which have no private owner. |
-| declaration-resource-identity | sdk/catalog.blood:166 | Resource keys must be unique; service-scoped secret and config names can recur across owners. |
-| declaration-owner-lookup | sdk/catalog.blood:102 | Catalog membership requires an exact owner, kind and name match, not merely a matching use. |
-| declaration-subscription-topic | sdk/catalog.blood:171 | A subscription must name an existing topic in its detail, regardless of owner or declaration order. |
-| declaration-subscription-identity | sdk/catalog.blood:162 | Different topics may use the same local name; no topic can repeat a name, even across services. |
-| declaration-subscription-lookup | sdk/catalog.blood:97 | Membership requires the owning service and exact topic for a shared name. An unambiguous short lookup remains valid. |
-| declaration-subscription-consume | sdk/catalog.blood:186 | Consumption must name the owning service's exact declared queue and may not repeat the same grant. |
-| declaration-cron-schedule | sdk/catalog.blood:178 | A cron detail must pass job schedule validation before the catalog is accepted. |
-| declaration-use-service | sdk/catalog.blood:193 | A use must originate from a declared service. |
-| declaration-use-action | sdk/catalog.blood:49 | Each declared action must be valid for its resource kind under the action matrix. |
-| declaration-use-resolution | sdk/catalog.blood:190 | Uses must resolve a declared key; private secret and config uses are confined to their service. |
-| declaration-use-identity | sdk/catalog.blood:193 | No service may repeat a use of the same kind, name and action. |
-| declaration-source-isolation | bin/senketsu:222 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
-| declaration-source-package | bin/discover.mjs:90 | Discovery needs successful frozen checks, resolved symbols and at least one local production workspace member other than the SDK at or below the selected root. |
-| declaration-source-dependencies | bin/discover.mjs:93 | Analysis includes the transitive closure of local production dependencies, not unrelated workspace apps, downloaded packages, test-only members or the SDK. |
-| declaration-source-manifest | bin/discover.mjs:104 | Each app or member service manifest must be a canonical local file containing a single duplicate-free JSON object no larger than 1 MiB. |
-| declaration-source-app-schema | bin/discover.mjs:117 | The app manifest accepts only an app slug and optional services array and the combined app and member declarations must include at least one service. |
-| declaration-source-services | bin/discover.mjs:120 | Both service forms require component names and distinct calls to other declared services, with only app-level entries specifying a root. |
-| declaration-source-components | bin/discover.mjs:139 | Member service files add only their own selected member root to the shared service namespace; duplicate names must identify both sites. |
-| declaration-source-roots | bin/discover.mjs:124 | Service roots must be real canonical directories within the app, containing or contained by a selected member, with no alias, overlap or nesting. |
-| declaration-source-attribution | bin/discover.mjs:337 | Tracked operations require an owning service subtree; importing a local library grants it neither ownership nor permissions. |
-| declaration-source-tests | bin/discover.mjs:70 | Inline tests, tests.blood, *_tests.blood and *_spec.blood cannot add production resource uses. |
-| declaration-source-helpers | bin/discover.mjs:328 | A private operation helper is excluded only if it has direct callers and all are tests; exported, mixed-use and unused helpers remain analyzed. |
-| declaration-source-bindings | bin/discover.mjs:201 | Tracked resources require typed top-level zero-argument bindings with a single supported direct constructor and unique literal options. |
-| declaration-source-names | bin/discover.mjs:260 | Discovery validates literal names by resource kind, using slugs for cache, bucket, subscription and job. |
-| declaration-source-migrations | bin/discover.mjs:247 | A supplied migrations path must identify an existing canonical directory within the selected app root. |
-| declaration-source-private-secret | bin/discover.mjs:178 | A private secret binding must name its enclosing service. |
-| declaration-source-job | bin/discover.mjs:242 | A discovered job requires a slash-prefixed path and nonempty schedule preserved as its cron detail. |
-| declaration-source-topic | bin/discover.mjs:218 | Topic detail must distinguish JSON, raw and Protobuf encoding and standard versus confirmed delivery. |
-| declaration-source-subscription | bin/discover.mjs:298 | A subscription must resolve a topic binding and carry that topic's logical name. |
-| declaration-source-identity | bin/discover.mjs:306 | Distinct declarations across packages with the same normalized resource key must fail with both declaration sites, including underscore and hyphen aliases. |
-| declaration-source-queue-key | bin/discover.mjs:336 | Resolve a single topic edge before duplicate detection; references to the same topic collide regardless of spelling. Shared names produce distinct qualified consume edges and source sites. |
-| declaration-source-named | bin/discover.mjs:320 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
-| declaration-source-shared-binding | bin/discover.mjs:211 | Unowned libraries may bind a named database, declare an app-wide secret or receive a restricted handle, but never declare a service-owned resource or acquire the handle themselves. |
+| declaration-app-name | sdk/catalog.blood:121 | The application name must be an ordinary label. |
+| declaration-service-count | sdk/catalog.blood:121 | A catalog must contain 1–65535 services. |
+| declaration-service-name | sdk/catalog.blood:127 | Service names must be components. |
+| declaration-service-identity | sdk/catalog.blood:127 | No two services may have the same name, even in different domains or folders. |
+| declaration-route-capacity | sdk/catalog.blood:130 | A service may declare at most 65536 routes, preserving distinct packed route IDs. |
+| declaration-route-form | sdk/catalog.blood:133 | A declared route needs a supported HTTP method and an absolute path with no query, fragment, space or doubled slash. |
+| declaration-route-identity | sdk/catalog.blood:138 | The same service cannot repeat a method and path even at different visibility levels. |
+| declaration-public-identity | sdk/catalog.blood:142 | Public method and path pairs must be unique across services. |
+| declaration-public-reservations | sdk/catalog.blood:141 | Public declarations may not claim /healthz, /readyz, /dev or its descendants. |
+| declaration-public-patterns | sdk/catalog.blood:213 | Public routes must compile together without malformed patterns or ambiguous captures. |
+| declaration-call-target | sdk/catalog.blood:150 | A service may call only a different declared service. |
+| declaration-call-identity | sdk/catalog.blood:150 | Each caller may declare a target at most once. |
+| declaration-call-direction | sdk/catalog.blood:115 | Call permission requires a direct edge from the requested caller to the target, never its reverse or a transitive path. |
+| declaration-resource-kind | sdk/catalog.blood:188 | A resource must have a kind in the action matrix even if no service uses it. |
+| declaration-resource-name | sdk/catalog.blood:83 | Resource names use ordinary labels except for topics allowing interior dots, databases using interior underscores instead of hyphens and excluding the senketsu_ prefix, and secret or config using 1–63 character ASCII identifiers. |
+| declaration-resource-owner | sdk/catalog.blood:172 | Each resource names a declared service except explicitly shared and global secrets, which have no private owner. |
+| declaration-resource-identity | sdk/catalog.blood:173 | Resource keys must be unique; service-scoped secret and config names can recur across owners. |
+| declaration-owner-lookup | sdk/catalog.blood:108 | Catalog membership requires an exact owner, kind and name match, not merely a matching use. |
+| declaration-subscription-topic | sdk/catalog.blood:178 | A subscription must name an existing topic in its detail, regardless of owner or declaration order. |
+| declaration-subscription-identity | sdk/catalog.blood:169 | Different topics may use the same local name; no topic can repeat a name, even across services. |
+| declaration-subscription-lookup | sdk/catalog.blood:103 | Membership requires the owning service and exact topic for a shared name. An unambiguous short lookup remains valid. |
+| declaration-subscription-consume | sdk/catalog.blood:193 | Consumption must name the owning service's exact declared queue and may not repeat the same grant. |
+| declaration-cron-schedule | sdk/catalog.blood:185 | A cron detail must pass job schedule validation before the catalog is accepted. |
+| declaration-use-service | sdk/catalog.blood:201 | A use must originate from a declared service. |
+| declaration-use-action | sdk/catalog.blood:55 | Each declared action must be valid for its resource kind under the action matrix. |
+| declaration-use-resolution | sdk/catalog.blood:197 | Uses must resolve a declared key; private secret and config uses are confined to their service. |
+| declaration-use-identity | sdk/catalog.blood:201 | No service may repeat a use of the same kind, name and action. |
+| declaration-source-isolation | bin/senketsu:228 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
+| declaration-source-package | bin/discover.mjs:91 | Discovery needs successful frozen checks, resolved symbols and at least one local production workspace member other than the SDK at or below the selected root. |
+| declaration-source-dependencies | bin/discover.mjs:94 | Analysis includes the transitive closure of local production dependencies, not unrelated workspace apps, downloaded packages, test-only members or the SDK. |
+| declaration-source-manifest | bin/discover.mjs:105 | Each app or member service manifest must be a canonical local file containing a single duplicate-free JSON object no larger than 1 MiB. |
+| declaration-source-app-schema | bin/discover.mjs:118 | The app manifest accepts only an app slug and optional services array and the combined app and member declarations must include at least one service. |
+| declaration-source-services | bin/discover.mjs:121 | Both service forms require component names and distinct calls to other declared services, with only app-level entries specifying a root. |
+| declaration-source-components | bin/discover.mjs:140 | Member service files add only their own selected member root to the shared service namespace; duplicate names must identify both sites. |
+| declaration-source-roots | bin/discover.mjs:125 | Service roots must be real canonical directories within the app, containing or contained by a selected member, with no alias, overlap or nesting. |
+| declaration-source-attribution | bin/discover.mjs:383 | Tracked operations require an owning service subtree; importing a local library grants it neither ownership nor permissions. |
+| declaration-source-tests | bin/discover.mjs:71 | Inline tests, tests.blood, *_tests.blood and *_spec.blood cannot add production resource uses. |
+| declaration-source-helpers | bin/discover.mjs:374 | A private operation helper is excluded only if it has direct callers and all are tests; exported, mixed-use and unused helpers remain analyzed. |
+| declaration-source-bindings | bin/discover.mjs:239 | Tracked resources require typed top-level zero-argument bindings with a single supported direct constructor and unique literal options. |
+| declaration-source-names | bin/discover.mjs:305 | Discovery validates literal names by resource kind, using slugs for cache, bucket, subscription and job. |
+| declaration-source-migrations | bin/discover.mjs:291 | A supplied migrations path must identify an existing canonical directory within the selected app root. |
+| declaration-source-private-secret | bin/discover.mjs:180 | A private secret binding must name its enclosing service. |
+| declaration-source-job | bin/discover.mjs:286 | A discovered job requires a slash-prefixed path and nonempty schedule preserved as its cron detail. |
+| declaration-source-topic | bin/discover.mjs:262 | Topic detail must distinguish JSON, raw and Protobuf encoding and standard versus confirmed delivery. |
+| declaration-source-subscription | bin/discover.mjs:343 | A subscription must resolve a topic binding and carry that topic's logical name. |
+| declaration-source-identity | bin/discover.mjs:351 | Distinct declarations across packages with the same normalized resource key must fail with both declaration sites, including underscore and hyphen aliases. |
+| declaration-source-queue-key | bin/discover.mjs:382 | Resolve a single topic edge before duplicate detection; references to the same topic collide regardless of spelling. Shared names produce distinct qualified consume edges and source sites. |
+| declaration-source-named | bin/discover.mjs:366 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
+| declaration-source-shared-binding | bin/discover.mjs:255 | Unowned libraries may bind a named database, declare an app-wide secret or receive a restricted handle, but never declare a service-owned resource or acquire the handle themselves. |
 | declaration-source-rename | tests/discovery.sh:208 | File and migration moves must preserve resource identity while a logical rename must update all references and resulting grants together. |
-| declaration-source-symbols | bin/discover.mjs:342 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
-| declaration-source-direct-use | bin/discover.mjs:352 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
+| declaration-source-symbols | bin/discover.mjs:388 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
+| declaration-source-direct-use | bin/discover.mjs:398 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
 | declaration-source-operation | bin/discover.mjs:8 | A tracked method grants exactly its mapped actions at the caller, distinguishing database and cache readers from writers, cache dual access and all four bucket operations. |
-| declaration-source-consumer | bin/discover.mjs:20 | Subscription filter registration, inspection, release, replay and pause are consume uses only in the owning service; other resource kinds do not inherit them. |
-| declaration-source-scoped-use | bin/discover.mjs:355 | Private secret, subscription and cron operations must remain in the owning service. |
-| declaration-source-sites | bin/discover.mjs:359 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |
-| declaration-source-calls | bin/discover.mjs:373 | Every service lookup in a function must be a literal resolve call with the enclosing caller and a declared target; indirect references fail. |
-| declaration-source-locations | bin/discover.mjs:407 | Location output must distinguish selected packages and service roots from dependencies and preserve binding service, resource owner and source line independently. |
-| declaration-source-option-diagnostic | bin/discover.mjs:42 | Duplicate literal fields must fail discovery with the compiler location and first occurrence, without echoing source text. |
-| declaration-source-drift-diagnostic | bin/discover.mjs:391 | Catalog mismatches must fail at the affected service, declaration or use site, or the app manifest for app, shape or excess-row errors. |
-| declaration-source-agreement | bin/discover.mjs:384 | Source checks require order-independent equality of app, services, calls, resource keys and owners, topic, subscription and cron details, and uses. |
-| declaration-source-gate | bin/senketsu:309 | With source checking enabled, failure must block plan publication, infrastructure startup and adoption of a rebuilt plan. |
+| declaration-source-consumer | bin/discover.mjs:21 | Subscription filter registration, inspection, release, replay and pause are consume uses only in the owning service; other resource kinds do not inherit them. |
+| declaration-source-scoped-use | bin/discover.mjs:401 | Private secret, subscription and cron operations must remain in the owning service. |
+| declaration-source-sites | bin/discover.mjs:411 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |
+| declaration-source-calls | bin/discover.mjs:425 | Every service lookup in a function must be a literal resolve call with the enclosing caller and a declared target; indirect references fail. |
+| declaration-source-locations | bin/discover.mjs:460 | Location output must distinguish selected packages and service roots from dependencies and preserve binding service, resource owner and source line independently. |
+| declaration-source-option-diagnostic | bin/discover.mjs:43 | Duplicate literal fields must fail discovery with the compiler location and first occurrence, without echoing source text. |
+| declaration-source-drift-diagnostic | bin/discover.mjs:443 | Catalog mismatches must fail at the affected service, declaration or use site, or the app manifest for app, shape or excess-row errors. |
+| declaration-source-agreement | bin/discover.mjs:436 | Source checks require order-independent equality of app, services, calls, resource keys and owners, topic, subscription and cron details, and uses. |
+| declaration-source-gate | bin/senketsu:315 | With source checking enabled, failure must block plan publication, infrastructure startup and adoption of a rebuilt plan. |
 | declaration-local-manifest | bin/resources.jq:11 | The runner accepts one plan with a valid app and resource array and extracts only valid managed database and cache names. |
 | declaration-local-keys | bin/resources.jq:15 | Managed keys must be unique after kind prefixing, uppercasing and hyphen-to-underscore conversion, independent of declaration order. |
-| declaration-local-provision | bin/senketsu:458 | A supplied nonempty URL suppresses provisioning for that managed key and PostgreSQL template databases must never be provisioned. |
-| declaration-local-test-keys | bin/senketsu:455 | Test catalogs cannot claim the SDK test database or cache variable. |
-| declaration-local-reload | bin/senketsu:525 | A rebuilt app must not inherit old managed bindings if the app name or database and cache manifest changed. |
-| declaration-policy-input | bin/policy.jq:10 | Policy, catalog and optional baseline must each be a single readable JSON document without duplicate keys. |
-| declaration-policy-catalog | bin/policy.jq:97 | Policy independently checks catalog identity, service bounds and uniqueness, resource keys, owners, subscription references and explicit, well-formed unique uses. |
-| declaration-policy-schema | bin/policy.jq:101 | Policy must match the catalog app and contain only app, a required rules array and optional workloads. |
-| declaration-policy-rules | bin/policy.jq:60 | Rules require unique label IDs, valid kind and action, optional existing target name and only supported fields, effects and scope. |
-| declaration-policy-allow | bin/policy.jq:63 | An allow list must contain distinct declared services and an empty list permits none. |
-| declaration-policy-placement | bin/policy.jq:47 | Workloads default to separate service identities or must form a complete, disjoint partition into uniquely named, nonempty groups. |
-| declaration-policy-permissions | bin/policy.jq:75 | Each workload receives the deduplicated union of member uses and global secrets, with actual owners retained, never implicit access from ownership or calls. |
-| declaration-policy-selectors | bin/policy.jq:82 | Every rule matching kind, action and optional name applies independently, including matches across same-named local scopes. |
-| declaration-policy-findings | bin/policy.jq:86 | Default rules report only disallowed declaring services with the actual resource owner and default to deny. |
-| declaration-policy-inheritance | bin/policy.jq:91 | Workload rules check every member against every effective permission, including undeclared inherited access. |
+| declaration-local-provision | bin/senketsu:483 | A supplied nonempty URL suppresses provisioning for that managed key and PostgreSQL template databases must never be provisioned. |
+| declaration-local-test-keys | bin/senketsu:480 | Test catalogs cannot claim the SDK test database or cache variable. |
+| declaration-local-reload | bin/senketsu:550 | A rebuilt app must not inherit old managed bindings if the app name or database and cache manifest changed. |
+| declaration-policy-input | bin/policy.jq:11 | Policy, catalog and optional baseline must each be a single readable JSON document without duplicate keys. |
+| declaration-policy-catalog | bin/policy.jq:99 | Policy independently checks catalog identity, service bounds and uniqueness, resource keys, owners, subscription references and explicit, well-formed unique uses. |
+| declaration-policy-schema | bin/policy.jq:103 | Policy must match the catalog app and contain only app, a required rules array and optional workloads. |
+| declaration-policy-rules | bin/policy.jq:62 | Rules require unique label IDs, valid kind and action, optional existing target name and only supported fields, effects and scope. |
+| declaration-policy-allow | bin/policy.jq:65 | An allow list must contain distinct declared services and an empty list permits none. |
+| declaration-policy-placement | bin/policy.jq:49 | Workloads default to separate service identities or must form a complete, disjoint partition into uniquely named, nonempty groups. |
+| declaration-policy-permissions | bin/policy.jq:77 | Each workload receives the deduplicated union of member uses and global secrets, with actual owners retained, never implicit access from ownership or calls. |
+| declaration-policy-selectors | bin/policy.jq:84 | Every rule matching kind, action and optional name applies independently, including matches across same-named local scopes. |
+| declaration-policy-findings | bin/policy.jq:88 | Default rules report only disallowed declaring services with the actual resource owner and default to deny. |
+| declaration-policy-inheritance | bin/policy.jq:93 | Workload rules check every member against every effective permission, including undeclared inherited access. |
 | declaration-policy-report | tests/policy.sh:72 | Policy reports must be order-independent and omit descriptions and non-subscription resource details. |
-| declaration-policy-baseline | bin/policy.jq:139 | A baseline must be a successful matching-app v1 report with no pending removals and consistent recomputed graph, permissions and findings. |
-| declaration-policy-diff | bin/policy.jq:149 | A baseline compares added and removed services, resources, uses, rules, workloads and permissions; without one there is no diff. |
-| declaration-policy-removals | bin/policy.jq:162 | Losing a database, cache, bucket, topic, subscription or scoped secret key requires confirmation even without uses; unscoped owner transfers, cron and config do not. |
-| declaration-policy-retarget | bin/policy.jq:152 | Changing a retained subscription's topic also requires removal confirmation. |
-| declaration-policy-subscription | bin/policy.jq:159 | A removal names only the missing pair using the baseline selector, even when another queue becomes unambiguous or changes owner. |
-| declaration-policy-confirmations | bin/policy.jq:165 | Each confirmation must select one distinct stateful removal from this baseline and clear only that ID. |
-| declaration-policy-verdict | bin/policy.jq:169 | A valid review fails on any deny or pending removal; warnings alone pass and confirmations never override a deny. |
+| declaration-policy-baseline | bin/policy.jq:145 | A baseline must be a successful matching-app v1 report with no pending removals and consistent recomputed graph, permissions and findings. |
+| declaration-policy-diff | bin/policy.jq:155 | A baseline compares added and removed services, resources, uses, rules, workloads and permissions; without one there is no diff. |
+| declaration-policy-removals | bin/policy.jq:168 | Losing a database, cache, bucket, topic, subscription or scoped secret key requires confirmation even without uses; unscoped owner transfers, cron and config do not. |
+| declaration-policy-retarget | bin/policy.jq:158 | Changing a retained subscription's topic also requires removal confirmation. |
+| declaration-policy-subscription | bin/policy.jq:165 | A removal names only the missing pair using the baseline selector, even when another queue becomes unambiguous or changes owner. |
+| declaration-policy-confirmations | bin/policy.jq:171 | Each confirmation must select one distinct stateful removal from this baseline and clear only that ID. |
+| declaration-policy-verdict | bin/policy.jq:175 | A valid review fails on any deny or pending removal; warnings alone pass and confirmations never override a deny. |
 | declaration-policy-failure | policy/README.md:15 | Invalid invocation, compilation or input must fail without a decision report, distinct from a reported denial. |
 | declaration-policy-offline | policy/README.md:3 | Reviewing permissions or confirming a removal must not deploy, start services, alter IAM or delete data. |
 | declaration-package-input | bin/package:54 | Each required packaging input must be one duplicate-free JSON document no larger than 1 MiB. |
 | declaration-package-mode | bin/package:33 | Only development or preview is accepted; cloud mappings are optional for plan and explicit-entry builds, required for permissions and forbidden for the library demo. |
-| declaration-package-catalog | bin/package.jq:29 | Packaging validates the app slug, service components and calls, resource names, keys, owners, topic references and explicit use edges, excluding PostgreSQL template names. |
-| declaration-package-owner | bin/package.jq:47 | In addition to scoped secret and config resolution, only the owning service may consume a subscription or run a cron job. |
+| declaration-package-catalog | bin/package.jq:30 | Packaging validates the app slug, service components and calls, resource names, keys, owners, topic references and explicit use edges, excluding PostgreSQL template names. |
+| declaration-package-owner | bin/package.jq:49 | In addition to scoped secret and config resolution, only the owning service may consume a subscription or run a cron job. |
 | declaration-package-subscription | bin/subscriptions.jq:4 | Service grants and the workload projection keep both same-named queues in a group; split, stale, mixed or ambiguous grants never confer a sibling's authority. |
-| declaration-package-placement | bin/package.jq:76 | The closed topology must place each declared service exactly once in a nonempty, slug-named group. |
-| declaration-package-workers | bin/package.jq:79 | Worker names must be distinct components per known service and workers must be placed with that service. |
-| declaration-package-gateways | bin/package.jq:83 | A gateway requires an explicit known host, cannot shadow another service and is hosted only by the assigned workload. |
-| declaration-package-origins | bin/package.jq:58 | Each gateway needs a concrete canonical first HTTP or HTTPS origin, with lowercase hosts, valid ports and no path, userinfo or query. |
-| declaration-package-origin-identity | bin/package.jq:60 | Origins must be globally distinct after default-port normalization, including at most one noncanonical wildcard. |
-| declaration-package-config | bin/package.jq:66 | Each supplied setting must be an integer from 0 through 2147483647 with explicit config access for that service. |
-| declaration-package-preview | bin/package.jq:89 | Preview needs a named, non-development overlay limited to config overrides and replacement origins of existing gateways, validated even when inactive. |
-| declaration-package-overlay | bin/package.jq:93 | Only preview applies the overrides and emits ephemeral metadata; untouched config and gateway origins remain unchanged. |
-| declaration-package-discovery | bin/package.jq:137 | Only direct call targets appear, split into colocated services or remote workload URLs on port 9400 with normalized service keys. |
-| declaration-package-service-grants | bin/package.jq:139 | Every hosted service receives exactly its declared actions; missing uses, calls and ownership grant nothing. |
-| declaration-package-union | bin/package.jq:128 | Workload grants are the deduplicated member union plus global secrets, retaining secret and config scopes and distinct actions. |
-| declaration-package-runtime | bin/package.jq:142 | Runtime config is filtered by placement and environment names by grants, with secret and storage variables only for self-hosting. |
-| declaration-package-reader | bin/package.jq:148 | Read-only database users get only a reader key, writers default to the writer key and a mixed workload retains both when separate members need them. |
-| declaration-package-cloud-identity | bin/package.jq:167 | Cloud mappings reject ambiguous same-named service secrets, even with separate workloads. |
-| declaration-package-provider-id | bin/package.jq:113 | Cloud plans require a supported bindings map and a valid target-specific identifier for each granted bridge resource. |
-| declaration-package-provider-scope | bin/package.jq:111 | Only used bucket, topic, subscription and secret identifiers enter each cloud bridge map; local maps stay empty. |
+| declaration-package-placement | bin/package.jq:79 | The closed topology must place each declared service exactly once in a nonempty, slug-named group. |
+| declaration-package-workers | bin/package.jq:82 | Worker names must be distinct components per known service and workers must be placed with that service. |
+| declaration-package-gateways | bin/package.jq:86 | A gateway requires an explicit known host, cannot shadow another service and is hosted only by the assigned workload. |
+| declaration-package-origins | bin/package.jq:60 | Each gateway needs a concrete canonical first HTTP or HTTPS origin, with lowercase hosts, valid ports and no path, userinfo or query. |
+| declaration-package-origin-identity | bin/package.jq:62 | Origins must be globally distinct after default-port normalization, including at most one noncanonical wildcard. |
+| declaration-package-config | bin/package.jq:69 | Each supplied setting must be an integer from 0 through 2147483647 with explicit config access for that service. |
+| declaration-package-preview | bin/package.jq:93 | Preview needs a named, non-development overlay limited to config overrides and replacement origins of existing gateways, validated even when inactive. |
+| declaration-package-overlay | bin/package.jq:97 | Only preview applies the overrides and emits ephemeral metadata; untouched config and gateway origins remain unchanged. |
+| declaration-package-discovery | bin/package.jq:143 | Only direct call targets appear, split into colocated services or remote workload URLs on port 9400 with normalized service keys. |
+| declaration-package-service-grants | bin/package.jq:145 | Every hosted service receives exactly its declared actions; missing uses, calls and ownership grant nothing. |
+| declaration-package-union | bin/package.jq:133 | Workload grants are the deduplicated member union plus global secrets, retaining secret and config scopes and distinct actions. |
+| declaration-package-runtime | bin/package.jq:148 | Runtime config is filtered by placement and environment names by grants, with secret and storage variables only for self-hosting. |
+| declaration-package-reader | bin/package.jq:154 | Read-only database users get only a reader key, writers default to the writer key and a mixed workload retains both when separate members need them. |
+| declaration-package-cloud-identity | bin/package.jq:173 | Cloud mappings reject ambiguous same-named service secrets, even with separate workloads. |
+| declaration-package-provider-id | bin/package.jq:117 | Cloud plans require a supported bindings map and a valid target-specific identifier for each granted bridge resource. |
+| declaration-package-provider-scope | bin/package.jq:115 | Only used bucket, topic, subscription and secret identifiers enter each cloud bridge map; local maps stay empty. |
 | declaration-package-output | tests/workloads.sh:133 | Plans expose binding identifiers and variable names, not environment values, unrelated provider entries or sensitive resource details. |
-| declaration-package-build | bin/package:88 | Without explicit entries only the exact library catalog, reader edge and catalog.index worker with page size 1–100 and nonreserved workload names may be built. |
-| declaration-package-directory | bin/package:76 | Packaging must not reuse an existing output path or symlink. |
-| declaration-package-artifacts | bin/package:114 | Each image gets only its workload runtime plan and only a catalog host gets migration SQL; build contexts exclude checkout files and runtime credentials. |
+| declaration-package-build | bin/package:101 | Without explicit entries only the exact library catalog, reader edge and catalog.index worker with page size 1–100 and nonreserved workload names may be built. |
+| declaration-package-directory | bin/package:89 | Packaging must not reuse an existing output path or symlink. |
+| declaration-package-artifacts | bin/package:127 | Each image gets only its workload runtime plan and only a catalog host gets migration SQL; build contexts exclude checkout files and runtime credentials. |
 | declaration-package-network | deploy/workloads/compose.jq:27 | Only the reader edge publishes a loopback port and split readers receive neither the private SQL network nor the database binding. |
 | declaration-package-migration | deploy/workloads/compose.jq:15 | Among application tasks only migration receives the database administrator binding; serving, scheduling and indexing use the restricted role. |
-| declaration-image-entry-map | bin/package:81 | Explicit entry maps must supply exactly one entry per planned workload, no extra keys and at most 128 workloads. |
-| declaration-image-entry-name | bin/package:82 | An entry must be a string of at most 192 characters with at least two dot-separated ASCII identifier components. |
+| declaration-image-entry-map | bin/package:94 | Explicit entry maps must supply exactly one entry per planned workload, no extra keys and at most 128 workloads. |
+| declaration-image-entry-name | bin/package:95 | An entry must be a string of at most 192 characters with at least two dot-separated ASCII identifier components. |
 | declaration-image-environment | bin/package-images:4 | Native builds must strip managed database, cache and secret variables before invoking the build tools. |
 | declaration-image-inputs | bin/package-images:5 | Native builds remove all three deployment selectors, the scope and the independent pin without removing build inputs. |
 | declaration-image-compilation | bin/package-images:38 | Each distinct entry must compile successfully under the locked generic-CPU build before use and may be reused only for that same entry within one build. |
 | declaration-image-context | bin/package-images:45 | Every workload must receive its selected executable and its own runtime projection (exported in both modes), not another group's files, checkout contents or launch credentials. |
-| declaration-image-locks | bin/package-images:65 | Initial private data directories contain lock files in both namespaces for precisely the workload's granted buckets. |
-| declaration-image-index | bin/package-images:69 | Every workload maps to its entry and its own application and group specific local tag even when entries are shared. |
-| declaration-image-publish | bin/package-images:74 | Native image output can appear only after every image, index and Compose plan succeeds, and publication cannot replace a competing output path. |
+| declaration-image-locks | bin/package-images:75 | Initial private data directories contain lock files in both namespaces for precisely the workload's granted buckets. |
+| declaration-image-index | bin/package-images:79 | Every workload maps to its entry and its own application and group specific local tag even when entries are shared. |
+| declaration-image-publish | bin/package-images:84 | Native image output can appear only after every image, index and Compose plan succeeds, and publication cannot replace a competing output path. |
 | declaration-image-cleanup | bin/package-images:17 | A failed or interrupted native build must clean its private stage and request removal only of its recorded images. |
 | declaration-image-runtime | deploy/workloads/Blood.Dockerfile:14 | Default native images run as the nonroot user with a read-only packaged runtime file selected by SENKETSU_RUNTIME. |
 | declaration-image-mount-mode | bin/package:29 | Only explicit entry builds can opt into mounted bindings, with or without a supported provider pair. |
 | declaration-image-mount-context | deploy/workloads/Blood.Dockerfile:8 | Mounted contexts include the program, initial data, launcher and static placement, never runtime JSON, its digest, checkout sources or launch credentials. |
-| declaration-image-placement | bin/package-images:55 | Only the application and group, hosted service names, calls and uses, and hosted gateway and worker names enter the placement descriptor. |
+| declaration-image-placement | bin/package-images:59 | Only the application and group, hosted service names, calls and uses, and hosted gateway and worker names enter the placement descriptor. |
 | declaration-image-mount-compose | deploy/workloads/runtime.jq:27 | Mounted Compose services select their own exported file read-only without creating a missing host path and pass its matching checksum, never baking the pin into an image. |
 | declaration-image-links | deploy/workloads/runtime.jq:6 | Each distinct direct cross-workload pair shares exactly one internal link and no unrelated workload joins it. |
 | declaration-image-exposure | deploy/workloads/runtime.jq:24 | Only gateway workloads may publish an ephemeral loopback port; other workload host networks must be internal. |

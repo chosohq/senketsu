@@ -1,0 +1,103 @@
+namespace senketsu
+
+priv fn config_input(path: str, field: str) -> ConfigError {
+    .Invalid { path: path.clone(), field: field.clone() }
+}
+
+priv fn config_document(path: str, text: str) -> std.json.Doc from { text } fails { ConfigError } {
+    let doc = std.json.Doc.parse_with(text, max_depth: 64, surrogates: .Reject) catch {
+        std.json.Bad { at, .. } => fail .Decode { path: path.clone(), field: .None, at, expected: "JSON" },
+    }
+    if !unique_config(doc.root()) { fail config_input(path, "<duplicate>") }
+    move doc
+}
+
+pub fn config_json_text(path: str, text: str) -> str fails { ConfigError } {
+    if text.len() > CONFIG_LAYER_LIMIT || text.contains("\0") { fail config_input(path, "<file>") }
+    let json = if path.ends_with(".toml") {
+        let table = toml.parse(text) catch {
+            toml.Error { offset, .. } => fail .Decode { path: path.clone(), field: .None, at: offset, expected: "TOML" },
+        }
+        toml.encode_json(table, false)
+    } else if path.ends_with(".json") {
+        text.clone()
+    } else {
+        fail config_input(path, "<extension>")
+    }
+    let doc = config_document(path, json)?
+    let root = doc.root()
+    if !root.is_object() { return json.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        if key == r#"$schema"# {
+            if !field.value.is_str() { fail config_input(path, "<schema>") }
+            continue
+        }
+        config_key(mut out, 1, key)
+        out.push_bytes(field.value.raw_bytes())
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? fail config_input(path, "<encoding>")
+}
+
+pub fn config_patch(base: str, patch: str) -> str fails { ConfigError } {
+    let old = config_document("<base>", base)?
+    let change = config_document("<patch>", patch)?
+    let out = std.bytes.Bytes.with_capacity(base.len() + patch.len())
+    config_merge(mut out, .Some(old.root()), change.root(), "<patch>") catch {
+        _ => fail config_input("<patch>", "<object>"),
+    }
+    std.bytes.Bytes.into_str(move out) ?? fail config_input("<patch>", "<encoding>")
+}
+
+priv fn config_check_at(schema: str, text: str, partial: bool, path: str) fails { ConfigError } {
+    let _ = config_transform(schema, text, partial) catch {
+        ConfigError.Invalid { field, .. } => fail config_input(path, field),
+        _ => fail config_input(path, "<schema>"),
+    }
+}
+
+pub fn config_layer(prefix: str, schema: str) -> Option<str> needs { std.sys.Fs } fails { ConfigError } {
+    let layer: Option<str> = .None
+    for ext in ["json", "toml"] {
+        let path = "$prefix.config.$ext"
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, CONFIG_LAYER_LIMIT) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { kind, .. } => fail .Read { path, kind },
+        }
+        if layer.is_some() { fail config_input(path, "<multiple formats>") }
+        let text = std.bytes.Bytes.into_str(move raw) catch {
+            std.Malformed { at } => fail .Encoding { path, at },
+        }
+        let json = config_json_text(path, text)?
+        config_check_at(schema, json, true, path)?
+        layer = .Some(move json)
+    }
+    move layer
+}
+
+pub fn ConfigLayers.resolve_json(layers: ConfigLayers, schema: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    let paths = layers.paths()?
+    let dir = std.sys.Fs.lstat(layers.directory) catch {
+        std.sys.IoError { kind, .. } => fail .Read { path: layers.directory.clone(), kind },
+    }
+    if !(dir.kind is .Dir) { fail .Read { path: layers.directory.clone(), kind: .NotDir } }
+    let merged = "{}"
+    for path in paths {
+        let prefix = path[0..path.len() - ".config.json".len()]
+        if config_layer(prefix, schema)? is .Some(patch) {
+            merged = config_patch(merged, patch)?
+        }
+    }
+    if layers.deployed_override is .Some(text) {
+        let path = "${layers.name}.deployed_override.json"
+        let patch = config_json_text(path, text)?
+        config_check_at(schema, patch, true, path)?
+        merged = config_patch(merged, patch)?
+    }
+    config_check_at(schema, merged, false, std.path.join(layers.directory, "${layers.name}.<merged>"))?
+    move merged
+}

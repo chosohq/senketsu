@@ -8,7 +8,7 @@ bin/senketsu run --settings examples/storefront --watch
 
 The root is an existing directory inside the checkout, relative to its top level or absolute. Use the same root as `SENKETSU_SOURCES` for a [discovered app](../codegen/discovery/README.md). The loader matches service roots from `senketsu.app.json` and `senketsu.service.json` to the compiled catalog. For an explicit catalog without a manifest, the service directories are optional `<root>/<service-name>` subdirectories. The catalog's `folder` field is dashboard metadata, not a filesystem path. `--detach` passes the selected root to the session through `SENKETSU_SETTINGS_ROOT`.
 
-Without opt-in, no settings files are loaded by the runner. Only local loopback `run` injects dotenv settings. An explicit `test --settings ROOT` loads just the secret files described below. Explicit `SENKETSU_ENV_TYPE` and `SENKETSU_ENV_NAME` must match the local command (`local`, or `test` for tests) to load files. The runner does not export file values to the calling shell, dashboard build or provisioning commands. Use synthetic data only.
+Without opt-in, no settings files are loaded by the runner. Only local loopback `run` injects dotenv settings. An explicit `test --settings ROOT` loads test secrets and selects the test config overlays, not dotenv or personal config overrides. Explicit `SENKETSU_ENV_TYPE` and `SENKETSU_ENV_NAME` must match the local command (`local`, or `test` for tests) to load files. The runner does not export file values to the calling shell, dashboard build or provisioning commands. Use synthetic data only.
 
 ## Environment layers
 
@@ -66,9 +66,33 @@ bin/senketsu test --settings examples/alerts
 
 `test --settings ROOT` opts the native test command and test app into `secrets.test.user.toml` over `secrets.test.toml` over `secrets.user.toml`. Files use the same tables as `run`. Both user files must be private (0600); keep them ignored. The test file can contain shareable synthetic placeholders. This checkout ignores `secrets*.toml` by default; review any placeholder file before explicitly adding it. Empty strings override lower layers. Invalid files stop the test run, not silently fall through. The test runner still discards inherited secret variables, keeps the storefront's generated E2E key and does not use `SENKETSU_SETTINGS_ROOT` as an implicit test opt-in. The whole test command can access the selected files' values, including local fallback entries. Use a separate synthetic root. The SDK's per-unit overrides take precedence over all file values. There is no hosted secret sync.
 
+## Typed configuration
+
+```sh
+export SENKETSU_ENTRY=configured.main
+bin/senketsu discover examples/configured --locations
+bin/senketsu config validate --settings examples/configured
+bin/senketsu run --settings examples/configured --watch
+```
+
+Read `/sales` and `/support`. In a second terminal with the same `SENKETSU_ENTRY`,
+run `bin/senketsu config set sales.limits billing.limit 90 --settings examples/configured`.
+`/sales` reports `limit: 90` and then `updated: 90` from a subscriber. Its
+`initial` value is held for the lifetime of the process. `/support` keeps
+its own `limits`. Use `config unset sales.limits billing.limit` with the same
+settings root to restore the lower value. Try an invalid file edit instead:
+the terminal reports the rejected file without printing its contents; readers
+and callbacks keep the last good revision. Fix it to resume updates.
+
+Config updates run inside Blood. `run --settings` enables live readers even
+without `--watch`; `--watch` additionally watches source, environment and
+secret files. Config file values are never placed in environment variables.
+See [the native API](../sdk/storage/CONFIG.md), [CLI](config-cli.md) and
+[nonlocal deployments](config-deploy.md).
+
 ## Reload and verification
 
-With `--watch`, an environment or secret edit automatically restarts the local app process without rebuilding the binary. The loader resolves the files from scratch, so deleting an assignment restores the lower layer or removes the variable. A rejected settings load leaves the previous process running. Application-level startup failures after the restart are not rolled back. Restart the session for changes to the invoking shell. This is separate from [typed JSON configuration](../sdk/storage/CONFIG.md), whose `LiveConfig.reload()` validates a new snapshot without replacing the process.
+With `--watch`, an environment or secret edit automatically restarts the local app process without rebuilding the binary. The loader resolves the files from scratch, so deleting an assignment restores the lower layer or removes the variable. A rejected settings load leaves the previous process running. Application-level startup failures after the restart are not rolled back. Restart the session for changes to the invoking shell. Typed config edits follow the separate live revision path above.
 
 Keep the checkout and directory ancestors trusted. Use regular UTF-8 files without NUL bytes, not links. Each settings file and its expanded values are limited to 64 KiB, dotenv assignment lines to 8,192 characters, and the combined additional environment to 256 KiB. Publish edits by atomic replacement. Errors report a location or category, never the input values.
 

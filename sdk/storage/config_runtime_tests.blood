@@ -1,0 +1,163 @@
+namespace senketsu
+
+@derive(Copy, std.Json, ConfigType)
+priv struct RuntimeLimit {
+    @ConfigType(min: 1, max: 500)
+    count: u32 = 7,
+    enabled: bool = true,
+}
+
+priv fn runtime_key() -> TypedConfig<RuntimeLimit> {
+    TypedConfig { name: "limits", service: "sales" }
+}
+
+priv fn runtime_plan() -> Catalog {
+    Catalog {
+        app: "shop", services: [Service { name: "sales" }, Service { name: "ops" }],
+        resources: [runtime_key().resource()],
+        uses: [ResourceUse { service: "sales", kind: "config", name: "limits", action: "read" }],
+    }
+}
+
+test "typed config snapshots retain revisions independently of isolated unit overrides" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SecretSource.Environment } {
+        let plan = runtime_plan()
+        let store = plan.test_secrets()?
+        defer store.close()
+        let source = runtime_key().open(plan, store.service("sales")?)?
+        defer source.close()
+        let cell = source.reader()
+        let first = cell.get()
+        defer first.close()
+        let held = first.share()
+        defer held.close()
+        assert held.version() == 0
+        cell.set_config(RuntimeLimit { count: 42 })?
+        assert cell.read({ value => value.count }) == 42
+        assert held.read({ value => value.count }) == 7
+        assert (try cell.set_json(r#"{"count":true}"#)).is_err()
+        assert cell.read({ value => value.count }) == 42
+        cell.set_json(r#"{"count":null,"enabled":false}"#)?
+        assert cell.read({ value => value.count == 7 && !value.enabled })
+    }
+}
+
+test "typed file monitor publishes to subscribers without an explicit read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("typed-config")?
+        defer dir.close()?
+        let file = dir.join("limits.config.toml")?
+        std.sys.write_text(file, "count = 3")?
+        provide { std.sys.Env.Test, SecretSource.Environment } {
+            std.sys.Env.Test.set("SENKETSU_DEV", "1")
+            std.sys.Env.Test.set("SENKETSU_ENV_TYPE", "local")
+            std.sys.Env.Test.set("SENKETSU_CONFIG_WATCH", "1")
+            std.sys.Env.Test.set("SENKETSU_CONFIG_DIRS", "{\"sales\":${std.json.encode(dir.path())}}")
+            let plan = runtime_plan()
+            let store = plan.secrets(SecretTarget { environment: .Local })?
+            defer store.close()
+            let source = runtime_key().open(plan, store.service("sales")?)?
+            defer source.close()
+            let cell = source.reader()
+            let delivered = std.sync.Latch.new(1)
+            let ok = cell.watch() {
+                cell.on_change({ snapshot =>
+                    if snapshot.read({ v => v.count }) == 6 { delivered.count_down() }
+                }) {
+                    let written = try std.sys.write_text(file, "count = 6")
+                    written.is_ok() && delivered.wait_timeout(std.time.seconds(3))
+                }
+            }
+            assert ok
+        }
+    }
+}
+
+test "typed updates coalesce while callback is busy on another worker" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.tasks.PoolTasks, SecretSource.Environment } {
+        let plan = runtime_plan()
+        let store = plan.test_secrets()?
+        defer store.close()
+        let source = runtime_key().open(plan, store.service("sales")?)?
+        defer source.close()
+        let reader = source.reader()
+        let origin = std.tasks.job_id()
+        let seen = std.sync.Mutex.new<Vec<u32>>([])
+        let busy = std.sync.Latch.new(1)
+        let resume = std.sync.Latch.new(1)
+        let latest = std.sync.Latch.new(1)
+        let done = reader.on_change({ snapshot =>
+            let count = snapshot.read({ v => v.count })
+            if std.tasks.job_id() != origin { seen.with { mut items => items.push(count) } }
+            if count == 9 {
+                busy.count_down()
+                let _ = resume.wait_timeout(std.time.seconds(3))
+                if snapshot.read({ v => v.count }) != 9 { seen.with { mut items => items.push(0) } }
+            }
+            if count == 12 { latest.count_down() }
+        }) {
+            reader.set_json(r#"{"count":9}"#) ?? return false
+            if !busy.wait_timeout(std.time.seconds(3)) { return false }
+            let burst: Vec<u32> = [10, 11, 12]
+            for count in burst { reader.set_json("{\"count\":$count}") ?? return false }
+            if (try reader.set_json(r#"{"count":501}"#)).is_ok() { return false }
+            resume.count_down()
+            latest.wait_timeout(std.time.seconds(3))
+        }
+        assert done
+        assert (try reader.set_json(r#"{"count":13}"#)).is_ok()
+        assert std.sync.Mutex.into_inner(move seen) == [9, 12]
+    }
+}
+
+priv fn config_test_client(reader: ConfigReader<RuntimeLimit>, count: u32, both: std.sync.Latch) -> bool {
+    if reader.read({ v => v.count }) != 4 { return false }
+    if count == 8 { reader.set_json(r#"{"count":8}"#) ?? return false }
+    else { reader.set_config(RuntimeLimit { count }) ?? return false }
+    both.count_down()
+    if !both.wait_timeout(std.time.seconds(3)) { return false }
+    if (try reader.set_json(r#"{"count":0}"#)).is_ok() { return false }
+    reader.read({ v => v.count }) == count
+}
+
+test "parallel typed and JSON test overrides stay isolated and system clients only read test layers" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.tasks.PoolTasks, SecretSource.Environment } {
+        std.sys.Env.Test.set("SENKETSU_DEV", "1")
+        std.sys.Env.Test.set("SENKETSU_ENV_TYPE", "test")
+        std.sys.Env.Test.set("SENKETSU_CONFIG_DIRS", r#"{"sales":"/app"}"#)
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/limits.config.json", r#"{"count":3}"#)?
+        std.sys.write_text("/app/limits.test.config.toml", "count = 4")?
+        std.sys.write_text("/app/limits.user.config.toml", "count = 5")?
+        let plan = runtime_plan()
+        let one = plan.test_secrets()?
+        defer one.close()
+        let two = plan.test_secrets()?
+        defer two.close()
+        let a = runtime_key().open(plan, one.service("sales")?)?
+        defer a.close()
+        let b = runtime_key().open(plan, two.service("sales")?)?
+        defer b.close()
+        let both = std.sync.Latch.new(2)
+        let left = a.reader()
+        let ok = scope {
+            let first = fork { config_test_client(left, 8, both) }
+            let second = config_test_client(b.reader(), 9, both)
+            first.join_ok() && second
+        }
+        assert ok
+        let fresh = plan.test_secrets()?
+        defer fresh.close()
+        let current = runtime_key().open(plan, fresh.service("sales")?)?
+        defer current.close()
+        assert current.reader().read({ v => v.count }) == 4
+        let system = plan.secrets(SecretTarget { environment: .Test })?
+        defer system.close()
+        let production = runtime_key().open(plan, system.service("sales")?)?
+        defer production.close()
+        let live = production.reader()
+        assert (try live.set_config(RuntimeLimit {})).is_err()
+        assert (try live.set_json("{}")).is_err()
+        assert live.read({ v => v.count }) == 4
+    }
+}

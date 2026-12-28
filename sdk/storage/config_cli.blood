@@ -1,0 +1,173 @@
+namespace senketsu
+
+@derive(std.Json)
+priv struct CliConfigFile {
+    path: str,
+    layer: str = "",
+    text: str,
+}
+
+@derive(std.Json)
+priv struct CliConfigRequest {
+    action: str,
+    schema: str,
+    files: Vec<CliConfigFile>,
+    kind: str = "",
+    name: str = "",
+    user: Option<bool> = .None,
+    key: str = "",
+    input: str = "",
+    literal: bool = false,
+    partial: bool = false,
+    url: str = "",
+}
+
+@derive(std.Json)
+priv struct CliConfigDiagnostic {
+    file: str,
+    message: str,
+    environments: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct CliConfigOrigin {
+    pointer: str,
+    layer: u64,
+    line: u64,
+    column: u64,
+}
+
+@derive(std.Json)
+priv struct CliConfigResult {
+    value: str = "",
+    files: Vec<str> = [],
+    origins: Vec<CliConfigOrigin> = [],
+    diagnostics: Vec<CliConfigDiagnostic> = [],
+    checked: Vec<str> = [],
+}
+
+priv fn cli_config_error(e: ConfigError) -> str {
+    match e {
+        .Invalid { field, .. } => "schema violation: $field",
+        .Decode { at, .. } => "invalid config syntax at byte $at",
+        .Encoding { at, .. } => "invalid UTF-8 at byte $at",
+        .Read { .. } => "cannot read config file",
+    }
+}
+
+priv fn CliConfigResult.problem(mut out: CliConfigResult, path: str, message: str, label: str = "") {
+    for issue in mut out.diagnostics {
+        if issue.file == path && issue.message == message {
+            if !label.is_empty() && !issue.environments.contains(label) { issue.environments.push(label.clone()) }
+            return
+        }
+    }
+    out.diagnostics.push(CliConfigDiagnostic { file: path.clone(), message: message.clone(),
+        environments: if label.is_empty() { [] } else { [label.clone()] } })
+}
+
+priv fn cli_config_validate(schema: str, file: CliConfigFile, partial: bool) -> str fails { ConfigError } {
+    let json = config_json_text(file.path, file.text)?
+    let _ = config_transform(schema, json, partial)?
+    json
+}
+
+priv struct CliConfigLayer {
+    json: str = "",
+    error: str = "",
+}
+
+priv fn cli_config_resolve(
+    req: CliConfigRequest, layers: [CliConfigLayer], kind: str, name: str, user: bool,
+) -> CliConfigResult {
+    let out = CliConfigResult {}
+    let merged = "{}"
+    let selected: Vec<u64> = []
+    for target in ["base", kind.clone(), "@$name", "user"] {
+        if target == "@" || (target == "user" && !user) { continue }
+        let found = false
+        for i in 0..req.files.len() {
+            let file = req.files[i]
+            if file.layer != target { continue }
+            if found {
+                out.problem(file.path, "multiple files for one layer")
+                continue
+            }
+            found = true
+            out.files.push(file.path.clone())
+            selected.push(i)
+            if !layers[i].error.is_empty() { out.problem(file.path, layers[i].error); continue }
+            merged = config_patch(merged, layers[i].json) catch {
+                e => { out.problem(file.path, cli_config_error(e)); continue },
+            }
+        }
+    }
+    if out.diagnostics.is_empty() {
+        let _ = config_transform(req.schema, merged, false) catch {
+            e => { out.problem("<merged>", cli_config_error(e)); return out },
+        }
+        if req.action == "show" {
+            out.origins = cli_config_origins(req, selected, merged) ?? {
+                out.problem("<merged>", "cannot locate source fields")
+                return out
+            }
+            out.value = move merged
+        }
+    }
+    out
+}
+
+priv fn cli_config_all(req: CliConfigRequest, layers: [CliConfigLayer]) -> CliConfigResult {
+    let out = CliConfigResult { checked: ["local", "test", "development", "preview", "production"] }
+    for file in req.files {
+        if file.layer.starts_with("@") && !out.checked.contains(file.layer) { out.checked.push(file.layer.clone()) }
+    }
+    for label in out.checked.clone() {
+        let issues = CliConfigResult {}
+        if label.starts_with("@") {
+            for kind in ["development", "preview", "production"] {
+                let result = cli_config_resolve(req, layers, kind, label[1..], false)
+                if result.diagnostics.is_empty() { issues.diagnostics.clear(); break }
+                for d in result.diagnostics { issues.problem(d.file, d.message) }
+            }
+        } else {
+            issues = cli_config_resolve(req, layers, label, "", label == "local")
+        }
+        for d in issues.diagnostics { out.problem(d.file, d.message, label) }
+    }
+    out
+}
+
+priv fn cli_config(req: CliConfigRequest) -> CliConfigResult {
+    let out = CliConfigResult {}
+    if req.action == "file" || req.action == "link" || req.action == "set" || req.action == "unset" {
+        if req.files.len() != 1 { out.problem("", "expected exactly one file"); return out }
+        let file = req.files[0]
+        if req.action == "file" {
+            let _ = cli_config_validate(req.schema, file, req.partial) catch {
+                e => { out.problem(file.path, cli_config_error(e)); return out },
+            }
+        } else {
+            out.value = cli_config_edit(req, file) catch {
+                e => { out.problem(file.path, cli_config_error(e)); return out },
+            }
+        }
+        return out
+    }
+    let layers: Vec<CliConfigLayer> = []
+    for file in req.files {
+        let json = cli_config_validate(req.schema, file, true) catch {
+            e => { layers.push(CliConfigLayer { error: cli_config_error(e) }); continue },
+        }
+        layers.push(CliConfigLayer { json })
+    }
+    if req.kind.is_empty() { return cli_config_all(req, layers) }
+    out = cli_config_resolve(req, layers, req.kind, req.name, req.user ?? (req.kind == "local"))
+    out.checked.push(if req.name.is_empty() { req.kind.clone() } else { "${req.kind}@${req.name}" })
+    out
+}
+
+pub fn config_command(raw: [u8]) -> str fails { std.json.Bad } {
+    let req = std.json.decode_bytes<CliConfigRequest>(raw)?
+    std.json.encode(cli_config(req))
+}

@@ -1,0 +1,305 @@
+namespace senketsu
+
+priv struct ConfigWalk {
+    writing: bool = false,
+    depth: u64 = 0,
+    patterns: Map<str, regex.Matcher> = Map.new(),
+    absent: Vec<str> = [],
+    owner: str = "",
+}
+
+priv fn cs_join(field: str, child: str) -> str {
+    if field.is_empty() { child.clone() } else { "${field}.${child}" }
+}
+
+priv fn cs_path(obj: std.json.Value, path: str) -> Option<view std.json.Value> from { obj } {
+    let split = path.find(".") ?? return obj.get_view(path)
+    let .Some(child) = obj.get_view(path[0..split]) else { return .None }
+    cs_path(child, path[split + 1..path.len()])
+}
+
+priv fn cs_assign(mut obj: std.json.Value, path: str, move item: std.json.Value) {
+    let split = path.find(".") ?? {
+        cs_set(mut obj, path, move item)
+        return
+    }
+    let head = path[0..split].clone()
+    let child = obj.get(head) ?? cs_empty()
+    cs_assign(mut child, path[split + 1..path.len()].clone(), move item)
+    cs_set(mut obj, head, move child)
+}
+
+priv fn cs_input(
+    input: std.json.Value, key: str, mapped: str, writing: bool,
+) -> Option<view std.json.Value> from { input } {
+    if !writing || mapped.is_empty() { input.get_view(key) } else { cs_path(input, mapped) }
+}
+
+priv fn cs_members(
+    root: std.json.Value, node: std.json.Value, input: std.json.Value, mut walk: ConfigWalk, field: str, partial: bool,
+) -> std.json.Value fails { ConfigError } {
+    let .Object { keys: incoming, .. } = input else { fail cs_error(field) }
+    let .Some(props) = node.get_view("properties") else { fail cs_error("<schema>") }
+    let .Object { keys, values } = props else { fail cs_error("<schema>") }
+    if !walk.writing {
+        for i in 0..incoming.len() {
+            if props.get_view(incoming.get(i)).is_none() { fail cs_error(cs_join(field, "<unknown>")) }
+        }
+    }
+    let output = cs_empty()
+    if !walk.writing && !partial {
+        for path in cs_strings(cs_get(node, "x-flatten")) { cs_assign(mut output, path, cs_empty()) }
+    }
+    let required = cs_strings(cs_get(node, "required"))
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        let prop = values.get(i)
+        let path = cs_join(field, key)
+        let mapped = cs_text(prop, "x-field")
+        let item = cs_input(input, key, mapped, walk.writing)
+        if prop.get_view("const") is .Some(tag) {
+            if walk.writing { cs_set(mut output, key, tag.to_owned()) }
+            else if item is .Some(value) {
+                if value != tag { fail cs_error(path) }
+            } else if !partial { fail cs_error(path) }
+            continue
+        }
+        let secret = cs_secret(prop)
+        let result = if !secret.is_empty() {
+            if walk.writing { continue }
+            let nullable = prop.get_view("anyOf").is_some()
+            if item is .Some(value) {
+                if nullable && value.is_null() { continue }
+                fail cs_error(path)
+            }
+            if partial || (nullable && walk.absent.contains(secret)) { continue }
+            cs_str("${walk.owner}${secret}")
+        } else {
+            let .Some(value) = item else {
+                if !partial && required.contains(key) { fail cs_error(path) }
+                continue
+            }
+            if walk.writing && value.is_null() && !required.contains(key) { continue }
+            cs_walk(root, prop, value, mut walk, path, partial)?
+        }
+        if partial { continue }
+        if walk.writing || mapped.is_empty() { cs_set(mut output, key, move result) }
+        else { cs_assign(mut output, mapped, move result) }
+    }
+    output
+}
+
+priv fn cs_variant(
+    root: std.json.Value, branch: std.json.Value, input: std.json.Value, mut walk: ConfigWalk,
+    field: str, partial: bool, tag: str, content: str,
+) -> std.json.Value fails { ConfigError } {
+    let key = cs_text(branch, "x-name")
+    let variant = cs_text(branch, "x-variant")
+    let unit = cs_get(branch, "x-unit") is .Bool { value: true }
+    let positional = cs_get(branch, "x-positional") is .Bool { value: true }
+    let slot = if tag.is_empty() { key.clone() } else { content.clone() }
+    if walk.writing {
+        let value = if unit {
+            if input.as_str() != .Some(variant.clone()) { fail cs_error(field) }
+            if tag.is_empty() { return cs_str(key) }
+            cs_empty()
+        } else {
+            let wrapped = input.get(variant) ?? fail cs_error(field)
+            let payload = if positional { wrapped.get("0") ?? fail cs_error(field) } else { wrapped }
+            if slot.is_empty() { payload } else { cs_object(slot, payload) }
+        }
+        return cs_members(root, branch, value, mut walk, field, false)?
+    }
+    if unit && tag.is_empty() {
+        if input.as_str() != .Some(key) { fail cs_error(field) }
+        return cs_str(variant)
+    }
+    let value = cs_members(root, branch, input, mut walk, field, partial)?
+    if partial { return .Null }
+    if unit { return cs_str(variant) }
+    let body = if slot.is_empty() { value } else { value.get(slot) ?? fail cs_error(field) }
+    if positional { cs_object(variant, cs_object("0", body)) } else { cs_object(variant, body) }
+}
+
+priv fn cs_union(
+    root: std.json.Value, node: std.json.Value, input: std.json.Value, mut walk: ConfigWalk, field: str, partial: bool,
+) -> std.json.Value fails { ConfigError } {
+    let tag = cs_text(node, "x-tag")
+    let content = cs_text(node, "x-content")
+    let .Some(branches) = node.get_view("oneOf") else { fail cs_error("<schema>") }
+    let selector: Option<str> = if walk.writing || tag.is_empty() {
+        if input is .Object { keys, .. } && keys.len() == 1 { .Some(keys.get(0).clone()) }
+        else { input.as_str() }
+    } else if input.get_view(tag) is .Some(value) {
+        let .Some(name) = value.as_str() else { fail cs_error(cs_join(field, tag)) }
+        .Some(name)
+    } else { .None }
+    for i in 0..branches.len() {
+        let .Some(branch) = branches.at_view(i) else { fail cs_error("<schema>") }
+        if selector is .Some(name) {
+            let key = if walk.writing { "x-variant" } else { "x-name" }
+            if cs_text(branch, key) == name {
+                return cs_variant(root, branch, input, mut walk, field, partial, tag, content)?
+            }
+        } else if partial && input.is_object() {
+            let attempt = try cs_variant(root, branch, input, mut walk, field, true, tag, content)
+            if attempt.is_ok() { return .Null }
+        }
+    }
+    fail cs_error(field)
+}
+
+priv fn cs_fingerprint(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, values } => {
+            let members: Vec<str> = []
+            for i in 0..keys.len() {
+                members.push("${std.json.encode(keys.get(i))}:${cs_fingerprint(values.get(i))}")
+            }
+            members.sort()
+            "{${std.text.join(members, ",")}}"
+        },
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(cs_fingerprint(items.get(i))) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Number { .. } if value.as_i64().is_none() && value.as_u64().is_none() => {
+            if value.as_f64() is .Some(n) { "f${std.json.encode(n)}" } else { value.encode() }
+        },
+        _ => value.encode(),
+    }
+}
+
+priv fn cs_size(node: std.json.Value, len: u64, lo: str, hi: str) -> bool {
+    len >= (cs_get(node, lo).as_u64() ?? 0) && len <= (cs_get(node, hi).as_u64() ?? std.u64.MAX)
+}
+
+priv fn cs_string(node: std.json.Value, text: str, mut walk: ConfigWalk) -> bool {
+    if cs_text(node, CONFIG_FORMAT_KEY) == "duration" {
+        let duration = config_duration(text) ?? return false
+        return duration.fits_schema()
+    }
+    let len: u64 = 0
+    for _ in text.chars() { len += 1 }
+    if !cs_size(node, len, "minLength", "maxLength") { return false }
+    let .Some(value) = node.get_view("pattern") else { return true }
+    let .Some(pattern) = value.as_str_view() else { return false }
+    if !walk.patterns.contains(pattern) {
+        let compiled = regex.Matcher.compile(pattern, budget: .Runtime, ucp: true) ?? return false
+        walk.patterns.insert(pattern.to_owned(), move compiled)
+    }
+    let .Some(matcher) = walk.patterns.get_view(pattern) else { return false }
+    regex.is_match(matcher, text)
+}
+
+priv fn cs_array(
+    root: std.json.Value, node: std.json.Value, input: std.json.Value, mut walk: ConfigWalk, field: str,
+) -> std.json.Value fails { ConfigError } {
+    let .List { items } = input else { fail cs_error(field) }
+    if !cs_size(node, items.len(), "minItems", "maxItems") { fail cs_error(field) }
+    let .Some(element) = node.get_view("items") else { fail cs_error("<schema>") }
+    let unique = cs_get(node, "uniqueItems") is .Bool { value: true }
+    let seen = Set.new<str>()
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if unique && !seen.insert(cs_fingerprint(item)) { fail cs_error(field) }
+        out.push(cs_walk(root, element, item, mut walk, "${field}[]", false)?)
+    }
+    cs_list(move out)
+}
+
+priv fn cs_free_wire(input: std.json.Value) -> std.json.Value {
+    if input is .Object { keys, values } {
+        let obj = std.json.object()
+        for i in 0..keys.len() {
+            if !values.get(i).is_null() { obj.push(keys.get(i), cs_free_wire(values.get(i))) }
+        }
+        return obj.finish()
+    }
+    if input is .List { items } {
+        let out = Vec.with_capacity<std.json.Value>(items.len())
+        for i in 0..items.len() { out.push(cs_free_wire(items.get(i))) }
+        return cs_list(move out)
+    }
+    input.clone()
+}
+
+priv fn cs_transform(
+    root: std.json.Value, node: std.json.Value, input: std.json.Value, mut walk: ConfigWalk, field: str, partial: bool,
+) -> std.json.Value fails { ConfigError } {
+    if node.get_view(CONFIG_SECRET_KEY).is_some() { fail cs_error(field) }
+    if partial && input.is_null() { return .Null }
+    if node.get_view("$$ref").is_some() {
+        let .Some(target) = cs_target(root, node) else { fail cs_error("<schema>") }
+        return cs_walk(root, target, input, mut walk, field, partial)?
+    }
+    if node.get_view("anyOf").is_some() {
+        if input.is_null() { return .Null }
+        return cs_walk(root, cs_inner(node), input, mut walk, field, partial)?
+    }
+    if node.get_view("oneOf").is_some() { return cs_union(root, node, input, mut walk, field, partial)? }
+    let kind = cs_text(node, "type")
+    let valid = match kind {
+        "integer" | "number" => cs_number(input, kind, cs_get(node, "minimum"), cs_get(node, "maximum")),
+        "string" => input is .Str { value } && cs_string(node, value, mut walk),
+        "boolean" => input.is_bool(),
+        "array" => return cs_array(root, node, input, mut walk, field)?,
+        "object" if node.get_view("properties").is_some() => return cs_members(root, node, input, mut walk, field, partial)?,
+        "object" => {
+            let .Object { keys, values } = input else { fail cs_error(field) }
+            let .Some(element) = node.get_view("additionalProperties") else { fail cs_error("<schema>") }
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if walk.writing && values.get(i).is_null() { continue }
+                let item = cs_walk(root, element, values.get(i), mut walk, "${field}.*", partial)?
+                out.push(keys.get(i), item)
+            }
+            return out.finish()
+        },
+        "" if walk.writing && node.is_object() => return cs_free_wire(input),
+        "" => node.is_object(),
+        _ => false,
+    }
+    if !valid { fail cs_error(field) }
+    input.clone()
+}
+
+priv fn cs_walk(
+    root: std.json.Value, node: std.json.Value, input: std.json.Value, mut walk: ConfigWalk, field: str, partial: bool,
+) -> std.json.Value fails { ConfigError } {
+    if walk.depth >= 256 { fail cs_error(field) }
+    walk.depth += 1
+    defer walk.depth -= 1
+    let wrapper = cs_text(node, "x-wrap")
+    if !wrapper.is_empty() && walk.writing {
+        let .Some(value) = cs_path(input, wrapper) else { fail cs_error(field) }
+        return cs_transform(root, node, value, mut walk, field, partial)?
+    }
+    let value = cs_transform(root, node, input, mut walk, field, partial)?
+    if wrapper.is_empty() { return value }
+    let out = cs_empty()
+    cs_assign(mut out, wrapper, move value)
+    out
+}
+
+priv fn cs_run(schema: str, text: str, partial: bool, move walk: ConfigWalk) -> str fails { ConfigError } {
+    let root = cs_parse(schema)?
+    if !root.is_object() { fail cs_error("<schema>") }
+    let input = cs_parse(text)?
+    let result = cs_walk(root, root, input, mut walk, "", partial)?
+    if partial { text.clone() } else { result.encode() }
+}
+
+pub fn config_transform(schema: str, text: str, partial: bool) -> str fails { ConfigError } {
+    cs_run(schema, text, partial, ConfigWalk {})?
+}
+
+priv fn config_transform_missing(schema: str, text: str, absent: Vec<str>, owner: str = "") -> str fails { ConfigError } {
+    cs_run(schema, text, false, ConfigWalk { absent: absent.clone(), owner: owner.clone() })?
+}
+
+priv fn config_wire(schema: str, text: str) -> str fails { ConfigError } {
+    cs_run(schema, text, false, ConfigWalk { writing: true })?
+}
