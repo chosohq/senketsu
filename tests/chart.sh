@@ -24,15 +24,15 @@ tar -xzf "$tmp/helm.tar.gz" -C "$tmp" --strip-components=1 linux-amd64/helm
 tar -xzf "$tmp/kubeconform.tar.gz" -C "$tmp" kubeconform
 chmod +x "$tmp/yq"
 export PATH="$tmp:$PATH"
-bash tests/autoscale.sh
-bash tests/split-chart.sh
-crds=https://raw.githubusercontent.com/datreeio/CRDs-catalog/949aa8790a8382b195262b7b0655f7c91989fb62/cert-manager.io
-fetch "$crds/certificate_v1.json" certificate.json aef729184b3ea75a74293509db5bec64a0568e61032c8c9a840a7818b5f045b9
-fetch "$crds/clusterissuer_v1.json" clusterissuer.json aaf42075335898ef5889e0370bec84325113e388635be1b8f720d11691cdfcba
-
 chart=deploy/chart
 version=1.33.0
-mkdir "$tmp/cache"
+
+without_schema_downloads() {
+    HTTPS_PROXY=http://127.0.0.1:1 NO_PROXY='' no_proxy='' LC_ALL=C bash "$@"
+}
+without_schema_downloads tests/autoscale.sh
+without_schema_downloads tests/split-chart.sh
+
 for target in aws gcp self-hosted; do
     values=(-f "$chart/values-$target.yaml" --kube-version "$version")
     for mode in offline public migration; do
@@ -118,10 +118,31 @@ for target in aws gcp; do
         $app.template.spec.topologySpreadConstraints[0].labelSelector == $app.selector and
         $budget.maxUnavailable == 1 and $budget.selector == $app.selector' >/dev/null
 done
-kubeconform -strict -summary -cache "$tmp/cache" -kubernetes-version "$version" \
-    -schema-location "$tmp/{{.ResourceKind}}.json" \
-    -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
-    "$tmp"/*.yaml "$chart"/examples/*.yaml
+without_schema_downloads tests/validate-chart.sh "$version" "$tmp"/*.yaml "$chart"/examples/*.yaml
+
+yq 'select(.kind == "Certificate") | .apiVersion = "cert-manager.io/v2"' "$tmp/self-hosted-public.yaml" >"$tmp/unsupported.yaml"
+if without_schema_downloads tests/validate-chart.sh "$version" "$tmp/unsupported.yaml" >"$tmp/error" ||
+    ! grep -q 'could not find schema for Certificate' "$tmp/error" ||
+    ! grep -q 'Invalid: 0, Errors: 1, Skipped: 0' "$tmp/error"; then
+    echo "Expected an unknown Certificate version to fail without falling back to v1" >&2
+    exit 1
+fi
+
+cp -r tests/validate-chart.sh tests/chart-schemas "$tmp/"
+fixture="$tmp/chart-schemas/cert-manager.io/certificate_v1.json.gz"
+check=(without_schema_downloads "$tmp/validate-chart.sh" "$version" "$tmp/self-hosted-public.yaml")
+mv "$fixture" "$fixture.original"
+if "${check[@]}" >"$tmp/error" 2>&1 || ! grep -Fq "$fixture" "$tmp/error"; then
+    echo "Expected a missing Certificate schema to stop validation" >&2
+    exit 1
+fi
+printf '{}\n' | gzip -n >"$fixture"
+if "${check[@]}" >"$tmp/error" 2>&1 || ! grep -Fq 'certificate_v1.json: FAILED' "$tmp/error"; then
+    echo "Expected a changed Certificate schema to fail its checksum" >&2
+    exit 1
+fi
+mv "$fixture.original" "$fixture"
+"${check[@]}"
 
 reject() {
     if helm template shop "$chart" "$@" >/dev/null 2>&1; then

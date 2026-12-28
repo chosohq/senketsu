@@ -105,7 +105,7 @@ DELETE, HEAD and OPTIONS.
 | declaration-use-action | sdk/catalog.blood:55 | Each declared action must be valid for its resource kind under the action matrix. |
 | declaration-use-resolution | sdk/catalog.blood:197 | Uses must resolve a declared key; private secret and config uses are confined to their service. |
 | declaration-use-identity | sdk/catalog.blood:201 | No service may repeat a use of the same kind, name and action. |
-| declaration-source-isolation | bin/senketsu:225 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
+| declaration-source-isolation | bin/senketsu:228 | Static discovery must not run the application or pass managed database, cache or secret variables into analysis. |
 | declaration-source-package | bin/discover.mjs:91 | Discovery needs successful frozen checks, resolved symbols and at least one local production workspace member other than the SDK at or below the selected root. |
 | declaration-source-dependencies | bin/discover.mjs:94 | Analysis includes the transitive closure of local production dependencies, not unrelated workspace apps, downloaded packages, test-only members or the SDK. |
 | declaration-source-manifest | bin/discover.mjs:105 | Each app or member service manifest must be a canonical local file containing a single duplicate-free JSON object no larger than 1 MiB. |
@@ -127,10 +127,10 @@ DELETE, HEAD and OPTIONS.
 | declaration-source-queue-key | bin/discover.mjs:382 | Resolve a single topic edge before duplicate detection; references to the same topic collide regardless of spelling. Shared names produce distinct qualified consume edges and source sites. |
 | declaration-source-named | bin/discover.mjs:366 | A named database binding must resolve to an exact logical database name and adopt its declaring owner, never creating a second resource. |
 | declaration-source-shared-binding | bin/discover.mjs:255 | Unowned libraries may bind a named database, declare an app-wide secret or receive a restricted handle, but never declare a service-owned resource or acquire the handle themselves. |
-| declaration-source-rename | tests/discovery.sh:186 | File and migration moves must preserve resource identity while a logical rename must update all references and resulting grants together. |
+| declaration-source-rename | tests/discovery.sh:208 | File and migration moves must preserve resource identity while a logical rename must update all references and resulting grants together. |
 | declaration-source-symbols | bin/discover.mjs:388 | A qualified binding or same-namespace bare symbol must resolve to the exact compiler target without conflating equal short names across packages. |
 | declaration-source-direct-use | bin/discover.mjs:398 | Only compiler-attributed direct tracked calls grant access; indirect, unattributed, interpolated or unsupported uses must fail. |
-| declaration-source-operation | bin/discover.mjs:8 | A tracked method grants exactly its mapped actions at the caller, distinguishing database reader from writer, cache dual access and all four bucket operations. |
+| declaration-source-operation | bin/discover.mjs:8 | A tracked method grants exactly its mapped actions at the caller, distinguishing database and cache readers from writers, cache dual access and all four bucket operations. |
 | declaration-source-consumer | bin/discover.mjs:21 | Subscription filter registration, inspection, release, replay and pause are consume uses only in the owning service; other resource kinds do not inherit them. |
 | declaration-source-scoped-use | bin/discover.mjs:401 | Private secret, subscription and cron operations must remain in the owning service. |
 | declaration-source-sites | bin/discover.mjs:411 | Repeated sites collapse to one logical use while optional location evidence retains operation, binding and site. |
@@ -139,12 +139,12 @@ DELETE, HEAD and OPTIONS.
 | declaration-source-option-diagnostic | bin/discover.mjs:43 | Duplicate literal fields must fail discovery with the compiler location and first occurrence, without echoing source text. |
 | declaration-source-drift-diagnostic | bin/discover.mjs:443 | Catalog mismatches must fail at the affected service, declaration or use site, or the app manifest for app, shape or excess-row errors. |
 | declaration-source-agreement | bin/discover.mjs:436 | Source checks require order-independent equality of app, services, calls, resource keys and owners, topic, subscription and cron details, and uses. |
-| declaration-source-gate | bin/senketsu:312 | With source checking enabled, failure must block plan publication, infrastructure startup and adoption of a rebuilt plan. |
+| declaration-source-gate | bin/senketsu:315 | With source checking enabled, failure must block plan publication, infrastructure startup and adoption of a rebuilt plan. |
 | declaration-local-manifest | bin/resources.jq:11 | The runner accepts one plan with a valid app and resource array and extracts only valid managed database and cache names. |
 | declaration-local-keys | bin/resources.jq:15 | Managed keys must be unique after kind prefixing, uppercasing and hyphen-to-underscore conversion, independent of declaration order. |
-| declaration-local-provision | bin/senketsu:478 | A supplied nonempty URL suppresses provisioning for that managed key and PostgreSQL template databases must never be provisioned. |
-| declaration-local-test-keys | bin/senketsu:475 | Test catalogs cannot claim the SDK test database or cache variable. |
-| declaration-local-reload | bin/senketsu:545 | A rebuilt app must not inherit old managed bindings if the app name or database and cache manifest changed. |
+| declaration-local-provision | bin/senketsu:483 | A supplied nonempty URL suppresses provisioning for that managed key and PostgreSQL template databases must never be provisioned. |
+| declaration-local-test-keys | bin/senketsu:480 | Test catalogs cannot claim the SDK test database or cache variable. |
+| declaration-local-reload | bin/senketsu:550 | A rebuilt app must not inherit old managed bindings if the app name or database and cache manifest changed. |
 | declaration-policy-input | bin/policy.jq:11 | Policy, catalog and optional baseline must each be a single readable JSON document without duplicate keys. |
 | declaration-policy-catalog | bin/policy.jq:99 | Policy independently checks catalog identity, service bounds and uniqueness, resource keys, owners, subscription references and explicit, well-formed unique uses. |
 | declaration-policy-schema | bin/policy.jq:103 | Policy must match the catalog app and contain only app, a required rules array and optional workloads. |

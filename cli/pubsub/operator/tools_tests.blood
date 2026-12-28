@@ -1,0 +1,93 @@
+namespace operator
+
+priv fn call(name: str, args: str) -> Option<senketsu.BrokerCommand> {
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
+    tool_request(specs(), name, request)
+}
+
+test "operator catalog advertises only explicit local Pub/Sub calls" {
+    let inventory = catalog(specs())?
+    let names: Vec<str> = ["pubsub_publish", "pubsub_queues", "pubsub_history", "pubsub_message",
+        "pubsub_pause", "pubsub_resume", "pubsub_discard", "pubsub_release"]
+    assert inventory.tools().len() == names.len()
+    for tool in inventory.tools() {
+        assert names.contains(tool.name)
+        let writer = tool.name != "pubsub_queues" && tool.name != "pubsub_history" && tool.name != "pubsub_message"
+        assert tool.annotations is .Some(hints) && hints.read_only_hint == .Some(!writer)
+            && hints.open_world_hint == .Some(false) && (hints.destructive_hint == .Some(true)) == (tool.name == "pubsub_discard")
+            && (hints.idempotent_hint == .Some(true)) == (tool.name == "pubsub_pause" || tool.name == "pubsub_resume")
+        let schema = std.json.Cursor.new(tool.input_schema.as_bytes())
+        assert !schema.field("additionalProperties")?.as_bool()?
+        let required = schema.field("required")?.decode<Vec<str>>()?
+        assert required.contains("confirm") == writer && required.contains("topic") == writer
+        assert required.contains("message") == (tool.name == "pubsub_publish")
+        assert required.contains("id") == (tool.name == "pubsub_message")
+        let fields = schema.field("properties")?
+        for blocked in ["app", "worktree", "namespace", "rebuild", "url", "payloads"] {
+            assert fields.get_field(blocked)?.is_none()
+        }
+    }
+}
+
+test "operator MCP maps validated reads, pagination, confirms and selectors" {
+    assert call("pubsub_queues", "{}") is .Some(a) && a.action == "list" && a.limit == 5 && !a.confirm
+    assert call("pubsub_queues", r#"{"messages":0,"topic":"orders","subscription":"fulfill"}"#) is .Some(b)
+        && b.limit == 0 && b.topic == "orders" && b.subscription == "fulfill"
+    assert call("pubsub_history", "{}") is .Some(c) && c.action == "history" && c.limit == 20
+    assert call("pubsub_history", r#"{"before":"5","messages":200}"#) is .Some(d) && d.before == "5" && d.limit == 200
+    assert call("pubsub_message", r#"{"id":"1"}"#) is .Some(e) && e.action == "show" && e.id == "1"
+    for name in ["pause", "resume", "release"] {
+        assert call("pubsub_$name", r#"{"topic":"orders","confirm":true}"#) is .Some(t)
+            && t.confirm && t.action == name && t.subscription.is_empty()
+    }
+    let discard = r#"{"topic":"orders","subscription":"fulfill","ids":["1","2"],"states":["in_flight","dead"],"confirm":true}"#
+    assert call("pubsub_discard", discard) is .Some(f) && f.action == "discard" && f.confirm
+        && f.ids == ["1", "2"] && f.states == ["in-flight", "dead"] && !f.all && f.subscription == "fulfill"
+    assert call("pubsub_discard", r#"{"topic":"orders","all":true,"confirm":true}"#) is .Some(g) && g.all
+    assert call("pubsub_release", r#"{"topic":"orders","states":["retrying"],"confirm":true}"#) is .Some(r)
+        && r.states == ["retrying"]
+}
+
+test "operator MCP publish preserves JSON source exactly, including scalar payloads" {
+    for raw in [r#"{ "x" : [ 1.000, 9007199254740993, "\u0078" ] }"#, "null", "true", "-0.010", r#""text""#] {
+        let fields = "{\"topic\":\"orders\",\"message\":$raw,\"attributes\":{\"a\":\"b\"},\"ordering_key\":\"k\",\"confirm\":true}"
+        assert call("pubsub_publish", fields) is .Some(c) && c.message == raw && c.ordering_key == "k"
+            && c.attributes.get("a")? == "b" && c.confirm
+    }
+}
+
+test "operator MCP refuses widening selectors, duplicate keys and parameters outside the tool schema" {
+    for args in [r#"{"topic":"a"}"#, r#"{"topic":"a","confirm":false}"#, r#"{"topic":"a","confirm":"true"}"#,
+        r#"{"topic":"a","confirm":true,"subscription":""}"#, r#"{"topic":"a","confirm":true,"subscription":null}"#,
+        r#"{"topic":"a","confirm":true,"subscription":"  "}"#, r#"{"topic":"a","confirm":true,"namespace":"other"}"#,
+        r#"{"topic":"a","confirm":false,"con\u0066irm":true}"#, r#"{"topic":"a","confirm":true,"all":true}"#] {
+        assert call("pubsub_pause", args).is_none()
+    }
+    for args in [r#"{"topic":"a","confirm":true,"ids":[]}"#, r#"{"topic":"a","confirm":true,"states":[]}"#,
+        r#"{"topic":"a","confirm":true,"ids":[1]}"#, r#"{"topic":"a","confirm":true,"states":"dead"}"#,
+        r#"{"topic":"a","confirm":true,"ids":["1",""]}"#, r#"{"topic":"a","confirm":true,"states":["acked"]}"#,
+        r#"{"topic":"a","confirm":true,"ids":null}"#, r#"{"topic":"a","confirm":true,"rebuild":false}"#] {
+        assert call("pubsub_release", args).is_none()
+        assert call("pubsub_discard", args).is_none()
+    }
+    assert call("pubsub_release", r#"{"topic":"a","confirm":true,"states":["waiting"]}"#).is_none()
+    assert call("pubsub_discard", r#"{"topic":"a","confirm":true}"#).is_none()
+    assert call("pubsub_discard", r#"{"topic":"a","confirm":true,"ids":["1"],"all":true}"#).is_none()
+    assert call("pubsub_purge", r#"{"confirm":true}"#).is_none()
+    for args in [r#"{"topic":"a","confirm":true}"#, r#"{"topic":"a","message":{},"confirm":true,"attributes":{"x":5}}"#,
+        r#"{"topic":"a","message":{},"confirm":true,"ordering_key":""}"#, r#"{"topic":"a","message":{}}"#,
+        r#"{"topic":"a","message":{"x":1,"x":2},"confirm":true}"#, r#"{"topic":"a","message":{},"confirm":true,"rebuild":true}"#] {
+        assert call("pubsub_publish", args).is_none()
+    }
+    for args in [r#"{"topic":""}"#, r#"{"topic":null}"#, r#"{"subscription":"orphan"}"#, r#"{"messages":201}"#,
+        r#"{"messages":"5"}"#, r#"{"messages":-1}"#, r#"{"messages":1.5}"#, r#"{"messages":null}"#,
+        r#"{"app":"other"}"#, r#"{"worktree":"other"}"#, r#"{"confirm":true}"#, r#"{"url":"other"}"#] {
+        assert call("pubsub_queues", args).is_none()
+        assert call("pubsub_history", args).is_none()
+    }
+    assert call("pubsub_history", r#"{"messages":0}"#).is_none()
+    assert call("pubsub_history", r#"{"before":""}"#).is_none()
+    assert call("pubsub_message", r#"{"id":"1","payloads":true}"#).is_none()
+    let duplicate = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pubsub_queues","arguments":{},"arguments":{}}}"#
+    assert tool_request(specs(), "pubsub_queues", duplicate).is_none()
+}

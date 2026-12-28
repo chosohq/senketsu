@@ -1,0 +1,154 @@
+namespace senketsu
+
+priv fn install_operator(mut db: pg.Conn, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env } fails { pg.Error } {
+    let scope = operator_scope(text)?
+    let ready = db.query("SELECT 1 WHERE current_database()=$1 AND current_schema()='public'",
+        [pg.Param.text(scope.database)], 0, .None)?
+    if ready.rows.len() != 1 { fail .Config("wrong database for broker operator") }
+    db.tx { mut tx =>
+        let _ = tx.simple_query(r"
+            SET LOCAL search_path=public;
+            SELECT pg_advisory_xact_lock(1838572808, 4);
+            CREATE SCHEMA IF NOT EXISTS senketsu_operator;
+            REVOKE ALL ON SCHEMA senketsu_operator FROM PUBLIC;
+            CREATE TABLE IF NOT EXISTS senketsu_operator.scope (
+                singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), binding jsonb NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS senketsu_operator.topics (name text PRIMARY KEY, paused boolean NOT NULL);
+            CREATE TABLE IF NOT EXISTS senketsu_operator.messages (
+                message_id bigint PRIMARY KEY, topic text NOT NULL, published_at timestamptz NOT NULL, bytes integer NOT NULL,
+                last_change timestamptz NOT NULL DEFAULT statement_timestamp()
+            );
+            CREATE TABLE IF NOT EXISTS senketsu_operator.payloads (
+                message_id bigint PRIMARY KEY REFERENCES senketsu_operator.messages ON DELETE CASCADE,
+                projection jsonb NOT NULL, expires timestamptz NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS senketsu_operator.results (
+                message_id bigint REFERENCES senketsu_operator.messages ON DELETE CASCADE,
+                subscription text, state text NOT NULL, attempt integer NOT NULL,
+                PRIMARY KEY(message_id,subscription)
+            );
+            CREATE TABLE IF NOT EXISTS senketsu_operator.attempts (
+                message_id bigint REFERENCES senketsu_operator.messages ON DELETE CASCADE,
+                subscription text, token bigint, attempt integer NOT NULL,
+                started timestamptz NOT NULL, ended timestamptz, outcome text,
+                PRIMARY KEY(message_id,subscription,token)
+            );
+            CREATE INDEX IF NOT EXISTS senketsu_operator_live ON senketsu_deliveries(message_id);
+            CREATE OR REPLACE VIEW senketsu_operator.live AS
+                SELECT d.*, CASE WHEN lease_until > statement_timestamp() THEN 'in-flight'
+                    WHEN discarding THEN 'discarded'
+                    WHEN dead_at <= statement_timestamp() THEN 'dead'
+                    WHEN expires_at <= statement_timestamp() THEN 'expired'
+                    WHEN available_at > statement_timestamp() THEN 'retrying'
+                    ELSE 'waiting' END AS state FROM senketsu_deliveries d;
+            CREATE OR REPLACE VIEW senketsu_operator.finished AS
+                SELECT m.* FROM senketsu_operator.messages m WHERE NOT EXISTS (
+                    SELECT FROM senketsu_deliveries d WHERE d.message_id=m.message_id
+                );
+            CREATE OR REPLACE FUNCTION senketsu_operator.trim() RETURNS void LANGUAGE plpgsql
+            SET search_path=public AS $trim$
+            BEGIN
+                DELETE FROM senketsu_operator.payloads WHERE message_id IN (
+                    SELECT message_id FROM (
+                        SELECT message_id, expires, row_number() OVER w AS n,
+                            sum(octet_length(projection::text)) OVER w AS total
+                        FROM senketsu_operator.payloads WINDOW w AS (ORDER BY message_id DESC)
+                    ) p WHERE expires <= statement_timestamp() OR n>1000 OR total>8388608
+                );
+                DELETE FROM senketsu_operator.messages WHERE message_id IN (
+                    SELECT message_id FROM (
+                        SELECT message_id, last_change, row_number() OVER (ORDER BY message_id DESC) n
+                        FROM senketsu_operator.finished
+                    ) p WHERE n>1000 OR last_change <= statement_timestamp()-interval '7 days'
+                );
+            END;
+            $trim$;
+            CREATE OR REPLACE FUNCTION senketsu_operator.project(data jsonb, keys jsonb)
+            RETURNS jsonb LANGUAGE sql IMMUTABLE AS $projection$
+                SELECT coalesce(jsonb_object_agg(key,value), '{}'::jsonb) FROM jsonb_each(
+                    CASE WHEN jsonb_typeof(data)='object' THEN data ELSE '{}'::jsonb END
+                ) WHERE keys ? key AND jsonb_typeof(value) NOT IN ('array','object') AND octet_length(value::text)<=4096;
+            $projection$;
+            CREATE OR REPLACE FUNCTION senketsu_published(bigint,text,text,json,bytea,json)
+            RETURNS bigint LANGUAGE plpgsql SET search_path=public AS $publish$
+            DECLARE policy jsonb; data jsonb;
+            BEGIN
+                INSERT INTO senketsu_operator.messages(message_id,topic,published_at,bytes)
+                    VALUES($1,$2,statement_timestamp(),coalesce(octet_length($5),octet_length($4::text)));
+                SELECT t->'capture' INTO policy FROM senketsu_operator.scope,
+                    jsonb_array_elements(binding->'topics') t WHERE t->>'name'=$2;
+                IF jsonb_typeof(policy)='object' AND $5 IS NULL AND octet_length($4::text)<=65536 THEN
+                    BEGIN
+                        data := jsonb_build_object('body',senketsu_operator.project($4::jsonb,policy->'fields'),
+                            'attributes',senketsu_operator.project($6::jsonb->'attributes',policy->'attributes'));
+                        IF (policy->>'ordering_key')::boolean AND $3<>'' THEN
+                            data := data || jsonb_build_object('ordering_key',$3);
+                        END IF;
+                        INSERT INTO senketsu_operator.payloads VALUES($1,data,statement_timestamp()+interval '1 hour');
+                    EXCEPTION WHEN data_exception THEN NULL;
+                    END;
+                END IF;
+                PERFORM senketsu_operator.trim();
+                RETURN $1;
+            END;
+            $publish$;
+            CREATE OR REPLACE FUNCTION senketsu_operator.record() RETURNS trigger
+            LANGUAGE plpgsql SET search_path=public AS $record$
+            DECLARE result text;
+            BEGIN
+                IF TG_OP='UPDATE' AND NEW.lease_token IS NOT DISTINCT FROM OLD.lease_token THEN RETURN NULL; END IF;
+                IF OLD.lease_token IS NOT NULL THEN
+                    UPDATE senketsu_operator.attempts SET
+                        ended=least(OLD.lease_until,statement_timestamp()),
+                        outcome=CASE WHEN OLD.lease_until<=statement_timestamp() THEN 'timed-out'
+                            WHEN TG_OP='DELETE' THEN 'acked' ELSE 'failed' END
+                    WHERE message_id=OLD.message_id AND subscription=OLD.subscription AND token=OLD.lease_token;
+                END IF;
+                IF TG_OP='DELETE' THEN
+                    result := CASE WHEN OLD.discarding THEN 'discarded'
+                        WHEN OLD.lease_until>statement_timestamp() THEN 'acked'
+                        WHEN OLD.dead_at<=statement_timestamp() OR OLD.expires_at IS NULL
+                            OR OLD.expires_at>statement_timestamp() THEN 'discarded' ELSE 'expired' END;
+                    INSERT INTO senketsu_operator.results VALUES(OLD.message_id,OLD.subscription,result,OLD.attempt);
+                    UPDATE senketsu_operator.messages SET last_change=statement_timestamp() WHERE message_id=OLD.message_id;
+                ELSIF NEW.lease_token IS NOT NULL THEN
+                    INSERT INTO senketsu_operator.attempts VALUES(
+                        NEW.message_id,NEW.subscription,NEW.lease_token,NEW.attempt,statement_timestamp(),NULL,NULL);
+                END IF;
+                RETURN NULL;
+            END;
+            $record$;
+            CREATE OR REPLACE FUNCTION senketsu_operator.apply_pause() RETURNS trigger
+            LANGUAGE plpgsql SET search_path=public AS $pause$
+            BEGIN
+                NEW.topic_paused := coalesce((SELECT paused FROM senketsu_operator.topics WHERE name=NEW.topic),false);
+                RETURN NEW;
+            END;
+            $pause$;
+            DROP TRIGGER IF EXISTS senketsu_operator_delivery ON senketsu_deliveries;
+            CREATE TRIGGER senketsu_operator_delivery AFTER UPDATE OF lease_token OR DELETE ON senketsu_deliveries
+                FOR EACH ROW EXECUTE FUNCTION senketsu_operator.record();
+            DROP TRIGGER IF EXISTS senketsu_operator_pause ON senketsu_subscriptions;
+            CREATE TRIGGER senketsu_operator_pause BEFORE INSERT ON senketsu_subscriptions
+                FOR EACH ROW EXECUTE FUNCTION senketsu_operator.apply_pause();
+            INSERT INTO senketsu_operator.messages(message_id,topic,published_at,bytes)
+                SELECT DISTINCT ON(message_id) message_id,topic,published_at,coalesce(octet_length(raw_payload),octet_length(payload::text))
+                FROM senketsu_deliveries ON CONFLICT DO NOTHING;
+            SELECT senketsu_operator.trim()")?
+        let arg = std.json.encode(scope)
+        let _ = tx.exec(r"
+            DELETE FROM senketsu_operator.payloads WHERE NOT EXISTS (
+                SELECT FROM senketsu_operator.scope WHERE binding->'topics'=$1::jsonb->'topics'
+                    AND binding->'workspace'=$1::jsonb->'workspace'
+            )", [pg.Param.text(arg)], 0, .None)?
+        let _ = tx.exec(r"
+            INSERT INTO senketsu_operator.scope(binding) VALUES($1::jsonb)
+            ON CONFLICT(singleton) DO UPDATE SET binding=excluded.binding", [pg.Param.text(arg)], 0, .None)?
+        let _ = tx.simple_query(r"
+            INSERT INTO senketsu_operator.topics SELECT t->>'name',false FROM senketsu_operator.scope,
+                jsonb_array_elements(binding->'topics') t ON CONFLICT DO NOTHING;
+            UPDATE senketsu_subscriptions s SET topic_paused=t.paused FROM senketsu_operator.topics t WHERE t.name=s.topic")?
+    }?
+}

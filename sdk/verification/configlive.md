@@ -34,5 +34,5 @@ of Bun, Git or Bash. The live tests cover the real processes separately.
 | configlive-observation | sdk/storage/config_watch.blood:66 | Subscriptions see only subsequent revisions and consume the latest at most once, never after shutdown. |
 | configlive-retention | sdk/storage/config_runtime.blood:61 | Across interleaved reads and edits, every held view belongs to a committed revision. |
 | configlive-stamps | sdk/storage/config_watch.blood:17 | Changing files while reading a candidate cannot commit a torn revision. |
-| configlive-restart | bin/senketsu:361 | Opted-in JSON config edits do not cause a rebuild; source and secret changes still trigger restart paths. |
+| configlive-restart | bin/senketsu:364 | Opted-in JSON config edits do not cause a rebuild; source and secret changes still trigger restart paths. |
 | configlive-ignore | bin/scaffold:85 | Newly scaffolded and initialized applications ignore personal configuration in both formats. |

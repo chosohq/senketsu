@@ -1,0 +1,87 @@
+namespace operator
+
+priv const MAX_LINE: u64 = 65_536
+priv const MAX_OUTPUT: u64 = 524_288
+
+priv fn flush(mut session: mcp.Session) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    for frame in move session.take_outbound() {
+        let bytes = move frame.bytes
+        if bytes.len() >= MAX_OUTPUT {
+            let id = std.json.Cursor.new(bytes.view_of()).field("id")?.raw()?
+            let reply = std.bytes.Bytes.new()
+            reply.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+            reply.push_bytes(id)
+            reply.push_str(",\"error\":{\"code\":-32603,\"message\":\"Local result exceeds output limit.\"}}\n")
+            std.sys.Stdio.write_out_no_sigpipe(reply.view_of())?
+        } else {
+            bytes.push_byte('\n')
+            std.sys.Stdio.write_out_no_sigpipe(bytes.view_of())?
+        }
+    }
+}
+
+priv fn serve() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env,
+    std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs } fails { mcp.Error, std.sys.IoError, std.json.Bad } {
+    let tools = specs()
+    let binding = std.sys.Env.var("SENKETSU_OPERATOR_SCOPE") ?? ""
+    let config = mcp.Session.Config.new("senketsu-pubsub", "0.1.0")
+    config.max_message_bytes = MAX_LINE
+    let session = mcp.Session.new(move config, catalog(tools)?)?
+    let framer = mcp.LineFramer.new(MAX_LINE)?
+    let input = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        input.clear()
+        let count = std.sys.Stdio.read_in_max(mut input, MAX_LINE)?
+        let pos: u64 = 0
+        loop {
+            let step = if count == 0 {
+                match framer.finish_into(mut line) {
+                    .Empty => return,
+                    .Line => mcp.LineFramer.Step.Line(0),
+                    .TooLong => mcp.LineFramer.Step.TooLong(0),
+                }
+            } else { framer.feed(input.view_range(pos, count), mut line) }
+            match step {
+                .NeedMore => break
+                .TooLong(n) => {
+                    pos += n
+                    session.reject_oversized()
+                }
+                .Line(n) => {
+                    pos += n
+                    if session.feed(line.view_of()) is .Some(.CallTool(call)) {
+                        let result = if tool_request(tools, call.name, line.view_of(), binding) is .Some(request) {
+                            match execute(request) {
+                                .Some(data) if data.len() < MAX_OUTPUT => mcp.Tool.Result.text(move data),
+                                _ => mcp.Tool.Result.error("Local Pub/Sub operation unavailable."),
+                            }
+                        } else { mcp.Tool.Result.error("Invalid Pub/Sub arguments. Writes require confirm: true.") }
+                        let _ = session.reply_tool(call.id, move result)
+                    }
+                }
+            }
+            flush(mut session)?
+            if count == 0 { return }
+        }
+    }
+}
+
+priv fn problem(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(reason)
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = arguments() ?? return problem("Pub/Sub arguments must be bounded UTF-8.")
+        if args.len() == 1 && args[0] == "mcp" {
+            serve() ?? return problem("Pub/Sub stdio unavailable.")
+            return 0
+        }
+        let request = argv(args) ?? return problem("Invalid Pub/Sub arguments. Writes require --confirm.")
+        let data = execute(request) ?? return problem("Local Pub/Sub operation unavailable.")
+        std.sys.Stdio.write_out_no_sigpipe("$data\n") ?? return 1
+        0
+    }
+}

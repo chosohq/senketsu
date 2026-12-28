@@ -13,9 +13,9 @@ helm template shop "$chart" -f "$chart/values-$target.yaml" --kube-version 1.33.
 bash tests/chart.sh
 ```
 
-The test needs Linux amd64, Bash, curl, tar, sha256sum, jq, OpenSSL 3 and Docker. It downloads checksum-pinned Helm, yq and kubeconform, uses revision-pinned Kubernetes and cert-manager schemas, checks eleven renders and both issuer examples, and runs the rendered HAProxy command locally with disposable certificates. It simulates kubelet restarting the edge after rotation. It does **not** contact a cluster, ACME, DNS providers or cloud APIs, or test controller behavior.
+The test needs Linux amd64, Bash, curl, tar, gzip, sha256sum, jq, OpenSSL 3 and Docker. It downloads checksum-pinned Helm, yq and kubeconform, checks eleven renders and both issuer examples in addition to the matrices below, and runs the rendered HAProxy command locally with disposable certificates. It simulates kubelet restarting the edge after rotation. It does **not** contact a cluster, ACME, DNS providers or cloud APIs, or test controller behavior.
 
-With Helm 4.3.0, yq 4.55.1, jq and kubeconform 0.8.0 on `PATH`, run `bash tests/autoscale.sh` for the scaling matrix or `bash tests/split-chart.sh` for [separate API and worker pods](#split-cloud-workloads). These tests render installs and upgrades, check rejected values and validate the manifests against pinned Kubernetes 1.33 schemas. They do not exercise a metrics server, scaling decisions, evictions or live rollouts.
+With Helm 4.3.0, yq 4.55.1, jq, gzip, sha256sum and kubeconform 0.8.0 on `PATH`, run `bash tests/autoscale.sh` for the scaling matrix or `bash tests/split-chart.sh` for [separate API and worker pods](#split-cloud-workloads). These tests render installs and upgrades and check rejected values. All three suites validate manifests strictly against [checksum-verified local Kubernetes 1.33 and cert-manager schemas](../../tests/chart-schemas/README.md). Missing or changed schemas fail the check; there is no network fallback. This does not exercise a metrics server, scaling decisions, evictions or live rollouts.
 
 ## Target prerequisites
 

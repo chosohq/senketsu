@@ -1,0 +1,168 @@
+namespace operator
+
+priv struct ToolSpec {
+    name: str,
+    action: str,
+    description: str,
+    required: Vec<str> = [],
+    optional: Vec<str> = [],
+}
+
+priv fn specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "pubsub_publish", action: "publish",
+            description: "Publish a JSON message to a local topic. Supply an ordering key for an ordered topic.",
+            required: ["topic", "message", "confirm"], optional: ["attributes", "ordering_key"],
+        },
+        ToolSpec {
+            name: "pubsub_queues", action: "list",
+            description: "Inspect local subscription depths, pauses and queued messages. Set messages to 0 for counts alone.",
+            optional: ["topic", "subscription", "messages"],
+        },
+        ToolSpec {
+            name: "pubsub_history", action: "history",
+            description: "List published messages and delivery states, newest first. Use before to page back.",
+            optional: ["topic", "subscription", "before", "messages"],
+        },
+        ToolSpec {
+            name: "pubsub_message", action: "show",
+            description: "Inspect one published message and its delivery attempts. Payloads require permission at launch.",
+            required: ["id"],
+        },
+        ToolSpec {
+            name: "pubsub_pause", action: "pause",
+            description: "Pause delivery to one subscription or a whole topic. New messages still queue.",
+            required: ["topic", "confirm"], optional: ["subscription"],
+        },
+        ToolSpec {
+            name: "pubsub_resume", action: "resume",
+            description: "Resume delivery to a subscription or a whole topic. A topic pause still applies to its subscriptions.",
+            required: ["topic", "confirm"], optional: ["subscription"],
+        },
+        ToolSpec {
+            name: "pubsub_discard", action: "discard",
+            description: "Discard queued messages by ids, states or all: true. In-flight discards take effect after the attempt.",
+            required: ["topic", "confirm"], optional: ["subscription", "ids", "states", "all"],
+        },
+        ToolSpec {
+            name: "pubsub_release", action: "release",
+            description: "Requeue dead or retrying messages with a fresh attempt count. Omit selectors to release both states.",
+            required: ["topic", "confirm"], optional: ["subscription", "ids", "states"],
+        },
+    ]
+}
+
+priv fn property(action: str, name: str) -> str {
+    match name {
+        "confirm" => r#"{"type":"boolean","const":true,"description":"Confirm this action and its scope with the user before setting true."}"#,
+        "subscription" if action == "list" => r#"{"type":"string","minLength":1,"description":"Supply topic too if the subscription name is shared."}"#,
+        "subscription" => r#"{"type":"string","minLength":1,"description":"Requires topic. Omit for every subscription of the topic."}"#,
+        "messages" if action == "list" => r#"{"type":"integer","minimum":0,"maximum":200,"default":5}"#,
+        "messages" => r#"{"type":"integer","minimum":1,"maximum":200,"default":20}"#,
+        "message" => r#"{"description":"The actual message payload as JSON."}"#,
+        "attributes" => r#"{"type":"object","additionalProperties":{"type":"string"},"maxProperties":64}"#,
+        "ids" => r#"{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}"#,
+        "states" if action == "release" => r#"{"type":"array","minItems":1,"items":{"type":"string","enum":["dead","retrying"]}}"#,
+        "states" => r#"{"type":"array","minItems":1,"items":{"type":"string","enum":["waiting","retrying","in_flight","dead"]}}"#,
+        "all" => r#"{"type":"boolean","description":"Discard everything queued, only when neither ids nor states is set."}"#,
+        _ => r#"{"type":"string","minLength":1}"#,
+    }
+}
+
+priv fn catalog(specs: [ToolSpec]) -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for spec in specs {
+        let properties: Vec<str> = []
+        let fields = spec.required.clone()
+        fields.append_cloned(spec.optional)
+        for field in fields {
+            properties.push("\"$field\":${property(spec.action, field)}")
+        }
+        let schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}},\"required\":${std.json.encode(spec.required)},\"additionalProperties\":false}")?
+        let writes = write_action(spec.action)
+        let annotations = mcp.Tool.Annotations {
+            read_only_hint: .Some(!writes), open_world_hint: .Some(false),
+            destructive_hint: if writes { .Some(spec.action == "discard") } else { .None },
+            idempotent_hint: if spec.action == "pause" || spec.action == "resume" { .Some(true) } else { .None },
+        }
+        tools.push(mcp.Tool.new(spec.name.clone(), spec.description.clone(), move schema).with_annotations(move annotations))
+    }
+    mcp.Catalog.new(tools: move tools)?
+}
+
+priv fn text(node: std.json.DocNode) -> Option<str> {
+    let value = node.as_str() ?? return .None
+    if !nonempty(value) { return .None }
+    .Some(move value)
+}
+
+priv fn tool_arguments(spec: ToolSpec, args: std.json.DocNode, binding: str) -> Option<senketsu.BrokerCommand> {
+    if !args.is_object() { return .None }
+    for key in spec.required {
+        if args.get(key).is_none() { return .None }
+    }
+    let command = senketsu.BrokerCommand { action: spec.action.clone() }
+    if spec.action == "list" { command.limit = 5 }
+    if spec.action == "history" { command.limit = 20 }
+    let fields = args.fields()
+    while fields.next(args) is .Some(field) {
+        let key = field.key_str()
+        if !spec.required.contains(key) && !spec.optional.contains(key) { return .None }
+        let value = field.value
+        match key {
+            "topic" => command.topic = text(value) ?? return .None
+            "subscription" => command.subscription = text(value) ?? return .None
+            "id" => command.id = text(value) ?? return .None
+            "before" => command.before = text(value) ?? return .None
+            "messages" => command.limit = value.as_u64() ?? return .None
+            "message" => command.message = std.bytes.to_str(value.raw_bytes()) ?? return .None
+            "ordering_key" => command.ordering_key = text(value) ?? return .None
+            "confirm" => command.confirm = value.as_bool() ?? return .None
+            "all" => command.all = value.as_bool() ?? return .None
+            "attributes" => {
+                if !value.is_object() || value.len() > 64 { return .None }
+                let attrs = value.fields()
+                while attrs.next(value) is .Some(pair) {
+                    let name = pair.key_str()
+                    if !nonempty(name) { return .None }
+                    command.attributes.insert(move name, pair.value.as_str() ?? return .None)
+                }
+            }
+            "ids" | "states" => {
+                if !value.is_array() || value.len() == 0 { return .None }
+                let elems = value.elems()
+                while elems.next(value) is .Some(item) {
+                    let selector = text(item) ?? return .None
+                    if key == "ids" { command.ids.push(move selector) }
+                    else if selector == "in_flight" { command.states.push("in-flight") }
+                    else if selector == "in-flight" { return .None }
+                    else { command.states.push(move selector) }
+                }
+            }
+            _ => return .None
+        }
+    }
+    if spec.action == "list" && command.topic.is_empty() && !command.subscription.is_empty() {
+        command.topic = senketsu.broker_queue_topic(binding, command.subscription) ?? return .None
+    }
+    checked(move command)
+}
+
+priv fn tool_request(tools: [ToolSpec], name: str, line: [u8], binding: str = "") -> Option<senketsu.BrokerCommand> {
+    let doc = document(line) ?? return .None
+    let root = doc.root()
+    let params = root.get("params") ?? return .None
+    let fields = params.fields()
+    while fields.next(params) is .Some(field) {
+        if !field.key_eq("name") && !field.key_eq("arguments") && !field.key_eq("_meta") { return .None }
+    }
+    for spec in tools {
+        if name == spec.name {
+            if params.get("arguments") is .Some(args) { return tool_arguments(spec, args, binding) }
+            let empty = std.json.Doc.parse("{}") ?? return .None
+            return tool_arguments(spec, empty.root(), binding)
+        }
+    }
+    .None
+}

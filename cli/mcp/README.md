@@ -14,3 +14,5 @@ The Blood `mcp` and `mcp.stdio` packages handle protocol negotiation and newline
 Results are JSON in text content. Tool calls cannot run SQL, inspect rows, read object bodies, trigger jobs, change ports or access cloud accounts. Fixed names and routes still describe your application. Use trusted clients and a trusted loopback listener; possession of a local port is not an identity check. The server is separate from dashboard HTTP and has no hosted control-plane tools.
 
 `bash tests/debug.sh` exercises a protocol handshake, all four tools and rejection cases against a live local storefront. After changing the observer, also run `(cd cli/mcp && blood --frozen check && blood --frozen lint)`.
+
+The explicitly enabled [Pub/Sub operator](../../docs/pubsub-operator.md#stdio) is a separate executable and tool catalog. `mcp --pubsub` can change synthetic local broker data after confirmation; plain `mcp` cannot.
