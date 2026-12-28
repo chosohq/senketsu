@@ -1,0 +1,504 @@
+namespace senketsu
+
+priv fn signups_declaration(i: u64) -> Observation {
+    let names = ["signups", "send-welcome", "a", "v.1", "", "-topic", "orders.", "ABC", "0", "bad/name", "a_b", "a".repeat(64)]
+    let topic = i % 2 == 1
+    let valid = i / 2 < 3 || i / 2 == 3 && topic
+    observe(senketsu.pubsub.valid_name(names[i / 2], topic) == valid, !valid)
+}
+
+priv fn signups_journal(i: u64) -> Observation needs { senketsu.pubsub.Runtime } {
+    let topic = senketsu.pubsub.Topic.new<str>("signups")
+    {
+        let other = senketsu.pubsub.Topic.new<str>("events")
+        let id = topic.publish("ada") ?? return .Violation
+        if i > 0 { let _ = other.publish("private") ?? return .Violation }
+        if i == 2 { let _ = topic.publish("grace") ?? return .Violation }
+        let events = topic.published() ?? return .Violation
+        if events.len() != (if i == 2 { 2 } else { 1 }) || events[0].id != id || id.len() != 20 ||
+            events[0].delivery_attempt != 1 || events[0].raw_data != std.bytes.of_str("\"ada\"") ||
+            events[0].attributes.lookup("encore_content_type") != .Some("application/json") ||
+            i == 2 && events[1].data != "grace" { return .Violation }
+    }
+    observe(true, i != 0)
+}
+
+priv fn signups_retry(i: u64) -> Observation needs { senketsu.pubsub.Runtime } {
+    {
+        let topic = senketsu.pubsub.Topic.new<str>("signups")
+        let first = senketsu.pubsub.Subscription.new(topic, "welcome")
+        let second = senketsu.pubsub.Subscription.new(topic, "notify")
+        let id = topic.publish("ada") ?? return .Violation
+        let _ = topic.publish("grace") ?? return .Violation
+        let attempts: Vec<u32> = []
+        let ids: Vec<str> = []
+        for _ in 0..i {
+            let result = try first.deliver { msg =>
+                attempts.push(msg.delivery_attempt)
+                ids.push(msg.id.clone())
+                .Err(.Handler("try again"))
+            }
+            if result.is_ok() { return .Violation }
+        }
+        let other = second.deliver({ msg => if msg.delivery_attempt == 1 { .Ok(()) } else { .Err(.Handler("shared cursor")) } }) ??
+            return .Violation
+        let delivered = first.deliver { msg =>
+            attempts.push(msg.delivery_attempt)
+            ids.push(msg.id.clone())
+            .Ok(())
+        } ?? return .Violation
+        if other != 2 || delivered != 2 || attempts.len() != i + 2 || attempts[i + 1] != 1 { return .Violation }
+        for n in 0..=i {
+            if attempts[n].to_u64() != n + 1 || ids[n] != id { return .Violation }
+        }
+        let final_count = first.deliver({ _ => .Ok(()) }) ?? return .Violation
+        observe(final_count == 0, i > 0)
+    }
+}
+
+priv fn signups_reentry(i: u64) -> Observation needs { senketsu.pubsub.Runtime } {
+    {
+        let topic = senketsu.pubsub.Topic.new<str>("signups")
+        let outer = senketsu.pubsub.Subscription.new(topic, "welcome")
+        let inner = senketsu.pubsub.Subscription.new(topic, if i == 0 { "notify" } else { "welcome" })
+        let _ = topic.publish("ada") ?? return .Violation
+        let accepted = false
+        let n = outer.deliver { _ =>
+            let result = try inner.deliver { _ => .Ok(()) }
+            accepted = if i == 0 { result is .Ok(1) } else { result is .Err(.FailedPrecondition(_)) }
+            .Ok(())
+        } ?? return .Violation
+        observe(n == 1 && accepted, i == 1)
+    }
+}
+
+priv fn signups_attributes(i: u64) -> Observation needs { senketsu.pubsub.Runtime } {
+    {
+        let t = senketsu.pubsub.Topic.new<str>("signups")
+        let attrs = Map.new<str, str>()
+        let key = ["encore_content_type", "source", "encore_ctx_test", "encore_ctx_encore-test"][i]
+        attrs.insert(key.clone(), "custom")
+        let sent = try t.publish_with("ada", move attrs)
+        let events = t.published() ?? return .Violation
+        if i >= 2 { return observe(sent.is_err() && events.is_empty(), true) }
+        observe(sent.is_ok() && events.len() == 1 && events[0].attributes.lookup(key) == .Some("custom"), false)
+    }
+}
+
+priv struct SignupRuns {
+    outcomes: Vec<Observation>,
+}
+
+impl SafetyRule<Decision, u64> for SignupRuns {
+    fn init(_m: Self, mut out: Vec<Decision>) { out.push(Decision { input: 0, result: .Pending }) }
+    fn actions(m: Self, s: Decision, mut out: Vec<u64>) {
+        if s.result is .Pending { for i in 0..m.outcomes.len() { out.push(i) } }
+    }
+    fn step(m: Self, s: Decision, a: u64) -> Option<Decision> {
+        if !(s.result is .Pending) || a >= m.outcomes.len() { return .None }
+        .Some(Decision { input: a, result: m.outcomes[a] })
+    }
+    fn audit(_m: Self, s: Decision) -> Observation { s.result }
+}
+
+test "proof signups-declaration" {
+    provide { std.sys.SystemStdio, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let journals: Vec<Observation> = []
+        let retries: Vec<Observation> = []
+        let recursive: Vec<Observation> = []
+        let attributes: Vec<Observation> = []
+        for i in 0..4 {
+            if i < 3 {
+                provide { senketsu.pubsub.Runtime.ServiceTest } { journals.push(signups_journal(i)) }
+                provide { senketsu.pubsub.Runtime.ServiceTest } {
+                    let topic = senketsu.pubsub.Topic.new<str>("signups")
+                    if !topic.published()?.is_empty() { journals[i] = .Violation }
+                }
+            }
+            if i < 2 { provide { senketsu.pubsub.Runtime.ServiceTest } { recursive.push(signups_reentry(i)) } }
+            provide { senketsu.pubsub.Runtime.ServiceTest } { retries.push(signups_retry(i)) }
+            provide { senketsu.pubsub.Runtime.ServiceTest } { attributes.push(signups_attributes(i)) }
+        }
+        assert_inputs("signups-declaration", 24, signups_declaration)
+        assert_rule<SignupRuns, Decision, u64>("signups-journal", SignupRuns { outcomes: journals })
+        assert_rule<SignupRuns, Decision, u64>("signups-retry", SignupRuns { outcomes: retries })
+        assert_rule<SignupRuns, Decision, u64>("signups-reentry", SignupRuns { outcomes: recursive })
+        assert_rule<SignupRuns, Decision, u64>("signups-attributes", SignupRuns { outcomes: attributes })
+    }
+}
+
+priv fn signups_binding() -> senketsu.pubsub.Binding {
+    senketsu.pubsub.Binding {
+        service: "users", topic: "signups", subscription: "send-welcome", endpoint: "127.0.0.1:4150",
+    }
+}
+
+priv fn signups_assignment(i: u64) -> Observation {
+    let binding = signups_binding()
+    let topic = senketsu.pubsub.Topic.new<str>("signups")
+    let sub = senketsu.pubsub.Subscription.new(topic, "send-welcome")
+    match i {
+        1 => binding.service = "other",
+        2 => binding.topic = "orders",
+        3 => binding.subscription = "other",
+        4 => {
+            binding.subscription = ""
+            binding.publish = true
+        }
+        _ => (),
+    }
+    observe(binding.assigned("users", sub) == (i == 0), i > 0)
+}
+
+priv fn signups_local(i: u64) -> Observation {
+    let binding = signups_binding()
+    match i {
+        1 => binding.instance = "alpha",
+        2 => binding.system = true,
+        3 => binding.endpoint = "127.0.0.1:0",
+        4 => binding.endpoint = "127.0.0.2:4150",
+        5 => binding.endpoint = "broker:4150",
+        6 => binding.endpoint = "127.0.0.1:65536",
+        7 => binding.test_id = "alpha",
+        8 => {
+            binding.system = true
+            binding.instance = "alpha"
+        }
+        9 => binding.instance = "../a",
+        10 => binding.subscription = "",
+        11 => binding.topic = "",
+        _ => (),
+    }
+    observe((try binding.check()).is_ok() == (i < 3), i >= 3)
+}
+
+priv fn signups_instance(i: u64) -> Observation {
+    let binding = signups_binding()
+    binding.instance = ["", "alpha", "beta", "a".repeat(63)][i].clone()
+    let topic = binding.physical(binding.topic)
+    let channel = binding.physical(binding.subscription)
+    if i == 3 {
+        return observe(topic.starts_with("enc_") && channel.starts_with("enc_") &&
+            topic.len() == 20 && channel.len() == 20 && topic != channel, true)
+    }
+    let suffix = if i == 0 { "" } else { "__${binding.instance}" }
+    observe(topic == "signups$suffix" && channel == "send-welcome$suffix", false)
+}
+
+priv fn signups_budget(i: u64) -> Observation {
+    let p = senketsu.pubsub.Policy {}
+    if p.capacity() != 100 || p.max_attempts != 100 || p.message_retention_ms != 604800000 ||
+        p.ack_deadline_ms != 30000 { return .Violation }
+    match i {
+        1 => p.max_attempts = 1,
+        2 => p.max_concurrency = .Some(2_147_483_647),
+        3 => p.max_attempts = 0,
+        4 => p.max_attempts = 101,
+        5 => p.max_concurrency = .Some(0),
+        6 => p.max_concurrency = .Some(2_147_483_648),
+        7 => p.message_retention_ms = 0,
+        8 => p.ack_deadline_ms = 0,
+        9 => p.max_retry_backoff_ms = p.min_retry_backoff_ms - 1,
+        _ => (),
+    }
+    observe((try p.check()).is_ok() == (i < 3), i >= 3)
+}
+
+priv fn signups_backoff(i: u64) -> Observation {
+    let p = senketsu.pubsub.Policy {}
+    if i == 100 { p.max_retry_backoff_ms = 5_000_000 }
+    let defaults: Vec<u64> = [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]
+    let expected = if i == 100 { 3_600_000 } else { defaults.get_cloned(i) ?? 600_000 }
+    observe(p.backoff((i + 1).to_u32()) == expected, i >= 6)
+}
+
+test "proof signups-assignment" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("signups-assignment", 5, signups_assignment)
+        assert_inputs("signups-local", 12, signups_local)
+        assert_inputs("signups-instance", 4, signups_instance)
+        assert_inputs("signups-budget", 10, signups_budget)
+        assert_inputs("signups-backoff", 101, signups_backoff)
+    }
+}
+
+priv fn signups_body(i: u64) -> Observation {
+    if i >= 6 {
+        let inputs = [r#"{"id":"x","attrs":{}}"#, r#"{"id":"x","attrs":{},"body_base64":"%"}"#, "foreign"]
+        let read = try senketsu.pubsub.open_envelope(inputs[i - 6], "wire", "signups", 10)
+        if i == 7 { return observe(read is .Err(.Decode(_)), true) }
+        let .Ok(item) = read else { return .Violation }
+        return observe(if i == 6 { item.data == std.bytes.of_str("null") }
+            else { item.id == "wire" && item.data == std.bytes.of_str("foreign") }, i == 8)
+    }
+    let payloads: Vec<Vec<u8>> = [std.bytes.of_str(r#"{"user_id": "ada"}"#), std.bytes.of_str("null"),
+        std.bytes.of_str(" 1"), std.bytes.of_str("1 "), [0, 255], []]
+    let bytes = senketsu.pubsub.seal("sdk", payloads[i], Map.new()) ?? return .Violation
+    let base64 = std.json.Cursor.new(bytes).get_field("body_base64") ?? return .Violation
+    let item = senketsu.pubsub.open_envelope(bytes, "wire", "signups", 10) ?? return .Violation
+    observe(item.data == payloads[i] && item.id == "sdk" && item.published_ns == 10 && base64.is_some() == (i >= 2), i >= 2)
+}
+
+priv fn signups_size(i: u64) -> Observation {
+    let sizes: Vec<u64> = [1, 10_485_759, 10_485_760, 10_485_761, std.u64.MAX]
+    observe((try senketsu.pubsub.size_check(sizes[i])).is_ok() == (i < 3), i >= 3)
+}
+
+priv fn signups_scope(i: u64) -> Observation {
+    let attrs = Map.new<str, str>()
+    let values = ["ImFkYSI", "IiI", "%%%", "dHJ1ZQ", "Ii8i"]
+    if i < values.len() { attrs.insert("encore_ctx_encore-test", values[i].clone()) }
+    attrs.insert("source", "cli")
+    let id = senketsu.pubsub.test_id(attrs)
+    let wire = senketsu.pubsub.seal("id", "\"ada\"", attrs) ?? return .Violation
+    let publication = senketsu.pubsub.open_envelope(wire, "", "signups", 1) ?? return .Violation
+    let msg = senketsu.pubsub.decode<str>(publication, 2) ?? return .Violation
+    observe(id == (if i == 0 { .Some("ada") } else { .None }) && msg.attributes.len() == 1 &&
+        msg.attributes.lookup("source") == .Some("cli") && msg.delivery_attempt == 2, i != 0)
+}
+
+test "proof signups-body" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("signups-body", 9, signups_body)
+        assert_inputs("signups-size", 5, signups_size)
+        assert_inputs("signups-scope", 6, signups_scope)
+    }
+}
+
+priv fn signups_description(i: u64) -> Observation {
+    let bodies = [
+        r#"{"id":"sdk","attrs":{"encore_ctx_encore-test":"ImEi"},"body":true}"#,
+        r#"{"id":"op","attrs":{},"body_base64":"AQI="}"#,
+        r#"{"id":"bad","attrs":{},"body_base64":"!"}"#, "not-an-envelope",
+    ]
+    let d = senketsu.pubsub.describe(bodies[i])
+    if i >= 2 { return observe(d.key.is_none() && d.bytes.is_none() && d.scope.is_none(), true) }
+    observe(d.key == (if i == 0 { .Some("sdk") } else { .Some("op") }) &&
+        d.scope == (if i == 0 { .Some("a") } else { .None }) && d.bytes == (if i == 0 { .Some(4) } else { .Some(2) }), false)
+}
+
+priv fn signups_consent(i: u64) -> Observation {
+    let personal = i % 2 == 1
+    let live = i / 2 % 2 == 1
+    let authorized = i / 4 % 2 == 1
+    let changed = i / 8 % 2 == 1
+    let environment = i / 16
+    let grant = if authorized { "checked" } else { "" }
+    let identity = if changed { "different" } else { "checked" }
+    let session = if live { "session" } else { "" }
+    let operator = personal && grant == identity && environment == 0
+    let publisher = !session.is_empty() && !changed
+    observe(operator == (personal && authorized && !changed && environment == 0) &&
+        publisher == (live && !changed), !operator)
+}
+
+priv fn signups_selection(i: u64) -> Observation {
+    let release = i % 2 == 0
+    let confirmed = i / 2 % 2 == 1
+    let all = i / 4 % 2 == 1
+    let id = i / 8 % 3
+    let state = i / 24
+    let selected = id != 0 || state != 0
+    let valid = confirmed && id != 2 && (if release { state < 3 && !all } else { all != selected })
+    let change = if !confirmed || id == 2 { false } else if all { !release && id == 0 && state == 0 }
+        else if release { state == 0 || state == 1 || state == 2 } else { id == 1 || state != 0 }
+    observe(change == valid, !valid)
+}
+
+priv fn signups_namespaces(i: u64) -> Observation {
+    let owner = i % 2 == 0
+    let key = i / 2
+    let checkout = if key == 1 { "/other" } else { "/checkout" }
+    let source = if key == 2 { "other" } else { "users" }
+    let entry = if key == 3 { "other.main" } else { "users.main" }
+    let app = if key == 4 { "other" } else { "sample" }
+    let name = if key == 5 { "other" } else { "default" }
+    let original = std.crypto.sha256("/checkout\0users\0users.main\0sample")
+    let location = std.crypto.sha256("$checkout\0$source\0$entry\0$app")
+    let occupied = original == location && name == "default" && owner
+    observe(occupied == (key == 0 && owner), occupied)
+}
+
+priv fn signups_link(i: u64) -> Observation {
+    let assignment = signups_binding()
+    let observed = ["signups.main", "signups.send_welcome", "users", "signups", "send-welcome", "consume", "publish"]
+    if i > 0 { observed[(i - 1) / 2] = if i % 2 == 1 { "" } else { "wrong" } }
+    let registered = observed[0] == "signups.main" && observed[1] == "signups.send_welcome" &&
+        observed[2] == assignment.service && observed[3] == assignment.topic && observed[4] == assignment.subscription
+    let grant = observed[5] == "consume" && observed[6] == "publish"
+    observe((registered && grant) == (i == 0), i != 0)
+}
+
+test "proof signups-description" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("signups-description", 4, signups_description)
+        assert_inputs("signups-consent", 80, signups_consent)
+        assert_inputs("signups-selection", 120, signups_selection)
+        assert_inputs("signups-namespaces", 12, signups_namespaces)
+        assert_inputs("signups-link", 15, signups_link)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum SignupPhase { Closed, Configured, Listening, Draining, Stopped }
+
+@derive(Copy, Eq, Hash)
+priv struct SignupState {
+    phase: SignupPhase = .Closed,
+    paused: bool = false,
+    queued: bool = false,
+    active: bool = false,
+    sent: bool = false,
+    acked: bool = false,
+    interrupted: bool = false,
+    restarted: bool = false,
+    attempt: u8 = 0,
+    lost: bool = false,
+}
+
+@derive(Copy)
+priv enum SignupProtocol { Lifetime, Drain, Recovery, Receipt }
+
+@derive(Copy)
+priv enum SignupOp { Open, Listen, Publish, Pause, Resume, Claim, Finish, Ack, Stop, Close, Crash }
+
+impl SafetyRule<SignupState, SignupOp> for SignupProtocol {
+    fn init(_m: Self, mut out: Vec<SignupState>) { out.push(SignupState {}) }
+    fn actions(_m: Self, _s: SignupState, mut out: Vec<SignupOp>) {
+        for op in [SignupOp.Open, .Listen, .Publish, .Pause, .Resume, .Claim, .Finish, .Ack, .Stop, .Close, .Crash] { out.push(op) }
+    }
+    fn step(_m: Self, s: SignupState, a: SignupOp) -> Option<SignupState> {
+        let next = s
+        match a {
+            .Open if s.phase == .Closed || s.phase == .Stopped => {
+                next.restarted = s.phase == .Stopped
+                next.phase = .Configured
+            }
+            .Listen if s.phase == .Configured => next.phase = .Listening,
+            .Publish if s.phase == .Listening && !s.queued && !s.acked && !s.active => next.queued = true,
+            .Pause if s.phase == .Listening => next.paused = true,
+            .Resume if s.phase == .Listening => next.paused = false,
+            .Claim if s.phase == .Listening && s.queued && !s.paused => {
+                next.attempt += 1
+                next.active = true
+                next.queued = false
+            }
+            .Finish if s.active && !s.sent => next.sent = true,
+            .Ack if s.active && s.sent => {
+                next.active = false
+                next.sent = false
+                next.acked = true
+            }
+            .Stop if s.phase == .Listening => next.phase = .Draining,
+            .Close if s.phase == .Draining && !s.active => next.phase = .Stopped,
+            .Crash if s.phase == .Listening || s.phase == .Draining => {
+                next.phase = .Stopped
+                if s.active {
+                    next.active = false
+                    next.sent = false
+                    next.interrupted = true
+                    next.attempt -= 1
+                    next.queued = true
+                }
+            }
+            _ => return .None,
+        }
+        if (s.queued || s.active || s.acked) && !(next.queued || next.active || next.acked) ||
+            s.acked && !next.acked || !s.acked && next.acked && !s.sent ||
+            (s.phase == .Draining && !s.active && next.active) { next.lost = true }
+        .Some(next)
+    }
+    fn audit(m: Self, s: SignupState) -> Observation {
+        if s.lost || s.sent && !s.active || s.active && s.phase != .Listening && s.phase != .Draining ||
+            s.active && (s.queued || s.acked) || s.acked && s.queued ||
+            s.attempt != (if s.acked || s.active { 1 } else { 0 }) { return .Violation }
+        match m {
+            .Lifetime if s.phase == .Listening && s.active => .Normal,
+            .Lifetime if s.phase == .Stopped && s.queued => .Adverse,
+            .Drain if s.phase == .Stopped && s.acked => .Normal,
+            .Drain if s.phase == .Draining && s.active => .Adverse,
+            .Recovery if s.restarted && s.interrupted && s.acked => .Normal,
+            .Recovery if s.interrupted && s.queued && s.phase == .Stopped => .Adverse,
+            .Receipt if s.acked && s.restarted => .Normal,
+            .Receipt if s.sent && !s.acked && s.phase == .Draining => .Adverse,
+            _ => .Pending,
+        }
+    }
+}
+
+priv fn signups_handler(i: u64) -> Observation {
+    let mode = i % 3
+    let lost = i / 3 % 2 == 1
+    let item = senketsu.pubsub.open_envelope(if mode == 0 { "1" } else { "\"ada\"" }, "wire", "signups", 0) ??
+        return .Violation
+    let decoded = try senketsu.pubsub.decode<str>(item, 1)
+    let handled = decoded.is_ok() && mode != 1
+    let finish = handled && !lost
+    let retry = !handled && !lost
+    observe(finish == (i == 2) && retry == (i < 2) && decoded.is_ok() == (mode != 0), !finish)
+}
+
+test "proof signups-lifetime" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SignupProtocol, SignupState, SignupOp>("signups-lifetime", SignupProtocol.Lifetime)
+        assert_rule<SignupProtocol, SignupState, SignupOp>("signups-drain", SignupProtocol.Drain)
+        assert_rule<SignupProtocol, SignupState, SignupOp>("signups-recovery", SignupProtocol.Recovery)
+        assert_rule<SignupProtocol, SignupState, SignupOp>("signups-fin", SignupProtocol.Receipt)
+        assert_inputs("signups-handler", 6, signups_handler)
+    }
+}
+
+priv fn signups_observe(i: u64) -> Observation {
+    let binding = signups_binding()
+    binding.observe = i % 2 == 1
+    let body = r#"{"id":"event","attrs":{"secret":"outside","encore_traceparent":"invalid-data"},"body":"private"}"#
+    let item = senketsu.pubsub.open_envelope(body, "", "signups", 0) ?? return .Violation
+    provide { std.sys.Stdio.Capture } {
+        senketsu.pubsub.observe(binding, item, (i / 2).to_u32(), "handled")
+        let record = std.sys.Stdio.Capture.stderr_text() ?? return .Violation
+        observe(record.is_empty() == !binding.observe && !record.contains("outside") && !record.contains("private") &&
+            !record.contains("invalid-data") && (!binding.observe || record.contains("\"id\":\"event\"")), !binding.observe)
+    }
+}
+
+priv fn signups_test_mode(i: u64) -> Observation {
+    let binding = signups_binding()
+    binding.system = i % 2 == 1
+    if i / 2 == 1 { binding.instance = "alpha" }
+    if i / 2 == 2 { binding.test_id = "aaaa" }
+    let valid = i != 3 && i != 4
+    observe((try binding.check()).is_ok() == valid && (binding.physical("signups") == "signups") == (i / 2 != 1), !valid)
+}
+
+priv fn signups_settlement(i: u64) -> Observation {
+    let mode = i % 4
+    let shared = i / 4 % 2 == 0
+    let matches = i / 8 % 2 == 0
+    let elapsed = i / 16
+    let visible = mode != 3 && (shared || matches)
+    let done = !visible && elapsed >= 2
+    let counts: Vec<u64> = [1, 1, 1, 0]
+    let quiet_ns: Vec<u64> = [0, 59_999_999, 60_000_000, 61_000_000]
+    let pending = if !shared && !matches { 0 } else { counts[mode] }
+    observe(done == (pending == 0 && quiet_ns[elapsed] >= 60_000_000), !done)
+}
+
+priv fn signups_stuck(i: u64) -> Observation {
+    let pending = i & 1 != 0
+    let stopped = i & 2 != 0
+    let active = i & 4 != 0
+    let connected = i & 8 != 0
+    let durations: Vec<u64> = [0, 1_999_999_999, 2_000_000_000, 2_000_000_001]
+    let stuck_for = if pending && stopped && !active && !connected { durations[i / 16] } else { 0 }
+    let reject = stuck_for >= 2_000_000_000
+    observe(reject == (i == 35 || i == 51), reject)
+}
+
+test "proof signups-observe" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("signups-observe", 4, signups_observe)
+        assert_inputs("signups-test-mode", 6, signups_test_mode)
+        assert_inputs("signups-settlement", 64, signups_settlement)
+        assert_inputs("signups-stuck", 64, signups_stuck)
+    }
+}

@@ -1,0 +1,95 @@
+namespace senketsu.pubsub
+
+@derive(Copy)
+priv struct Cursor {
+    position: u64 = 0,
+    attempt: u32 = 0,
+    busy: bool = false,
+}
+
+priv struct Journal {
+    items: Vec<Publication> = [],
+    cursors: Map<str, Cursor> = Map.new(),
+}
+
+pub layer Runtime.ServiceTest: Runtime needs { std.sys.Random, std.sys.Clock } {
+    let state: std.sync.Mutex<Journal> = std.sync.Mutex.new(Journal {})
+
+    fn send(topic: str, move bytes: Vec<u8>, move attributes: Map<str, str>) -> str fails { Error } {
+        let id = message_id()?
+        let item = Publication {
+            id: id.clone(), topic: topic.clone(), data: bytes, attributes, published_ns: std.sys.Clock.wall().ns,
+        }
+        state.with { mut journal => journal.items.push(move item) }
+        id
+    }
+
+    fn published(topic: str) -> Vec<Publication> {
+        state.with { journal =>
+            let found: Vec<Publication> = []
+            for item in journal.items {
+                if item.topic == topic { found.push(item.clone()) }
+            }
+            move found
+        }
+    }
+
+    fn take(topic: str, subscription: str) -> Option<(Publication, u32)> fails { Error } {
+        let result = state.with<Journal, Result<Option<(Publication, u32)>, Error>> { mut journal =>
+            let key = "$topic/$subscription"
+            let cursor = journal.cursors.lookup(key) ?? Cursor {}
+            if cursor.busy { return .Err(.FailedPrecondition("already delivering this subscription")) }
+            while cursor.position < journal.items.len() && journal.items[cursor.position].topic != topic {
+                cursor.position += 1
+            }
+            if cursor.position == journal.items.len() { return .Ok(.None) }
+            cursor.attempt = cursor.attempt.saturating_add(1)
+            cursor.busy = true
+            let next = (journal.items[cursor.position].clone(), cursor.attempt)
+            journal.cursors.insert(move key, move cursor)
+            .Ok(.Some(move next))
+        }
+        result?
+    }
+
+    fn complete(topic: str, subscription: str, success: bool) {
+        state.with { mut journal =>
+            let key = "$topic/$subscription"
+            let cursor = journal.cursors.lookup(key) ?? return
+            if !cursor.busy { return }
+            if success {
+                cursor.position += 1
+                cursor.attempt = 0
+            }
+            cursor.busy = false
+            journal.cursors.insert(move key, move cursor)
+        }
+    }
+}
+
+pub fn Topic.published<T: std.Json>(topic: Topic<T>) -> Vec<Message<T>> needs { Runtime } fails { Error } {
+    let messages: Vec<Message<T>> = []
+    for item in Runtime.published(topic.name)? {
+        let msg = decode<T>(item, 1)?
+        msg.attributes = item.attributes.clone()
+        messages.push(move msg)
+    }
+    move messages
+}
+
+@inline
+pub fn Subscription.deliver<T: std.Json>(
+    sub: Subscription<T>, handler: (Message<T>) -> Result<(), Error> from { handler }
+) -> u64 needs { Runtime } fails { Error } {
+    let count: u64 = 0
+    while Runtime.take(sub.topic.name, sub.name)? is .Some(pair) {
+        let (item, attempt) = pair
+        {
+            errdefer Runtime.complete(sub.topic.name, sub.name, false)
+            sub.invoke(item, attempt, handler)?
+        }
+        Runtime.complete(sub.topic.name, sub.name, true)
+        count += 1
+    }
+    count
+}

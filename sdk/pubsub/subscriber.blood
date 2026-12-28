@@ -1,0 +1,161 @@
+namespace senketsu.pubsub
+
+priv fn keep_lease(client: nsq.Consumer, receipt: nsq.Receipt, done: std.sync.Latch, budget_ms: u64)
+    -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let until = std.sys.Clock.now().saturating_add(budget_ms.saturating_mul(1_000_000))
+    loop {
+        let deadline = client.deadline(receipt) ?? return false
+        if deadline >= until { return true }
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return false }
+        if done.wait_timeout(std.time.nanos(left / 2)) { return true }
+        if std.sys.Clock.now() >= until || (client.touch(receipt) ?? .Stale) != .Sent { return false }
+    }
+}
+
+@inline
+priv fn dispatch<T: std.Json>(
+    binding: Binding, delivery: nsq.Delivery,
+    handler: (Message<T>) -> Result<(), Error> from { handler }
+) -> bool needs { std.sys.Stdio } {
+    let item = open_envelope(delivery.body, delivery.id, binding.topic, delivery.timestamp) ?? return false
+    let attempt = delivery.attempts.to_u32()
+    let message = decode<T>(item, attempt) ?? {
+        observe(binding, item, attempt, "decode-error")
+        return false
+    }
+    let success = handler(message).is_ok()
+    observe(binding, item, attempt, if success { "handled" } else { "handler-error" })
+    success
+}
+
+@inline
+priv fn deliver_one<T: std.Json>(
+    binding: Binding, client: nsq.Consumer, delivery: nsq.Delivery,
+    handler: (Message<T>) -> Result<(), Error> from { handler }
+) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let done = std.sync.Latch.new(1)
+    let receipt = delivery.receipt
+    let budget = std.num.max<u64>(3_600_000, binding.policy.ack_deadline_ms)
+    let (success, renewed) = scope {
+        let heartbeat = fork { keep_lease(client, receipt, done, budget) }
+        let success = dispatch<T>(binding, delivery, handler)
+        done.count_down()
+        (success, heartbeat.join_ok())
+    }
+    if !renewed {
+        client.abandon(receipt)
+        return
+    }
+    let sent = if success { try client.finish(receipt) }
+        else { try client.requeue(receipt, binding.policy.backoff(delivery.attempts.to_u32())) }
+    if !(sent is .Ok(.Sent)) { std.sys.Stdio.eprintln("Pub/Sub receipt lost") }
+}
+
+priv fn next_delivery(client: nsq.Consumer, watcher: std.sys.SignalWatcher, active: std.sync.Atomic<u64>,
+    capacity: u64) -> Option<nsq.Delivery>
+    needs { std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let failures: u64 = 0
+    while (std.sys.Signals.try_recv(watcher) ?? fail Error.Unavailable("signal watch failed")).is_none() {
+        if active.load(.Acquire) >= capacity {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        let stopped = false
+        let watch_failed = false
+        let done = std.sync.Latch.new(1)
+        let outcome = scope {
+            let pull = fork {
+                defer done.count_down()
+                try client.poll(std.u64.MAX)
+            }
+            while !done.wait_timeout(std.time.millis(20)) {
+                let signal = try std.sys.Signals.try_recv(watcher)
+                if !(signal is .Ok(.None)) {
+                    stopped = true
+                    watch_failed = signal.is_err()
+                    std.tasks.scope_token().cancel()
+                    break
+                }
+            }
+            pull.join_ok()
+        }
+        if stopped {
+            if outcome is .Ok(.Some(item)) { client.abandon(item.receipt) }
+            if watch_failed { fail Error.Unavailable("signal watch failed") }
+            break
+        }
+        let .Ok(item) = move outcome else {
+            failures += 1
+            if failures >= 10 { fail Error.Unavailable("NSQ subscription unavailable") }
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        }
+        failures = 0
+        let .Some(delivery) = move item else {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        if (std.sys.Signals.try_recv(watcher) ?? fail Error.Unavailable("signal watch failed")).is_some() {
+            client.abandon(delivery.receipt)
+            break
+        }
+        return .Some(move delivery)
+    }
+    .None
+}
+
+@inline
+pub fn run<T: std.Json + std.Shareable>(
+    service: str, sub: Subscription<T>, handler: (Message<T>) -> Result<(), Error> from { handler }
+) needs { std.sys.Env, std.sys.Signals, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+          std.sys.Process }
+    fails { Error } {
+    let binding = Binding.load()?
+    if !binding.assigned(service, sub) { fail .Invalid("subscription not assigned to this service") }
+    let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail Error.Unavailable("signal watch failed")
+    defer watcher.close() ?? ()
+    let capacity = binding.policy.capacity()
+    if capacity == 0 { fail .Invalid("invalid subscription capacity") }
+    let client = nsq.Consumer.new([binding.endpoint.clone()], binding.physical(sub.topic.name),
+        binding.physical(sub.name), capacity) ?? fail Error.Invalid("invalid NSQ subscription")
+    defer nsq.Consumer.close(move client)
+    let inbox = std.sync.Channel.unbounded<nsq.Delivery>()
+    defer inbox.release()
+    let stopped = std.sync.Atomic.new(false)
+    let active = std.sync.Atomic.new<u64>(0)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let failed = false
+        loop {
+            let next = try next_delivery(client, watcher, active, capacity)
+            if next.is_err() { failed = true; break }
+            let .Ok(.Some(delivery)) = move next else { break }
+            let running = active.fetch_add(1, .AcqRel)
+            if workers.len() <= running && workers.len() < capacity {
+                let worker = fork {
+                    while (try inbox.recv()) is .Ok(item) {
+                        if stopped.load(.Acquire) { client.abandon(item.receipt) }
+                        else { deliver_one<T>(binding, client, item, handler) }
+                        let _ = active.fetch_sub(1, .Release)
+                    }
+                }
+                workers.push(move worker)
+            }
+            if inbox.try_send(move delivery).is_err() { failed = true; break }
+        }
+        stopped.store(true, .Release)
+        inbox.close()
+        let drained = std.sync.Latch.new(1)
+        let guard = fork {
+            if !drained.wait_timeout(std.time.millis(5000)) {
+                std.sys.Stdio.eprintln("Pub/Sub handler drain deadline exceeded")
+                std.sys.Process.exit(1)
+            }
+        }
+        for worker in move workers { worker.join_ok() }
+        drained.count_down()
+        guard.join_ok()
+        if failed { fail Error.Unavailable("subscription intake stopped unexpectedly") }
+    }
+}

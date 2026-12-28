@@ -1,0 +1,102 @@
+namespace pubsubd
+
+priv fn registration() -> Registration {
+    Registration {
+        service: "users", topic: "signups", subscription: "send-welcome", entry: "signups.main",
+        binding: "signups.welcome", handler: "signups.send_welcome", payload: "signups.SignupEvent",
+        ack_deadline_ms: 30000, message_retention_ms: 604800000, min_retry_backoff_ms: 10000,
+        max_retry_backoff_ms: 600000, max_attempts: 100, max_concurrency: .None,
+    }
+}
+
+test "native signup admission rejects a changed catalog or missing startup grant" {
+    let source = "examples/signups"
+    let r = registration()
+    let text = r#"{"app":"signups","services":[{"name":"users","calls":[]}],"resources":[{"kind":"topic","name":"signups","service":"users","detail":"json:standard"},{"kind":"subscription","name":"send-welcome","service":"users","detail":"signups"}],"uses":[{"kind":"topic","name":"signups","service":"users","action":"publish"},{"kind":"subscription","name":"send-welcome","service":"users","action":"consume"}],"source":{"version":1,"root":"examples/signups","registrations":[REG]}}"#
+        .replace("REG", std.json.encode(r))
+    assert check_registration(text, source, r.entry)?.handler == r.handler
+    for (from, to) in [("consume", "publish"), ("json:standard", "raw:standard"), ("signups.main", "wrong.main"),
+                       ("examples/signups", "other"), ("signups.send_welcome", ""), ("604800000", "0")] {
+        assert (try check_registration(text.replace(from, to), source, r.entry)).is_err()
+    }
+    for name in ["", "../other", ".", "bad/name", "other.test", "BAD", "a".repeat(64)] {
+        assert (try parse(["run", "-n", name.clone()])).is_err()
+    }
+    assert (try parse(["run", "-n", "a", "-n", "b"])).is_err()
+    let invocation = parse(["exec", "--namespace", "other", "--", "publish", "-n"])?
+    assert invocation.namespace_name == "other" && invocation.tail == ["--", "publish", "-n"]
+}
+
+test "native signup operators require a local private opt-in and the same namespace and catalog" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let state = State { path: dir.path(), fingerprint: "first" }
+        let changed = State { path: dir.path(), fingerprint: "next" }
+        provide { std.sys.Env.Test } {
+            assert (try state.authorize()).is_err()
+            state.put("operator", state.fingerprint)?
+            state.authorize()?
+            assert (try changed.authorize()).is_err()
+            for name in ["SENKETSU_PREVIEW_HOST", "SENKETSU_RUNTIME", "SENKETSU_REDACT", "SENKETSU_BIND_ALL",
+                         "SENKETSU_SQL", "ENCORE_INFRA_CONFIG_PATH", "SENKETSU_TARGET", "SENKETSU_SECURITY_PROFILE"] {
+                std.sys.Env.Test.set(name, "1")
+                assert (try state.authorize()).is_err()
+                std.sys.Env.Test.unset(name)
+            }
+            state.put("operator", "")?
+            assert (try state.authorize()).is_err()
+        }
+    }
+}
+
+test "operator direct publish and selectors are durable, isolated and structural" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let opts = nsq.Options { dir: dir.join("primary")? }
+        let r = registration()
+        let id = ""
+        {
+            let b = nsq.Broker.open(opts)?
+            defer nsq.Broker.close(move b)
+            r.configure(b)?
+            let _ = operate(b, r, ["pause", "signups", "send-welcome", "--confirm"])?
+            let sent = operate(b, r, ["publish", "signups", r#"{"user_id":"private-name"}"#, "--attr", "source=cli", "--confirm"])?
+            id = std.json.Cursor.new(sent).field("id")?.as_str()?
+            assert id.len() == 24 && sent.contains("send-welcome")
+            let detail = b.message(1)? ?? fail problem("missing published message")
+            let attrs = std.json.Cursor.new(detail.body).field("attrs")?.decode<Map<str, str>>()?
+            assert attrs.len() == 1 && attrs.lookup("source") == .Some("cli")
+            let invalid: Vec<Vec<str>> = [
+                ["publish", "signups", "invalid", "--confirm"], ["publish", "unknown", "{}", "--confirm"],
+                ["publish", "signups", "{}", "--ordering-key", "a", "--confirm"],
+                ["pause", "signups"], ["resume", "signups", "foreign", "--confirm"],
+                ["discard", "signups", "--confirm"], ["discard", "signups", "--all", "--id", id.clone(), "--confirm"],
+                ["discard", "signups", "--id", id.clone(), "--id", "unknown", "--confirm"],
+                ["release", "signups", "--state", "waiting", "--confirm"], ["purge"],
+            ]
+            for args in invalid { assert (try operate(b, r, args)).is_err() }
+            let snapshot = operate(b, r, ["queue", "signups", "send-welcome", "--state", "waiting"])?
+            assert snapshot.contains(id) && !snapshot.contains("private-name") && !snapshot.contains("source")
+            assert b.history()?.len() == 1
+        }
+        {
+            let isolated = nsq.Broker.open(.{ dir: dir.join("other")? })?
+            defer nsq.Broker.close(move isolated)
+            r.configure(isolated)?
+            assert isolated.history()?.is_empty() && !isolated.channels()?[0].paused
+            assert (try operate(isolated, r, ["show", id.clone()])).is_err()
+        }
+        let private = nsq.Broker.manage(opts)?
+        defer nsq.Broker.close(move private)
+        assert private.channels()?[0].paused
+        let _ = operate(private, r, ["purge", "signups", "--confirm"])?
+        let detail = operate(private, r, ["show", id.clone()])?
+        assert detail.contains(id) && detail.contains("waiting") && !detail.contains("private-name")
+        let _ = operate(private, r, ["discard", "signups", "--id", id.clone(), "--confirm"])?
+        assert operate(private, r, ["history"])?.contains("discarded")
+        let _ = operate(private, r, ["purge", "signups", "--confirm"])?
+        assert private.history()?.is_empty()
+    }
+}

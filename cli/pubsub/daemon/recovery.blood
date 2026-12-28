@@ -1,0 +1,206 @@
+namespace pubsubd
+
+priv bundle RecoveryHost = { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio,
+    std.sys.Random, std.tasks.Tasks }
+
+priv fn wait_record(b: nsq.Broker, id: str, state: nsq.DeliveryState, ordinal: u64) -> nsq.DeliveryRecord
+    needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let index = b.resolve(id) ?? fail problem("cannot resolve recovery publication")
+    let number = index ?? fail problem("missing recovery publication")
+    let started = std.sys.Clock.now()
+    loop {
+        let detail = b.message(number) ?? fail problem("cannot read recovery history")
+        let message = detail ?? fail problem("publication lost during recovery")
+        if message.summary.key != .Some(id.clone()) || message.summary.deliveries.len() != 1 {
+            fail problem("recovery changed publication identity")
+        }
+        let record = message.summary.deliveries[0]
+        if record.state == state && record.attempt_log.len() == ordinal { return record.clone() }
+        if record.attempt_log.len() > ordinal || std.sys.Clock.now() - started > 35_000_000_000 {
+            fail problem("expected $state at ordinal $ordinal; observed ${record.state} at ${record.attempt_log.len()}")
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn start_observed(binary: str, binding: senketsu.pubsub.Binding, output: std.sys.Stream)
+    -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    let cmd = process(binary, binding, [])?
+    cmd.timeout_ns = 50_000_000_000
+    std.sys.spawn_io(cmd, .{
+        stdin: .Null, stdout: output.clone(), stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }) ?? fail problem("cannot start recovery service")
+}
+
+priv fn stop_observed(move child: std.sys.IoChild, id: str, count: u64, status: str, start: u64)
+    needs { std.sys.Process } fails { Error } {
+    std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Term.number()) ?? { child.abort(); fail problem("stop failed") }
+    let out = child.close() ?? fail problem("cannot join recovery service")
+    if !(out.status is .Code { code: 0 }) { fail problem("service did not drain") }
+    let events: u64 = 0
+    for row in out.stderr.lines() {
+        if row.trim().is_empty() { continue }
+        let event = std.json.decode<senketsu.pubsub.Event>(row) ?? fail problem("invalid process event")
+        if event.id != id || event.status != status || event.operation != "process" || event.attempt.to_u64() != start + events {
+            fail problem("process event does not match recovery history")
+        }
+        events += 1
+    }
+    if events != count { fail problem("missing delivery observation") }
+}
+
+priv fn decode_failure(programs: Programs, b: nsq.Broker, r: Registration, target: senketsu.pubsub.Binding) -> str
+    needs { RecoveryHost } fails { Error } {
+    let body = operate(b, r,
+        ["publish", target.topic.clone(), "\"repair\"", "--confirm"])?
+    let id = std.json.Cursor.new(body).str_or("id", "") ?? fail problem("operator did not return a publisher id")
+    let child = start_observed(programs.service, target, .Null)?
+    {
+        errdefer child.abort()
+        let dead = wait_record(b, id, .Dead, 5)?
+        for i in 0..5 {
+            let entry = dead.attempt_log[i]
+            if entry.attempt.to_u64() != i + 1 || entry.outcome != .Some(.Failed) { fail problem("decode failure was not charged") }
+        }
+    }
+    stop_observed(move child, id, 5, "decode-error", 1)?
+    move id
+}
+
+priv fn repair(programs: Programs, b: nsq.Broker, r: Registration, endpoint: str, id: str)
+    needs { RecoveryHost } fails { Error } {
+    let _ = wait_record(b, id, .Dead, 5)?
+    let channel: Option<str> = .Some(r.subscription.clone())
+    b.pause(r.topic, channel) ?? fail problem("pause failed")
+    if (try operate(b, r, ["release", r.topic.clone(), r.subscription.clone(), "--state", "waiting", "--confirm"])).is_ok() {
+        fail problem("accepted an illegal release selector")
+    }
+    let _ = operate(b, r, ["release", r.topic.clone(), r.subscription.clone(), "--id", id.clone(), "--confirm"])?
+    if wait_record(b, id, .Waiting, 5)?.attempts != 0 { fail problem("release did not reset attempts") }
+    b.resume(r.topic, channel) ?? fail problem("resume failed")
+    let binding = r.assign(endpoint, true)
+    binding.observe = true
+    let child = start_observed(programs.repair, binding, .Null)?
+    {
+        errdefer child.abort()
+        let record = wait_record(b, id, .Acked, 6)?
+        let attempt = record.attempt_log[5]
+        if attempt.attempt != 1 || attempt.n != 6 || attempt.outcome != .Some(.Acked) { fail problem("release lost attempt history") }
+    }
+    stop_observed(move child, id, 1, "handled", 1)?
+    std.sys.Stdio.eprintln("dead letter $id: five decode failures, reopen, release and ack on attempt 1 (ordinal 6)")
+}
+
+priv fn handler_failure(programs: Programs, b: nsq.Broker, r: Registration, endpoint: str)
+    -> str needs { RecoveryHost } fails { Error } {
+    let producer = r.assign(endpoint, false)
+    producer.observe = true
+    let consumer = r.assign(endpoint, true)
+    consumer.observe = true
+    let event = programs.publish(producer, false)?
+    let child = start_observed(programs.service, consumer, .File { path: "/dev/full" })?
+    {
+        errdefer child.abort()
+        let record = wait_record(b, event.id, .Retrying, 2)?
+        if record.attempts != 2 { fail problem("wrong retry budget") }
+        b.pause(r.topic, .Some(r.subscription.clone())) ?? fail problem("pause failed")
+    }
+    stop_observed(move child, event.id, 2, "handler-error", 1)?
+    let fixed = start_observed(programs.service, consumer, .Null)?
+    {
+        errdefer fixed.abort()
+        b.resume(r.topic, .Some(r.subscription.clone())) ?? fail problem("resume failed")
+        let done = wait_record(b, event.id, .Acked, 3)?
+        if done.attempts != 3 { fail problem("handler retry did not preserve attempts") }
+    }
+    stop_observed(move fixed, event.id, 1, "handled", 3)?
+    std.sys.Stdio.eprintln("welcome handler ${event.id}: two real output errors, then ack on attempt 3")
+    event.id.clone()
+}
+
+priv fn interrupt_handler(programs: Programs, b: nsq.Broker, r: Registration, endpoint: str)
+    -> str needs { RecoveryHost } fails { Error } {
+    let producer = r.assign(endpoint, false)
+    producer.observe = true
+    let large = programs.clone()
+    large.input = "x".repeat(122880)
+    let event = large.publish(producer, false)?
+    let child = start_observed(programs.service, r.assign(endpoint, true), .Capture)?
+    {
+        errdefer child.abort()
+        let prefix = std.bytes.Bytes.new()
+        let _ = child.read_stdout_within(mut prefix, 10_000_000_000) ?? fail problem("handler did not start writing")
+        if !(prefix.to_str() ?? "").starts_with("welcome, ") { fail problem("missing welcome before interruption") }
+        let flight = wait_record(b, event.id, .InFlight, 1)?
+        if flight.attempts != 1 || flight.attempt_log[0].outcome.is_some() { fail problem("expected a live handler") }
+    }
+    child.abort()
+    let interrupted = wait_record(b, event.id, .Waiting, 1)?
+    if interrupted.attempts != 0 || interrupted.attempt_log[0].outcome != .Some(.Interrupted) {
+        fail problem("interrupted handler spent a retry")
+    }
+    event.id.clone()
+}
+
+priv fn redeliver(programs: Programs, b: nsq.Broker, r: Registration, endpoint: str, id: str)
+    needs { RecoveryHost } fails { Error } {
+    if wait_record(b, id, .Waiting, 1)?.attempts != 0 { fail problem("lost interruption after reopen") }
+    let consumer = r.assign(endpoint, true)
+    consumer.observe = true
+    let child = start_observed(programs.service, consumer, .Null)?
+    {
+        errdefer child.abort()
+        let done = wait_record(b, id, .Acked, 2)?
+        if done.attempts != 1 || done.attempt_log[0].outcome != .Some(.Interrupted) ||
+            done.attempt_log[1].attempt != 1 || done.attempt_log[1].outcome != .Some(.Acked) {
+            fail problem("redelivery did not preserve the interrupted attempt")
+        }
+    }
+    stop_observed(move child, id, 1, "handled", 1)?
+    std.sys.Stdio.eprintln("welcome handler $id: interrupted in flight, reopen and ack on attempt 1 (ordinal 2)")
+}
+
+fn Programs.recover(programs: Programs, dir: str, registration: Registration)
+    needs { RecoveryHost } fails { Error } {
+    let opts = nsq.Options { dir: dir.clone() }
+    let bounded = registration.clone()
+    bounded.max_attempts = 5
+    bounded.min_retry_backoff_ms = 500
+    bounded.max_retry_backoff_ms = 4000
+    let dead = ""
+    let retried = ""
+    let interrupted = ""
+    for phase in 0..3 {
+        let b = nsq.Broker.open(opts) ?? fail problem("cannot open recovery broker")
+        defer nsq.Broker.close(move b)
+        bounded.configure(b)?
+        let server = nsq.Server.bind(0) ?? fail problem("cannot bind recovery listener")
+        defer nsq.Server.close(move server)
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let task = fork { try server.serve(b, stop, .Some(senketsu.pubsub.describe)) }
+            defer { let _ = task.join_ok() }
+            defer stop.store(true, .Release)
+            if phase == 0 {
+                let target = bounded.assign(server.endpoint(), true)
+                target.observe = true
+                dead = decode_failure(programs, b, bounded, target)?
+            } else if phase == 1 {
+                repair(programs, b, bounded, server.endpoint(), dead)?
+                retried = handler_failure(programs, b, bounded, server.endpoint())?
+                interrupted = interrupt_handler(programs, b, bounded, server.endpoint())?
+            } else {
+                redeliver(programs, b, bounded, server.endpoint(), interrupted)?
+            }
+        }
+    }
+    let b = nsq.Broker.open(opts) ?? fail problem("cannot reopen recovery history")
+    defer nsq.Broker.close(move b)
+    for (id, ordinal, attempt) in [(dead, 6u64, 1u16), (retried, 3, 3), (interrupted, 2, 1)] {
+        let done = wait_record(b, id, .Acked, ordinal)?
+        let last = done.attempt_log[ordinal - 1]
+        if done.attempts != attempt || last.n != ordinal.to_i64() || last.outcome != .Some(.Acked) {
+            fail problem("missing persisted recovery acknowledgement")
+        }
+    }
+}
