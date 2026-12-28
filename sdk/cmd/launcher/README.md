@@ -66,6 +66,27 @@ for their delivery attempts and acknowledgements. The selected `test`
 exercises a service journal, shared in-memory instances and a temporary
 system session, not this queue.
 
+## Typed app configuration
+
+Inside a selected app, `config list`, `config show NAME`, `config validate`
+and `config schema NAME` inspect declarations and the **current files**, even
+when no Run is open. These commands use the checkout's existing daemon.
+`config set NAME PATH VALUE` and `config unset NAME PATH` edit the user layer
+unless given another layer. `config link --check` reports missing or outdated
+editor links without changing files. See [the SDK guide](../../config/README.md)
+for selectors, defaults, tests and exact edit semantics.
+
+`secret set SERVICE.NAME` reads from a hidden prompt or stdin, never from a
+value argument. `secret list --user --missing` checks presence without
+printing values. Local credentials are startup inputs, not live settings.
+
+`exec [--] PROGRAM [ARGS...]` joins a Run for the life of a command;
+`exec -- publish USER_ID` remains the typed publisher path. In a settings
+app `test -s SERVICE [--] PROGRAM [ARGS...]` launches a test command in that
+service, or runs its own Blood tests without a program. Run values and test
+overrides never write back to each other. Try [the HTTP and worker
+example](../../../examples/configs/README.md).
+
 ## What stays running
 
 `run` opens the checked app's Run or joins it. The launcher starts a

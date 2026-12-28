@@ -1,0 +1,204 @@
+namespace appconfig
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Position { pub line: u64 = 0, pub column: u64 = 0 }
+
+@derive(Show)
+pub struct Syntax { pub position: Position, pub message: str }
+
+@derive(Copy)
+struct Span { key: u64, start: u64, end: u64 }
+
+pub struct Parsed {
+    pub value: std.json.Value,
+    pub positions: Map<str, Position> = Map.new(),
+    spans: Map<str, Span> = Map.new(),
+}
+
+fn position(text: str, offset: u64) -> Position {
+    let i: u64 = 0
+    let result = Position { line: 1, column: 1 }
+    while i < offset && i < text.len() {
+        if text.byte(i) == '\n' { result.line += 1; result.column = 1 }
+        else { result.column += 1 }
+        i += std.text.scalar_len(text.byte(i))
+    }
+    result
+}
+
+priv struct Marks {
+    positions: Map<str, Position> = Map.new(),
+    spans: Map<str, Span> = Map.new(),
+    cursor: u64 = 0,
+    at: Position = Position { line: 1, column: 1 },
+}
+
+priv fn Marks.mark(mut m: Marks, text: str, path: str, offset: u64) {
+    if m.positions.contains(path) { return }
+    if offset < m.cursor { m.positions.insert(path.clone(), position(text, offset)); return }
+    while m.cursor < offset && m.cursor < text.len() {
+        let b = text.byte(m.cursor)
+        if b == '\n' { m.at.line += 1; m.at.column = 1 } else { m.at.column += 1 }
+        m.cursor += std.text.scalar_len(b)
+    }
+    m.positions.insert(path.clone(), m.at)
+}
+
+fn skip(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i < text.len() && std.text.is_ascii_space(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn Marks.json(mut m: Marks, text: str, v: std.json.Value, path: str, start: u64, key_at: u64)
+    -> u64 fails { Syntax } {
+    m.mark(text, path, key_at)
+    let i = start
+    match v {
+        .Object { keys, values } => {
+            let seen = Set.new<str>()
+            i = skip(text, i + 1)
+            for j in 0..keys.len() {
+                if j > 0 { i = skip(text, i + 1) }
+                let k = i
+                if !seen.insert(keys[j].clone()) {
+                    fail Syntax { position: position(text, k), message: "duplicate key" }
+                }
+                i = skip(text, string_end(text, i))
+                i = skip(text, i + 1)
+                i = skip(text, m.json(text, values[j], pointer(path, keys[j]), i, k)?)
+            }
+            i += 1
+        },
+        .List { items } => {
+            i = skip(text, i + 1)
+            for j in 0..items.len() {
+                if j > 0 { i = skip(text, i + 1) }
+                i = skip(text, m.json(text, items[j], "$path/$j", i, i)?)
+            }
+            i += 1
+        },
+        .Str { .. } => i = string_end(text, i),
+        .Number { value } => {
+            if !(v.as_f64() ?? std.f64.INFINITY).is_finite() {
+                fail Syntax { position: position(text, i), message: "invalid JSON number" }
+            }
+            i += value.text.len()
+        },
+        .Null => i += 4,
+        .Bool { value } => i += if value { 4 } else { 5 },
+    }
+    m.spans.insert(path.clone(), Span { key: key_at, start, end: i })
+    i
+}
+
+priv fn string_end(text: str, start: u64) -> u64 {
+    let i = start + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if b == '\\' { i += 1 }
+        else if b == '"' { return i }
+    }
+    i
+}
+
+priv fn Marks.toml_keys(mut m: Marks, text: str, keys: Vec<toml.KeySegment>, path: str) -> str {
+    let here = path.clone()
+    for key in keys { here = pointer(here, key.name); m.mark(text, here, key.span.start) }
+    here
+}
+
+priv fn Marks.toml_node(mut m: Marks, text: str, node: toml.CstValue, path: str) {
+    match node {
+        .Scalar { .. } => (),
+        .Array { arr } => {
+            for i in 0..arr.items.len() {
+                let item = arr.items[i]
+                m.mark(text, "$path/$i", item.value_span.start)
+                m.toml_node(text, item.value, "$path/$i")
+            }
+        },
+        .InlineTable { table } => {
+            for item in table.entries {
+                let here = m.toml_keys(text, item.keys, path)
+                m.toml_node(text, item.value, here)
+            }
+        },
+    }
+}
+
+priv fn Marks.toml_positions(mut m: Marks, text: str, doc: toml.CstDoc) {
+    m.mark(text, "", 0)
+    for section in doc.sections {
+        let path = ""
+        for i in 0..section.addr.len() {
+            let addr = section.addr[i]
+            path = pointer(path, addr.key)
+            let start = if i < section.header_keys.len() { section.header_keys[i].span.start } else { section.start_offset }
+            m.mark(text, path, start)
+            if addr.aot_index is .Some(index) { path.push("/$index"); m.mark(text, path, section.header_line_span.start) }
+        }
+        for item in section.items {
+            let .Entry { entry } = item else { continue }
+            let here = m.toml_keys(text, entry.keys, path)
+            m.spans.insert(here.clone(), Span { key: entry.key_span.start, start: entry.value_span.start, end: entry.value_span.end })
+            m.toml_node(text, entry.value, here)
+        }
+    }
+}
+
+priv fn convert(node: toml.Value, marks: Marks, path: str) -> std.json.Value fails { Syntax } {
+    match node {
+        .Str { v } => string(v),
+        .DateTime { raw, .. } => string(raw),
+        .Int { v } => std.json.Value.from_i64(v),
+        .Float { v } => {
+            if !v.is_finite() {
+                fail Syntax { position: marks.positions.get(path) ?? Position {}, message: "non-finite TOML number" }
+            }
+            let value = std.json.Value.from_f64(v)
+            if integer(value) { .Number { value: std.json.Number { text: "${value.encode()}.0" } } } else { value }
+        },
+        .Bool { v } => .Bool { value: v },
+        .Array { items } => {
+            let result = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { result.push(convert(items[i], marks, "$path/$i")?) }
+            .List { items: move result }
+        },
+        .Table { entries } => {
+            let object = std.json.object()
+            for e in entries { object.push(e.key, convert(e.value, marks, pointer(path, e.key))?) }
+            object.finish()
+        },
+    }
+}
+
+fn parse_doc(text: str, json: bool) -> Parsed fails { Syntax } {
+    let marks = Marks {}
+    let value = empty()
+    if json {
+        if !text.trim().is_empty() {
+            let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 256, surrogates: .Reject }) catch {
+                e => fail Syntax { position: position(text, e.offset()), message: "invalid JSON" }
+            }
+            value = doc.to_value()
+            let start = skip(text, 0)
+            let _ = marks.json(text, value, "", start, start)?
+        }
+    } else {
+        let data = toml.parse(text) catch { e => fail Syntax { position: position(text, e.offset), message: "invalid TOML" } }
+        let doc = toml.parse_cst_bytes_with(std.bytes.of_str(text), .V1_1) catch {
+            e => fail Syntax { position: position(text, e.offset), message: "invalid TOML" }
+        }
+        marks.toml_positions(text, doc)
+        value = convert(data, marks, "")?
+    }
+    Parsed { value, positions: move marks.positions, spans: move marks.spans }
+}
+
+pub fn parse(text: str, json: bool) -> Parsed fails { Syntax } {
+    let parsed = parse_doc(text, json)?
+    if parsed.value.get_view(r"$schema").is_some() { parsed.value = replace(parsed.value, r"$schema", .None) }
+    parsed
+}

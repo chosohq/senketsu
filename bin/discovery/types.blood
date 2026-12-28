@@ -1,0 +1,417 @@
+namespace discovery
+
+struct Shape { name: str, args: Vec<Shape> = [] }
+
+fn Shape.label(t: Shape) -> str {
+    if t.args.is_empty() { return t.name.clone() }
+    let parts: Vec<str> = []
+    for child in t.args { parts.push(child.label()) }
+    "${t.name}<${std.text.join(parts, ",")}>"
+}
+
+fn Source.shape(mut s: Source, params: Map<str, Shape>, depth: u64 = 0) -> Shape fails { Error } {
+    if depth > 64 { fail s.error("ENC0040: config type too deep") }
+    if s.is_next("(") || s.is_next("[") || s.is_next("view") {
+        fail s.error("ENC0040: expected an owned JSON type, not a tuple, fixed array or borrowed view")
+    }
+    let name = s.path()?
+    if params.lookup(name) is .Some(bound) { return bound.clone() }
+    let t = Shape { name: name.clone() }
+    if s.take("<") {
+        while !s.take(">") {
+            t.args.push(s.shape(params, depth + 1)?)
+            if !s.take(",") { s.expect(">")?; break }
+        }
+    }
+    if !name.contains(".") && !builtin(name) { t.name = s.qualified(name)? }
+    t
+}
+
+priv fn builtin(name: str) -> bool {
+    match name {
+        "str" | "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" |
+        "f32" | "f64" | "Vec" | "Map" | "Set" | "Option" | "buf" => true,
+        _ => false,
+    }
+}
+
+fn type_bodies(compiler: str, app: App) -> Map<str, Definition>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let result = Map.new<str, Definition>()
+    for body in symbols(compiler, app.types.keys(), [])? {
+        let name = field(body, "name")?
+        let c = app.types.get(name) ?? fail problem(name, "unexpected value type")
+        let text = field(body, "text")?
+        let file = appconfig.read_regular(c.file) ?? fail problem(c.file, "cannot locate config type")
+        let line = std.text.split_once(text, "\n") ?? fail problem(c.file, "missing type source")
+        let offset = file.find(line.after) ?? fail problem(c.file, "missing type position")
+        c.line = std.text.count(file[..offset], "\n") + 1
+        result.insert(name.clone(), Definition { caller: c, text })
+    }
+    result
+}
+
+struct Constraint { path: str, kind: str, value: std.json.Value, at: str }
+
+priv struct Lowering {
+    definitions: Map<str, std.json.Value> = Map.new(),
+    keys: Map<str, str> = Map.new(),
+    active: Vec<str> = [],
+    recursive: Set<str> = Set.new(),
+    secrets: u64 = 0,
+    applied: Set<str> = Set.new(),
+    rules: Vec<Constraint>,
+}
+
+priv struct Attributes {
+    json: bool = false,
+    rename: str = "",
+    rule: str = "",
+    fields: str = "",
+    tag: str = "",
+    flatten: bool = false,
+    transparent: bool = false,
+    defaulted: bool = false,
+}
+
+priv fn Source.attributes(mut s: Source) -> Attributes fails { Error } {
+    let attrs = Attributes {}
+    while s.take("@") {
+        let attribute = s.path()?
+        if !s.take("(") { continue }
+        let depth: u64 = 1
+        while depth > 0 {
+            if s.pos >= s.tokens.len() { fail s.error("ENC0040: unfinished attribute") }
+            if s.take("(") { depth += 1; continue }
+            if s.take(")") { depth -= 1; continue }
+            if s.take(",") { continue }
+            if attribute != "derive" && attribute != "std.Json" { s.pos += 1; continue }
+            let name = s.path()?
+            if attribute == "derive" {
+                if name == "std.Json" { attrs.json = true }
+                continue
+            }
+            let value = if s.take(":") { s.string_arg("ENC0040: expected a literal JSON attribute")? } else { "" }
+            match name {
+                "rename" => attrs.rename = value,
+                "rename_all" => attrs.rule = value,
+                "rename_all_fields" => attrs.fields = value,
+                "tag" => attrs.tag = value,
+                "transparent" => attrs.transparent = true,
+                "default" => attrs.defaulted = true,
+                "flatten" => attrs.flatten = true,
+                "deny_unknown_fields" | "omit_empty" => (),
+                _ => fail s.error("ENC0040: JSON $name cannot be represented in the config schema"),
+            }
+        }
+    }
+    attrs
+}
+
+priv fn spelling(name: str, attrs: Attributes, rule: str, at: str) -> str fails { Error } {
+    if !attrs.rename.is_empty() { return attrs.rename.clone() }
+    if rule.is_empty() { return name.clone() }
+    let words = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if i > 0 && std.text.is_ascii_upper(b) && name.byte(i - 1) != '_' { words.push("_") }
+        words.push(name[i..i + 1])
+    }
+    let snake = std.text.ascii_lower_str(words)
+    match rule {
+        "camelCase" | "PascalCase" => {
+            let out = ""
+            for word in snake.split("_") {
+                if word.is_empty() { continue }
+                if rule == "camelCase" && out.is_empty() { out.push(word); continue }
+                out.push(std.text.ascii_upper_str(word[..1].clone()))
+                out.push(word[1..])
+            }
+            out
+        },
+        "snake_case" => snake,
+        "kebab-case" => snake.replace("_", "-"),
+        "SCREAMING_SNAKE_CASE" => std.text.ascii_upper_str(snake),
+        "SCREAMING-KEBAB-CASE" => std.text.ascii_upper_str(snake).replace("_", "-"),
+        "lowercase" => std.text.ascii_lower_str(name),
+        "UPPERCASE" => std.text.ascii_upper_str(name),
+        _ => fail problem(at, "ENC0040: unsupported JSON rename rule"),
+    }
+}
+
+priv fn json<T: std.Json>(v: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(v)) ?? { assert false; std.json.Value.Null }
+}
+
+priv fn pair(key: str, value: std.json.Value) -> std.json.Value { appconfig.replace(appconfig.empty(), key, .Some(value.clone())) }
+
+priv fn scalar(kind: str) -> std.json.Value { pair("type", appconfig.string(kind)) }
+
+priv fn closed(properties: std.json.Value, required: Vec<str>) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("type", appconfig.string("object"))
+    obj.push("properties", properties)
+    if !required.is_empty() { obj.push("required", json(required)) }
+    obj.push("additionalProperties", .Bool { value: false })
+    obj.finish()
+}
+
+priv fn numeric(name: str) -> std.json.Value {
+    let limits = match name {
+        "i8" => "-128,127", "i16" => "-32768,32767", "i32" => "-2147483648,2147483647",
+        "i64" => "-9223372036854775808,9223372036854775807",
+        "u8" => "0,255", "u16" => "0,65535", "u32" => "0,4294967295", "u64" => "0,18446744073709551615",
+        "f32" => "-3.4028234663852886e38,3.4028234663852886e38",
+        _ => return scalar("number"),
+    }
+    let bounds = limits.split(",")
+    let node = scalar(if name == "f32" { "number" } else { "integer" })
+    node = appconfig.replace(node, "minimum", .Some(std.json.Value.parse(bounds[0]) ?? .Null))
+    appconfig.replace(node, "maximum", .Some(std.json.Value.parse(bounds[1]) ?? .Null))
+}
+
+priv fn Lowering.constrain(mut l: Lowering, node: std.json.Value, path: str, secret: bool) -> std.json.Value fails { Error } {
+    let result = node.clone()
+    let kind = appconfig.field(node, "type")
+    for rule in l.rules {
+        if rule.path != path { continue }
+        let invalid = problem(rule.at, "ENC0040: incompatible or out-of-range `${rule.kind}` on $path")
+        let k = match rule.kind {
+            "min" if kind == "number" || kind == "integer" => "minimum",
+            "max" if kind == "number" || kind == "integer" => "maximum",
+            "min_len" if kind == "string" && node.get_view("x-encore-format").is_none() => "minLength",
+            "max_len" if kind == "string" && node.get_view("x-encore-format").is_none() => "maxLength",
+            "min_items" if kind == "array" => "minItems",
+            "max_items" if kind == "array" => "maxItems",
+            "pattern" if kind == "string" && node.get_view("x-encore-format").is_none() => "pattern",
+            "secret" if secret => "x-encore-secret",
+            _ => fail invalid,
+        }
+        if secret {
+            let key = rule.value.as_str() ?? fail invalid
+            if !appconfig.valid_name(key, true) { fail invalid }
+            result = appconfig.replace(result, "description", .Some(appconfig.string("Read from the secret $key.")))
+        } else if k == "pattern" {
+            if !appconfig.valid_pattern(rule.value.as_str() ?? fail invalid) { fail invalid }
+        } else {
+            if !rule.value.is_number() || kind == "integer" && !appconfig.integer(rule.value) ||
+                (kind == "array" || kind == "string") && rule.value.as_u64().is_none() { fail invalid }
+            if node.get_view(k) is .Some(limit) &&
+                (k == "minimum" && appconfig.less(rule.value, limit) || k == "maximum" && appconfig.less(limit, rule.value)) {
+                fail invalid
+            }
+        }
+        if !l.applied.insert("$path:$k") { fail problem(rule.at, "ENC0040: repeated config constraint") }
+        result = appconfig.replace(result, k, .Some(rule.value.clone()))
+        for (lo, hi) in [("minimum", "maximum"), ("minLength", "maxLength"), ("minItems", "maxItems")] {
+            if result.get_view(lo) is .Some(low) && result.get_view(hi) is .Some(high) && appconfig.less(high, low) { fail invalid }
+        }
+    }
+    result
+}
+
+priv fn Source.skip_default(mut s: Source) fails { Error } {
+    let depth: u64 = 0
+    while s.pos < s.tokens.len() {
+        if depth == 0 && (s.is_next(",") || s.is_next("}")) { return }
+        if s.take("{") || s.take("(") || s.take("[") { depth += 1 }
+        else if s.take("}") || s.take(")") || s.take("]") {
+            if depth == 0 { fail s.error("ENC0040: invalid default") }
+            depth -= 1
+        } else { s.pos += 1 }
+    }
+    fail s.error("ENC0040: missing field terminator")
+}
+
+priv fn Lowering.members(mut l: Lowering, mut s: Source, types: Map<str, Definition>, params: Map<str, Shape>,
+    attrs: Attributes, path: str, depth: u64, restricted: bool, positional: bool) -> std.json.Value fails { Error } {
+    let properties = std.json.object()
+    let required: Vec<str> = []
+    let names = Set.new<str>()
+    let end = if positional { ")" } else { "}" }
+    while !s.take(end) {
+        let doc = (s.tokens.get(s.pos) ?? fail s.error("ENC0040: missing field")).doc.clone()
+        let field_attrs = s.attributes()?
+        let _ = s.take("pub") || s.take("priv")
+        let at = s.error("ENC0040: unsupported field")
+        let name = if positional { "${names.len()}" } else { s.word()? }
+        let key = spelling(name, field_attrs, attrs.rule, s.at())?
+        if !positional { s.expect(":")? }
+        let shape = s.shape(params)?
+        let optional = shape.name == "Option"
+        let secret = shape.name == SECRET || optional && shape.args.len() == 1 && shape.args[0].name == SECRET
+        let has_default = s.take("=")
+        if has_default { s.skip_default()? }
+        let field = if field_attrs.flatten || attrs.transparent {
+            l.lower(types, shape, path, depth + 1, restricted, s.at())?
+        } else {
+            let full = if path.is_empty() { key.clone() } else { "$path.$key" }
+            l.lower(types, shape, full, depth + 1, restricted, s.at())?
+        }
+        if attrs.transparent {
+            let _ = s.take(",")
+            if !s.take(end) { fail s.error("ENC0040: transparent config must contain one field") }
+            return field
+        }
+        if field_attrs.flatten {
+            if optional { fail at }
+            let node = l.deref(field)
+            let .Some(.Object { keys, values }) = node.get_view("properties") else { fail at }
+            for i in 0..keys.len() {
+                if !names.insert(keys[i].clone()) { fail at }
+                properties.push(keys[i], values[i])
+            }
+            if !has_default && !attrs.defaulted && !field_attrs.defaulted && node.get_view("required") is .Some(.List { items }) {
+                for i in 0..items.len() { required.push(items[i].as_str() ?? fail at) }
+            }
+        } else {
+            if !names.insert(key.clone()) { fail at }
+            if !optional && !secret && !has_default && !attrs.defaulted && !field_attrs.defaulted { required.push(key.clone()) }
+            if !doc.is_empty() { field = appconfig.replace(field, "description", .Some(appconfig.string(doc))) }
+            properties.push(key, field)
+        }
+        if !s.take(",") { s.expect(end)?; break }
+    }
+    closed(properties.finish(), required)
+}
+
+priv fn Lowering.variants(mut l: Lowering, mut s: Source, types: Map<str, Definition>, params: Map<str, Shape>,
+    attrs: Attributes, path: str, depth: u64) -> std.json.Value fails { Error } {
+    let branches: Vec<std.json.Value> = []
+    let units: Vec<str> = []
+    while !s.take("}") {
+        let a = s.attributes()?
+        let name = spelling(s.word()?, a, attrs.rule, s.at())?
+        let tuple = s.take("(")
+        let payload = tuple || s.take("{")
+        let sub = Attributes { rule: if a.rule.is_empty() { attrs.fields.clone() } else { a.rule.clone() } }
+        let node = if payload { l.members(mut s, types, params, sub, "$path.$name", depth, true, tuple)? }
+            else { closed(appconfig.empty(), []) }
+        if attrs.tag.is_empty() {
+            if payload { branches.push(closed(pair(name, node), [name.clone()])) }
+            else { units.push(name.clone()) }
+        } else {
+            let properties = node.get("properties") ?? fail s.error("ENC0040: missing variant shape")
+            if properties.get_view(attrs.tag).is_some() { fail s.error("ENC0040: variant field conflicts with tag") }
+            let required = std.json.decode<Vec<str>>((node.get("required") ?? .Null).encode()) ?? []
+            required.push(attrs.tag.clone())
+            branches.push(closed(appconfig.replace(properties, attrs.tag, .Some(pair("const", appconfig.string(name)))), required))
+        }
+        if !s.take(",") { s.expect("}")?; break }
+    }
+    if !units.is_empty() { branches.push(pair("enum", json(units))) }
+    if branches.is_empty() { fail s.error("ENC0040: empty enum") }
+    if branches.len() == 1 { branches[0].clone() } else { pair("oneOf", json(branches)) }
+}
+
+priv fn Lowering.deref(l: Lowering, field: std.json.Value) -> std.json.Value {
+    let key = appconfig.field(field, r"$ref")
+    if !key.starts_with(r"#/$defs/") { return field.clone() }
+    l.definitions.get(key[8..]) ?? field.clone()
+}
+
+priv fn Lowering.custom(mut l: Lowering, types: Map<str, Definition>, shape: Shape, path: str,
+    depth: u64, restricted: bool, at: str) -> std.json.Value fails { Error } {
+    let .Some(def) = types.lookup(shape.name) else { fail problem(at, "ENC0040: unsupported config type ${shape.name}") }
+    let s = source(def.caller, def.text)?
+    let attrs = s.attributes()?
+    if !attrs.json { fail s.error("ENC0040: config types require @derive(std.Json)") }
+    let _ = s.take("pub") || s.take("priv")
+    let enumeration = s.take("enum")
+    if !enumeration && !s.take("struct") { fail s.error("ENC0040: expected a struct or enum") }
+    let name = s.word()?
+    let params = Map.new<str, Shape>()
+    if s.take("<") {
+        while !s.take(">") {
+            let param = s.word()?
+            if params.len() >= shape.args.len() { fail s.error("ENC0040: missing generic type") }
+            params.insert(param, shape.args[params.len()].clone())
+            while !s.is_next(",") && !s.is_next(">") && s.pos < s.tokens.len() { s.pos += 1 }
+            let _ = s.take(",")
+        }
+    }
+    if params.len() != shape.args.len() || !s.take("{") { fail s.error("ENC0040: invalid generic binding") }
+    let id = shape.label()
+    let key = if l.active.contains(id) {
+        let _ = l.recursive.insert(id.clone())
+        l.keys.get(id) ?? fail s.error("ENC0040: recursive type")
+    } else {
+        let key = name.clone()
+        let i: u64 = 1
+        while l.definitions.contains(key) || l.keys.values().contains(key) { i += 1; key = "$name$i" }
+        l.keys.insert(id.clone(), key.clone())
+        l.active.push(id.clone())
+        let start = l.secrets
+        let lowered = if enumeration { l.variants(mut s, types, params, attrs, path, depth)? }
+            else { l.members(mut s, types, params, attrs, path, depth, restricted, false)? }
+        let _ = l.active.pop() ?? fail s.error("ENC0040: type stack")
+        let _ = l.keys.remove(id)
+        if l.recursive.contains(id) && start != l.secrets {
+            fail s.error("ENC0040: a recursive config type cannot contain a secret")
+        }
+        if (depth == 0 || attrs.transparent) && !l.recursive.contains(id) { return lowered }
+        if doc_text(def.text) is .Some(doc) {
+            lowered = appconfig.replace(lowered, "description", .Some(appconfig.string(doc)))
+        }
+        l.definitions.insert(key.clone(), lowered)
+        key
+    }
+    pair(r"$ref", appconfig.string("#/$$defs/$key"))
+}
+
+priv fn Lowering.lower(mut l: Lowering, types: Map<str, Definition>, shape: Shape, path: str,
+    depth: u64, restricted: bool, at: str) -> std.json.Value fails { Error } {
+    if depth > 64 { fail problem(at, "ENC0040: config type too deep") }
+    let bad = problem(at, "ENC0040: unsupported config type ${shape.label()}")
+    let name = shape.name
+    let node = match name {
+        "str" => scalar("string"),
+        "bool" => scalar("boolean"),
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f32" | "f64" => numeric(name),
+        "std.json.Value" => appconfig.empty(),
+        "senketsu.config.Duration" => {
+            let duration = appconfig.replace(scalar("string"), "x-encore-format", .Some(appconfig.string("duration")))
+            appconfig.replace(duration, "pattern", .Some(appconfig.string(appconfig.DURATION_PATTERN)))
+        },
+        "senketsu.secrets.Secret" => {
+            if restricted || path.is_empty() { fail problem(at, "ENC0040: secret must be an object field, not a root, collection or enum") }
+            let node = l.constrain(appconfig.empty(), path, true)?
+            if node.get_view("x-encore-secret").is_none() { fail problem(at, "ENC0040: name the secret for `$path` with .secret") }
+            l.secrets += 1
+            return node
+        },
+        "Option" => {
+            if depth == 0 || shape.args.len() != 1 { fail bad }
+            let inner = l.lower(types, shape.args[0], path, depth + 1, restricted, at)?
+            let branches: Vec<std.json.Value> = [inner, scalar("null")]
+            return pair("anyOf", json(branches))
+        },
+        "Map" => {
+            if shape.args.len() != 2 || shape.args[0].name != "str" { fail bad }
+            let element = l.lower(types, shape.args[1], "$path.*", depth + 1, true, at)?
+            appconfig.replace(scalar("object"), "additionalProperties", .Some(element))
+        },
+        "Vec" | "Set" | "buf" => {
+            if shape.args.len() != 1 { fail bad }
+            let element = l.lower(types, shape.args[0], "$path.*", depth + 1, true, at)?
+            let array = appconfig.replace(scalar("array"), "items", .Some(element))
+            if name == "Set" { appconfig.replace(array, "uniqueItems", .Some(.Bool { value: true })) } else { array }
+        },
+        _ => return l.custom(types, shape, path, depth, restricted, at)?,
+    }
+    l.constrain(node, path, false)?
+}
+
+fn schema(types: Map<str, Definition>, shape: Shape, rules: Vec<Constraint>, doc: str, at: str)
+    -> std.json.Value fails { Error } {
+    let l = Lowering { rules: rules.clone() }
+    let root = l.lower(types, shape, "", 0, false, at)?
+    if l.applied.len() != rules.len() { fail problem(at, "ENC0040: constraint names an unknown field") }
+    let description = if doc.is_empty() && types.lookup(shape.name) is .Some(d) { doc_text(d.text) ?? "" } else { doc.clone() }
+    let node = std.json.object()
+    node.push(r"$schema", appconfig.string("https://json-schema.org/draft/2020-12/schema"))
+    if !description.is_empty() { node.push("description", appconfig.string(description)) }
+    if root is .Object { keys, values } { for i in 0..keys.len() { node.push(keys[i], values[i]) } }
+    if !l.definitions.is_empty() { node.push(r"$defs", json(l.definitions)) }
+    node.finish()
+}

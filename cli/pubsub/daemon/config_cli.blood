@@ -1,0 +1,259 @@
+namespace pubsubd
+
+priv fn Cron.schema_base(c: Cron, app: str) -> str { "http://127.0.0.1:${c.api}/schemas/$app" }
+
+fn Cron.config_command(c: Cron, args: Vec<str>) -> (str, bool) needs { Host } fails { Error } {
+    let opts = appconfig.options(args) catch { e => fail problem(e.message) }
+    let plan = c.latest()?
+    let base = c.schema_base(plan.app)
+    c.model.with { _ =>
+        if plan.revision()? != plan.checked_revision { fail problem("source changed while loading configuration") }
+        appconfig.command(plan.app_root(), base, plan.settings, opts) catch { e => fail problem(e.message) }
+    }
+}
+
+fn Cron.schema(c: Cron, request: http.Request) -> http.Response needs { Host } fails { Error } {
+    let plan = c.latest()?
+    if request.param(0) != .Some(plan.app.clone()) { return http.Response.status(404) }
+    let file = request.param(1) ?? return http.Response.status(404)
+    let whole = file.ends_with(".value.json")
+    if !file.ends_with(".json") { return http.Response.status(404) }
+    let size: u64 = if whole { 11 } else { 5 }
+    let d = appconfig.find(plan.settings, file[..file.len() - size]) ?? return http.Response.status(404)
+    let body = appconfig.editor_schema(d, whole, "${c.schema_base(plan.app)}/$file")
+    http.Response.ok(body.encode()).with_content_type("application/schema+json")
+}
+
+priv struct SecretIndex {
+    source: str, services: Vec<str> = [], settings: Vec<appconfig.Decl> = [], bindings: Vec<SecretBinding> = [],
+    complete: bool = false,
+}
+
+priv fn SecretIndex.read(source: str, required: bool) -> SecretIndex needs { Host } fails { Error } {
+    let names = SecretIndex { source: source.clone() }
+    let plan = load_plan(true) catch { e => {
+        if required { fail e }
+        return names
+    } }
+    let locations = std.json.decode<SecretLocations>(plan.catalog) ?? fail problem("missing declaration locations")
+    names.bindings = move locations.bindings
+    for m in plan.mains { names.services.push(m.name.clone()) }
+    names.settings = move plan.settings
+    names.complete = true
+    names
+}
+
+priv fn secret_target(plan: SecretIndex, key: str, requested: str, undeclared: bool) -> (str, str, str) fails { Error } {
+    let service = requested.clone()
+    let name = key.clone()
+    if (try std.text.split_once(key, ".")) is .Ok(p) {
+        if p.before.is_empty() || !service.is_empty() && p.before != service { fail problem("conflicting secret service") }
+        service = p.before.clone()
+        name = p.after.clone()
+    }
+    if !appconfig.valid_name(name, true) { fail problem("expected a secret identifier") }
+    if service == "shared" || service == "all" { fail problem("reserved service name") }
+    if !service.is_empty() && !plan.services.contains(service) {
+        if !undeclared || !std.text.is_ascii_lower(service.byte(0)) || service.len() > 63 ||
+            service.ends_with("-") || service.contains("--") { fail problem("unknown service") }
+        for b in std.bytes.of_str(service) {
+            if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' { fail problem("invalid service") }
+        }
+    }
+    let qualified = if service.is_empty() { name.clone() } else { "$service.$name" }
+    if !undeclared && !plan.settings.any({ d => d.kind == "secret" && d.key() == qualified }) {
+        let choices: Vec<str> = []
+        for d in plan.settings {
+            if d.kind == "secret" && d.name == name {
+                if d.service.is_empty() { fail problem("undefined secret $qualified; omit --service to target the app-wide secret") }
+                choices.push(d.service.clone())
+            }
+        }
+        if !choices.is_empty() { fail problem("undefined secret $qualified; pass --service ${std.text.join(choices, " or ")}") }
+        for d in plan.settings { if d.kind == "secret" { choices.push(d.key()) } }
+        fail problem("undefined secret $qualified; declared: ${std.text.join(choices, ", ")}; use --undeclared to skip this check")
+    }
+    (if service.is_empty() { "shared" } else { service }, name, qualified)
+}
+
+priv fn ignore_secret_file(root: str) needs { std.sys.Fs } {
+    let file = "$root/.gitignore"
+    let original = appconfig.read_regular(file)
+    let text = original.clone() ?? ""
+    for line in text.lines() {
+        if line.trim() == "secrets.user.toml" || line.trim() == "/secrets.user.toml" { return }
+    }
+    if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+    text.push("secrets.user.toml\n")
+    appconfig.write(root, ".gitignore", text, false, original) ?? ()
+}
+
+priv fn secret_input(prompt: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
+    let bytes = if std.sys.Stdio.is_tty(0) {
+        std.sys.Tty.prompt_no_echo(prompt, 1048576) ?? fail problem("cannot read secret from terminal")
+    } else { std.sys.Stdio.read_all_bytes(1048576) ?? fail problem("cannot read secret from stdin") }
+    let text = bytes.to_str() ?? fail problem("secret is not valid UTF-8")
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == '\n' || text.byte(end - 1) == '\r') { end -= 1 }
+    text[..end].clone()
+}
+
+@derive(std.Json)
+priv struct LocalSecret {
+    name: str, service: Option<str>, user: bool, declared_at: Vec<str> = [], doc: Option<str> = .None,
+    cloud: std.json.Value = .Null,
+}
+
+@derive(std.Json)
+priv struct LocalSecrets { secrets: Vec<LocalSecret> = [], declarations_complete: bool = true }
+
+@derive(std.Json)
+priv struct SecretBinding { service: str, at: str, resource: senketsu.Resource }
+
+@derive(std.Json)
+priv struct SecretLocations { bindings: Vec<SecretBinding> }
+
+priv struct Filters { app: bool = false, json: bool = false, missing: bool = false, names: Vec<str> = [] }
+
+priv fn SecretIndex.list_secrets(plan: SecretIndex, values: Vec<appconfig.Credential>, service: str, filter: Filters) -> u8
+    needs { std.sys.Stdio } fails { Error } {
+    let wanted: Vec<str> = []
+    for name in filter.names {
+        let (_, _, key) = secret_target(plan, name, service, true)?
+        wanted.push(key)
+    }
+    let keys: Vec<(str, str)> = []
+    for entry in values { keys.push((entry.service.clone(), entry.name.clone())) }
+    for d in plan.settings {
+        if d.kind == "secret" && !values.any({ e => e.service == d.service && e.name == d.name }) {
+            keys.push((d.service.clone(), d.name.clone()))
+        }
+    }
+    keys.sort()
+    let result = LocalSecrets { declarations_complete: plan.complete }
+    if !plan.complete && !filter.json { std.sys.Stdio.eprintln("the app has errors; some declarations may be missing") }
+    let lines: Vec<str> = []
+    for (owner, name) in keys {
+        let key = if owner.is_empty() { name.clone() } else { "$owner.$name" }
+        if filter.app && !owner.is_empty() || !service.is_empty() && service != owner ||
+            !wanted.is_empty() && (!wanted.contains(key) || name.contains(".")) { continue }
+        let row = LocalSecret { name: name.clone(), service: if owner.is_empty() { .None } else { .Some(owner.clone()) },
+            user: values.any({ e => e.service == owner && e.name == name }) }
+        if plan.settings.find({ d => d.kind == "secret" && d.name == name && d.service == owner }) is .Some(d) && !d.doc.is_empty() {
+            row.doc = .Some(d.doc.clone())
+        }
+        for b in plan.bindings {
+            if b.resource.kind == "secret" && b.resource.name == name && b.service == owner {
+                row.declared_at.push(std.path.relative(plan.source, b.at))
+            }
+        }
+        if filter.json { result.secrets.push(move row) }
+        else if filter.missing {
+            if !row.user && !row.declared_at.is_empty() { lines.push("$key\tthis machine") }
+        } else if row.user {
+            let scope = if owner.is_empty() { "every service" } else { owner.clone() }
+            let mark = if plan.complete && row.declared_at.is_empty() { "\tnot declared by the app" } else { "" }
+            lines.push("${std.json.encode(name)}\t${std.json.encode(scope)}$mark")
+        }
+    }
+    let output = if filter.json { std.json.encode_pretty(result) }
+        else if filter.missing && lines.is_empty() { "every declared secret has a value" }
+        else if lines.is_empty() { "User secrets on this machine (secrets.user.toml)\nno values set here" }
+        else if filter.missing { "SECRET\tNO VALUE FOR\n${std.text.join(lines, "\n")}" }
+        else { "User secrets on this machine (secrets.user.toml)\nSECRET\tUSED BY\n${std.text.join(lines, "\n")}" }
+    std.sys.Stdio.write_out_no_sigpipe("$output\n") ?? fail problem("cannot list secrets")
+    if filter.missing && !lines.is_empty() { 1 } else { 0 }
+}
+
+fn secret_command(args: [str]) -> u8 needs { Host, std.sys.Tty } fails { Error } {
+    let usage = problem("usage: secret list [--missing] | set|unset [--user] [--service SERVICE] NAME")
+    if args.is_empty() { fail usage }
+    let verb = args[0]
+    let list = verb == "list" || verb == "ls"
+    if !list && verb != "set" && verb != "unset" { fail usage }
+    let service = ""
+    let name = ""
+    let filter = Filters {}
+    let undeclared = verb == "unset"
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--user" => (),
+            "--missing" if list => filter.missing = true,
+            "--json" if list => filter.json = true,
+            "--app" if list => filter.app = true,
+            "--undeclared" if verb == "set" => undeclared = true,
+            "--yes" | "-y" if verb == "unset" => (),
+            "-s" | "--service" if i < args.len() && service.is_empty() => { service = args[i].clone(); i += 1 },
+            _ if list && !arg.starts_with("-") => filter.names.push(arg.clone()),
+            _ if !list && name.is_empty() && !arg.starts_with("-") => name = arg.clone(),
+            _ => fail usage,
+        }
+    }
+    if filter.json && filter.missing || filter.app && !service.is_empty() { fail usage }
+    let workspace = std.sys.Env.var("SENKETSU_ROOT") ?? fail problem("missing workspace")
+    let source = std.sys.Env.var("SENKETSU_SOURCES") ?? fail problem("missing app root")
+    let cwd = std.sys.Fs.resolve(".") ?? fail problem("missing working directory")
+    if (appcli.source_root(workspace, cwd, .Some(source.clone())) ?? .None) != .Some(source.clone()) {
+        fail problem("expected a local app root")
+    }
+    let root = std.path.join(workspace, source)
+    let plan = if undeclared { SecretIndex { source: source.clone() } } else { SecretIndex.read(source, !list)? }
+    let file = "secrets.user.toml"
+    let original = appconfig.secret_file(root, file) catch { e => fail problem(e.message) }
+    let input = original.clone() ?? ""
+    if list {
+        let entries = appconfig.secret_entries(input, file) catch { e => fail problem(e.message) }
+        return plan.list_secrets(entries, service, filter)?
+    }
+    let values = appconfig.read_secrets(input, file) catch { e => fail problem(e.message) }
+    let batch = name.is_empty()
+    let names: Vec<str> = []
+    if batch {
+        if verb != "set" || !service.is_empty() || undeclared || !std.sys.Stdio.is_tty(0) { fail usage }
+        for d in plan.settings { if d.kind == "secret" && !values.contains(d.key()) { names.push(d.key()) } }
+    } else { names.push(name.clone()) }
+    let next = input.clone()
+    let changed: Vec<str> = []
+    for target in names {
+        let (table, key, qualified) = secret_target(plan, target, service, undeclared)?
+        let value: Option<std.json.Value> = .None
+        if verb == "set" {
+            let text = secret_input(if batch { "$qualified (leave empty to skip): " } else { "$qualified: " })?
+            if text.is_empty() {
+                if batch { continue }
+                std.sys.Stdio.eprintln("warning: setting an empty secret")
+            }
+            value = .Some(appconfig.string(text))
+        } else if !values.contains(qualified) {
+            let declared = SecretIndex.read(source, false)?
+            if declared.settings.any({ d => d.kind == "secret" && d.name == key && d.key() != qualified }) {
+                let _ = secret_target(declared, target, service, false)?
+            }
+            fail problem("no value for $qualified")
+        }
+        next = appconfig.edit(next, false, "$table.$key", value) ?? fail problem("cannot edit local secrets file")
+        if verb == "unset" && table != "shared" {
+            let entries = appconfig.secret_entries(next, file) catch { e => fail problem(e.message) }
+            if !entries.any({ entry => entry.service == table }) {
+                next = appconfig.edit(next, false, table, .None) ?? fail problem("cannot remove empty secret table")
+            }
+        }
+        let checked = appconfig.read_secrets(next, file) catch { e => fail problem(e.message) }
+        if checked.contains(qualified) != value.is_some() { fail problem("local secret edit failed") }
+        changed.push(qualified)
+    }
+    if changed.is_empty() {
+        std.sys.Stdio.eprintln(if names.is_empty() { "every declared secret has a value" } else { "no secrets changed" })
+        return 0
+    }
+    appconfig.write(root, file, next, true, original) catch { e => fail problem(e.message) }
+    if verb == "set" { ignore_secret_file(root) }
+    for qualified in changed {
+        let action = if verb == "unset" { "removed" } else if values.contains(qualified) { "updated" } else { "set" }
+        std.sys.Stdio.write_out_no_sigpipe("$action $qualified in $file\n") ?? fail problem("cannot write result")
+    }
+    0
+}

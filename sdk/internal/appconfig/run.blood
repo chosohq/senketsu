@@ -1,0 +1,251 @@
+namespace appconfig
+
+@derive(std.Json)
+pub struct LiveConfig {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub service: Option<str> = .None,
+    pub value: std.json.Value,
+}
+
+@derive(std.Json)
+pub struct LiveFile { pub revision: str, pub configs: Vec<LiveConfig> }
+
+pub struct Run {
+    pub path: str = "",
+    pub revision: u64 = 0,
+    pub diagnostics: Vec<Diagnostic> = [],
+    pub good: Map<str, std.json.Value> = Map.new(),
+    pub latest: Map<str, std.json.Value> = Map.new(),
+    written: Vec<LiveConfig> = [],
+}
+
+pub struct Refresh {
+    pub diagnostics_changed: bool = false,
+    pub updated: Vec<str> = [],
+    pub write_error: bool = false,
+}
+
+pub fn live_path(root: str, cache: str) -> str {
+    let hash = std.enc.hex_str(std.crypto.sha256(root))
+    "$cache/config/${hash[0..24]}.json"
+}
+
+pub fn atomic(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { Error } {
+    let bad = error("could not replace file")
+    let tmp = std.sys.AtomicFile.create(path, mode) ?? fail bad
+    tmp.write_all(text) ?? { tmp.abort(); fail bad }
+    tmp.commit() ?? fail bad
+}
+
+pub fn write(root: str, relative: str, text: str, private: bool, original: Option<str>)
+    needs { std.sys.Fs } fails { Error } {
+    let bad = error("expected a regular file inside the app")
+    let path = std.path.join(root, relative)
+    let dir = std.path.parent(path) ?? fail bad
+    if !root.starts_with("/") || !path.starts_with("$root/") || std.path.normalize(path) != path ||
+        (std.sys.Fs.resolve(dir) ?? "") != dir { fail bad }
+    let mode: u32 = if private { 0o600 } else { 0o666 }
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
+        if !(meta.kind is .File) || original.is_none() || read_regular(path) != original {
+            fail error("not a regular file, ignored or modified concurrently")
+        }
+        if !private { mode = meta.mode.to_u32() & 0o777 }
+    } else if original.is_some() { fail error("file changed during edit") }
+    atomic(path, text, mode)?
+}
+
+pub fn LiveFile.write(file: LiveFile, path: str) needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.parent(path) ?? fail error("missing config cache directory")
+    std.sys.Fs.make_dir_all(dir) ?? fail error("cannot make config cache directory")
+    atomic(path, std.json.encode(file), 0o600)?
+}
+
+pub fn Run.value(state: Run, key: str) -> std.json.Value fails { Error } {
+    state.good.get(key) ?? state.latest.get(key) ?? fail error("missing config $key")
+}
+
+pub fn Run.update(mut state: Run, resolution: Resolution) -> Refresh {
+    let out = Refresh { diagnostics_changed: state.diagnostics != resolution.diagnostics }
+    if out.diagnostics_changed { state.diagnostics = resolution.diagnostics.clone() }
+    state.latest = Map.new()
+    for r in resolution.configs {
+        state.latest.insert(r.key.clone(), r.value.clone())
+        if !r.valid { continue }
+        if state.good.lookup(r.key) is .Some(previous) && equal(previous, r.value) { continue }
+        state.good.insert(r.key.clone(), r.value.clone())
+        out.updated.push(r.key.clone())
+    }
+    for key in state.good.keys() {
+        if !state.latest.contains(key) { let _ = state.good.remove(key) }
+    }
+    out
+}
+
+pub fn Run.pending(state: Run) -> Option<LiveFile> {
+    let rows: Vec<LiveConfig> = []
+    for (key, value) in state.good.entries() {
+        let row = if (try std.text.split_once(key, ".")) is .Ok(pair) {
+            LiveConfig { name: pair.after.clone(), service: .Some(pair.before.clone()), value: value.clone() }
+        } else { LiveConfig { name: key.clone(), value: value.clone() } }
+        rows.push(move row)
+    }
+    rows.sort_by_key({ row => (row.service.clone() ?? "", row.name.clone()) })
+    let same = rows.len() == state.written.len()
+    if same {
+        for i in 0..rows.len() {
+            let prev = state.written[i]
+            let next = rows[i]
+            if prev.service != next.service || prev.name != next.name || !equal(prev.value, next.value) { same = false; break }
+        }
+    }
+    if same { return .None }
+    .Some(LiveFile { revision: "${state.revision + 1}", configs: rows })
+}
+
+pub fn Run.refresh(mut state: Run, resolution: Resolution) -> Refresh needs { std.sys.Fs } {
+    let out = state.update(resolution)
+    if state.pending() is .Some(file) {
+        state.revision += 1
+        if (try file.write(state.path)).is_ok() { state.written = move file.configs }
+        else { out.write_error = true }
+    }
+    if state.revision <= 1 { out.updated.clear() }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fit { None, Other, First }
+
+pub fn fit(hosted: Vec<str>, services: Vec<str>) -> Fit {
+    if services.contains("*") || !hosted.is_empty() && services.contains(hosted[0]) { return .First }
+    if hosted.any({ service => services.contains(service) }) { return .Other }
+    .None
+}
+
+pub struct Row {
+    pub rid: str = "",
+    pub name: str,
+    pub services: Vec<str>,
+    pub schema: str = "",
+    pub bytes: Option<Vec<u8>> = .None,
+    pub unavailable: bool = false,
+}
+
+pub struct Launch {
+    pub hosted: Vec<str> = [],
+    pub configs: Vec<Row> = [],
+    pub secrets: Vec<Row> = [],
+    pub local: bool = false,
+    pub file: str = "",
+}
+
+pub struct Selection {
+    pub rows: Map<str, u64> = Map.new(),
+    pub conflicts: Vec<str> = [],
+}
+
+pub fn select(rows: [Row], hosted: Vec<str>, secrets: bool) -> Selection {
+    let result = Selection {}
+    let best = Map.new<str, Fit>()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if secrets && row.bytes.is_none() { continue }
+        let score = fit(hosted, row.services)
+        if score == .None { continue }
+        let prev = best.get(row.name) ?? Fit.None
+        if prev == .First && score == .Other { continue }
+        if prev == score {
+            let _ = result.rows.remove(row.name)
+        } else {
+            best.insert(row.name.clone(), score)
+            result.rows.insert(row.name.clone(), i)
+        }
+    }
+    for name in best.keys_view() {
+        if !result.rows.contains(name) { result.conflicts.push(name.clone()) }
+    }
+    result.conflicts.sort()
+    result
+}
+
+pub struct Current {
+    pub name: str,
+    pub services: Vec<str>,
+    pub schema: std.json.Value,
+    pub given: std.json.Value,
+    pub fields: Vec<SecretField>,
+    pub decoded: str,
+    pub number: u64 = 0,
+}
+
+pub struct Manager {
+    pub local: bool = false,
+    pub file: str = "",
+    pub secrets: Map<str, Vec<u8>> = Map.new(),
+    pub unavailable: Vec<str> = [],
+    pub configs: Map<str, Current> = Map.new(),
+    pub conflicts: Vec<str> = [],
+    pub revision: Option<str> = .None,
+}
+
+pub fn Manager.new(input: Launch) -> Manager fails { Error } {
+    let names = select(input.secrets, input.hosted, true)
+    let manager = Manager { local: input.local, file: input.file.clone(), conflicts: names.conflicts.clone() }
+    for (name, index) in names.rows.entries() {
+        if input.secrets[index].bytes is .Some(data) { manager.secrets.insert(name.clone(), data.clone()) }
+        if input.secrets[index].unavailable { manager.unavailable.push(name.clone()) }
+    }
+    let present = manager.secrets.keys()
+    let selected = select(input.configs, input.hosted, false)
+    if !selected.conflicts.is_empty() { fail error("multiple values for config ${selected.conflicts[0]}") }
+    let errors: Vec<str> = []
+    for (name, index) in selected.rows.entries() {
+        let row = input.configs[index]
+        let label = "config $name (for ${std.text.join(row.services, ", ")})"
+        if row.schema.is_empty() { fail error("$label has no schema") }
+        let schema = std.json.Value.parse(row.schema) ?? fail error("$label has invalid schema")
+        if !schema.is_object() { fail error("$label has invalid schema") }
+        let .Some(data) = row.bytes else { fail error("$label is missing") }
+        let value = std.json.Value.parse_bytes(data) ?? fail error("$label is not valid JSON")
+        let violations = validate(schema, value, .Full)
+        if !violations.is_empty() {
+            for e in violations { errors.push("$label: ${e.text()}") }
+            continue
+        }
+        let fields = secret_fields(schema)
+        let decoded = placeholders(value, fields, present).encode()
+        manager.configs.insert(name.clone(), Current { name: name.clone(), services: row.services.clone(), schema,
+            given: move value, fields, decoded })
+    }
+    if !errors.is_empty() { errors.sort(); fail error("invalid config values:\n${std.text.join(errors, "\n")}") }
+    manager
+}
+
+pub fn Current.accepts(row: Current, next: LiveConfig) -> bool {
+    row.name == next.name && (next.service.is_none() || next.service is .Some(service) && row.services.contains(service))
+}
+
+pub fn Current.prepare(row: Current, value: std.json.Value, present: Vec<str>) -> str fails { Error } {
+    let issues = validate(row.schema, value, .Full)
+    if !issues.is_empty() { fail error("config ${row.name}: ${issues[0].text()}") }
+    placeholders(value, row.fields, present).encode()
+}
+
+pub fn Manager.apply(mut manager: Manager, file: LiveFile) -> Vec<str> {
+    let errors: Vec<str> = []
+    if manager.revision == .Some(file.revision.clone()) { return errors }
+    manager.revision = .Some(file.revision.clone())
+    let present = manager.secrets.keys()
+    for next in file.configs {
+        let row = manager.configs.remove(next.name) ?? continue
+        if row.accepts(next) && !equal(row.given, next.value) {
+            match try row.prepare(next.value, present) {
+                .Err(e) => errors.push(e.message.clone()),
+                .Ok(text) => { row.decoded = text.clone(); row.given = next.value.clone(); row.number += 1 },
+            }
+        }
+        manager.configs.insert(next.name.clone(), move row)
+    }
+    errors
+}

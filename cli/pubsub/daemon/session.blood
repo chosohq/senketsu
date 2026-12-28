@@ -45,6 +45,8 @@ struct Session {
     idle: u64,
     expiry: u64,
     structural_error: str = "",
+    configuration: Configuration = Configuration {},
+    settings_check: u64 = 0,
 }
 
 priv fn seconds(key: str, fallback: u64) -> u64 needs { std.sys.Env } {
@@ -59,6 +61,15 @@ priv fn Session.snapshot(s: Session, plan: Plan, routes: Routes) -> Status needs
         policy: .Some(s.plan.policy.clone()), structural_error: s.structural_error.clone(),
     }
     if !s.endpoint.is_empty() { status.nsq = .Some(s.endpoint.clone()) }
+    status.config_problems = s.configuration.values.diagnostics.clone()
+    if s.configuration.values.revision > 0 { status.config_revision = "${s.configuration.values.revision}" }
+    for w in s.workers {
+        if !w.active || w.stopping { continue }
+        for key in s.changed_secrets(w) {
+            if !status.stale_secrets.contains(key) { status.stale_secrets.push(key.clone()) }
+        }
+    }
+    status.stale_secrets.sort()
     for member in s.units { status.services.push(s.describe(member, routes)) }
     for c in s.clients { if c.draining.is_empty() { status.clients.push(c.info.clone()) } }
     status
@@ -197,15 +208,20 @@ priv fn Session.join(mut s: Session, store: Store, routes: Routes, move call: Ca
     let same = true
     let selected: u64 = 0
     let live = s.units.any({ m => m.main() && (m.state.serving != 0 || m.state.pending != 0) })
+    let differences: Vec<str> = []
+    if !live && s.structural_error.is_empty() {
+        let selected_env = if call.environment.is_empty() { app_environment(s.app_root) } else { call.environment.clone() }
+        for j in 0..s.slots.len() { s.slots[j].environment = selected_env.clone() }
+    }
     for i in 0..routes.units.len() {
         let name = routes.units[i].name
         if !call.service.is_empty() && call.service != name { continue }
         if cmd.services is .Some(filter) && !cmd.cold && filter != "all()" && filter != name { continue }
         selected = i
-        if !live {
-            s.slots[i].environment = if call.environment.is_empty() { app_environment(s.app_root) } else { call.environment.clone() }
+        if !call.environment.is_empty() && call.environment != s.slots[i].environment {
+            differences = environment_diff(s.slots[i].environment, call.environment)
+            same = differences.is_empty()
         }
-        if !call.environment.is_empty() && call.environment != s.slots[i].environment { same = false }
         if !cmd.cold {
             s.group(i, .Demand, routes)
             services.push(name.clone())
@@ -243,6 +259,10 @@ priv fn Session.join(mut s: Session, store: Store, routes: Routes, move call: Ca
     if exec {
         reply.publisher = s.plan.assignment(s.plan.mains[selected], s.endpoint, s.observe, .Publisher)
     } else if call.caller.is_empty() {
+        if !same {
+            let text = log_text("using the running environment; changed variables: ${std.text.join(differences, ", ")}\n", cmd.json, "diagnostic")
+            answer(call.socket, Reply { stream: true, text }) ?? ()
+        }
         s.clients.push(Client { socket: move call.socket, info, joining: true, json: cmd.json, watch: cmd.watch })
         s.attached()
         return
@@ -260,7 +280,10 @@ priv fn Session.attached(mut s: Session) needs { Host } {
         let reply = Reply { stream: true }
         for m in s.units {
             if !m.main() || !pins.contains(m.name) || m.spec.entry.is_empty() || m.state.serving != 0 { continue }
-            if m.state.failed { reply.error = m.error.clone(); break }
+            if m.state.failed {
+                if !s.configuration.values.diagnostics.any({ d => !d.warning }) { reply.error = m.error.clone() }
+                break
+            }
             if m.state.pending != 0 { pending = true }
         }
         if pending && reply.error.is_empty() { continue }
@@ -281,6 +304,8 @@ priv fn Session.attached(mut s: Session) needs { Host } {
         reply.text = log_text(text, json, "session")
         if !s.plan.policy.findings.is_empty() { reply.text.push(report_text(s.plan.policy, json)) }
         if !s.structural_error.is_empty() { reply.text.push(log_text("source error: ${s.structural_error}\n", json, "diagnostic")) }
+        for d in s.configuration.values.diagnostics { reply.text.push(log_text("${d.text()}\n", json, "diagnostic")) }
+        for d in s.plan.warnings { reply.text.push(log_text("${d.text()}\n", json, "diagnostic")) }
         let failed = (try answer(s.clients[j].socket, reply)).is_err() || !reply.error.is_empty()
         s.clients[j].failed = failed
     }
@@ -380,6 +405,12 @@ priv fn Session.drive(mut s: Session, mut w: Workspace, store: Store, route: Rou
     loop {
         if failed.load(.Acquire) { fail problem("workspace listener failed") }
         while updates.try_recv() is .Ok(update) { s.adopt(mut w, store, route, update) }
+        if std.sys.Clock.now() >= s.settings_check {
+            s.settings_check = std.sys.Clock.now() + 100_000_000
+            if !s.plan.settings.is_empty() || !s.configuration.values.latest.is_empty() {
+                if (try s.refresh_settings(false)) is .Err(e) { s.log("config: ${e.reason}\n") }
+            }
+        }
         if (std.sys.Signals.wait(w.watcher, .Some(20_000_000)) ?? fail problem("signal wait failed")).is_some() {
             return .Quit
         }

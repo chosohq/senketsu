@@ -1,0 +1,259 @@
+namespace appconfig
+
+@derive(Copy)
+pub enum Mode { Layer, Full }
+
+@derive(Show, Eq)
+pub struct Violation { pub path: str, pub message: str }
+
+pub fn Violation.text(v: Violation) -> str {
+    if v.path.is_empty() { v.message.clone() } else { "`${display(v.path)}`: ${v.message}" }
+}
+
+pub fn validate(schema: std.json.Value, value: std.json.Value, mode: Mode) -> Vec<Violation> {
+    let v = Validator {}
+    v.check(schema, schema, value, "", mode is .Layer, 0)
+    move v.errors
+}
+
+priv struct Validator {
+    errors: Vec<Violation> = [],
+    patterns: Map<str, regex.Matcher> = Map.new(),
+}
+
+priv fn Validator.add(mut v: Validator, path: str, message: str) {
+    v.errors.push(Violation { path: path.clone(), message: message.clone() })
+}
+
+priv fn type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+        .Number { .. } => if integer(v) { "integer" } else { "number" },
+    }
+}
+
+priv fn description(kind: str) -> str {
+    match kind {
+        "boolean" => "a boolean",
+        "integer" => "an integer",
+        "number" => "a number",
+        "string" => "a string",
+        "array" => "an array",
+        "object" => "a table of fields",
+        _ => kind.clone(),
+    }
+}
+
+pub fn valid_pattern(pattern: str) -> bool {
+    let parsed = regex.parse_runtime(pattern) ?? return false
+    !parsed.info().has_lookaround && (try regex.Matcher.compile(pattern, budget: .Runtime)).is_ok()
+}
+
+priv fn Validator.scalar(mut v: Validator, schema: std.json.Value, value: std.json.Value, at: str) {
+    if value.is_number() {
+        for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+            let .Some(n) = schema.get_view(key) else { continue }
+            if !n.is_number() { continue }
+            let message = match key {
+                "minimum" if less(value, n) => "at least",
+                "maximum" if less(n, value) => "at most",
+                "exclusiveMinimum" if !less(n, value) => "greater than",
+                "exclusiveMaximum" if !less(value, n) => "less than",
+                _ => continue,
+            }
+            v.add(at, "must be $message ${n.encode()}")
+        }
+        return
+    }
+    if value is .Str { value: text } {
+        v.size(schema, std.text.char_count(text), at, false)
+        if field(schema, "x-encore-format") == "duration" {
+            if duration(text) is .Some((s, n)) {
+                if s > 9223372036 || s == 9223372036 && n > 854775807 {
+                    v.add(at, "must be at most 2562047h47m16.854775807s")
+                }
+            } else { v.add(at, "must be a duration such as \"30s\", \"250ms\", or \"1h30m\"") }
+        } else if schema.get_view("pattern") is .Some(.Str { value: pattern }) {
+            if !v.patterns.contains(pattern) {
+                let compiled = regex.Matcher.compile(pattern, budget: .Runtime) ?? {
+                    v.add(at, "invalid schema pattern")
+                    return
+                }
+                v.patterns.insert(pattern.clone(), move compiled)
+            }
+            if v.patterns.lookup(pattern) is .Some(re) && !regex.is_match(re, text) {
+                v.add(at, "must match the pattern `$pattern`")
+            }
+        }
+    }
+}
+
+priv fn Validator.size(mut v: Validator, schema: std.json.Value, length: u64, at: str, array: bool) {
+    let noun = if array { "item" } else { "character" }
+    for minimum in [true, false] {
+        let prefix = if minimum { "min" } else { "max" }
+        let .Some(bound) = schema.get_view(if array { "${prefix}Items" } else { "${prefix}Length" }) else { continue }
+        let .Some(n) = bound.as_u64() else { continue }
+        if (if minimum { length < n } else { length > n }) {
+            let text = if minimum { "at least" } else { "at most" }
+            let suffix = if n == 1 { "" } else { "s" }
+            v.add(at, if array { "must have $text $n $noun$suffix" } else { "must be $text $n $noun$suffix long" })
+        }
+    }
+}
+
+priv fn Validator.check(mut v: Validator, root: std.json.Value, schema: std.json.Value, value: std.json.Value,
+    at: str, partial: bool, depth: u64) {
+    if schema is .Bool { value: false } { v.add(at, "is not allowed here"); return }
+    if !schema.is_object() { return }
+    if schema.get_view("x-encore-secret") is .Some(.Str { value: name }) {
+        v.add(at, "comes from secret `$name` and cannot be set in config; run `senketsu secret set $name` instead")
+        return
+    }
+    if partial && value.is_null() { return }
+    if schema.get_view(r"$ref").is_some() {
+        if depth >= 128 { v.add(at, "is nested too deeply"); return }
+        let .Some(next) = ref_target(root, schema) else { v.add(at, "undefined schema reference"); return }
+        v.check(root, next, value, at, partial, depth + 1)
+    }
+    for k in ["anyOf", "oneOf"] {
+        if schema.get_view(k) is .Some(.List { items }) {
+            v.alternatives(root, std.buf.view_of(items), value, at, partial, depth, k == "oneOf")
+        }
+    }
+    if schema.get_view("type") is .Some(expected) {
+        let found = type_name(value)
+        let allowed: Vec<str> = []
+        if expected is .Str { value: kind } { allowed.push(kind.clone()) }
+        if expected is .List { items } {
+            for i in 0..items.len() { allowed.push(items[i].as_str() ?? continue) }
+        }
+        if !allowed.contains(found) && !(found == "integer" && allowed.contains("number")) {
+            let options: Vec<str> = []
+            for k in allowed { options.push(description(k)) }
+            v.add(at, "expected ${std.text.join(options, " or ")}, found ${description(found)}")
+            return
+        }
+    }
+    if schema.get_view("const") is .Some(c) && !equal(value, c) { v.add(at, "must be ${c.encode()}"); return }
+    if schema.get_view("enum") is .Some(.List { items }) {
+        let options: Vec<str> = []
+        let pass = false
+        for i in 0..items.len() {
+            options.push(items[i].encode())
+            if equal(items[i], value) { pass = true }
+        }
+        if !pass { v.add(at, "must be one of ${std.text.join(options, ", ")}"); return }
+    }
+    match value {
+        .List { items } => {
+            v.size(schema, items.len(), at, true)
+            if schema.get_view("uniqueItems") is .Some(.Bool { value: true }) {
+                for i in 0..items.len() {
+                    for j in 0..i {
+                        if equal(items[i], items[j]) { v.add("$at/$i", "duplicates an earlier item"); break }
+                    }
+                }
+            }
+            if schema.get_view("items") is .Some(def) {
+                for i in 0..items.len() { v.check(root, def, items[i], "$at/$i", false, depth) }
+            }
+        },
+        .Object { keys, values } => {
+            let properties = schema.get("properties") ?? empty()
+            let known: Vec<str> = []
+            if properties is .Object { keys: names, .. } {
+                for i in 0..names.len() { known.push(names[i].clone()) }
+            }
+            for i in 0..keys.len() {
+                let path = pointer(at, keys[i])
+                if properties.get_view(keys[i]) is .Some(prop) { v.check(root, prop, values[i], path, partial, depth) }
+                else if schema.get_view("additionalProperties") is .Some(extra) {
+                    if extra is .Bool { value: false } {
+                        let hint = if closest(keys[i], known, false) is .Some(name) { "; did you mean `$name`?" }
+                            else if known.is_empty() { "; this takes no fields" } else { "; the fields are `${std.text.join(known, "`, `")}`" }
+                        v.add(path, "is not a field here$hint")
+                    } else if extra.is_object() { v.check(root, extra, values[i], path, partial, depth) }
+                }
+            }
+            if !partial && schema.get_view("required") is .Some(.List { items }) {
+                for i in 0..items.len() {
+                    let .Some(key) = items[i].as_str_view() else { continue }
+                    if value.get_view(key).is_none() { v.add(pointer(at, key), "is required") }
+                }
+            }
+        },
+        _ => v.scalar(schema, value, at),
+    }
+}
+
+priv fn Validator.alternatives(mut v: Validator, root: std.json.Value, branches: [std.json.Value], value: std.json.Value,
+    at: str, partial: bool, depth: u64, exactly_one: bool) {
+    let tag = ""
+    let options: Vec<str> = []
+    if exactly_one && value.is_object() && !branches.is_empty() {
+        let first = ref_target(root, branches[0]) ?? branches[0].clone()
+        if first.get_view("properties") is .Some(.Object { keys, .. }) {
+            for i in 0..keys.len() {
+                let path = "${pointer("/properties", keys[i])}/const"
+                options.clear()
+                for branch in branches {
+                    let target = ref_target(root, branch) ?? branch.clone()
+                    let .Some(c) = lookup(target, path) else { break }
+                    options.push(c.encode())
+                }
+                if options.len() == branches.len() { tag = keys[i].clone(); break }
+            }
+        }
+    }
+    if !tag.is_empty() {
+        if value.get_view(tag) is .Some(kind) {
+            for i in 0..options.len() {
+                if options[i] == kind.encode() { v.check(root, branches[i], value, at, partial, depth); return }
+            }
+            v.add(pointer(at, tag), "must be one of ${std.text.join(options, ", ")}")
+            return
+        }
+        if !partial { v.add(pointer(at, tag), "is required to identify the variant"); return }
+    }
+    let count: u64 = 0
+    let selected: Vec<Violation> = []
+    let details: u64 = 0
+    options.clear()
+    for branch in branches {
+        let saved = v.errors.len()
+        v.check(root, branch, value, at, partial, depth)
+        if v.errors.len() == saved {
+            if !exactly_one || partial { return }
+            count += 1
+            continue
+        }
+        let explain = !exactly_one && field(branch, "type") != "null"
+        if exactly_one {
+            let target = ref_target(root, branch) ?? branch.clone()
+            if target.get_view("properties") is .Some(.Object { keys, .. }) && keys.len() == 1 {
+                options.push(std.json.encode(keys[0]))
+                explain = value.len() == 1 && value.get_view(keys[0]).is_some()
+            }
+            if target.get_view("const") is .Some(c) { options.push(c.encode()) }
+            if target.get_view("enum") is .Some(.List { items }) {
+                for i in 0..items.len() { options.push(items[i].encode()) }
+            }
+        }
+        if explain {
+            details += 1
+            for i in saved..v.errors.len() { selected.push(v.errors[i].clone()) }
+        }
+        v.errors.truncate(saved)
+    }
+    if count > 1 { v.add(at, "matches more than one variant") }
+    else if count == 0 {
+        if details == 1 { for e in move selected { v.errors.push(move e) } }
+        else if options.is_empty() { v.add(at, "does not match any allowed type") }
+        else { v.add(at, "must be one of ${std.text.join(options, ", ")}") }
+    }
+}

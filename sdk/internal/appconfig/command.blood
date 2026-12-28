@@ -1,0 +1,380 @@
+namespace appconfig
+
+pub struct Options {
+    pub command: str,
+    pub args: Vec<str> = [],
+    pub json: bool = false,
+    pub force_string: bool = false,
+    pub url: bool = false,
+    pub check: bool = false,
+    pub layer: bool = false,
+    pub standalone: str = "",
+    pub target: Option<Target> = .None,
+    pub overlay: str = "user",
+}
+
+pub fn options(args: [str]) -> Options fails { Error } {
+    let usage = error("usage: config list|show|schema|validate|set|unset|link [options]")
+    if args.is_empty() { fail usage }
+    let verb = args[0]
+    let editing = verb == "set" || verb == "unset"
+    let inspect = verb == "show" || verb == "validate"
+    let o = Options { command: verb.clone() }
+    let kind: Option<str> = .None
+    let name: Option<str> = .None
+    let user: Option<bool> = .None
+    let layers: u64 = 0
+    let i: u64 = 1
+    let literal = false
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if literal || !flag.starts_with("--") { o.args.push(flag.clone()); continue }
+        let key = flag.clone()
+        let value: Option<str> = .None
+        if (try std.text.split_once(flag, "=")) is .Ok(p) {
+            key = p.before.clone()
+            value = .Some(p.after.clone())
+        }
+        if key == "--env" || key == "--env-type" || key == "--value-file" {
+            if value.is_none() {
+                if i >= args.len() || args[i].starts_with("--") { fail usage }
+                value = .Some(args[i].clone())
+                i += 1
+            }
+            let .Some(text) = value else { fail usage }
+            if key == "--value-file" {
+                if verb != "validate" || !o.standalone.is_empty() || text.is_empty() { fail usage }
+                o.standalone = text.clone()
+                continue
+            }
+            if !inspect && !editing { fail usage }
+            layers += 1
+            if key == "--env" && name.is_none() {
+                name = value.clone()
+                o.overlay = "@$text"
+            } else if key == "--env-type" && kind.is_none() {
+                kind = value.clone()
+                o.overlay = text.clone()
+                if editing && !types().contains(text) { fail error("unknown environment type") }
+            } else { fail usage }
+            continue
+        }
+        if value.is_some() { fail usage }
+        match flag {
+            "--" => literal = true,
+            "--string" if verb == "set" => o.force_string = true,
+            "--url" if verb == "schema" => o.url = true,
+            "--check" if verb == "link" => o.check = true,
+            "--layer" if verb == "validate" => o.layer = true,
+            "--json" if inspect || verb == "list" || verb == "ls" => o.json = true,
+            "--base" if editing => { o.overlay = ""; layers += 1 },
+            "--user" if editing || inspect => { user = .Some(true); layers += 1 },
+            "--no-user" if inspect => user = .Some(false),
+            _ => fail usage,
+        }
+    }
+    if editing && layers > 1 || o.layer && o.standalone.is_empty() { fail usage }
+    if inspect && (kind.is_some() || name.is_some() || user.is_some()) {
+        if name == .Some("") { name = .None }
+        o.target = .Some(target(kind ?? "local", name, user)?)
+    }
+    let valid = match verb {
+        "list" | "ls" => o.args.is_empty(),
+        "show" | "schema" => o.args.len() == 1,
+        "set" => o.args.len() == 3,
+        "unset" => o.args.len() == 2,
+        "validate" | "link" => true,
+        _ => false,
+    }
+    if !valid { fail usage }
+    o
+}
+
+@derive(std.Json)
+priv struct Dependency { pointer: str, secret: str, scope: str }
+
+@derive(std.Json)
+priv struct Description {
+    name: str,
+    scope: str,
+    @std.Json(omit_empty)
+    service: str,
+    @std.Json(omit_empty)
+    doc: str,
+    @std.Json(omit_empty)
+    dir: str,
+    @std.Json(rename: "secretFields", omit_empty)
+    dependencies: Vec<Dependency> = [],
+    @std.Json(rename: "schemaUrl", omit_empty)
+    url: str,
+}
+
+priv fn describe(d: Decl, base: str) -> Description {
+    let out = Description { name: d.name.clone(), scope: "CONFIG_SCOPE_${std.text.ascii_upper_str(d.scope)}",
+        service: d.service.clone(), doc: d.doc.clone(), dir: d.dir.clone(), url: "$base/${d.key()}.json" }
+    for f in secret_fields(d.schema) {
+        let path = ""
+        for key in f.path { path = pointer(path, key) }
+        out.dependencies.push(Dependency { pointer: path, secret: f.name.clone(), scope: d.scope.clone() })
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Summary {
+    config: Description,
+    @std.Json(omit_empty)
+    valid: Option<bool> = .None,
+    @std.Json(omit_empty)
+    files: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct List { configs: Vec<Summary> = [] }
+
+@derive(std.Json)
+priv struct ShowConfig {
+    config: Description,
+    environment: Target,
+    @std.Json(omit_empty)
+    valid: Option<bool> = .None,
+    @std.Json(omit_empty)
+    defaulted: Vec<str>,
+    @std.Json(omit_empty)
+    layers: Vec<Layer>,
+    @std.Json(omit_empty)
+    origins: Vec<Origin>,
+    @std.Json(omit_empty)
+    diagnostics: Vec<Diagnostic>,
+    value: std.json.Value,
+}
+
+priv fn scope_label(d: Decl) -> str {
+    if d.scope == "service" { "service ${d.service}" } else { d.scope.clone() }
+}
+
+priv fn response(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let item = values[i]
+                if k == "value" || k == "userOverrides" { out.push(k, item); continue }
+                if item is .Bool { value: false } || item.as_u64() == .Some(0) || item.as_str() == .Some("") ||
+                    item.is_array() && item.len() == 0 { continue }
+                out.push(k, response(item))
+            }
+            out.finish()
+        },
+        .List { items } => {
+            let list = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { list.push(response(items[i])) }
+            .List { items: move list }
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn pretty<T: std.Json>(v: T) -> str {
+    let doc = std.json.Value.parse(std.json.encode(v)) ?? { assert false; empty() }
+    std.json.encode_pretty(response(doc))
+}
+
+priv struct Line { text: str, note: str = "" }
+
+priv fn annotate(v: std.json.Value, path: str, sources: Map<str, str>, depth: u64, label: str, last: bool, mut lines: Vec<Line>) {
+    let indent = "  ".repeat(depth)
+    let prefix = "$indent$label"
+    let comma = if last { "" } else { "," }
+    if v is .Object { keys, values } && keys.len() > 0 {
+        lines.push(Line { text: "$prefix{" })
+        for i in 0..keys.len() {
+            annotate(values[i], pointer(path, keys[i]), sources, depth + 1, "${std.json.encode(keys[i])}: ", i + 1 == keys.len(), mut lines)
+        }
+        lines.push(Line { text: "$indent}$comma" })
+        return
+    }
+    let note = sources.get(path) ?? ""
+    if v is .List { items } {
+        let complex = for i in 0..items.len() {
+            if items[i].is_array() || items[i].is_object() { break true }
+        } else { false }
+        if complex {
+            lines.push(Line { text: "$prefix[", note })
+            for i in 0..items.len() { annotate(items[i], "$path/$i", sources, depth + 1, "", i + 1 == items.len(), mut lines) }
+            lines.push(Line { text: "$indent]$comma" })
+        } else {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(items[i].encode()) }
+            lines.push(Line { text: "$prefix[${std.text.join(parts, ", ")}]$comma", note })
+        }
+    } else { lines.push(Line { text: "$prefix${v.encode()}$comma", note }) }
+}
+
+priv fn show(d: Decl, r: Resolved, t: Target, base: str, json: bool) -> str {
+    let value = redacted(r.value, secret_fields(d.schema))
+    let defaults = defaulted(d.schema, value)
+    let info = describe(d, base)
+    if json {
+        return pretty(ShowConfig { config: info, environment: t.clone(),
+            valid: if r.valid { .Some(true) } else { .None }, layers: r.layers.clone(), origins: r.origins.clone(),
+            diagnostics: r.diagnostics.clone(), defaulted: defaults, value })
+    }
+    let out = "${d.key()} (${scope_label(d)})\nenvironment: ${t.kind}"
+    if !t.name.is_empty() { out.push(" @${t.name}") }
+    if t.user { out.push(", with user overrides") }
+    for line in info.doc.lines() { out.push("\n  $line") }
+    let sources = Map.new<str, str>()
+    for origin in r.origins {
+        let file = r.layers[origin.layer].file
+        sources.insert(origin.pointer.clone(), if origin.line == 0 { file.clone() } else { "$file:${origin.line}" })
+    }
+    let lines: Vec<Line> = []
+    annotate(value, "", sources, 0, "", true, mut lines)
+    let width: u64 = 0
+    for l in lines { if !l.note.is_empty() { width = std.num.max(width, std.text.str_width(l.text)) } }
+    width = std.num.min<u64>(width, 60)
+    out.push("\n")
+    for l in lines {
+        out.push("\n${l.text}")
+        if !l.note.is_empty() {
+            let gap = width.saturating_sub(std.text.str_width(l.text))
+            out.push("${" ".repeat(gap)}  ← ${l.note}")
+        }
+    }
+    if !info.dependencies.is_empty() || !defaults.is_empty() { out.push("\n") }
+    for dep in info.dependencies { out.push("\n`${display(dep.pointer)}` reads the secret ${dep.secret} (${dep.scope})") }
+    if !defaults.is_empty() { out.push("\ndefaults from code: `${std.text.join(defaults, "`, `")}`") }
+    let paths: Vec<str> = []
+    for layer in r.layers { paths.push(layer.file.clone()) }
+    out.push("\n")
+    if paths.is_empty() { out.push("\nno config files set a value; all fields use their defaults in code") }
+    else { out.push("\nfiles, lowest first: ${std.text.join(paths, " → ")}") }
+    if !r.diagnostics.is_empty() { out.push("\n") }
+    for diagnostic in r.diagnostics { out.push("\n${diagnostic.text()}") }
+    out
+}
+
+priv fn render_validation(result: Check, edit: bool) -> str {
+    let out = if edit { "" } else { "checked: ${std.text.join(result.checked, ", ")}" }
+    let errors: u64 = 0
+    for p in result.diagnostics {
+        if !p.diagnostic.warning { errors += 1 }
+        out.push("\n${p.diagnostic.text()}")
+        if edit || p.environments.len() < result.checked.len() { out.push(" [${std.text.join(p.environments, ", ")}]") }
+    }
+    if !edit {
+        if errors == 0 { out.push("\nall config values are valid") }
+        else { out.push("\n$errors error${if errors == 1 { "" } else { "s" }}") }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct ValueError { pointer: str, message: str }
+
+@derive(std.Json)
+priv struct ValueReport { valid: bool, errors: Vec<ValueError> = [] }
+
+priv fn standalone(d: Decl, o: Options) -> (str, bool) needs { std.sys.Fs } fails { Error } {
+    let path = o.standalone
+    if !path.ends_with(".toml") && !path.ends_with(".json") { fail error("expected a .toml or .json file") }
+    let text = read_regular(path) ?? fail error("cannot read value file")
+    let parsed = parse(text, path.ends_with(".json")) catch {
+        e => fail error("$path:${e.position.line}:${e.position.column}: ${e.message}")
+    }
+    let issues = validate(d.schema, parsed.value, if o.layer { .Layer } else { .Full })
+    let report = ValueReport { valid: issues.is_empty() }
+    let lines: Vec<str> = []
+    for v in issues {
+        report.errors.push(ValueError { pointer: v.path.clone(), message: v.message.clone() })
+        lines.push("error: $path: ${v.text()}")
+    }
+    if lines.is_empty() { lines.push("$path is a valid value for ${d.key()}") }
+    (if o.json { pretty(report) } else { std.text.join(lines, "\n") }, report.valid)
+}
+
+pub fn command(root: str, base: str, decls: [Decl], o: Options) -> (str, bool) needs { std.sys.Fs } fails { Error } {
+    if !o.standalone.is_empty() {
+        if o.args.len() != 1 { fail error("--value-file validates a single config; specify exactly one config name") }
+        if o.target.is_some() { fail error("--value-file cannot be combined with environment flags") }
+        return standalone(find(decls, o.args[0])?, o)?
+    }
+    if o.command == "schema" {
+        let d = find(decls, o.args[0])?
+        return (if o.url { "$base/${d.key()}.json" } else { std.json.encode_pretty(d.schema) }, true)
+    }
+    let files = listing(root, decls)?
+    if o.command == "list" || o.command == "ls" {
+        let rows = List {}
+        let output = "CONFIG\tSCOPE\tLOCAL VALUE\tFILES"
+        for d in decls {
+            if d.kind != "config" { continue }
+            let r = resolve_one(d, files, Target {})
+            let row = Summary { config: describe(d, base), valid: if r.valid { .Some(true) } else { .None } }
+            for l in r.layers { row.files.push(l.file.clone()) }
+            let status = if r.valid { "valid" } else { "INVALID" }
+            output.push("\n${d.key()}\t${scope_label(d)}\t$status\t${std.text.join(row.files, ", ")}")
+            rows.configs.push(move row)
+        }
+        if rows.configs.is_empty() { output = "the app declares no configs" }
+        return (if o.json { pretty(rows) } else { output }, true)
+    }
+    let wanted: Vec<str> = []
+    if o.command == "validate" || o.command == "link" {
+        for key in o.args { wanted.push(find(decls, key)?.key()) }
+    }
+    if o.command == "validate" {
+        let result = check(decls, files, o.target, wanted)
+        return (if o.json { pretty(result) } else { render_validation(result, false) }, result.valid)
+    }
+    if o.command == "link" {
+        let seen = Set.new<str>()
+        let lines: Vec<str> = []
+        let changes = false
+        for d in decls {
+            if d.kind != "config" || !wanted.is_empty() && !wanted.contains(d.key()) { continue }
+            for f in files {
+                if f.name != d.name || f.dir != d.dir || f.ext != "toml" && f.ext != "json" { continue }
+                let text = f.text.clone() ?? fail error("cannot read ${f.path}")
+                if !seen.insert("${d.key()}:${f.overlay}") {
+                    lines.push("not linked  ${f.path} (duplicate layer)")
+                    continue
+                }
+                let .Some(linked) = link(text, f.ext == "json", "$base/${d.key()}.json") else {
+                    lines.push("not linked  ${f.path} (not a JSON object)")
+                    continue
+                }
+                if linked == text { lines.push("already linked  ${f.path}"); continue }
+                changes = true
+                if !o.check { write(root, f.path, linked, false, f.text)? }
+                lines.push("${if o.check { "would link" } else { "linked" }}  ${f.path}")
+            }
+        }
+        if lines.is_empty() { lines.push("no config files found to link") }
+        return (std.text.join(lines, "\n"), !(changes && o.check))
+    }
+    let d = find(decls, o.args[0])?
+    if o.command == "show" {
+        let t = o.target.clone() ?? Target {}
+        let result = resolve(decls, files, t)
+        let row = result.configs.find({ c => c.key == d.key() }) ?? fail error("unresolved config")
+        for diag in result.diagnostics { if diag.config.is_empty() { row.diagnostics.push(diag.clone()) } }
+        return (show(d, row, t, base, o.json), row.valid)
+    }
+    let path = o.args[1]
+    let unset = o.command == "unset"
+    let next: Option<std.json.Value> = if unset { .None } else if o.force_string { .Some(string(o.args[2])) }
+        else { .Some(std.json.Value.parse(o.args[2]) ?? string(o.args[2])) }
+    let (file, created, changed) = checked_edit(root, d, files, o.overlay, path, next, "$base/${d.key()}.json")?
+    let message = if file.is_empty() { "no file exists in that layer; nothing to remove for `$path`" }
+        else if !changed { "unchanged $file" } else if unset { "removed `$path` from $file" }
+        else { "set `$path` in $file" }
+    if created { message.push(" (created)") }
+    if changed && o.overlay == "user" { message.push(" (user override: applies to your local run only)") }
+    let result = check(decls, listing(root, decls)?, .None, [d.key()])
+    message.push(render_validation(result, true))
+    (message, true)
+}
