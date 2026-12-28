@@ -1,0 +1,148 @@
+namespace pubsubd
+
+fn process(binary: str, binding: senketsu.pubsub.Binding, args: Vec<str>) -> std.sys.Command fails { Error } {
+    binding.check() ?? fail problem("invalid local service assignment")
+    let cmd = std.sys.command(binary)
+    cmd.args = args.clone()
+    cmd.env = .Some(["SENKETSU_PUBSUB_BINDING=${std.json.encode(binding)}"])
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    move cmd
+}
+
+fn Plan.exec(plan: Plan, state: State, args: [str], binding: senketsu.pubsub.Binding)
+    -> u8 needs { Host } fails { Error } {
+    let expected = plan.registration.assign(binding.endpoint, false)
+    expected.observe = binding.observe
+    if std.json.encode(expected) != std.json.encode(binding) { fail problem("unexpected publisher assignment") }
+    let cmd = process("${state.path}/publisher", binding, [args[2].clone()])?
+    cmd.timeout_ns = 30_000_000_000
+    let output = std.sys.Process.run_status(cmd) ?? fail problem("could not invoke publisher")
+    let .Code { code } = output.status else { fail problem("publisher did not exit normally") }
+    code
+}
+
+fn drain(move child: std.sys.IoChild) needs { std.sys.Process } fails { Error } {
+    let pid = child.pid().to_u64()
+    std.sys.Process.kill(pid, std.sys.Signal.Term.number()) ?? ()
+    let exit = child.wait_within(6_000_000_000) ?? .None
+    if exit.is_none() {
+        child.abort()
+        fail problem("subscriber drain deadline exceeded")
+    }
+    let status = child.close_exit() ?? fail problem("could not reap subscriber")
+    if !(status is .Code { code: 0 }) { fail problem("subscriber shutdown failed") }
+}
+
+fn guard() needs { Host } fails { Error } {
+    let binding = senketsu.pubsub.Binding.load() ?? fail problem("missing guarded assignment")
+    if binding.subscription.is_empty() { fail problem("missing subscriber") }
+    let poll = std.sys.Poll.open() ?? fail problem("cannot monitor owner")
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register(mut poll, 0, .{ raw: 0 }, .of(.Readable)) ?? fail problem("cannot watch owner pipe")
+    let exe = std.sys.Fs.resolve("./service") ?? fail problem("missing service executable")
+    let cmd = process(exe, binding, [])?
+    cmd.cwd = std.sys.Env.var("SENKETSU_ROOT") ?? fail problem("missing service root")
+    let env = app_environment(cmd.cwd)
+    env.push("SENKETSU_PUBSUB_BINDING=${std.json.encode(binding)}")
+    env.push("SENKETSU_LISTEN_ADDR=127.0.0.1:0")
+    cmd.env = .Some(env)
+    let child = std.sys.spawn_io(cmd, .{
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }) ?? fail problem("cannot start subscriber")
+    {
+        errdefer child.abort()
+        let events: Vec<std.sys.PollEvent> = []
+        loop {
+            if (child.try_wait() ?? fail problem("cannot check subscriber")).is_some() {
+                fail problem("subscriber stopped")
+            }
+            let n = std.sys.Poll.wait(mut poll, mut events, .Some(50_000_000)) ?? fail problem("lost owner")
+            if n == 0 { continue }
+            let bytes = std.bytes.Bytes.new()
+            if (std.sys.Stdio.read_in_max(mut bytes, 1) ?? 0) != 1 { fail problem("owner exited") }
+            break
+        }
+    }
+    drain(move child)?
+}
+
+struct Service {
+    guard: std.sys.IoChild,
+    pid: u32,
+    pending: std.bytes.Bytes,
+}
+
+fn Service.stop(move worker: Service) -> str needs { Host } fails { Error } {
+    let Service { guard: child, pid: _, pending } = move worker
+    child.write_all([1]) ?? ()
+    if (child.wait_within(8_000_000_000) ?? .None).is_none() {
+        child.abort()
+        fail problem("service guard did not stop")
+    }
+    let out = child.close() ?? fail problem("cannot reap subscriber guard")
+    if !(out.status is .Code { code: 0 }) { fail problem("subscriber did not drain") }
+    let prefix = pending.to_str() ?? ""
+    "$prefix${out.stdout}"
+}
+
+fn Service.output(mut worker: Service) -> str needs { Host } fails { Error } {
+    if (worker.guard.try_wait() ?? fail problem("cannot check subscriber guard")).is_some() {
+        fail problem("subscriber exited")
+    }
+    let _ = worker.guard.read_stdout_within(mut worker.pending, 100_000) catch {
+        e => if e.kind is .TimedOut { 0u64 } else { fail problem("subscriber output failed") }
+    }
+    if worker.pending.len() > 1_048_576 { fail problem("excessive service output") }
+    let text = worker.pending.to_str() ?? return ""
+    worker.pending.clear()
+    text
+}
+
+fn start_service(state: State, binding: senketsu.pubsub.Binding, broker: nsq.Broker, route: Route, environment: Vec<str>)
+    -> Service needs { Host } fails { Error } {
+    let cmd = process("/proc/self/exe", binding, ["--service-guard"])?
+    let env = environment.clone()
+    env.push("SENKETSU_PUBSUB_BINDING=${std.json.encode(binding)}")
+    cmd.env = .Some(env)
+    cmd.cwd = state.path.clone()
+    let child = std.sys.spawn_io(cmd, .{
+        stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    }) ?? fail problem("could not start subscriber guard")
+    let pending = std.bytes.Bytes.new()
+    let pid: u32 = 0
+    {
+        errdefer {
+            child.close_stdin()
+            let _ = child.close_exit() ?? .Unknown
+        }
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        while std.sys.Clock.now() < deadline && pending.len() < 4096 {
+            let n = child.read_stdout_within(mut pending, deadline.saturating_sub(std.sys.Clock.now())) ??
+                fail problem("service did not announce readiness")
+            if n == 0 { break }
+            let first = std.bytes.to_str(pending.view_of()) ?? continue
+            let end = first.find("\n") ?? continue
+            let fields = first[..end].clone().split(" ")
+            if fields.len() != 3 || fields[0] != "listening" { fail problem("invalid service startup") }
+            let process_id = std.num.parse_u64(fields[1]) ?? fail problem("missing service pid")
+            if process_id == 0 || process_id > 2_147_483_647 { fail problem("invalid service pid") }
+            pid = process_id.to_u32()
+            let port = port_number(fields[2])?
+            if port == 0 { fail problem("invalid service port") }
+            pending.consume(end + 1)
+            while std.sys.Clock.now() < deadline {
+                let channels = broker.channels() ?? fail problem("cannot inspect subscriber readiness")
+                if channels.any({ c => c.topic == binding.topic && c.channel == binding.subscription && c.consumers > 0 }) {
+                    route.port.store(port.to_u64(), .Release)
+                    break
+                }
+                if (child.try_wait() ?? fail problem("cannot check guard")).is_some() { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            break
+        }
+        if route.port.load(.Acquire) == 0 { fail problem("subscriber never connected to NSQ") }
+    }
+    Service { guard: move child, pid, pending }
+}

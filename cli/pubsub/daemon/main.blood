@@ -1,18 +1,51 @@
 namespace pubsubd
 
+bundle Host = { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Poll,
+    std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots }
+
 struct Invocation {
     command: str,
     namespace_name: str = "default",
+    explicit: bool = false,
+    target: str = "",
+    services: Option<str> = .None,
+    port: Option<u16> = .None,
     cold: bool = false,
     observe: bool = false,
     tail: Vec<str> = [],
 }
 
+fn port_number(value: str) -> u16 fails { Error } {
+    if value.is_empty() { fail problem("expected a port number") }
+    for b in std.bytes.of_str(value) {
+        if !std.text.is_ascii_digit(b) { fail problem("expected a port number") }
+    }
+    let n = std.num.parse_u64(value) ?? fail problem("invalid port")
+    if n > 65535 { fail problem("invalid port") }
+    n.to_u16()
+}
+
 fn parse(args: [str]) -> Invocation fails { Error } {
-    if args.is_empty() { fail problem("expected run, exec, pubsub or test") }
+    if args.is_empty() { fail problem("expected a local command") }
     let cmd = Invocation { command: args[0].clone() }
-    let namespace_given = false
     let i: u64 = 1
+    if cmd.command == "daemon" && args.len() == 2 && args[1] == "stop" {
+        return Invocation { command: "shutdown" }
+    }
+    if cmd.command != "run" && cmd.command != "status" && cmd.command != "pubsub" && cmd.command != "exec" &&
+        cmd.command != "test" { fail problem("invalid local command") }
+    if cmd.command == "run" && i < args.len() && !args[i].starts_with("-") {
+        cmd.command = match args[i] {
+            "attach" | "stop" | "new" | "status" => args[i].clone(),
+            "ls" | "list" => "list",
+            _ => fail problem("expected run [attach|new|list|stop]"),
+        }
+        i += 1
+    }
+    let attaching = cmd.command == "run" || cmd.command == "attach" || cmd.command == "new"
+    let opening = cmd.command == "run" || cmd.command == "new"
+    let listen = false
+    let address_port: Option<u16> = .None
     while i < args.len() {
         let arg = args[i]
         i += 1
@@ -21,46 +54,58 @@ fn parse(args: [str]) -> Invocation fails { Error } {
             break
         }
         if arg == "-n" || arg == "--namespace" {
-            if namespace_given || cmd.command == "test" || i == args.len() || !namespace_name(args[i]) {
+            if cmd.explicit || cmd.command == "test" || i == args.len() || !namespace_name(args[i]) {
                 fail problem("expected one valid local namespace")
             }
             cmd.namespace_name = args[i].clone()
-            namespace_given = true
+            cmd.explicit = true
             i += 1
-        } else if cmd.command == "run" && !cmd.cold && arg == "--services" && i < args.len() && args[i] == "none()" {
-            cmd.cold = true
+        } else if attaching && (arg == "--services" || arg == "-s") && cmd.services.is_none() && i < args.len() {
+            cmd.services = .Some(args[i].clone())
+            cmd.cold = args[i] == "none()"
             i += 1
-        } else if cmd.command == "run" && arg == "--observe" && !cmd.observe {
+        } else if attaching && arg == "--observe" && !cmd.observe {
             cmd.observe = true
+        } else if opening && (arg == "--port" || arg == "-p") && cmd.port.is_none() && i < args.len() {
+            cmd.port = .Some(port_number(args[i])?)
+            i += 1
+        } else if opening && arg == "--listen" && !listen && i < args.len() {
+            listen = true
+            let addr = args[i]
+            if addr.starts_with("127.0.0.1:") { address_port = .Some(port_number(addr[10..])?) }
+            else if addr != "127.0.0.1" { fail problem("only 127.0.0.1 is allowed") }
+            i += 1
+        } else if (cmd.command == "attach" || cmd.command == "stop") && !arg.starts_with("-") && cmd.target.is_empty() {
+            if arg.is_empty() { fail problem("empty session reference") }
+            cmd.target = arg.clone()
+        } else if (cmd.command == "status" || cmd.command == "list") && arg == "--json" {
+            continue
         } else if cmd.command == "pubsub" {
             cmd.tail.push(arg.clone())
         } else { fail problem("invalid Pub/Sub session argument") }
     }
+    if address_port.is_some() { cmd.port = address_port }
+    if cmd.command == "exec" {
+        if cmd.tail.len() != 3 || cmd.tail[1] != "publish" || cmd.tail[2].is_empty() {
+            fail problem("usage: exec [-n NAME] -- publish USER_ID")
+        }
+        cmd.cold = true
+    }
     move cmd
 }
 
-fn command() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
-    std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
-    let invocation = parse(std.os.args())?
+fn command() -> u8 needs { Host } fails { Error } {
+    let args = std.os.args()
+    if args == ["--service-guard"] { guard()?; return 0 }
+    if args == ["--workspace"] { daemon()?; return 0 }
+    let invocation = parse(args)?
+    if invocation.management() { return management(invocation, args)? }
     let plan = load_plan()?
     if invocation.command == "test" {
         plan.test_sessions()?
         return 0
     }
-    let state = plan.state(invocation.namespace_name)?
-    match invocation.command {
-        "run" => plan.run(state, invocation)?,
-        "exec" => return plan.exec(state, invocation.tail)?,
-        "pubsub" => {
-            state.authorize()?
-            let broker = nsq.Broker.manage(.{ dir: state.path.clone() }) ?? fail problem("cannot open namespace")
-            defer nsq.Broker.close(move broker)
-            let output = operate(broker, plan.registration, invocation.tail)?
-            std.sys.Stdio.write_out_no_sigpipe("$output\n") ?? fail problem("cannot write operator response")
-        }
-        _ => fail problem("expected run, exec, pubsub or test"),
-    }
-    0
+    client(plan, invocation, args)?
 }
 
 pub fn main() -> u8 {

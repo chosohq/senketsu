@@ -1,0 +1,160 @@
+namespace pubsubd
+
+struct Store { state: State, broker: nsq.Broker }
+
+struct Workspace {
+    plan: Plan,
+    root: State,
+    stores: Vec<Store>,
+    listener: std.os.Fd,
+    watcher: std.sys.SignalWatcher,
+}
+
+fn Workspace.take_store(mut w: Workspace, name: str) -> Store needs { Host } fails { Error } {
+    let state = w.plan.state(name)?
+    for i in 0..w.stores.len() {
+        if w.stores[i].state.path == state.path {
+            return w.stores.swap_remove(i) ?? fail problem("missing namespace store")
+        }
+    }
+    let broker = nsq.Broker.open(.{ dir: state.path.clone() }) ?? fail problem("cannot open private NSQ store")
+    errdefer nsq.Broker.close(move broker)
+    w.plan.registration.configure(broker)?
+    Store { state, broker: move broker }
+}
+
+priv fn Workspace.offline(mut w: Workspace, cmd: Invocation) -> str needs { Host } fails { Error } {
+    let state = w.plan.state(cmd.namespace_name)?
+    state.authorize()?
+    let store = w.take_store(cmd.namespace_name)?
+    let result = try operate(store.broker, w.plan.registration, cmd.tail)
+    w.stores.push(move store)
+    let text = result?
+    "$text\n"
+}
+
+@derive(std.Json)
+struct ClientInfo { id: u64, name: str, services: Vec<str>, environment: bool }
+
+@derive(std.Json)
+struct Unit { name: str, state: str, pid: Option<u32>, port: Option<u16> }
+
+@derive(std.Json)
+struct Status {
+    app: str, r#namespace: str, owner: u32, open: bool = false, session: Option<str> = .None,
+    app_port: Option<str> = .None, nsq: Option<str> = .None, services: Vec<Unit> = [], clients: Vec<ClientInfo> = [],
+}
+
+fn Workspace.status(w: Workspace, cmd: Invocation, live: Option<Status>) -> str needs { Host } {
+    if cmd.command == "list" {
+        if live is .Some(status) { return "[${std.json.encode(status)}]\n" }
+        return "[]\n"
+    }
+    let status = live ?? Status { app: w.plan.app.clone(), r#namespace: cmd.namespace_name.clone(),
+        owner: std.sys.Process.pid() }
+    "${std.json.encode(status)}\n"
+}
+
+fn Workspace.validate(w: Workspace, call: Call) fails { Error } {
+    if call.cmd.management() { return }
+    if !call.caller.is_empty() && call.cmd.command != "exec" {
+        if call.identity != w.plan.identity() || call.caller == "senketsu run" || call.grant || call.cmd.observe ||
+            !call.cmd.cold || call.cmd.port.is_some() ||
+            !(call.cmd.command == "run" || call.cmd.command == "attach" && !call.cmd.target.is_empty()) {
+            fail problem("invalid service caller")
+        }
+        return
+    }
+    if call.fingerprint != w.root.fingerprint { fail problem("application changed; use run new") }
+    if call.cmd.services is .Some(name) && name != "none()" && name != "all()" && name != w.plan.registration.service {
+        fail problem("expected the registered service, all() or none()")
+    }
+}
+
+fn Workspace.other(mut w: Workspace, cmd: Invocation, live: Option<Status>) -> str needs { Host } fails { Error } {
+    match cmd.command {
+        "list" | "status" => w.status(cmd, live),
+        "pubsub" => w.offline(cmd)?,
+        "stop" if cmd.target.is_empty() => "nothing to stop: no session is open for this app\n",
+        _ => fail problem("no session is open for this workspace"),
+    }
+}
+
+priv fn Workspace.refresh(mut w: Workspace, call: Call) needs { Host } fails { Error } {
+    if call.fingerprint != w.root.fingerprint && (call.cmd.command == "new" || call.cmd.command == "run" ||
+        call.cmd.command == "exec") {
+        let plan = load_plan()?
+        let root = workspace_state(plan.state(call.cmd.namespace_name)?.fingerprint)?
+        if root.path != w.root.path || root.fingerprint != call.fingerprint { fail problem("checkout changed") }
+        while !w.stores.is_empty() {
+            let store = w.stores.pop() ?? fail problem("missing namespace")
+            nsq.Broker.close(move store.broker)
+        }
+        w.plan = plan
+        w.root = root
+    }
+    w.validate(call)?
+}
+
+priv fn Workspace.loop_requests(mut w: Workspace) needs { Host } fails { Error } {
+    let next: Option<Call> = .None
+    loop {
+        let call = match move next {
+            .Some(request) => move request,
+            .None => {
+                if (std.sys.Signals.wait(w.watcher, .Some(30_000_000)) ?? fail problem("signal wait failed")).is_some() {
+                    return
+                }
+                let .Some(request) = move accept(w.listener)? else { next = .None; continue }
+                move request
+            },
+        }
+        if (try w.refresh(call)) is .Err(err) { complete(move call, .Err(err)); next = .None; continue }
+        match call.cmd.command {
+            "shutdown" => { complete(move call, .Ok("")); return },
+            "run" | "new" | "exec" => {
+                let store = w.take_store(call.cmd.namespace_name) catch {
+                    e => { complete(move call, .Err(e)); next = .None; continue }
+                }
+                let outcome = try serve(mut w, store, move call)
+                w.stores.push(move store)
+                match move outcome? {
+                    .Idle => next = .None,
+                    .Quit => return,
+                    .Next(request) => next = .Some(move request),
+                }
+            },
+            _ => {
+                let result = try w.other(call.cmd, .None)
+                complete(move call, result)
+                next = .None
+            },
+        }
+    }
+}
+
+fn daemon() needs { Host } fails { Error } {
+    let root = workspace_state("")?
+    let lease = std.sys.Fs.try_lock_path("${root.path}/owner.lock") ?? fail problem("cannot lock workspace")
+    let .Some(owner) = move lease else { fail problem("workspace already owned") }
+    defer owner.release()
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) ?? fail problem("cannot watch owner signals")
+    let socket = control_socket(root, true) catch { e => { watcher.close() ?? (); fail e } }
+    let path = "${root.path}/owner.sock"
+    defer std.sys.Fs.remove(path) ?? ()
+    let plan = load_plan() catch {
+        e => {
+            std.sys.Net.close_quiet(move socket)
+            watcher.close() ?? ()
+            fail e
+        }
+    }
+    root.fingerprint = std.enc.hex_str(std.crypto.sha256(plan.catalog))
+    let workspace = Workspace { plan, root, stores: Vec.new_linear<Store>(), watcher: move watcher, listener: move socket }
+    let result = try workspace.loop_requests()
+    let Workspace { listener, watcher: signals, stores, .. } = move workspace
+    for store in move stores { nsq.Broker.close(move store.broker) }
+    std.sys.Net.close_quiet(move listener)
+    signals.close() ?? ()
+    result?
+}
