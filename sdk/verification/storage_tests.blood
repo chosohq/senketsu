@@ -205,6 +205,174 @@ priv fn storage_record(i: u64) -> Observation fails { BucketError, std.sys.IoErr
 
 priv fn storage_header_case(i: u64) -> Observation { storage_record(i) ?? .Violation }
 
+priv fn storage_metadata_grammar(i: u64) -> Observation {
+    let ch = if i == 128 { "é" } else { std.text.from_utf8([i.to_u8()]) ?? return .Violation }
+    let first = (i >= 97 && i <= 122) || (i >= 48 && i <= 57)
+    let rest = first || i == 45 || i == 95
+    let tags = Map.new<str, str>()
+    tags.insert("0a_-", ch.clone())
+    let printable = i >= 32 && i <= 126
+    observe(!object_metadata_key("") && object_metadata_key(ch) == first && object_metadata_key("a$ch") == rest &&
+        object_metadata_valid(tags, 8192) == printable && object_header_valid(ch) == (printable || i == 128), !first)
+}
+
+priv fn storage_metadata_pairs(i: u64) -> Observation {
+    let options = UploadOptions {}
+    let headers = CloudHeaders {}
+    let patch = ObjectPatch {}
+    if i >= 8 {
+        let rows = MetadataRows { remaining: i - 8 }
+        options.add_metadata([("0", "keep")])
+        headers.add_metadata([("0", "keep")])
+        options.add_metadata_iter(rows)
+        headers.add_metadata_iter(rows)
+        patch.add_metadata_iter(rows)
+        let .Some(supplied) = patch.metadata else { return .Violation }
+        let expected: Option<str> = if i == 8 { .None } else { .Some("0") }
+        return observe(options.metadata == headers.metadata && options.metadata.lookup("0") == .Some("keep") &&
+            options.metadata.lookup("owner") == expected && supplied.lookup("owner") == expected &&
+            supplied.len() + 1 == headers.metadata.len(), i == 8)
+    }
+    let old = if i & 1 == 0 { "original" } else { "é" }
+    let last = if i & 2 == 0 { "new" } else { "\n" }
+    let pairs = [("k", "first"), ("0", "keep"), ("k", old.clone())]
+    options.add_metadata(pairs)
+    headers.add_metadata(pairs)
+    patch.add_metadata(pairs)
+    if i < 4 {
+        options.add_metadata([("k", last.clone())])
+        headers.add_metadata([("k", last.clone())])
+        patch.add_metadata([("k", last.clone())])
+    }
+    let .Some(tags) = patch.metadata else { return .Violation }
+    let value = if i < 4 { last } else { old }
+    let invalid = value == "\n" || value == "é"
+    observe(options.metadata == tags && headers.metadata == tags && tags.len() == 2 &&
+        tags.lookup("k") == .Some(value.clone()) && tags.lookup("0") == .Some("keep") &&
+        object_metadata_valid(tags, 8192) != invalid && cloud_metadata_valid(tags) != invalid, invalid)
+}
+
+priv fn storage_attributes_run(i: u64) -> Observation fails { BucketError, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "files", versioned: true }
+        let first = bucket.upload("k", b"original")?
+        let options = UploadOptions { condition: .Match { revision: first.revision.clone() } }
+        let op = i % 6
+        let n = i / 6
+        match n {
+            0 => options.metadata.insert("0k_-", " ~"),
+            1 => options.metadata.insert("a", "x".repeat(8191)),
+            2 => options.metadata.insert("a", "x".repeat(8192)),
+            3 => options.metadata.insert("A", "v"),
+            4 => options.metadata.insert("_x", "v"),
+            5 => options.metadata.insert("k", "é"),
+            6 => options.metadata.insert("k", "x\n"),
+            7 => options.content_type = "x\r\n",
+            8 => options.content_disposition = "x\t",
+            _ => options.cache_control = "\u{7f}",
+        }
+        let pulled = false
+        let result = match op {
+            0 => try bucket.upload_with("k", b"x", metadata: options.metadata.clone(), content_type: options.content_type.clone(),
+                cache_control: options.cache_control.clone(), content_disposition: options.content_disposition.clone()),
+            1 => try bucket.upload_with("k", b"x", options),
+            2 => try bucket.upload_stream("k", 0, options) { pulled = true; .None },
+            3 => try bucket.update_attrs("k", ObjectPatch {
+                content_type: .Some(options.content_type.clone()), cache_control: .Some(options.cache_control.clone()),
+                content_disposition: .Some(options.content_disposition.clone()), metadata: .Some(options.metadata.clone()),
+            }, options.condition),
+            4 => try bucket.replace_metadata_if_match("k", options.metadata, first.revision),
+            _ => try bucket.replace_metadata_if_etag("k", options.metadata, first.etag),
+        }
+        let accepted = n < 2 || (n >= 7 && op >= 4)
+        if pulled != (accepted && op == 2) { return .Violation }
+        let live = bucket.attrs("k")?
+        let count = std.sys.Fs.list(".senketsu/storage")?.len()
+        if !accepted {
+            return observe(result is .Err(.InvalidMetadata) && count == 2 && live.revision == first.revision &&
+                bucket.download("k")? == std.bytes.of_str("original"), true)
+        }
+        observe(result.is_ok() && live.metadata == options.metadata && count == 3 && live.revision != first.revision &&
+            bucket.download_version("k", first.revision)? == std.bytes.of_str("original"), false)
+    }
+}
+
+priv fn storage_attrs_admission(i: u64) -> Observation { storage_attributes_run(i) ?? .Violation }
+
+priv fn storage_patch_run(i: u64) -> Observation fails { BucketError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "files", versioned: true, object_retention: true }
+        let options = UploadOptions { content_type: "text/plain", cache_control: "public", content_disposition: "inline",
+            retain_until: .Some(100), storage_class: .Some(.Cold) }
+        options.add_metadata([("first", "v"), ("second", "w")])
+        let before = bucket.upload_with("k", b"x", options)?
+        let patch = ObjectPatch {}
+        let mode = i % 3
+        let meta = i / 3 % 3
+        if mode == 1 { patch = ObjectPatch { content_type: .Some(""), cache_control: .Some(""), content_disposition: .Some("") } }
+        if mode == 2 { patch = ObjectPatch { content_type: .Some("text/html"), cache_control: .Some("private"), content_disposition: .Some("attachment") } }
+        if meta == 1 { patch.metadata = .Some(Map.new()) }
+        if meta == 2 { patch.add_metadata([("new", "ok")]) }
+        let guard = if i < 9 { before.revision.clone() } else { "stale" }
+        let result = try bucket.update_attrs("k", patch, .Match { revision: guard })
+        let current = bucket.attrs("k")?
+        if i >= 9 { return observe(result is .Err(.PreconditionFailed) && std.json.encode(current) == std.json.encode(before), true) }
+        let types = ["text/plain", "application/octet-stream", "text/html"]
+        let cache = ["public", "", "private"]
+        let disposition = ["inline", "", "attachment"]
+        let ok = match meta {
+            0 => current.metadata == before.metadata,
+            1 => current.metadata.is_empty(),
+            _ => current.metadata.len() == 1 && current.metadata.lookup("new") == .Some("ok"),
+        }
+        observe(result.is_ok() && ok && current.content_type == types[mode] && current.cache_control == cache[mode] &&
+            current.content_disposition == disposition[mode] && current.storage_class == before.storage_class &&
+            current.retain_until == before.retain_until && current.etag == before.etag && current.revision != before.revision &&
+            bucket.download("k")? == std.bytes.of_str("x") && std.json.encode(bucket.attrs_version("k", before.revision)?) == std.json.encode(before), false)
+    }
+}
+
+priv fn storage_attrs_patch(i: u64) -> Observation { storage_patch_run(i) ?? .Violation }
+
+priv fn storage_serve_run(i: u64) -> Observation fails { BucketError, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "files", public_base_url: .Some("https://cdn.example") }
+        let options = UploadOptions { content_type: "image/png", cache_control: "no-store", content_disposition: "inline" }
+        options.add_metadata([("private", "hidden")])
+        let attrs = bucket.upload_with("k", b"x", options)?
+        if i == 1 {
+            options.condition = .Match { revision: attrs.revision.clone() }
+            let _ = bucket.upload_stream("k", 0, options) { .None }?
+        }
+        if i == 2 { bucket.public_base_url = .None }
+        if i == 3 { bucket.public_base_url = .Some("http://insecure") }
+        if i >= 4 {
+            if i == 4 { attrs.content_type = "x\nbad" }
+            let raw = bucket_header(attrs)?
+            raw.push_str(if i == 4 { "x" } else { "y" })
+            std.sys.Fs.write(".senketsu/storage/${bucket_leaf(bucket, "k")}", std.bytes.Bytes.into_vec(move raw))?
+        }
+        let result = try bucket.public_response("k")
+        if i >= 2 { return observe(result.is_err(), true) }
+        let .Ok(r) = result else { return .Violation }
+        observe(r.content_type == "image/png" && r.header("cache-control") == .Some("no-store") &&
+            r.header("content-disposition") == .Some("inline") && r.header("private").is_none() &&
+            std.bytes.eq(r.body.as_bytes(), if i == 0 { "x" } else { "" }), false)
+    }
+}
+
+priv fn storage_attrs_serve(i: u64) -> Observation { storage_serve_run(i) ?? .Violation }
+
+test "proof storage-metadata-grammar" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("storage-metadata-grammar", 129, storage_metadata_grammar)
+        assert_inputs("storage-metadata-pairs", 12, storage_metadata_pairs)
+        assert_inputs("storage-attrs-admission", 60, storage_attrs_admission)
+        assert_inputs("storage-attrs-patch", 18, storage_attrs_patch)
+        assert_inputs("storage-attrs-serve", 6, storage_attrs_serve)
+    }
+}
+
 priv fn storage_header_size(i: u64) -> Observation {
     let attrs = race_attrs(1)
     let size = std.json.encode(attrs).len()

@@ -9,8 +9,8 @@ const types = {
   Database: { read: "read read_primary", write: "open pool" },
   Cache: { read: "read read_primary", "read write": "connect pool" },
   Bucket: {
-    read: "attrs attrs_version exists download download_if_etag download_range download_range_if_match download_range_if_etag download_version download_version_range",
-    write: "upload upload_with upload_if_absent upload_if_match upload_if_etag upload_stream replace_metadata_if_match replace_metadata_if_etag extend_retention release_expired_retention",
+    read: "attrs attrs_version exists download download_if_etag download_range download_range_if_match download_range_if_etag download_version download_version_range public_response",
+    write: "upload upload_with upload_if_absent upload_if_match upload_if_etag upload_stream replace_metadata_if_match replace_metadata_if_etag update_attrs extend_retention release_expired_retention",
     delete: "delete delete_if_match delete_if_etag",
     list: "list list_page",
   },

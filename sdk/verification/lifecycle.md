@@ -14,7 +14,7 @@ accuracy, backup safety or multi-host exclusion.
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| lifecycle-upload-class | sdk/storage/bucket.blood:58 | Stream and byte uploads use the override or bucket default, with Standard omitted and missing class interpreted as Standard. |
+| lifecycle-upload-class | sdk/storage/bucket.blood:64 | Stream and byte uploads use the override or bucket default, with Standard omitted and missing class interpreted as Standard. |
 | lifecycle-auto | sdk/storage/conditions.blood:106 | An Auto bucket or automatic policy forbids manual tier transitions but allows expiry. |
 | lifecycle-preview-only | sdk/storage/conditions_lifecycle.blood:185 | Preview creates no directories, locks or objects; existing bucket entries without a lock fail closed. |
 | lifecycle-clock | sdk/storage/conditions_lifecycle.blood:46 | Time-dependent operations reject negative or saturated clocks; sweeps also reject zero and time moving backward since preview. |
@@ -23,7 +23,7 @@ accuracy, backup safety or multi-host exclusion.
 | lifecycle-age | sdk/storage/conditions_lifecycle.blood:134 | Only whole elapsed 86,400-second periods make a live action due. |
 | lifecycle-precedence | sdk/storage/conditions_lifecycle.blood:97 | Across matching rules, expiration beats cold, which beats infrequent, independently of rule order. |
 | lifecycle-no-warming | sdk/storage/conditions_lifecycle.blood:98 | Automatic and cold objects skip tier changes, and already transitioned objects never move back to warmer tiers. |
-| lifecycle-metadata | sdk/storage/bucket.blood:298 | Metadata and retention changes preserve upload time, including across a lifecycle transition. |
+| lifecycle-metadata | sdk/storage/bucket.blood:304 | Metadata and retention changes preserve upload time, including across a lifecycle transition. |
 | lifecycle-transition | sdk/storage/conditions_lifecycle.blood:175 | Tier changes verify and republish intact content, ETag, type, metadata and hold under a new revision; corrupt copies cannot commit. |
 | lifecycle-expire | sdk/storage/conditions_lifecycle.blood:172 | Expiry removes only the live key; expiry and tier changes archive the input revision only under versioning. |
 | lifecycle-hold | sdk/storage/conditions_lifecycle.blood:156 | An unexpired hold blocks transition, expiry and cleanup regardless of handle settings, and an explicit sweep may act at expiry without manual release. |

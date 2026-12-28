@@ -41,7 +41,10 @@ func (p *provider) attributes(ctx context.Context, name string, req contract.Req
 		*head.ContentLength < 0 || head.LastModified == nil || head.LastModified.Unix() < 0 || aws.ToInt32(head.MissingMeta) != 0 {
 		return contract.Response{}, contract.ErrUnavailable
 	}
-	h := contract.ObjectHeaders{ContentType: aws.ToString(head.ContentType), CacheControl: aws.ToString(head.CacheControl), Metadata: head.Metadata}
+	h := contract.ObjectHeaders{
+		ContentType: aws.ToString(head.ContentType), CacheControl: aws.ToString(head.CacheControl),
+		ContentDisposition: aws.ToString(head.ContentDisposition), Metadata: head.Metadata,
+	}
 	if h.Metadata == nil {
 		h.Metadata = map[string]string{}
 	}
@@ -62,11 +65,29 @@ func (p *provider) attributes(ctx context.Context, name string, req contract.Req
 		return contract.Response{}, contract.ErrInvalid
 	}
 	source := strings.ReplaceAll((&url.URL{Path: name + "/" + req.Key}).EscapedPath(), "+", "%2B")
+	patch := req.AttributePatch()
+	if patch.Metadata != nil {
+		h.Metadata = patch.Metadata
+	}
+	field := func(old, next *string, fallback string) *string {
+		if next == nil {
+			return old
+		}
+		if *next != "" {
+			return next
+		}
+		if fallback != "" {
+			return &fallback
+		}
+		return nil
+	}
 	out, err := p.objects.CopyObject(ctx, &s3.CopyObjectInput{
 		Bucket: &name, Key: &req.Key, CopySource: &source, CopySourceIfMatch: match, IfMatch: match,
-		MetadataDirective: types.MetadataDirectiveReplace, Metadata: req.Headers.Metadata,
-		ContentType: head.ContentType, CacheControl: head.CacheControl, ContentDisposition: head.ContentDisposition,
-		ContentEncoding: head.ContentEncoding, ContentLanguage: head.ContentLanguage, Expires: head.Expires,
+		MetadataDirective: types.MetadataDirectiveReplace, Metadata: h.Metadata,
+		ContentType:        field(head.ContentType, patch.ContentType, "application/octet-stream"),
+		CacheControl:       field(head.CacheControl, patch.CacheControl, ""),
+		ContentDisposition: field(head.ContentDisposition, patch.ContentDisposition, ""),
+		ContentEncoding:    head.ContentEncoding, ContentLanguage: head.ContentLanguage, Expires: head.Expires,
 		StorageClass: head.StorageClass, WebsiteRedirectLocation: head.WebsiteRedirectLocation,
 		ServerSideEncryption: head.ServerSideEncryption,
 	})

@@ -82,6 +82,9 @@ func (p *provider) bucket(ctx context.Context, name, action string, req contract
 			if h.CacheControl != "" {
 				in.CacheControl = &h.CacheControl
 			}
+			if h.ContentDisposition != "" {
+				in.ContentDisposition = &h.ContentDisposition
+			}
 		}
 		out, err := p.objects.PutObject(ctx, in)
 		if err != nil || action == "put" {

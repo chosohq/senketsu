@@ -125,7 +125,7 @@ func validInput(kind, action string, req *contract.Request) bool {
 		if !req.ValidObjectOptions(action) {
 			return false
 		}
-	} else if req.Version != "" || req.IfMatch != "" || req.Range != nil || req.Headers != nil {
+	} else if req.Version != "" || req.IfMatch != "" || req.Range != nil || req.Headers != nil || req.Patch != nil {
 		return false
 	} else if kind == "bucket" {
 		if action == "list" {
@@ -232,6 +232,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	if input.Patch != nil && input.Patch.ChangesHeaders() {
+		if other, grant := h.scope.resolve(operation{kind, name, "put-if-match"}); other != target || grant != allowed {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	response, err := h.provider.Do(ctx, kind, target, action, *input)
@@ -255,6 +261,8 @@ func bucketFieldAllowed(action, field string) bool {
 		return action == "get-range" || action == "get-version"
 	case "headers":
 		return action == "create-with-attrs" || action == "put-with-attrs" || action == "put-if-match" || action == "replace-metadata-if-match"
+	case "patch":
+		return action == "replace-metadata-if-match"
 	}
 	return true
 }
@@ -272,7 +280,8 @@ func validBucketJSON(d *json.Decoder, action string, depth int) bool {
 	for d.More() {
 		key, err := d.Token()
 		name, ok := key.(string)
-		if err != nil || !ok || len(seen) >= 32 || seen[name] || !objectField.MatchString(name) ||
+		if err != nil || !ok || len(seen) >= 32 || seen[name] || (depth < 2 && !objectField.MatchString(name)) ||
+			(depth == 2 && !contract.ValidMetadataKey(name)) ||
 			(depth == 0 && !bucketFieldAllowed(action, name)) {
 			return false
 		}
