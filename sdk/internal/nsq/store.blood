@@ -1,0 +1,162 @@
+namespace nsq
+
+pub struct Broker {
+    priv db: std.sync.Mutex<Vec<bsqlite.Database>>,
+    priv access: std.sync.Semaphore,
+    priv owner: std.sync.Mutex<Option<std.sys.Fs.Lock>>,
+    priv options: Options,
+    priv control: bool,
+}
+
+priv const SCHEMA: str = r"
+    CREATE TABLE settings(version INTEGER PRIMARY KEY, ticket INTEGER NOT NULL, gc INTEGER NOT NULL);
+    INSERT INTO settings VALUES (1,0,0);
+    CREATE TABLE topics(topic TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE channels(topic TEXT NOT NULL, channel TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0,
+        config TEXT NOT NULL, registered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(topic,channel));
+    CREATE TABLE consumers(session INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, channel TEXT NOT NULL,
+        timeout INTEGER NOT NULL, ready INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, publisher TEXT,
+        ordering_key TEXT, scope TEXT, published INTEGER NOT NULL, size INTEGER NOT NULL,
+        bytes INTEGER NOT NULL, trace TEXT NOT NULL, attrs TEXT NOT NULL);
+    CREATE INDEX lookup_key ON messages(publisher,id);
+    CREATE INDEX lookup_topic ON messages(topic,id);
+    CREATE TABLE bodies(id INTEGER PRIMARY KEY, body BLOB NOT NULL);
+    CREATE TABLE deliveries(message INTEGER NOT NULL, topic TEXT NOT NULL, channel TEXT NOT NULL,
+        state INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, n INTEGER NOT NULL DEFAULT 0,
+        deadline INTEGER, updated INTEGER NOT NULL, session INTEGER, discarding INTEGER NOT NULL DEFAULT 0,
+        lane TEXT NOT NULL, position INTEGER NOT NULL, turn INTEGER NOT NULL DEFAULT 0,
+        expires INTEGER NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(message,channel));
+    CREATE INDEX queue_order ON deliveries(topic,channel,state,turn);
+    CREATE INDEX lane_order ON deliveries(topic,channel,lane,position);
+    CREATE INDEX session_flights ON deliveries(session,message);
+    CREATE INDEX deadlines ON deliveries(deadline);
+    CREATE INDEX expirations ON deliveries(expires);
+    CREATE TABLE attempts(message INTEGER NOT NULL, channel TEXT NOT NULL, n INTEGER NOT NULL,
+        attempt INTEGER NOT NULL, started INTEGER NOT NULL, ended INTEGER, outcome INTEGER,
+        PRIMARY KEY(message,channel,n));
+    CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, message INTEGER NOT NULL, topic TEXT NOT NULL,
+        channel TEXT NOT NULL, state TEXT NOT NULL, attempt INTEGER NOT NULL, stamp INTEGER NOT NULL,
+        bytes INTEGER NOT NULL, trace TEXT NOT NULL);
+"
+
+priv fn store_error(e: bsqlite.Error) -> std.sys.IoError {
+    if e is .Busy { return std.sys.io(.WouldBlock, "NSQ store locked") }
+    std.sys.io(.Other { code: std.os.EIO }, "NSQ store $e")
+}
+
+priv fn missing() -> std.sys.IoError { std.sys.io(.NotFound, "NSQ resource not found") }
+priv fn text(value: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(value) }
+
+priv fn optional(value: Option<str>) -> bsqlite.OwnedVal {
+    if value is .Some(t) { text(t) } else { .Null }
+}
+
+priv fn number(value: Option<i64>) -> bsqlite.OwnedVal {
+    if value is .Some(n) { .Int(n) } else { .Null }
+}
+
+priv fn int_at(r: bsqlite.OutRow, col: u64) -> i64 fails { std.sys.IoError } {
+    r.vals[col].as_i64() ?? fail invalid("NSQ store: expected integer")
+}
+
+priv fn str_at(r: bsqlite.OutRow, col: u64) -> str fails { std.sys.IoError } {
+    r.vals[col].as_str() ?? fail invalid("NSQ store: expected text")
+}
+
+priv fn query(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal] = []) -> bsqlite.RowSet
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    db.query_params(sql, values) catch { e => fail store_error(e) }
+}
+
+priv fn exec(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal] = [])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = db.exec_params(sql, values) catch { e => fail store_error(e) }
+}
+
+priv fn script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = db.exec(sql) catch { e => fail store_error(e) }
+}
+
+priv fn scalar(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal] = []) -> i64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = query(mut db, sql, values)?
+    if rows.len() != 1 { fail missing() }
+    int_at(rows.rows[0], 0)?
+}
+
+@inline
+priv fn transaction<T>(b: Broker, body: (mut bsqlite.Database, i64) -> Result<T, std.sys.IoError> from { body })
+    -> T needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    b.access.acquire(1)
+    defer b.access.release(1)
+    let owned = b.db.with { mut slot => (try slot.pop()).ok() }
+    let .Some(db) = move owned else { fail invalid("Missing NSQ store") }
+    defer { b.db.with { mut slot => slot.push(move db) } }
+    script(mut db, "BEGIN IMMEDIATE")?
+    errdefer {
+        if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+    }
+    let result = body(mut db, std.sys.Clock.wall().ns)
+    let value = result?
+    script(mut db, "COMMIT")?
+    move value
+}
+
+priv fn disk_path(dir: str, existing: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !dir.starts_with("/") { fail invalid("NSQ requires an absolute private directory") }
+    if !existing {
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+            e => if !(e.kind is .Exists) { fail e }
+        }
+    }
+    let info = std.sys.Fs.lstat(dir)?
+    if !(info.kind is .Dir) || info.mode & 0o077 != 0 || std.sys.Fs.resolve(dir)? != dir {
+        fail std.sys.io(.Denied, "NSQ requires a private, canonical directory")
+    }
+    let path = "$dir/broker.db"
+    match try std.sys.Fs.lstat(path) {
+        .Ok(file) => if !(file.kind is .File) { fail invalid("NSQ broker.db must be a regular file") },
+        .Err(error) => if existing || !(error.kind is .NotFound) { fail error },
+    }
+    path
+}
+
+priv fn unlock(move owner: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    if move owner is .Some(lock) { std.sys.Fs.Lock.release(move lock) }
+}
+
+priv fn open_store(options: Options, control: bool) -> Broker
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if options.history_ms < 0 || options.history_ms > std.i64.MAX / 1_000_000 ||
+        (control && options.dir.is_empty()) { fail invalid("NSQ store options") }
+    let path = if options.dir.is_empty() { "" } else { disk_path(options.dir, control)? }
+    let owner: Option<std.sys.Fs.Lock> = if path.is_empty() { .None } else { std.sys.Fs.try_lock_path(path)? }
+    errdefer unlock(move owner)
+    if !control && !path.is_empty() && owner.is_none() { fail std.sys.io(.WouldBlock, "NSQ broker already open") }
+    let db = if path.is_empty() {
+        bsqlite.Database.open_memory_rw() catch { e => fail store_error(e) }
+    } else {
+        bsqlite.Database.open_rw(path) catch { e => fail store_error(e) }
+    }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(5000))
+    if !path.is_empty() { script(mut db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")? }
+    script(mut db, "BEGIN IMMEDIATE")?
+    if scalar(mut db, "SELECT count(*) FROM sqlite_schema WHERE type='table'")? == 0 && !control {
+        script(mut db, SCHEMA)?
+    }
+    if scalar(mut db, "SELECT version FROM settings")? != 1 { fail invalid("Unsupported NSQ schema") }
+    script(mut db, "COMMIT")?
+    let stores = Vec.new_linear<bsqlite.Database>()
+    stores.push(move db)
+    Broker { db: std.sync.Mutex.new(move stores), access: std.sync.Semaphore.new(1),
+        owner: std.sync.Mutex.new(move owner), options: options.clone(), control }
+}
+
+pub fn Broker.close(move broker: Broker) needs { std.sys.Fs } {
+    let Broker { db, owner, .. } = move broker
+    let stores = std.sync.Mutex.into_inner(move db)
+    for open in move stores { bsqlite.Database.close(move open) }
+    unlock(std.sync.Mutex.into_inner(move owner))
+}

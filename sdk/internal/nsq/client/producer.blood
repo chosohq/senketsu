@@ -1,0 +1,62 @@
+namespace nsq
+
+pub struct Publisher {
+    priv port: u16,
+    priv connection: std.sync.Mutex<Vec<ClientLink>>,
+}
+
+pub fn Publisher.new(hosts: Vec<str>) -> Publisher fails { std.sys.IoError } {
+    Publisher { port: local_port(hosts)?, connection: std.sync.Mutex.new(Vec.new_linear<ClientLink>()) }
+}
+
+pub fn Publisher.close(move publisher: Publisher) needs { std.sys.Net, std.sys.Poll } {
+    let Publisher { connection, .. } = move publisher
+    let links = std.sync.Mutex.into_inner(move connection)
+    for link in move links { client_link_close(move link) }
+}
+
+priv fn connect_wait(port: u16, until: u64, lease_ms: u64) -> ClientLink
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let delay: u64 = 100_000_000
+    loop {
+        client_check(until)?
+        let result = try client_link_open(port, until, lease_ms)
+        if move result is .Ok(link) { return move link }
+        let left = until.saturating_sub(std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(delay, left)))
+        delay = std.num.min(delay * 2, 5_000_000_000)
+    }
+}
+
+priv fn send_publication(mut active: Vec<ClientLink>, port: u16, data: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..3 {
+        let next = (try active.pop()).ok()
+        let link = match move next {
+            .Some(live) => move live,
+            .None => connect_wait(port, client_until(CLIENT_CONNECT_NS), 0)?,
+        }
+        let until = client_until(CLIENT_ANSWER_NS)
+        let reply = try {
+            client_link_write(mut link, data, until)?
+            client_link_answer(mut link, until)?
+        }
+        if reply is .Ok(.Response(ok)) && ok == "OK" {
+            active.push(move link)
+            return
+        }
+        client_link_close(move link)
+        if reply is .Ok(.Error(code)) && code != "E_PUB_FAILED" && code != "E_MPUB_FAILED" {
+            fail invalid("NSQ refused publication")
+        }
+    }
+    fail std.sys.io(.BrokenPipe, "NSQ publication unacknowledged; delivery unknown")
+}
+
+pub fn Publisher.publish(publisher: Publisher, topic: str, body: Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if !valid_name(topic) || body.len() > MAX_MESSAGE_SIZE { fail invalid("Invalid NSQ publication") }
+    let command = client_command("PUB $topic\n", body.view_of())
+    let sent = publisher.connection.with { mut active => try send_publication(mut active, publisher.port, command.view_of()) }
+    sent?
+}

@@ -1,0 +1,191 @@
+namespace nsq
+
+priv const CLIENT_CONNECT_NS: u64 = 5_000_000_000
+priv const CLIENT_ANSWER_NS: u64 = 5_000_000_000
+priv const CLIENT_SILENCE_NS: u64 = 35_000_000_000
+
+priv fn client_timeout() -> std.sys.IoError { std.sys.io(.TimedOut, "NSQ client deadline") }
+priv fn client_protocol() -> std.sys.IoError { std.sys.io(.Invalid, "NSQ protocol response") }
+
+priv fn client_until(ns: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(ns) }
+
+priv fn client_check(until: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.tasks.scope_cancelled() { fail std.sys.io_of(std.os.ECANCELED, "NSQ cancelled") }
+    if std.sys.Clock.now() >= until { fail client_timeout() }
+}
+
+pub fn local_port(hosts: Vec<str>) -> u16 fails { std.sys.IoError } {
+    if hosts.len() != 1 || !hosts[0].starts_with("127.0.0.1:") { fail invalid("NSQ requires a loopback endpoint") }
+    let port = std.num.parse_u64(hosts[0][10..]) ?? fail invalid("NSQ port")
+    if port == 0 || port > 65535 { fail invalid("NSQ port") }
+    port.to_u16()
+}
+
+priv linear struct ClientLink {
+    fd: std.os.Fd,
+    poll: std.sys.Poller,
+    events: Vec<std.sys.PollEvent> = [],
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    received: u64,
+    lease_ns: u64 = 0,
+}
+
+priv fn client_link_close(move link: ClientLink) needs { std.sys.Net, std.sys.Poll } {
+    let ClientLink { fd, poll, .. } = move link
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn ClientLink.arm(mut link: ClientLink) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(link.fd, true)?
+    std.sys.Poll.register_fd(mut link.poll, link.fd.borrow(), .{ raw: 1 }, .of(.Readable))?
+}
+
+priv fn client_link_open(port: u16, until: u64, lease_ms: u64 = 0) -> ClientLink
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    client_check(until)?
+    let ns = until.saturating_sub(std.sys.Clock.now())
+    let timeout = std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout))?
+    let poll = std.sys.Poll.open() catch { err => { std.sys.Net.close_quiet(move fd); fail err } }
+    let now = std.sys.Clock.now()
+    let link = ClientLink { fd, poll, received: now }
+    try {
+        link.arm()?
+        link.identify(lease_ms, until)?
+    } catch { err => { client_link_close(move link); fail err } }
+    link
+}
+
+priv fn ClientLink.ready(mut link: ClientLink, want: std.sys.Interest, until: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Poll.modify_fd(mut link.poll, link.fd.borrow(), .{ raw: 1 }, want)?
+    match http.poll.wait_until(mut link.poll, mut link.events, .Some(until), .Some(50_000_000))? {
+        .Ready => true,
+        .TimedOut => false,
+        .Cancelled => fail std.sys.io_of(std.os.ECANCELED, "NSQ cancelled"),
+    }
+}
+
+priv fn client_retry_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN,
+        .WouldBlock => true,
+        _ => false,
+    }
+}
+
+priv fn client_link_write(mut link: ClientLink, bytes: [u8], until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let end = std.num.min(until, client_until(10_000_000_000))
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        client_check(end)?
+        match try std.sys.Net.send_vectored2(link.fd, bytes[sent..], b"") {
+            .Ok(n) => {
+                if n == 0 { fail std.sys.io(.BrokenPipe, "NSQ write") }
+                sent += n
+            },
+            .Err(err) => {
+                if !client_retry_io(err) { fail err.clone() }
+                if !link.ready(.of(.Writable), end)? { fail client_timeout() }
+            },
+        }
+    }
+}
+
+priv enum ClientFrame { Response(str), Error(str), Message(Vec<u8>) }
+
+priv fn frame_bytes(rx: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    if rx.len() < 4 { return 4 }
+    let size = std.bytes.load_u32_be(rx.view_of(), 0).to_u64()
+    if size < 4 || size > MAX_BODY_SIZE { fail client_protocol() }
+    4 + size
+}
+
+priv fn client_frame(move rx: std.bytes.Bytes) -> ClientFrame fails { std.sys.IoError } {
+    if rx.len() < 8 || rx.len() != frame_bytes(rx)? { fail client_protocol() }
+    let kind = std.bytes.load_u32_be(rx.view_of(), 4)
+    if kind == 2 {
+        if rx.len() < 34 { fail client_protocol() }
+        rx.consume(8)
+        return .Message(rx.into_vec())
+    }
+    if kind > 1 { fail client_protocol() }
+    let text = rx.to_str_range(8, rx.len()) ?? fail client_protocol()
+    if kind == 0 { .Response(text) } else { .Error(text) }
+}
+
+priv fn client_link_next(mut link: ClientLink, until: u64, wait: bool = true) -> Option<ClientFrame>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let silent = link.received.saturating_add(CLIENT_SILENCE_NS)
+        if std.tasks.scope_cancelled() { fail std.sys.io_of(std.os.ECANCELED, "NSQ cancelled") }
+        if std.sys.Clock.now() >= until { return .None }
+        let remaining = frame_bytes(link.rx)? - link.rx.len()
+        if remaining == 0 {
+            let frame = client_frame(std.mem.replace(mut link.rx, std.bytes.Bytes.new()))?
+            link.received = std.sys.Clock.now()
+            if frame is .Response(text) && text == "_heartbeat_" {
+                client_link_write(mut link, b"NOP\n", until)?
+                continue
+            }
+            return .Some(frame)
+        }
+        match try std.sys.Net.recv_upto(link.fd, mut link.rx, std.num.min(remaining, 65_536)) {
+            .Ok(0) => fail std.sys.io(.UnexpectedEof, "NSQ peer closed"),
+            .Ok(_) => {},
+            .Err(err) => {
+                if !client_retry_io(err) { fail err.clone() }
+                client_check(silent)?
+                if !wait { return .None }
+                if !link.ready(.of(.Readable), std.num.min(until, silent))? {
+                    client_check(silent)?
+                    return .None
+                }
+            },
+        }
+    }
+}
+
+priv fn client_link_answer(mut link: ClientLink, until: u64) -> ClientFrame
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    client_link_next(mut link, until)? ?? fail client_timeout()
+}
+
+priv fn client_command(header: str, bytes: [u8]) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.with_capacity(header.len() + 4 + bytes.len())
+    data.push_str(header)
+    data.push_u32_be(bytes.len().to_u32())
+    data.push_bytes(bytes)
+    data
+}
+
+priv fn negotiated_timeout(text: str, requested_ms: u64) -> u64 fails { std.sys.IoError } {
+    let lease = if requested_ms == 0 { 60000u64 } else { requested_ms }
+    if text != "OK" {
+        let answer = std.json.Value.parse(text) ?? fail client_protocol()
+        if !answer.is_object() { fail client_protocol() }
+        if answer.get_view("auth_required") is .Some(auth) && auth.as_bool() != .Some(false) {
+            fail std.sys.io(.Denied, "NSQ AUTH unsupported")
+        }
+        if answer.get_view("max_rdy_count") is .Some(count) && !count.is_null() && count.as_i64().is_none() {
+            fail client_protocol()
+        }
+        if answer.get_view("msg_timeout") is .Some(ms) {
+            lease = ms.as_u64() ?? fail client_protocol()
+            if lease == 0 { fail client_protocol() }
+        }
+    }
+    lease.saturating_mul(1_000_000)
+}
+
+priv fn ClientLink.identify(mut link: ClientLink, requested_ms: u64, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let timeout = if requested_ms == 0 { 0u64 } else { std.num.clamp(requested_ms, 1000, 900000) }
+    let hello = "{\"client_id\":\"senketsu\",\"hostname\":\"senketsu\",\"user_agent\":\"senketsu-nsq\",\"feature_negotiation\":true,\"heartbeat_interval\":15000,\"output_buffer_size\":-1,\"msg_timeout\":$timeout}"
+    let identify = client_command("  V2IDENTIFY\n", hello)
+    client_link_write(mut link, identify.view_of(), until)?
+    let .Response(reply) = client_link_answer(mut link, until)? else { fail client_protocol() }
+    link.lease_ns = negotiated_timeout(reply, requested_ms)?
+}

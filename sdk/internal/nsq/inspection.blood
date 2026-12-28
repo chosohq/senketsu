@@ -1,0 +1,110 @@
+namespace nsq
+
+priv fn read_channels(mut db: bsqlite.Database, now: i64)
+    -> Vec<ChannelSummary> needs { std.sys.Fs } fails { std.sys.IoError } {
+    advance(mut db, now)?
+    expire(mut db, now)?
+    let rows = query(mut db, r"SELECT h.topic,h.channel,h.paused,t.paused,h.config
+        FROM channels h JOIN topics t ON t.topic=h.topic ORDER BY h.topic,h.channel")?
+    let summaries: Vec<ChannelSummary> = []
+    for row in rows.rows {
+        let topic = str_at(row, 0)?
+        let channel = str_at(row, 1)?
+        let consumers = scalar(mut db, "SELECT count(*) FROM consumers WHERE topic=? AND channel=?",
+            [text(topic), text(channel)])?
+        let counts = query(mut db, r"SELECT d.state,count(*),min(m.published)
+            FROM deliveries d JOIN messages m ON m.id=d.message
+            WHERE d.topic=? AND d.channel=? AND d.state<=3 GROUP BY d.state", [text(topic), text(channel)])?
+        let summary = ChannelSummary { topic, channel, paused: int_at(row, 2)? != 0,
+            topic_paused: int_at(row, 3)? != 0, config: decode_config(str_at(row, 4)?)?, consumers: consumers.to_u64() }
+        for r in counts.rows {
+            let n = int_at(r, 1)?.to_u64()
+            let oldest = int_at(r, 2)?
+            summary.oldest_unix_ns = .Some(std.num.min(oldest, summary.oldest_unix_ns ?? oldest))
+            match state_of(int_at(r, 0)?)? {
+                .Waiting => summary.waiting = n,
+                .InFlight => summary.in_flight = n,
+                .Retrying => summary.retrying = n,
+                .Dead => summary.dead = n,
+                _ => fail invalid("NSQ channel state"),
+            }
+        }
+        summaries.push(move summary)
+    }
+    summaries
+}
+
+pub fn Broker.channels(b: Broker) -> Vec<ChannelSummary> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<Vec<ChannelSummary>>(b) { mut db, now => try read_channels(mut db, now) }?
+}
+
+priv fn outstanding(mut db: bsqlite.Database, scope: Option<str>, now: i64)
+    -> Vec<Pending> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let channels = read_channels(mut db, now)?
+    let result: Vec<Pending> = []
+    for channel in channels {
+        if channel.paused || channel.topic_paused { continue }
+        let work = Pending { topic: channel.topic.clone(), channel: channel.channel.clone(),
+            channel_active: channel.in_flight.to_i64() }
+        if scope is .Some(id) {
+            let rows = query(mut db, r"SELECT d.state,count(*) FROM deliveries d JOIN messages m ON m.id=d.message
+                WHERE d.topic=? AND d.channel=? AND m.scope=? AND d.state<=2 GROUP BY d.state",
+                [text(channel.topic), text(channel.channel), text(id)])?
+            for row in rows.rows {
+                let count = int_at(row, 1)?
+                match state_of(int_at(row, 0)?)? {
+                    .Waiting => work.waiting = count,
+                    .InFlight => work.in_flight = count,
+                    .Retrying => work.retrying = count,
+                    _ => fail invalid("Invalid pending NSQ state"),
+                }
+            }
+        } else {
+            work.waiting = channel.waiting.to_i64()
+            work.retrying = channel.retrying.to_i64()
+            work.in_flight = work.channel_active
+        }
+        if work.waiting + work.in_flight + work.retrying > 0 { result.push(move work) }
+    }
+    result
+}
+
+pub fn Broker.pending(b: Broker, scope: Option<str> = .None) -> Vec<Pending>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<Vec<Pending>>(b) { mut db, now => try outstanding(mut db, scope, now) }?
+}
+
+priv fn list_queue(mut db: bsqlite.Database, topic: str, channel: str, q: QueueQuery, now: i64)
+    -> QueuePage needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_target(mut db, topic, .Some(channel.clone()))?
+    advance(mut db, now)?
+    expire(mut db, now)?
+    let rows = query(mut db, r"SELECT d.message,m.publisher,m.ordering_key,m.scope,d.state,d.attempts,
+        m.published,m.size,m.bytes,m.trace,d.deadline,d.discarding
+        FROM deliveries d JOIN messages m ON m.id=d.message
+        WHERE d.topic=? AND d.channel=? AND d.state<=3
+        ORDER BY CASE WHEN d.state=2 THEN 0 WHEN d.state=0 AND d.turn>0 THEN 1
+                      WHEN d.state=0 THEN 2 WHEN d.state=1 THEN 3 ELSE 4 END,
+                 CASE WHEN d.state=0 AND d.turn>0 THEN d.turn WHEN d.state=0 THEN d.position
+                      WHEN d.state=1 THEN d.deadline ELSE d.message END,d.message",
+        [text(topic), text(channel)])?
+    let page = QueuePage {}
+    for r in rows.rows {
+        let state = state_of(int_at(r, 4)?)?
+        let id = int_at(r, 0)?
+        if !selected(q.states, state, q.ids, id) { continue }
+        if q.scope.is_some() && q.scope != r.vals[3].as_str() { continue }
+        page.total += 1
+        if page.total <= q.offset || page.messages.len() >= q.limit { continue }
+        page.messages.push(QueuedMessage { id, key: r.vals[1].as_str(), ordering_key: r.vals[2].as_str(),
+            scope: r.vals[3].as_str(), state, attempts: int_at(r, 5)?.to_u16(), published_unix_ns: int_at(r, 6)?,
+            size: int_at(r, 7)?.to_u64(), bytes: int_at(r, 8)?.to_u64(), trace_id: str_at(r, 9)?,
+            due_unix_ns: r.vals[10].as_i64(), discarding: int_at(r, 11)? != 0 })
+    }
+    page
+}
+
+pub fn Broker.queue(b: Broker, topic: str, channel: str, q: QueueQuery = QueueQuery {}) -> QueuePage
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<QueuePage>(b) { mut db, now => try list_queue(mut db, topic, channel, q, now) }?
+}

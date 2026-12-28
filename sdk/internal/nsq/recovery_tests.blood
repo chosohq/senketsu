@@ -1,0 +1,161 @@
+namespace nsq
+
+priv fn packet(b: Broker, session: i64) -> Packet needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    receive_packet(b, session)? ?? fail std.sys.io(.NotFound, "expected a delivery")
+}
+
+test "owner, deadline, renewal, timeout, retry and interruption fence each attempt" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let b = Broker.open()?
+        defer Broker.close(move b)
+        let _ = b.configure("signups", "send-welcome", .{ max_attempts: .Some(3) })?
+        let id = b.publish("signups", ADA)?.id
+        let a = subscribe_session(b, "signups", "send-welcome", 60_000)?
+        let other = subscribe_session(b, "signups", "send-welcome", 60_000)?
+        assert receive_packet(b, a)?.is_none()
+        ready_session(b, a, 1)?
+        let m = packet(b, a)?
+        assert m.attempts == 1
+        assert !finish_packet(b, other, m.id)? && !touch_packet(b, other, m.id)? && !requeue_packet(b, other, m.id, 0)?
+        std.sys.Clock.Test.advance(std.time.seconds(50))
+        assert touch_packet(b, a, m.id)?
+        std.sys.Clock.Test.advance(std.time.seconds(11))
+        assert status(b, id)?.state == .InFlight
+        std.sys.Clock.Test.advance(std.time.seconds(49))
+        assert !finish_packet(b, a, m.id)? && !touch_packet(b, a, m.id)?
+        assert status(b, id)?.attempt_log[0].outcome == .Some(.TimedOut)
+        ready_session(b, other, 1)?
+        assert packet(b, other)?.attempts == 2
+        assert !finish_packet(b, a, m.id)?
+        disconnect_session(b, other)?
+        assert packet(b, a)?.attempts == 2
+        assert requeue_packet(b, a, m.id, 10_000)?
+        std.sys.Clock.Test.advance(std.time.millis(9999))
+        assert receive_packet(b, a)?.is_none()
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert packet(b, a)?.attempts == 3
+        assert finish_packet(b, a, m.id)?
+        let d = status(b, id)?
+        assert d.state == .Acked && d.attempts == 3 && d.attempt_log.len() == 4
+        assert d.attempt_log[1].outcome == .Some(.Interrupted)
+        assert d.attempt_log[2].outcome == .Some(.Failed)
+        assert d.attempt_log[3].outcome == .Some(.Acked)
+        disconnect_session(b, a)?
+    }
+}
+
+test "retrying work survives a paused reopen and ends at the third invocation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("nsq-retry")?
+        defer std.r#test.TempDir.close(move dir)?
+        let opts = Options { dir: dir.path().clone() }
+        let read: fn([u8]) -> Description = describe_signup
+        {
+            let b = Broker.open(opts)?
+            defer Broker.close(move b)
+            signup_config(b)?
+            let _ = b.publish("signups", ADA, .Some(read))?
+            let c = subscribe_session(b, "signups", "send-welcome", 60_000)?
+            ready_session(b, c, 1)?
+            for i in 0..2 {
+                let m = packet(b, c)?
+                assert m.id == wire_id(1) && m.attempts.to_u64() == i + 1
+                let wait = (i.to_i64() + 1) * 10_000
+                assert requeue_packet(b, c, m.id, wait)?
+                assert b.pending(.Some("alpha"))?[0].retrying == 1
+                std.sys.Clock.Test.advance(std.time.millis(wait - 1))
+                assert receive_packet(b, c)?.is_none()
+                if i == 0 { std.sys.Clock.Test.advance(std.time.millis(1)) }
+            }
+            b.pause("signups")?
+            disconnect_session(b, c)?
+        }
+        let b = Broker.open(opts)?
+        defer Broker.close(move b)
+        assert b.topic_paused("signups")? && b.pending()?.is_empty()
+        let c = subscribe_session(b, "signups", "send-welcome", 60_000)?
+        ready_session(b, c, 1)?
+        assert status(b, 1)?.state == .Retrying
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert receive_packet(b, c)?.is_none()
+        b.resume("signups")?
+        let m = packet(b, c)?
+        assert m.attempts == 3 && m.id == wire_id(1)
+        assert finish_packet(b, c, m.id)?
+        assert status(b, 1)?.state == .Acked
+        disconnect_session(b, c)?
+    }
+}
+
+test "five decode failures reach dead, release resets count and retains the log" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let b = Broker.open()?
+        defer Broker.close(move b)
+        let _ = b.configure("signups", "send-welcome", .{ max_attempts: .Some(5) })?
+        let sent = b.publish("signups", b"\"repair\"")?
+        let c = subscribe_session(b, "signups", "send-welcome", 60_000)?
+        ready_session(b, c, 1)?
+        let attempts: u16 = 0
+        for delay in [500i64, 1000, 2000, 4000, 8000] {
+            attempts += 1
+            let m = packet(b, c)?
+            assert m.attempts == attempts
+            assert (try std.json.decode_bytes<TestHeader>(m.body)).is_err()
+            assert requeue_packet(b, c, m.id, delay)?
+            assert receive_packet(b, c)?.is_none()
+            std.sys.Clock.Test.advance(std.time.millis(delay))
+        }
+        assert status(b, sent.id)?.state == .Dead && b.pending()?.is_empty()
+        assert b.purge()?.to_i64() == 0
+        b.pause("signups", .Some("send-welcome"))?
+        assert (try b.release("signups", .None, .{ states: [.Waiting] })).is_err()
+        let result = b.release("signups", .Some("send-welcome"), .{ ids: [sent.id] })?
+        assert result.requeued == 1 && status(b, sent.id)?.attempts == 0
+        assert receive_packet(b, c)?.is_none()
+        b.resume("signups", .Some("send-welcome"))?
+        let fixed = packet(b, c)?
+        assert fixed.attempts == 1 && std.json.decode_bytes<str>(fixed.body)? == "repair"
+        assert finish_packet(b, c, fixed.id)?
+        let d = status(b, sent.id)?
+        assert d.state == .Acked && d.attempt_log.len() == 6 && d.attempt_log[5].attempt == 1
+        for i in 0..5 { assert d.attempt_log[i].outcome == .Some(.Failed) && d.attempt_log[i].n == i.to_i64() + 1 }
+        disconnect_session(b, c)?
+    }
+}
+
+test "filter changes, in-flight discard, purge and publish rollback preserve the selected rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let b = Broker.open()?
+        defer Broker.close(move b)
+        signup_config(b)?
+        let read: fn([u8]) -> Description = describe_signup
+        let c = subscribe_session(b, "signups", "send-welcome", 60_000)?
+        ready_session(b, c, 1)?
+        let _ = b.publish("signups", GRACE, .Some(read))?
+        let held = packet(b, c)?
+        let _ = b.publish("signups", GRACE, .Some(read))?
+        let _ = b.publish("signups", ADA, .Some(read))?
+        let _ = b.publish_many("signups", [std.bytes.of_str(GRACE)], 500, .Some(read))?
+        let eu = ChannelConfig { wire: "json", filter: "attrs.region == 'eu'", portable: true }
+        assert b.configure("signups", "send-welcome", eu)? == 2
+        assert b.publish("signups", GRACE, .Some(read))?.channels.is_empty()
+        assert status(b, 1)?.state == .InFlight
+        assert requeue_packet(b, c, held.id, 0)?
+        let ok = packet(b, c)?
+        assert ok.id == wire_id(3)
+        let selected = b.discard_details("signups", .Some("send-welcome"), .{ ids: [3] })?
+        assert selected.deferred == 1 && selected.removed == 0 && status(b, 3)?.discarding
+        assert finish_packet(b, c, ok.id)?
+        assert receive_packet(b, c)?.is_none()
+        assert status(b, 1)?.state == .Discarded
+        let detail = status(b, 3)?
+        assert detail.state == .Discarded && detail.attempt_log[0].outcome == .Some(.Acked)
+        let before = b.publish("signups", ADA, .Some(read))?
+        assert b.purge(.Some("signups"))? == 5
+        assert b.history()?.len() == 1 && b.history()?[0].id == before.id
+        let failure: Vec<Vec<u8>> = [std.bytes.of_str(ADA), std.bytes.of_str("a".repeat(MAX_MESSAGE_SIZE + 1))]
+        assert (try b.publish_many("signups", failure, 0, .Some(read))).is_err()
+        assert b.history()?.len() == 1 && b.queue("signups", "send-welcome")?.total == 1
+        disconnect_session(b, c)?
+    }
+}

@@ -1,0 +1,135 @@
+namespace nsq
+
+test "subscription filters evaluate each message independently and reject incomplete replacements" {
+    let attrs: Map<str, str> = Map.new()
+    let all = Filter.parse("")?
+    let eu = Filter.parse(r#"attrs.region in ["eu-west", 'eu-north'] && !attrs.kind.startsWith("test-")"#)?
+    let allowed = Filter.parse("attrs.kind != 'draft'")?
+    let present = Filter.parse("has(attrs['kind']) && 'draft' != attrs.kind")?
+    assert all.matches(attrs) && allowed.matches(attrs)
+    assert !eu.matches(attrs) && !present.matches(attrs)
+    attrs.insert("region", "eu-north")
+    assert eu.matches(attrs)
+    attrs.insert("kind", "")
+    assert eu.matches(attrs) && present.matches(attrs)
+    attrs.insert("kind", "test-sample")
+    assert !eu.matches(attrs) && allowed.matches(attrs) && present.matches(attrs)
+    attrs.insert("kind", "draft")
+    assert eu.matches(attrs) && !allowed.matches(attrs) && !present.matches(attrs)
+    let .Err(err) = try Filter.parse("attrs.kind == 'sensitive' ||") else { assert false; return }
+    assert err.kind is .Invalid && !err.path.contains("sensitive")
+    let draft = Filter.parse("'draft' == attrs.kind")?
+    assert all.matches(attrs) && draft.matches(attrs) && !allowed.matches(attrs)
+}
+
+test "subscription filters preserve literal data, grouping, and Boolean precedence" {
+    let attrs: Map<str, str> = Map.new()
+    let a = r#""é' || $v2" == attrs["x-env"]"#
+    let b = "'tag' in attrs"
+    let c = "attrs.tag.startsWith('a%_')"
+    let route = Filter.parse("\t$a\n||\r$b && $c ")?
+    let grouped = Filter.parse("($a || $b) && $c")?
+    let excluded = Filter.parse("!($a || ($b && $c))")?
+    attrs.insert("x-env", r"é' || $v2")
+    assert route.matches(attrs) && !grouped.matches(attrs) && !excluded.matches(attrs)
+    attrs.insert("x-env", "other")
+    for value in ["abc", "A%_", "a%_b", "a%_"] {
+        attrs.insert("tag", value.clone())
+        let hit = value == "a%_b" || value == "a%_"
+        assert route.matches(attrs) == hit
+        assert grouped.matches(attrs) == hit
+        assert excluded.matches(attrs) != hit
+    }
+    assert Filter.parse("!!(has(attrs.tag) && !('missing' in attrs))")?.matches(attrs)
+}
+
+test "subscription filter grammar rejects unsupported or malformed tests and dangling tokens" {
+    for source in [
+        " ", "true", "attrs", "attrs.kind", "body.kind == 'v'", "fields.key == 'v'", "attrs.x == attrs.y",
+        "attrs.x == 4", "attrs.x == false", "attrs.x == null", "attrs.x == b's'", "attrs.x = 'v'", "attrs.x > 'v'",
+        "attrs.x in []", "attrs.x in [3]", "attrs.x in 'x'", "attrs.x.startsWith('')", "attrs.x.startsWith('a','b')",
+        "has(attrs)", "has(attrs.a", "has(msg.x)", "has(attrs.a))", "has(attrs.x) ignored", "has(attrs.x) ||",
+        "attrs.x.matches('.*')", "attrs.x.endsWith('y')", "attrs.exists(k, k == 'x')", "size(attrs.a) == '1'",
+        "has(attrs.x) ? true : false", "has(attrs.a) and has(attrs.b)", "'x'inattrs", "attrs['x'] == '🙂'é",
+        "attrs.é == 'v'", "attrs.x == '", "attrs.x == ''", "attrs.x == '\0'", "attrs.x == 'a\nb'", "attrs.x == 'a\"b'",
+        "attrs.x == '\\n'", "attrs.x == 'a\\b'", "attrs[1] == 'v'", "attrs.x.y == 'v'", "attrs.1x == 'v'",
+        "!attrs.x == 'v'", "!attrs.x != 'v'", "!attrs.x in ['v']", "!'x' in attrs", "!'v' == attrs.x",
+        "attrs.x == !'v'", "attrs.x == 'v' || 'x'", "has(attrs.x) || (", "attrs.x == 'v' == 'v'",
+    ] {
+        assert (try Filter.parse(source)).is_err()
+        assert (try Filter.portable(source)).is_err()
+    }
+}
+
+test "local subscriptions retain SDK limits and syntax without silently switching dialects" {
+    let attrs: Map<str, str> = Map.new()
+    let key = "k".repeat(63)
+    let value = "é".repeat(512)
+    attrs.insert(key.clone(), value.clone())
+    let atom = "has(attrs.$key)"
+    let prefix = " ".repeat(4096 - atom.len())
+    let grouped = "${"!(".repeat(8)}$atom${")".repeat(8)}"
+    let chain = "${"has(attrs.x) || ".repeat(63)}$atom"
+    let list = "attrs.a != 'x' && attrs.b in [${"'x',".repeat(62)}'y']"
+    attrs.insert("b", "y")
+    for source in ["$prefix$atom", "$grouped", "$chain", "$list", "attrs.$key == '$value'", "${"!".repeat(16)}$atom"] {
+        assert Filter.parse(source)?.matches(attrs)
+    }
+    for source in [
+        " $prefix$atom", "!$grouped", "$chain && $atom", "$list || attrs.k == 'z'", "attrs.$key == '${value}z'",
+        "${"!".repeat(17)}$atom", "has(attrs.${key}1)", "attrs['senketsu-key'] == 'x'", "'a-' in attrs",
+        "attrs['a.b'] == 'x'", "attrs.Upper == 'x'", "attrs._field == 'x'", "'x' in (attrs)", "has((attrs.x))",
+        "attrs.a in ['x',]", "attrs.a == '\\u0061'", "attrs.a == 'x' // x", "!!attrs.a == 'v'",
+    ] { assert (try Filter.parse(source)).is_err() }
+    for source in ["attrs['a--b'] == 'v'", "has(attrs['a-2'])", "attrs.x == 'a' && attrs.x != 'b'"] {
+        assert (try Filter.parse(source)).is_ok()
+    }
+}
+
+test "portable filters decode supported CEL strings and reject unsafe decoded values" {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("iana.org-lang", "en-GB")
+    attrs.insert("Region_1", "é😄")
+    attrs.insert("x", "a'b")
+    attrs.insert("in", "")
+    for source in [
+        r#"attrs["iana.org-lang"] == "en-GB""#, r#""iana.org-lang" in attrs"#,
+        r#"attrs['iana\u002eorg-lang'].startsWith('\x65\156-')"#, r#"attrs.Region_1 == '\u00E9\U0001F604'"#,
+        r#"attrs.Region_1 == '\XE9😄'"#, r#"attrs.x == 'a\'b'"#, r#"attrs.x == '''a'b'''"#,
+        r#"attrs.x in [R"a'b", "a'b",]"#, r#""in" in attrs"#, "has((attrs.x))", "!!attrs.x == \"a'b\"",
+        "--has(!!attrs.x)", "attrs[!!'x'].startsWith(--'a')", "attrs.x in [!!\"a'b\"]",
+        "(attrs['x']) == (\"a'b\") // literal", "has(attrs.x)\n// comment\n && attrs.x.startsWith(('a'))",
+    ] { assert Filter.portable(source)?.matches(attrs) }
+    for source in [
+        "", "has(attrs['x'])", "attrs.in == 'x'", "attrs.null == 'x'", "attrs.true == 'x'",
+        r#"attrs.x == '\\'"#, r#"attrs.x == '\x22'"#, r#"attrs.x == '\u005C'"#, r#"attrs.x == '\u009f'"#,
+        r#"attrs.x == '\Uffffffff'"#, r#"attrs.x == '\ud800'"#, r#"attrs.x == '\U00110000'"#,
+        r#"attrs.x == '\u00'"#, r#"attrs.x == '\400'"#, r#"attrs.x == '\xzz'"#, r#"attrs.x == r'\x78'"#,
+        "-has(attrs.x)", "!!--attrs.x == 'x'", "attrs.x in [!'a']", "attrs.x == --!!'x'",
+    ] { assert (try Filter.portable(source)).is_err() }
+    for key in [
+        ".a", "a.", "a..b", "x y", "x/y", "aws.x", "AmAzOn.x", "EnCoRe_trace", "encore-id", "GOOGLE",
+        "prefix", "suffix", "anything-but", "numeric", "exists", "equals-ignore-case", "cidr", "wildcard",
+    ] { assert (try Filter.portable("'$key' in attrs")).is_err() }
+}
+
+test "portable checks account for rendered bytes, matcher unions and bounded expansion" {
+    let full = "é".repeat((256 - "attributes.k = \"\"".len()) / 2)
+    let exact = if (256 - "attributes.k = \"\"".len()) % 2 == 0 { full.clone() } else { "${full}a" }
+    let keys = "has(attrs.a) && has(attrs.b) && has(attrs.c) && has(attrs.d) && has(attrs.e)"
+    let a = "(attrs.a != 'a' || attrs.a != 'b' || has(attrs.a))"
+    let b = "(attrs.b != 'a' || attrs.b != 'b' || has(attrs.b))"
+    let quota = "$a && $b && (attrs.c != 'a' || has(attrs.c)) && attrs.d != 'a'"
+    for source in [
+        "attrs.k == '$exact'", "$keys", "$quota", "$quota && has(attrs.d) || has(attrs.a)",
+        "attrs.k in ['v', 'v'] && attrs.k == 'v'", "!has(attrs.k) && attrs.k != 'v'",
+        "has(attrs.k) && !attrs.k.startsWith('v')", "attrs.k == 'a' || attrs.k == 'b'",
+    ] { assert (try Filter.portable(source)).is_ok() }
+    let term = "(has(attrs.x) || has(attrs.y))"
+    for source in [
+        "attrs.k == '${exact}z'", "$keys && has(attrs.f)", "$quota || has(attrs.a)", "${"$term && ".repeat(20)}$term",
+        "attrs.k.startsWith('a') && attrs.k != 'ab'", "has(attrs.k) && !has(attrs.k)", "!has(attrs.k) && attrs.k == 'a'",
+        "(attrs.k == 'a' || attrs.j == 'b') && (attrs.k == 'c' || attrs.m == 'd')",
+        "!(attrs.k != 'a' || has(attrs.k))", "attrs.k in ['a','b'] && attrs.k in ['b','a']",
+    ] { assert (try Filter.portable(source)).is_err() }
+}

@@ -1,0 +1,96 @@
+namespace nsq
+
+priv fn resolve_key(mut db: bsqlite.Database, key: str) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if sequence(key) is .Some(id) {
+        if scalar(mut db, "SELECT count(*) FROM messages WHERE id=?", [.Int(id)])? == 1 { return .Some(id) }
+    }
+    let found = query(mut db, "SELECT id FROM messages WHERE publisher=? ORDER BY id DESC LIMIT 1", [text(key)])?
+    if found.is_empty() { .None } else { .Some(int_at(found.rows[0], 0)?) }
+}
+
+pub fn Broker.resolve(b: Broker, key: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<Option<i64>>(b) { mut db, _now => try resolve_key(mut db, key) }?
+}
+
+priv fn read_attempts(mut db: bsqlite.Database, id: i64, channel: str)
+    -> Vec<AttemptRecord> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = query(mut db, "SELECT n,attempt,started,ended,outcome FROM attempts WHERE message=? AND channel=? ORDER BY n",
+        [.Int(id), text(channel)])?
+    let log: Vec<AttemptRecord> = []
+    for r in rows.rows {
+        let ended = r.vals[3].as_i64()
+        let outcome: Option<Outcome> = if r.vals[4].as_i64() is .Some(n) { .Some(outcome_of(n)?) } else { .None }
+        log.push(AttemptRecord { n: int_at(r, 0)?, attempt: int_at(r, 1)?.to_u16(), started_unix_ns: int_at(r, 2)?,
+            ended_unix_ns: ended, outcome })
+    }
+    log
+}
+
+priv const SUMMARY: str = "SELECT id,publisher,topic,ordering_key,published,size,bytes,scope,trace FROM messages "
+
+priv fn read_summary(mut db: bsqlite.Database, row: bsqlite.OutRow, detail: bool)
+    -> MessageSummary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = int_at(row, 0)?
+    let summary = MessageSummary { id, key: row.vals[1].as_str(), topic: str_at(row, 2)?,
+        ordering_key: row.vals[3].as_str(), published_unix_ns: int_at(row, 4)?, size: int_at(row, 5)?.to_u64(),
+        bytes: int_at(row, 6)?.to_u64(), scope: row.vals[7].as_str(), trace_id: str_at(row, 8)? }
+    let results = query(mut db, r"SELECT channel,state,attempts,deadline,updated,discarding
+        FROM deliveries WHERE message=? ORDER BY channel", [.Int(id)])?
+    for r in results.rows {
+        let channel = str_at(r, 0)?
+        let log: Vec<AttemptRecord> = if detail { read_attempts(mut db, id, channel)? } else { [] }
+        summary.deliveries.push(DeliveryRecord { channel, state: state_of(int_at(r, 1)?)?,
+            attempts: int_at(r, 2)?.to_u16(), due_unix_ns: r.vals[3].as_i64(), updated_unix_ns: int_at(r, 4)?,
+            discarding: int_at(r, 5)? != 0, attempt_log: log })
+    }
+    summary
+}
+
+priv fn detail_by_id(mut db: bsqlite.Database, id: i64, now: i64)
+    -> Option<MessageDetail> needs { std.sys.Fs } fails { std.sys.IoError } {
+    advance(mut db, now)?
+    let messages = query(mut db, "${SUMMARY}WHERE id=?", [.Int(id)])?
+    if messages.is_empty() { return .None }
+    let summary = read_summary(mut db, messages.rows[0], true)?
+    .Some(MessageDetail { summary, body: stored_body(mut db, id)? })
+}
+
+pub fn Broker.message(b: Broker, id: i64) -> Option<MessageDetail>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<Option<MessageDetail>>(b) { mut db, now => try detail_by_id(mut db, id, now) }?
+}
+
+priv fn list_history(mut db: bsqlite.Database, q: HistoryQuery, now: i64)
+    -> Vec<MessageSummary> needs { std.sys.Fs } fails { std.sys.IoError } {
+    advance(mut db, now)?
+    let limit = if q.limit == 0 { 100i64 } else { std.num.min(q.limit, std.i64.MAX.to_u64()).to_i64() }
+    let sql = SUMMARY.clone()
+    sql.push(r"WHERE (?1 IS NULL OR topic=?1) AND (?2 IS NULL OR id<?2)
+        AND (?3 IS NULL OR id IN (SELECT message FROM deliveries WHERE channel=?3)) ORDER BY id DESC LIMIT ?4")
+    let rows = query(mut db, sql, [optional(q.topic), number(q.before), optional(q.channel), .Int(limit)])?
+    let page: Vec<MessageSummary> = []
+    for row in rows.rows { page.push(read_summary(mut db, row, false)?) }
+    page
+}
+
+pub fn Broker.history(b: Broker, q: HistoryQuery = HistoryQuery {}) -> Vec<MessageSummary>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<Vec<MessageSummary>>(b) { mut db, now => try list_history(mut db, q, now) }?
+}
+
+priv fn list_events(mut db: bsqlite.Database, topic: str, channel: str, limit: u64)
+    -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = query(mut db, r"SELECT message,state,attempt,stamp,bytes,trace FROM events
+        WHERE topic=? AND channel=? ORDER BY seq DESC LIMIT ?", [text(topic), text(channel), .Int(std.num.min(limit, 1000).to_i64())])?
+    let events: Vec<Event> = []
+    for row in rows.rows {
+        events.push(Event { id: int_at(row, 0)?, state: str_at(row, 1)?, attempt: int_at(row, 2)?.to_u16(),
+            at_ms: int_at(row, 3)? / 1_000_000, bytes: int_at(row, 4)?.to_u64(), trace_id: str_at(row, 5)? })
+    }
+    events
+}
+
+pub fn Broker.events(b: Broker, topic: str, channel: str, limit: u64) -> Vec<Event>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    transaction<Vec<Event>>(b) { mut db, _now => try list_events(mut db, topic, channel, limit) }?
+}
