@@ -53,8 +53,29 @@ terminal:
 ```
 
 Expect both greetings in the owner's output. Check both IDs with `show`
-for their delivery attempts and acknowledgements. `test` runs the service
-test using its own publication journal, not this queue.
+for their delivery attempts and acknowledgements. The selected `test`
+exercises a service journal, shared in-memory instances and a temporary
+system session, not this queue.
+
+## Repeat the native acceptance check
+
+From the checkout root with the signup app and `pubsubd` installed:
+
+```text
+blood cli/bootstrap.blood
+blood --frozen run --dev signupcheck.main
+```
+
+The [Blood driver](../signupcheck/main.blood) invokes the installed CLI in
+a private temporary data directory. It checks the actual foreground PID,
+root and nested working directories, write consent, namespace isolation,
+paused SDK and offline operator sends, and zero attempts before resume. It
+matches handler output and IDs, checks a failed decode and a subsequent
+successful send, and stops and replaces the owner twice. It verifies attempt
+logs and broker IDs again after reopening. A handler returning success or
+the consumer sending `FIN` alone does not prove a durable acknowledgement.
+The driver also runs the app's selected `test` suite. Allow several minutes
+for the repeated compiler checks and process launches.
 
 ## Selection and process boundaries
 
