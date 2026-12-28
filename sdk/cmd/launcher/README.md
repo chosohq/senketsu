@@ -6,7 +6,9 @@ workspace and service port, without a subscriber or broker.
 This path needs no dashboard, Bun, jq, Docker, PostgreSQL, Redis, migrations,
 external NSQ or cloud credentials. The local broker owns its own private
 storage. The signup example has a typed publisher and a registered
-subscriber, not a `POST /signup` endpoint.
+subscriber, not a `POST /signup` endpoint. The separate
+[onboarding example](../../../examples/onboarding/README.md) has two
+independent service mains, a typed HTTP producer and a named subscriber.
 
 ## Run the signup app
 
@@ -103,8 +105,12 @@ and `SENKETSU_WORKSPACE_IDLE_SECS` overrides at startup. A cold attachment
 can supply a new environment; a running service keeps its own. The status
 comparison is a boolean, never environment contents.
 
-The scope is a local Linux checkout, one main service, any declared jobs,
-and optionally one JSON topic and subscriber. Not
+The scope is a local Linux checkout, one main per service, local jobs
+and standard JSON topics. A named service pin controls only that service.
+The default and `all()` pin every main. `none()` pins none. The app listener
+routes by service prefix or host; pins do not change grants. `exec -s SERVICE`
+selects a checked publisher in a multi-publisher app. Invoking `exec` inside
+a service directory restricts selection to that service. No
 a machine-wide worktree registry, generic service expression engine,
 file watcher, multi-service HTTP gateway, interactive TUI, independent
 telemetry history or deployed scheduler. Local app and NSQ traffic is trusted
@@ -141,8 +147,8 @@ for the repeated compiler checks and process launches.
   on `PATH`. A checkout without `bin/discovery` or `cli/pubsub/daemon` can
   install the launcher, but commands needing an absent component fail.
 - Run inside a checked app or set `SENKETSU_SOURCES` to its checkout-relative
-  directory. `SENKETSU_ENTRY`, if set, must be the **registered service**
-  entry, not its publisher. An entry alone does not select an app. Only local,
+  directory. `SENKETSU_ENTRY`, if set, must be a **registered service**
+  entry, not a publisher. An entry alone does not select an app. Only local,
   self-hosted development is supported.
 - Starting or joining a Run, `exec`, `pubsub` and selected `test` run `discovery.main`
   from the physical checkout with `COMPILER ROOT --locations`. The CLI checks

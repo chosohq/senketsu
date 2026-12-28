@@ -10,6 +10,8 @@ struct Member {
     name: str,
     root: str,
     entry: str,
+    @std.Json(omit_empty)
+    publisher: str = "",
 }
 
 @derive(std.Json)
@@ -22,6 +24,8 @@ struct Component {
     domain: str = "",
     @std.Json(omit_empty)
     role: str = "",
+    @std.Json(omit_empty)
+    entry: str = "",
 }
 
 struct App {
@@ -43,14 +47,16 @@ fn App.owner(app: App, file: str) -> str fails { Error } {
     fail problem(file, "ENC0035: resource outside a service")
 }
 
-fn label(name: str, topic: bool = false) -> bool {
-    if name.is_empty() || name.len() > 63 || name.contains("--") { return false }
+fn label(name: str, kind: str = "service") -> bool {
+    let topic = kind == "topic"
+    let resource = topic || kind == "subscription"
+    if name.is_empty() || name.len() > 63 || !resource && name.contains("--") { return false }
     for i in 0..name.len() {
         let b = name.byte(i)
         if b >= 'a' && b <= 'z' { continue }
         if i == 0 { return false }
         if std.text.is_ascii_digit(b) { continue }
-        if i == name.len() - 1 || (b != '-' && !(topic && b == '.')) { return false }
+        if i == name.len() - 1 || (b != '-' && !(topic && b == '.') && !(resource && b == '_')) { return false }
     }
     true
 }
@@ -104,7 +110,7 @@ fn read_document(path: str) -> str needs { std.sys.Fs } fails { Error } {
 
 priv fn add_component(mut app: App, doc: std.json.Value, folder: str, at: str, local: bool)
     needs { std.sys.Fs } fails { Error } {
-    let bad = problem(at, "invalid service manifest")
+    let bad = problem(at, "ENC0010: invalid service manifest")
     let .Object { keys, .. } = doc else { fail bad }
     for i in 0..keys.len() {
         match keys[i] {
@@ -127,9 +133,9 @@ priv fn add_component(mut app: App, doc: std.json.Value, folder: str, at: str, l
         fail problem(at, "invalid service directory or workspace membership")
     }
     for c in app.components {
-        if c.name == name { fail problem(at, "ENC0005: duplicate service, first declared at ${c.at}") }
+        if c.name == name { fail problem(at, "ENC0009: duplicate service '$name', first declared at ${c.at}") }
         if folder == c.root || within(folder, c.root) || within(c.root, folder) {
-            fail problem(at, "overlapping service roots with ${c.at}")
+            fail problem(at, "ENC0020: overlapping service roots with ${c.at}")
         }
     }
     let role = if doc.get_view("gateway").is_some() { "gateway" }
@@ -174,10 +180,17 @@ fn workspace(compiler: str, path: str) -> App needs { std.sys.Process, std.sys.E
     let declarations = query(compiler, ["map", "--sig", root.clone()])?
     let .Some(.List { items }) = declarations.get_view("sigs") else { fail invalid }
     let names = Set.new<str>()
+    let entries = Map.new<str, str>()
     for i in 0..items.len() {
         let qualified = field(items[i], "name")?
         let package_name = std.text.split_once(qualified, ".") ?? fail invalid
         let _ = names.insert(package_name.before.clone())
+        if field(items[i], "kind")? == "fn" && field(items[i], "visibility")? == "pub" {
+            let file = field(items[i], "file")?
+            if !file.ends_with("_tests.blood") && !file.ends_with("_spec.blood") && !file.ends_with("/tests.blood") {
+                entries.insert(qualified.clone(), file)
+            }
+        }
     }
     for package_name in names.items_view() {
         if package_name == "senketsu" || package_name == "discovery" { continue }
@@ -186,7 +199,10 @@ fn workspace(compiler: str, path: str) -> App needs { std.sys.Process, std.sys.E
         if field(source, "kind")? != "workspace" || info.get_view("test_only") is .Some(.Bool { value: true }) { continue }
         let folder = field(source, "path")?
         if folder == root || within(folder, root) {
-            app.packages.push(Member { name: package_name.clone(), root: folder, entry: field(info, "entry") ?? "" })
+            let publisher = "$package_name.publisher.main"
+            let linked = entries.lookup(publisher) is .Some(file) && within(file, folder)
+            app.packages.push(Member { name: package_name.clone(), root: folder, entry: field(info, "entry") ?? "",
+                publisher: if linked { publisher } else { "" } })
         }
     }
     if app.packages.is_empty() { fail problem(root, "expected a local Blood workspace member") }
@@ -208,7 +224,18 @@ fn workspace(compiler: str, path: str) -> App needs { std.sys.Process, std.sys.E
     }
     if app.components.is_empty() { fail problem(manifest, "expected at least one service") }
     app.components.sort_by_key({ c => c.name.clone() })
-    for c in app.components {
+    for i in 0..app.components.len() {
+        let c = app.components[i].clone()
+        for pkg in app.packages.clone() {
+            if pkg.root != c.root && !(app.components.len() == 1 && pkg.root == app.root) { continue }
+            if pkg.entry.is_empty() || c.role != "" { continue }
+            if !(entries.lookup(pkg.entry) is .Some(file) && within(file, pkg.root)) {
+                if pkg.root != app.root { fail problem(c.at, "ENC0053: missing main ${pkg.entry} for ${c.name}") }
+                continue
+            }
+            if !app.components[i].entry.is_empty() { fail problem(c.at, "ambiguous main for ${c.name}") }
+            app.components[i].entry = pkg.entry.clone()
+        }
         let seen = Set.new<str>()
         for target in c.calls {
             if target == c.name || !seen.insert(target.clone()) || !app.components.any({ s => s.name == target }) {

@@ -1,0 +1,49 @@
+namespace discovery
+
+test "a shared topic remains app-wide but usage needs a service" {
+    let app = app_fixture()
+    let defs = signup_defs()
+    let shared = defs.remove("signups.signups") ?? fail problem("topic", "missing fixture")
+    shared.caller.file = "examples/signups/common.blood"
+    defs.insert(shared.caller.name.clone(), shared)
+    let report = analyze(app, defs, true)?
+    assert report.resources.any({ r => r.kind == "topic" && r.service == "shared" })
+    assert report.uses.len() == 2 && report.uses.all({ g => g.service == "users" })
+    let send = defs.remove("signups.signed_up") ?? fail problem("publish", "missing fixture")
+    send.caller.file = "examples/signups/common.blood"
+    defs.insert(send.caller.name.clone(), send)
+    let .Err(err) = try analyze(app, defs, true) else { assert false; return }
+    assert err.message.contains("ENC0035")
+}
+
+test "named binding preserves definition provenance and only calling operations emit sites" {
+    let app = app_fixture()
+    app.components.push(Component { name: "mailer", root: "examples/signups/mailer", at: "manifest:1" })
+    let defs = signup_defs()
+    let _ = defs.remove("signups.signed_up")
+    define(mut defs, "alias", 3,
+        r#"fn alias() -> senketsu.pubsub.Topic<SignupEvent> { senketsu.pubsub.Topic.named("signups") }"#,
+        ["senketsu.pubsub.Topic", "senketsu.pubsub.Topic.named"], "mailer/refs.blood")
+    let quiet = analyze(app, defs, true)?
+    assert quiet.resources.len() == 2 && quiet.uses.len() == 1 && quiet.uses[0].action == "consume"
+    let .Some(bindings) = quiet.bindings else { assert false; return }
+    assert bindings.any({ b => b.symbol == "signups.alias" && b.target == "signups.signups" &&
+        b.service == "mailer" && b.resource.service == "users" && b.resource.name == "signups" })
+    for (op, args) in [("publish", "msg"), ("publish_with", "msg, attrs"), ("publish_batch", "batch"),
+        ("reference", "senketsu.pubsub.perms.Publisher {}")] {
+        define(mut defs, "use_alias", 12, "fn use_alias() { alias().$op($args) }",
+            ["signups.alias", "senketsu.pubsub.Topic.$op"], "mailer/send.blood")
+        let report = analyze(app, defs, true)?
+        assert report.resources.len() == 2 && report.uses.len() == 2
+        assert report.uses.any({ g => g.service == "mailer" && g.action == "publish" && g.name == "signups" })
+        let .Some(sites) = report.sites else { assert false; return }
+        assert sites.len() == 2 && sites[1].binding == "signups.alias" && sites[1].operation == op &&
+            sites[1].at == "examples/signups/mailer/send.blood:12"
+    }
+    for bad in ["let t = alias()", "helper(alias())", "alias().reference(wrong)", "alias().reference()"] {
+        let edges: Vec<str> = ["signups.alias"]
+        if bad.contains("reference") { edges.push("senketsu.pubsub.Topic.reference") }
+        define(mut defs, "use_alias", 12, "fn use_alias() { $bad }", edges, "mailer/send.blood")
+        assert (try analyze(app, defs, true)).is_err()
+    }
+}

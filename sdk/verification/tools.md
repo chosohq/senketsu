@@ -190,14 +190,14 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-generation-repeatability | docs/encore-rs.md:445 | Repeating generation with the same validated inputs and options must not change the emitted bindings. |
 | tools-generation-authority | sdk/grpc/README.md:6 | Generating a client or method inventory cannot add a catalog route, grant runtime access or start a listener. |
 | tools-launcher-install | cli/bootstrap.blood:29 | Serialize native setup and publish a component only from its successful frozen build. Failure before rename preserves the previous executable. |
-| tools-launcher-identity | sdk/cmd/launcher/main.blood:77 | Derive the workspace from the installed executable, not inherited metadata or PATH; select only a present, nonlinked native component with its workspace package. |
+| tools-launcher-identity | sdk/cmd/launcher/main.blood:78 | Derive the workspace from the installed executable, not inherited metadata or PATH; select only a present, nonlinked native component with its workspace package. |
 | tools-launcher-dispatch | sdk/cmd/launcher/main.blood:13 | Selected session commands cannot delegate to repository gates. Only verify and unselected test with no options or one settings root select a gate. |
 | tools-launcher-scope | sdk/cmd/launcher/main.blood:37 | Use the nearest physical application manifest or a requested checkout member. Never turn a malformed, linked or escaping explicit selection into an unselected gate. |
 | tools-launcher-local | sdk/cmd/launcher/main.blood:29 | Session handoff requires local development, self-hosted target and private bindings, never injected runtime or preview configuration. |
-| tools-launcher-discovery | sdk/cmd/launcher/main.blood:110 | Run discovery with checkout PWD and local Blood; inherited Senketsu settings, secrets and catalogs are not input. |
-| tools-launcher-result | sdk/cmd/launcher/main.blood:121 | Accept only successful, nontruncated UTF-8 discovery output; retain nonzero exit and interruption status. |
-| tools-launcher-catalog | sdk/cmd/launcher/catalog.blood:98 | Check size including the framing newline, source version, scope, registered entry and package; reject malformed, foreign and unsupported resource graphs. |
-| tools-launcher-link | sdk/cmd/launcher/catalog.blood:74 | Each subscription must have a unique registration matching its topic, owner, payload, binding, handler, startup and delivery policy bounds. |
-| tools-launcher-grants | sdk/cmd/launcher/catalog.blood:138 | Consumption and publication grants must agree with attributed source sites and declared bindings. |
+| tools-launcher-discovery | sdk/cmd/launcher/main.blood:111 | Run discovery with checkout PWD and local Blood; inherited Senketsu settings, secrets and catalogs are not input. |
+| tools-launcher-result | sdk/cmd/launcher/main.blood:122 | Accept only successful, nontruncated UTF-8 discovery output; retain nonzero exit and interruption status. |
+| tools-launcher-catalog | sdk/cmd/launcher/catalog.blood:156 | Check size including the framing newline, source version, scope, registered entry and package; reject malformed, foreign and unsupported resource graphs. |
+| tools-launcher-link | sdk/cmd/launcher/catalog.blood:87 | Each subscription must have a unique registration matching its topic, owner, payload, binding, handler, startup and delivery policy bounds. |
+| tools-launcher-grants | sdk/cmd/launcher/catalog.blood:217 | Consumption and publication grants must agree with attributed source sites and declared bindings. |
 | tools-launcher-environment | sdk/cmd/launcher/main.blood:62 | Replace stale root, source, entry, catalog and runtime bindings from current discovery only; preserve unrelated user values and test mode. |
-| tools-launcher-arguments | sdk/cmd/launcher/main.blood:145 | Prefix the native executable path as argv zero and preserve every original argument and separator in order. |
+| tools-launcher-arguments | sdk/cmd/launcher/main.blood:146 | Prefix the native executable path as argv zero and preserve every original argument and separator in order. |

@@ -1,0 +1,43 @@
+namespace senketsu.pubsub
+
+test "an explicit Publisher reference sends one NSQ batch and returns the stored IDs in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let broker = nsq.Broker.open()?
+        defer nsq.Broker.close(move broker)
+        broker.create_channel("account.created", "notify")?
+        let server = nsq.Server.bind(0)?
+        defer nsq.Server.close(move server)
+        let stopped = std.sync.Atomic.new(false)
+        let binding = Binding { endpoint: server.endpoint(), service: "mailer", topic: "accounts",
+            subscription: "inbox", publishers: ["account.created"] }
+        scope {
+            let task = fork { try server.serve(broker, stopped, .Some(describe)) }
+            defer { let _ = task.join_ok() }
+            defer stopped.store(true, .Release)
+            provide { Runtime.Local(binding) } {
+                let events = Topic.named<str>("account.created").reference(perms.Publisher {})
+                let batch = [BatchMessage<str> { data: "one" }, BatchMessage<str> { data: "two" }]
+                let ids = events.publish_batch(batch)?
+                assert ids.len() == 2 && ids[0] != ids[1]
+                let queue = broker.queue("account.created", "notify")?
+                assert queue.total == 2 && queue.messages.len() == 2
+                let trace = ""
+                for i in 0..2 {
+                    let item = queue.messages[i]
+                    assert item.key == .Some(ids[i].clone()) && item.attempts == 0
+                    let .Some(stored) = broker.message(item.id)? else { assert false; return }
+                    let event = open_envelope(stored.body, "", "account.created", 0)?
+                    assert event.id == ids[i] && event.data == std.bytes.of_str(std.json.encode(batch[i].data))
+                    let link = event.attributes.lookup("encore_traceparent") ?? ""
+                    assert !link.is_empty() && (i == 0 || trace == link)
+                    trace = link
+                }
+                let denied = Topic.named<str>("accounts")
+                assert (try denied.publish("bad")) is .Err(.FailedPrecondition(_))
+                let .Err(error) = try denied.publish_batch(batch) else { assert false; return }
+                assert error.results.len() == 2 && error.results.all({ r => r is .Err(.FailedPrecondition(_)) })
+                assert broker.queue("account.created", "notify")?.total == 2
+            }
+        }
+    }
+}
