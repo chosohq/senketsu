@@ -32,12 +32,6 @@ priv struct Source {
 @derive(std.Json)
 priv struct SourcePlan { source: Source }
 
-@derive(std.Json)
-priv struct PackageEntry { entry: str, root: str }
-
-@derive(std.Json)
-priv struct Entries { packages: Vec<PackageEntry> }
-
 struct Scope { root: str, compiler: str, source: str, entry: str }
 
 struct Plan {
@@ -45,11 +39,13 @@ struct Plan {
     compiler: str,
     source: str,
     app: str,
-    service: str,
     entry: str,
-    registration: Option<Registration>,
+    mains: Vec<appcli.Main>,
+    registrations: Vec<Registration>,
+    topics: Vec<str> = [],
     jobs: Vec<senketsu.Resource>,
     catalog: str,
+    checked_revision: str = "",
 }
 
 fn Registration.policy(r: Registration) -> senketsu.pubsub.Policy {
@@ -63,42 +59,58 @@ fn Registration.policy(r: Registration) -> senketsu.pubsub.Policy {
     }
 }
 
-fn Registration.assign(r: Registration, endpoint: str, consumer: bool) -> senketsu.pubsub.Binding {
+fn Registration.assign(r: Registration, endpoint: str) -> senketsu.pubsub.Binding {
     senketsu.pubsub.Binding {
         endpoint: endpoint.clone(), topic: r.topic.clone(), service: r.service.clone(),
-        subscription: if consumer { r.subscription.clone() } else { "" }, publish: true, policy: r.policy(),
+        subscription: r.subscription.clone(), policy: r.policy(),
     }
 }
 
-fn check_registration(text: str, source: str, entry: str) -> Registration fails { Error } {
-    let plan = std.json.decode<senketsu.Catalog>(text) ?? fail problem("invalid Pub/Sub plan")
-    plan.validate() ?? fail problem("invalid resource graph")
-    let checked = std.json.decode<SourcePlan>(text) ?? fail problem("missing registration metadata")
-    if checked.source.version != 1 || checked.source.root != source || checked.source.registrations.len() != 1 ||
-        plan.services.len() != 1 || plan.resources.filter({ r => r.kind != "cron" }).len() != 2 || plan.uses.len() != 2 {
-        fail problem("expected a single registered JSON subscription service and its publisher")
+fn Plan.main_service(plan: Plan, name: str) -> appcli.Main fails { Error } {
+    for unit in plan.mains { if unit.name == name { return unit.clone() } }
+    fail problem("unknown service '$name'")
+}
+
+fn Plan.producer(plan: Plan, requested: str = "") -> appcli.Main fails { Error } {
+    let found: Option<appcli.Main> = .None
+    for unit in plan.mains {
+        if !requested.is_empty() && requested != unit.name { continue }
+        if unit.topics.is_empty() || unit.publisher.is_empty() { continue }
+        if found.is_some() { fail problem("multiple publishers; use exec --services SERVICE") }
+        found = .Some(unit.clone())
     }
-    let r = checked.source.registrations[0]
-    if r.entry != entry || r.handler.is_empty() || r.payload.is_empty() || r.binding.is_empty() ||
-        plan.services[0].name != r.service ||
-        !plan.resources.any({ it => it.kind == "topic" && it.service == r.service &&
-            it.name == r.topic && it.detail == "json:standard" }) ||
-        !plan.resources.any({ it => it.kind == "subscription" && it.service == r.service &&
-            it.name == r.subscription && it.detail == r.topic }) ||
-        !plan.uses.any({ it => it.kind == "topic" && it.service == r.service &&
-            it.name == r.topic && it.action == "publish" }) ||
-        !plan.uses.any({ it => it.kind == "subscription" && it.service == r.service &&
-            it.name == r.subscription && it.action == "consume" }) {
-        fail problem("registration does not match the selected service, grants or entrypoint")
+    found ?? fail problem("no checked publisher with a publish grant for '$requested'")
+}
+
+@derive(Copy)
+enum Purpose { Service, Publisher }
+
+fn Plan.assignment(plan: Plan, unit: appcli.Main, endpoint: str, observe: bool, purpose: Purpose)
+    -> Option<senketsu.pubsub.Binding> {
+    let result: Option<senketsu.pubsub.Binding> = .None
+    if purpose is .Service {
+        for r in plan.registrations {
+            if r.service != unit.name { continue }
+            if move result.take() is .Some(b) {
+                b.receivers.push(senketsu.pubsub.Receiver { topic: r.topic.clone(), subscription: r.subscription.clone(),
+                    policy: r.policy() })
+                result = .Some(b)
+            } else { result = .Some(r.assign(endpoint)) }
+        }
     }
-    r.policy().check() ?? fail problem("invalid delivery policy")
-    r.clone()
+    let binding = move result ?? {
+        if unit.topics.is_empty() { return .None }
+        senketsu.pubsub.Binding { endpoint: endpoint.clone(), service: unit.name.clone(), topic: unit.topics[0].clone() }
+    }
+    binding.observe = observe
+    binding.publish = unit.topics.contains(binding.topic)
+    for topic in unit.topics { if binding.topic != topic { binding.publishers.push(topic.clone()) } }
+    .Some(binding)
 }
 
 fn load_plan(infer: bool = false) -> Plan needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
     let source = std.sys.Env.var("SENKETSU_SOURCES") ?? fail problem("missing SENKETSU_SOURCES")
     let entry = std.sys.Env.var("SENKETSU_ENTRY") ?? ""
-    if entry.is_empty() && !infer { fail problem("missing SENKETSU_ENTRY") }
     let root = std.sys.Env.var("SENKETSU_ROOT") ?? fail problem("missing SENKETSU_ROOT")
     if !root.starts_with("/") || root != std.path.normalize(root) { fail problem("invalid tool root") }
     let here = std.sys.Fs.resolve(".") ?? fail problem("cannot read workspace")
@@ -106,6 +118,7 @@ fn load_plan(infer: bool = false) -> Plan needs { std.sys.Env, std.sys.Fs, std.s
         fail problem("run from the selected workspace")
     }
     let compiler = compiler_path()?
+    let revision = source_revision(root, source)?
     let supplied = std.sys.Env.var("SENKETSU_CATALOG")
     if supplied is .Some(value) && value.len() > 122880 { fail problem("catalog exceeds process environment limit") }
     let catalog = if here == root {
@@ -124,53 +137,53 @@ fn load_plan(infer: bool = false) -> Plan needs { std.sys.Env, std.sys.Fs, std.s
         text.trim()
     }
     if catalog.len() > 122880 { fail problem("catalog exceeds process environment limit") }
-    parse_plan(Scope { root, compiler, source, entry }, catalog)?
+    let missing = entry.is_empty()
+    let plan = parse_plan(Scope { root, compiler, source, entry }, catalog)?
+    if missing && !infer && plan.mains.len() == 1 { fail problem("missing SENKETSU_ENTRY") }
+    if revision != plan.revision()? { fail problem("source changed during discovery") }
+    plan.checked_revision = revision
+    plan
 }
 
 fn parse_plan(scope: Scope, catalog: str) -> Plan fails { Error } {
     let Scope { root, compiler, source, entry } = scope.clone()
     let graph = std.json.decode<senketsu.Catalog>(catalog) ?? fail problem("invalid application model")
-    graph.validate() ?? fail problem("invalid resource graph")
+    graph.validate(true) ?? fail problem("invalid resource graph")
     let origins = std.json.decode<SourcePlan>(catalog) ?? fail problem("missing source metadata")
-    if graph.services.len() != 1 || origins.source.version != 1 || origins.source.root != source {
-        fail problem("expected one checked main service")
-    }
-    let entries = std.json.decode<Entries>(catalog) ?? fail problem("missing executable package")
-    if entries.packages.len() != 1 || entries.packages[0].root != source || entries.packages[0].entry.is_empty() ||
-        (!entry.is_empty() && entries.packages[0].entry != entry) { fail problem("unverified service entry") }
-    entry = entries.packages[0].entry.clone()
+    let mains = appcli.processes(catalog, source, entry) catch { e => fail problem(e.message) }
+    entry = if mains.len() == 1 { mains[0].entry.clone() } else { "" }
     let jobs: Vec<senketsu.Resource> = []
+    let topics: Vec<str> = []
     for r in graph.resources {
+        if r.kind == "topic" {
+            if r.detail != "json:standard" { fail problem("expected a standard JSON topic: ${r.name}") }
+            topics.push(r.name.clone())
+        }
         if r.kind == "cron" {
             if r.cron.is_none() { fail problem("missing job declaration") }
             jobs.push(r.clone())
         }
     }
     jobs.sort_by_key({ r => r.name.clone() })
-    let registration: Option<Registration> = if origins.source.registrations.is_empty() {
-        if graph.resources.len() != jobs.len() || !graph.uses.is_empty() { fail problem("unexpected HTTP service grant") }
-        .None
-    } else { .Some(check_registration(catalog, source, entry)?) }
+    for r in origins.source.registrations {
+        r.policy().check() ?? fail problem("invalid delivery policy")
+    }
     Plan { root: root.clone(), compiler: compiler.clone(), source: source.clone(), app: graph.app.clone(),
-        service: graph.services[0].name.clone(), entry: entry.clone(), registration, jobs, catalog: catalog.clone() }
+        mains, entry: entry.clone(), registrations: origins.source.registrations.clone(), topics, jobs, catalog: catalog.clone() }
+}
+
+fn Plan.directory(plan: Plan, state: State, name: str) -> State needs { std.sys.Fs } fails { Error } {
+    let _ = plan.main_service(name)?
+    if plan.mains.len() == 1 { return state.clone() }
+    state.unit(name)?
 }
 
 fn Plan.current(plan: Plan) -> Plan needs { Host } fails { Error } {
     let catalog = discovery.cron_metadata(plan.compiler, plan.source) catch { e => fail problem(e.message) }
     let latest = parse_plan(Scope { root: plan.root.clone(), compiler: plan.compiler.clone(), source: plan.source.clone(),
         entry: plan.entry.clone() }, catalog)?
-    if latest.identity() != plan.identity() || latest.service != plan.service { fail problem("application changed; use run new") }
+    if latest.identity() != plan.identity() { fail problem("application changed; use run new") }
     latest
-}
-
-fn Plan.subscriber(plan: Plan) -> Registration fails { Error } {
-    plan.registration.clone() ?? fail problem("this app has no Pub/Sub registration")
-}
-
-fn Plan.publisher(plan: Plan) -> str fails { Error } {
-    let entry = plan.subscriber()?.entry
-    if !entry.ends_with(".main") { fail problem("expected a main service entrypoint") }
-    "${entry[..entry.len() - 5]}.publisher.main"
 }
 
 priv fn compiler_path() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
@@ -203,7 +216,14 @@ fn Plan.build(plan: Plan, entry: str, path: str) needs { std.sys.Process, std.sy
 }
 
 fn Plan.revision(plan: Plan) -> str needs { std.sys.Fs } fails { Error } {
-    let dirs: Vec<str> = ["${plan.root}/${plan.source}"]
+    source_revision(plan.root, plan.source)?
+}
+
+priv fn source_revision(root: str, source: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = "$root/$source"
+    if source.is_empty() || source.starts_with("/") || source.split("/").contains("..") ||
+        (std.sys.Fs.resolve(path) ?? "") != std.path.normalize(path) { fail problem("invalid application source") }
+    let dirs: Vec<str> = [path]
     let inputs: Vec<str> = []
     let bad = problem("cannot read service sources")
     while !dirs.is_empty() {

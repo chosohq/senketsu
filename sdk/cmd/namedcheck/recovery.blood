@@ -1,0 +1,143 @@
+namespace namedcheck
+
+priv fn Check.invalid(c: Check, path: str, change: (str, str), diagnostic: str)
+    needs { Host } fails { std.sys.IoError } {
+    let (from, to) = change
+    let file = "${c.app()}/$path"
+    let original = read(file)?
+    require(original.contains(from), "invalid source edit")?
+    write(file, original.replace(from, to))?
+    let _ = c.discover(diagnostic)?
+    write(file, original)?
+}
+
+priv fn Check.relink(c: Check) needs { Host } fails { std.sys.IoError } {
+    let child = c.start("none()")?
+    let _ = c.stop(move child)?
+    let _ = c.call(["pubsub", "pause", "signups", "send-welcome", "--confirm"])?
+    let pending = c.publish("signups", "grace")?
+    let root = c.app()
+    let user = "$root/users/events.blood"
+    let body = read(user)?
+    write(user, body.replace("\"signups\"", "\"changed\""))?
+    let _ = c.call(["pubsub", "publish", "signups", "{}", "--confirm"], "ENC0036")?
+    let _ = c.call(["pubsub", "list"], "ENC0036")?
+    write(user, body)?
+    c.show(pending, "signups", "waiting", 0)?
+    c.invalid("mailer/events.blood", ("\"signups\"", "std.text.ascii_lower_str(\"SIGNUPS\")"), "ENC0003")?
+    c.invalid("mailer/events.blood", ("onboarding.SignupEvent", "str"), "expects onboarding.SignupEvent")?
+    c.invalid("mailer/events.blood", ("new_users(),", "welcome(),"), "ENC0032")?
+    c.invalid("mailer/main.blood", ("welcome(), send_welcome, stop", "welcome(), main, stop"), "handler must resolve")?
+    c.invalid("mailer/senketsu.service.json", ("\"mailer\"", "\"users\""), "duplicate service")?
+    let manifest = "$root/mailer/senketsu.service.json"
+    std.sys.Fs.rename(manifest, "$manifest.off")?
+    let _ = c.discover("ENC0035")?
+    std.sys.Fs.rename("$manifest.off", manifest)?
+    let file = "$root/mailer/main.blood"
+    let main = read(file)?
+    let broken = main.replace("let result = try senketsu.pubsub.run(\"mailer\", welcome(), send_welcome, stop)",
+        "stop.store(true, .Release)\n            let result: Result<(), senketsu.pubsub.Error> = .Ok(())")
+    require(broken != main, "handler edit did not apply")?
+    write(file, broken)?
+    let _ = c.call(["run", "-s", "none()"], "has no bound runtime handler")?
+    write(file, main)?
+    c.show(pending, "signups", "waiting", 0)?
+    let _ = c.call(["pubsub", "resume", "signups", "send-welcome", "--confirm"])?
+    let unreachable = main.replace("scope {", "let _ = std.sys.Signals.wait(signals, .Some(45_000_000_000))?\n        scope {")
+    require(unreachable != main, "readiness edit did not apply")?
+    write(file, unreachable)?
+    let _ = c.call(["run", "-s", "mailer"], "subscriber never connected to NSQ")?
+    c.show(pending, "signups", "waiting", 0)?
+    let _ = c.call(["run", "stop"])?
+    write(file, main)?
+    let repaired = c.start("none()")?
+    {
+        errdefer repaired.abort()
+        c.show(pending, "signups", "acked")?
+        let status = c.status()?
+        require(status.unit("users")?.state == "cold" && status.unit("mailer")?.state == "active", "receiver-only wake")?
+        write(user, body.replace("signups().publish(", "signups().publish_with(")
+            .replace("user.clone() })?", "user.clone() }, Map.new())?"))?
+        let _ = c.call(["exec", "--", "publish", "wrong"], "application changed")?
+        let _ = c.call(["pubsub", "list"], "application changed")?
+        write(user, body)?
+    }
+    handled(c.stop(move repaired)?, pending, Expected { user: "grace" })?
+    let _ = c.call(["daemon", "stop"])?
+    c.show(pending, "signups", "acked")?
+}
+
+priv fn hold(dir: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let broker = nsq.Broker.manage(.{ dir: dir.clone() })?
+    defer nsq.Broker.close(move broker)
+    let key = broker.resolve(id)? ?? fail std.sys.io(.Invalid, "missing held message")
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let message = broker.message(key)? ?? fail std.sys.io(.Invalid, "missing delivery")
+        let flight = message.summary.deliveries[0]
+        if flight.state == .InFlight {
+            require(flight.attempt_log.len() == 1 && flight.attempt_log[0].attempt == 1 &&
+                flight.attempt_log[0].outcome.is_none(), "not held in flight")?
+            broker.pause("signups", .Some("send-welcome"))?
+            return
+        }
+        require(std.sys.Clock.now() < deadline, "no in-flight delivery")?
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn Check.crash(c: Check, daemon: bool) needs { Host } fails { std.sys.IoError } {
+    let child = c.start("all()")?
+    let (previous, event) = {
+        errdefer child.abort()
+        let previous = c.status()?
+        let mailer = previous.unit("mailer")?.pid ?? fail std.sys.io(.Invalid, "missing receiver")
+        let exe = std.sys.Fs.read_link("/proc/$mailer/exe")?
+        let suffix = "/service-mailer/service"
+        require(exe.starts_with("${c.data}/senketsu/pubsub/") && exe.ends_with(suffix), "foreign service")?
+        std.sys.Process.kill(mailer.to_u64(), 19) ?? fail std.sys.io(.Invalid, "cannot hold receiver")
+        let event = c.send("retry")?
+        hold(exe[..exe.len() - suffix.len()].clone(), event.id)?
+        let victim = if daemon { previous.owner } else { mailer }
+        std.sys.Process.kill(victim.to_u64(), 9) ?? fail std.sys.io(.Invalid, "cannot interrupt service")
+        let deadline = std.sys.Clock.now() + 15_000_000_000
+        while std.sys.Fs.exists("/proc/$mailer/exe") ?? false {
+            require(std.sys.Clock.now() < deadline, "orphaned mailer")?
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        if !daemon {
+            let next = c.status()?
+            require(previous.owner == next.owner && previous.unit("users")?.pid == next.unit("users")?.pid,
+                "subscriber crash restarted unrelated services")?
+        }
+        (previous, event)
+    }
+    let _ = c.stop(move child, daemon)?
+    c.show(event.id, "signups", "waiting", 1)?
+    require((c.status()?.owner != previous.owner) == daemon, "unexpected workspace replacement")?
+    let handler = "${c.app()}/mailer/events.blood"
+    let source = read(handler)?
+    write(handler, source.replace(".Ok(())", "std.sys.Stdio.eprintln(\"rebuilt mailer\")\n    .Ok(())"))?
+    let _ = c.call(["pubsub", "resume", "signups", "send-welcome", "--confirm"])?
+    let cold = c.start("none()")?
+    {
+        errdefer cold.abort()
+        c.show(event.id, "signups", "acked", 2)?
+        let active = c.status()?
+        require(active.unit("mailer")?.pid != previous.unit("mailer")?.pid &&
+            active.unit("users")?.state == "cold", "recovery targeted the wrong process")?
+    }
+    let observed = c.stop(move cold)?
+    require(observed.contains("rebuilt mailer"), "old callback served after repair")?
+    handled(observed, event.id, Expected { user: "retry", trace: event.traceparent.clone() })?
+    write(handler, source)?
+    let _ = c.call(["daemon", "stop"])?
+    c.show(event.id, "signups", "acked", 2)?
+}
+
+fn Check.recover(c: Check) needs { Host } fails { std.sys.IoError } {
+    c.relink()?
+    c.crash(false)?
+    c.crash(true)?
+    let _ = c.call(["daemon", "stop"])?
+}

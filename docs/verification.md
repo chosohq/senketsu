@@ -33,6 +33,7 @@ they do not share a verdict.
 | [Local broker](../sdk/verification/broker.md) | [Blood](../sdk/verification/broker_tests.blood) | Protobuf, attribute expressions, pause, structural journal and release |
 | [Embedded NSQ](../sdk/verification/nsq.md) | [Blood](../sdk/verification/nsq_tests.blood) | NSQ V2, private SQLite queues, control, delivery and recovery |
 | [Native JSON Pub/Sub](../sdk/verification/signups.md) | [Blood](../sdk/verification/signups_tests.blood) | Typed declarations, registration, scoped journals, NSQ envelope, delivery and session lifecycle |
+| [Named Pub/Sub](../sdk/verification/named.md) | [Blood](../sdk/verification/named_tests.blood) | Typed name resolution, positioned grants, per-main assignments, channel activation and recovery |
 | [Native local cron](../sdk/verification/cron.md) | [Blood](../sdk/verification/cron_tests.blood) | Static jobs, minute grid, service calls, checkout overrides and Run lifetime |
 | [Pub/Sub operator](../sdk/verification/operator.md) | [Blood](../sdk/verification/operator_tests.blood) | Private checkout, consent, selectors, delivery administration and bounded history |
 | [Telemetry](../sdk/verification/telemetry.md) | [Blood](../sdk/verification/telemetry_tests.blood) | Context, spans, logs, redaction, metrics, OTLP and dashboard projections |

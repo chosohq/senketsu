@@ -37,7 +37,7 @@ pub layer Runtime.Local(binding: Binding): Runtime
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     fn send(topic: str, move bytes: Vec<u8>, move attributes: Map<str, str>) -> str fails { Error } {
         binding.check()?
-        if !binding.publish || topic != binding.topic { fail .FailedPrecondition("topic not granted") }
+        if !binding.permits(topic) { fail .FailedPrecondition("topic not granted") }
         let id = message_id()?
         let ctx = senketsu.Context.start(senketsu.RequestInfo {
             service: binding.service.clone(), method: "PUBLISH", pattern: topic.clone(),
@@ -56,7 +56,55 @@ pub layer Runtime.Local(binding: Binding): Runtime
         id
     }
 
+    fn send_batch(topic: str, move messages: Vec<Encoded>) -> Vec<Result<str, Error>> fails { Error } {
+        binding.check()?
+        if !binding.permits(topic) { fail .FailedPrecondition("topic not granted") }
+        let ctx = senketsu.Context.start(senketsu.RequestInfo {
+            service: binding.service.clone(), method: "PUBLISH", pattern: topic.clone(),
+        }) ?? fail Error.Unavailable("cannot start publish context")
+        let publisher = nsq.Publisher.new([binding.endpoint.clone()]) ?? fail Error.Invalid("invalid NSQ binding")
+        defer nsq.Publisher.close(move publisher)
+        let results: Vec<Result<str, Error>> = []
+        let run = Run {}
+        for message in move messages {
+            let Encoded { bytes, attributes } = move message
+            attributes.insert("encore_traceparent", ctx.traceparent())
+            if !binding.test_id.is_empty() { attributes.insert("encore_ctx_encore-test", test_field(binding.test_id)) }
+            let id = message_id()?
+            let item = Publication { id, topic: topic.clone(), data: bytes, attributes, published_ns: std.sys.Clock.wall().ns }
+            let body = seal(item.id, item.data, item.attributes) catch {
+                e => {
+                    run.flush(publisher, binding, topic, mut results)
+                    results.push(.Err(e))
+                    continue
+                }
+            }
+            if run.size + 4 + body.len() > 16_777_216 { run.flush(publisher, binding, topic, mut results) }
+            run.size += 4 + body.len()
+            run.items.push(move item)
+            run.bodies.push(move body)
+        }
+        run.flush(publisher, binding, topic, mut results)
+        results
+    }
+
     fn published(_topic: str) -> Vec<Publication> fails { Error } { fail journal_error(binding) }
     fn take(_topic: str, _subscription: str) -> Option<(Publication, u32)> fails { Error } { fail journal_error(binding) }
     fn complete(_topic: str, _subscription: str, _success: bool) {}
+}
+
+priv struct Run { items: Vec<Publication> = [], bodies: Vec<Vec<u8>> = [], size: u64 = 0 }
+
+priv fn Run.flush(mut run: Run, publisher: nsq.Publisher, b: Binding, topic: str, mut results: Vec<Result<str, Error>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if run.items.is_empty() { return }
+    let ok = (try publisher.publish_batch(b.physical(topic), run.bodies)).is_ok()
+    for m in run.items {
+        observe(b, m, 0, if ok { "accepted" } else { "unavailable" })
+        if ok { results.push(.Ok(m.id.clone())) }
+        else { results.push(.Err(.Unavailable("NSQ batch was not acknowledged"))) }
+    }
+    run.items.clear()
+    run.bodies.clear()
+    run.size = 0
 }

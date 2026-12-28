@@ -34,16 +34,28 @@ priv struct Registration {
 priv struct Source { version: u64, root: str, registrations: Vec<Registration> }
 
 @derive(std.Json)
-priv struct Member { root: str, entry: str }
+priv struct Member { root: str, entry: str, publisher: str = "", name: str = "" }
 
 @derive(std.Json)
-priv struct Binding { symbol: str, service: str, payload: str, resource: Resource }
+priv struct Component { name: str, root: str, entry: str = "", role: str = "" }
+
+@derive(std.Json)
+pub struct Main {
+    pub name: str, pub root: str, pub entry: str, pub publisher: str = "", pub topics: Vec<str> = [],
+    pub package_root: str = "",
+}
+
+@derive(std.Json)
+priv struct Binding { symbol: str, service: str, payload: str, resource: Resource, target: str = "" }
 
 @derive(std.Json)
 priv struct Start { binding: str, handler: str }
 
 @derive(std.Json)
-priv struct Site { service: str, kind: str, name: str, action: str, binding: str, operation: str, topic: str = "" }
+priv struct Site {
+    service: str, kind: str, name: str, action: str, binding: str, operation: str,
+    topic: str = "", subscription: str = "",
+}
 
 @derive(std.Json)
 priv struct Catalog {
@@ -53,6 +65,7 @@ priv struct Catalog {
     uses: Vec<Access>,
     source: Source,
     packages: Vec<Member>,
+    components: Vec<Component> = [],
     bindings: Vec<Binding>,
     sites: Vec<Site>,
     starts: Vec<Start>,
@@ -79,6 +92,8 @@ priv fn linked(catalog: Catalog, registration: Registration, entry: str) -> bool
         r.min_retry_backoff_ms > r.max_retry_backoff_ms || r.max_attempts == 0 || r.max_attempts > 100 {
         return false
     }
+    let name = if catalog.resources.any({ it => it.kind == "subscription" && it.name == r.subscription &&
+        it.detail != r.topic }) { "${r.topic}.${r.subscription}" } else { r.subscription.clone() }
     catalog.packages.any({ p => p.entry == entry && (catalog.source.root == "." ||
         p.root == catalog.source.root || p.root.starts_with("${catalog.source.root}/")) })
         && catalog.starts.any({ s => s.binding == r.binding && s.handler == r.handler })
@@ -92,10 +107,53 @@ priv fn linked(catalog: Catalog, registration: Registration, entry: str) -> bool
             && s.name == r.subscription && s.detail == r.topic })
         && catalog.sites.any({ s => s.binding == r.binding && s.topic == r.topic && s.operation == "new"
             && s.service == r.service && s.kind == "subscription" && s.action == "consume"
-            && (s.name == r.subscription || s.name == "${r.topic}.${r.subscription}") })
+            && s.name == name && (s.subscription.is_empty() || s.subscription == r.subscription) })
 }
 
 pub fn check_catalog(text: str, root: str, requested: str) -> str fails { Error } {
+    let mains = processes(text, root, requested)?
+    if requested.is_empty() && mains.len() == 1 { return mains[0].entry.clone() }
+    requested.clone()
+}
+
+priv fn mains(c: Catalog) -> Vec<Main> fails { Error } {
+    let result: Vec<Main> = []
+    let seen = Set.new<str>()
+    let single = c.services.len() == 1 && c.packages.len() == 1 && c.packages[0].root == c.source.root
+    if (!single || !c.components.is_empty()) && c.components.len() != c.services.len() {
+        fail problem("missing service roots")
+    }
+    for service in c.services {
+        let root = c.source.root.clone()
+        let entry = ""
+        if !c.components.is_empty() {
+            let .Some(unit) = c.components.find({ it => it.name == service.name }) else { fail problem("missing service root") }
+            if !unit.role.is_empty() { fail problem("ENC0053: ${unit.name} has no service main") }
+            root = unit.root.clone()
+            entry = unit.entry.clone()
+        }
+        if single && entry.is_empty() { entry = c.packages[0].entry.clone() }
+        let .Some(pkg) = c.packages.find({ p => p.entry == entry && (single || p.root == root) }) else {
+            fail problem("ENC0053: expected a checked package entry for ${service.name}")
+        }
+        if !symbol(entry) || !seen.insert(entry.clone()) ||
+            (c.source.root != "." && root != c.source.root && !root.starts_with("${c.source.root}/")) ||
+            root.split("/").any({ part => part == ".." || part.is_empty() }) ||
+            !pkg.name.is_empty() && !entry.starts_with("${pkg.name}.") ||
+            !pkg.publisher.is_empty() && (pkg.publisher != "${pkg.name}.publisher.main" || !symbol(pkg.publisher)) {
+            fail problem("invalid or ambiguous service entrypoint for ${service.name}")
+        }
+        let topics: Vec<str> = []
+        for g in c.uses {
+            if g.kind == "topic" && g.service == service.name && g.action == "publish" { topics.push(g.name.clone()) }
+        }
+        result.push(Main { name: service.name.clone(), root, entry, publisher: pkg.publisher.clone(), topics,
+            package_root: pkg.root.clone() })
+    }
+    result
+}
+
+pub fn processes(text: str, root: str, requested: str) -> Vec<Main> fails { Error } {
     if text.len() >= CATALOG_LIMIT { fail problem("catalog exceeds the 120 KiB local launch limit") }
     let catalog = std.json.decode<Catalog>(text) ?? fail problem("invalid discovery catalog or missing source registration")
     let source = catalog.source
@@ -103,12 +161,8 @@ pub fn check_catalog(text: str, root: str, requested: str) -> str fails { Error 
         || source.registrations.len() != catalog.starts.len() {
         fail problem("inconsistent application or registration metadata")
     }
-    let entry = if source.registrations.is_empty() {
-        if catalog.packages.len() != 1 || catalog.packages[0].root != root || catalog.services.len() != 1 ||
-            catalog.resources.any({ r => r.kind != "cron" }) { fail problem("expected a single HTTP application entry") }
-        catalog.packages[0].entry.clone()
-    } else { source.registrations[0].entry.clone() }
-    if !symbol(entry) || (!requested.is_empty() && requested != entry) { fail problem("application entry does not match discovery") }
+    let units = mains(catalog)?
+    if !requested.is_empty() && !units.any({ u => u.entry == requested }) { fail problem("application entry does not match discovery") }
     let subscriptions: Set<str> = Set.new()
     let topics: Set<str> = Set.new()
     let services: Set<str> = Set.new()
@@ -117,11 +171,14 @@ pub fn check_catalog(text: str, root: str, requested: str) -> str fails { Error 
         if service.name.is_empty() || !services.insert(service.name.clone()) { fail problem("invalid service owner") }
     }
     for resource in catalog.resources {
-        if !services.contains(resource.service) { fail problem("unknown resource owner") }
+        if !services.contains(resource.service) && !(resource.kind == "topic" && resource.service == "shared") {
+            fail problem("unknown resource owner")
+        }
         if resource.kind != "cron" && resource.cron.is_some() { fail problem("unexpected cron definition") }
         match resource.kind {
-            "topic" => if !topics.insert(resource.name.clone()) { fail problem("duplicate topic") },
-            "subscription" => if !subscriptions.insert("${resource.detail}/${resource.name}") { fail problem("duplicate subscription") },
+            "topic" => if !topics.insert(resource.name.replace("_", "-")) { fail problem("duplicate topic") },
+            "subscription" => if resource.detail.is_empty() ||
+                !subscriptions.insert("${resource.detail}/${resource.name.replace("_", "-")}") { fail problem("invalid or duplicate subscription") },
             "cron" => {
                 let def = resource.cron ?? fail problem("missing cron definition")
                 if !jobs.insert(resource.name.replace("_", "-")) ||
@@ -134,11 +191,36 @@ pub fn check_catalog(text: str, root: str, requested: str) -> str fails { Error 
             _ => fail problem("unrecognized native resource"),
         }
     }
+    let symbols = Set.new<str>()
+    let declared = Set.new<str>()
+    for b in catalog.bindings {
+        let shared = b.resource.kind == "topic" && b.service == "shared"
+        if !shared && !services.contains(b.service) || !symbol(b.symbol) || !symbols.insert(b.symbol.clone()) ||
+            !catalog.resources.any({ r => std.json.encode(r) == std.json.encode(b.resource) }) {
+            fail problem("inconsistent resource binding")
+        }
+        if b.target.is_empty() {
+            if b.service != b.resource.service || !declared.insert(std.json.encode(b.resource)) {
+                fail problem("invalid or duplicate declaration")
+            }
+        } else if b.resource.kind != "topic" || !catalog.bindings.any({ t => t.symbol == b.target &&
+                t.target.is_empty() && b.payload == t.payload && std.json.encode(t.resource) == std.json.encode(b.resource) }) {
+            fail problem("ENC0036: invalid named topic target ${b.symbol}")
+        }
+    }
+    for r in catalog.resources {
+        if !declared.contains(std.json.encode(r)) {
+            fail problem("missing declaration for ${r.name}")
+        }
+    }
     let grants: Set<str> = Set.new()
     for site in catalog.sites {
         if !services.contains(site.service) { fail problem("unknown site owner") }
-        if site.kind == "topic" && site.action == "publish" && (site.operation == "publish" || site.operation == "publish_with") {
-            if !topics.contains(site.name) || !catalog.bindings.any({ b => b.symbol == site.binding
+        if site.kind == "topic" && site.action == "publish" &&
+            (site.operation == "publish" || site.operation == "publish_with" ||
+                site.operation == "publish_batch" || site.operation == "reference") {
+            if !site.topic.is_empty() || !site.subscription.is_empty() || !topics.contains(site.name.replace("_", "-")) ||
+                !catalog.bindings.any({ b => b.symbol == site.binding
                 && b.resource.kind == "topic" && b.resource.name == site.name }) { fail problem("invalid publisher") }
         } else if site.kind != "subscription" || site.action != "consume" || site.operation != "new"
             || !source.registrations.any({ r => r.service == site.service && r.binding == site.binding
@@ -154,10 +236,12 @@ pub fn check_catalog(text: str, root: str, requested: str) -> str fails { Error 
     }
     if !grants.is_empty() { fail problem("missing Pub/Sub grant") }
     for registration in source.registrations {
-        if !linked(catalog, registration, entry) || !subscriptions.remove("${registration.topic}/${registration.subscription}") {
+        let .Some(unit) = units.find({ u => u.name == registration.service }) else { fail problem("unassigned handler") }
+        if !linked(catalog, registration, unit.entry) ||
+            !subscriptions.remove("${registration.topic}/${registration.subscription.replace("_", "-")}") {
             fail problem("subscription has an invalid or duplicate runtime link")
         }
     }
     if !subscriptions.is_empty() { fail problem("subscription has no runtime link") }
-    entry.clone()
+    units
 }

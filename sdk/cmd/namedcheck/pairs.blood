@@ -1,0 +1,114 @@
+namespace namedcheck
+
+priv const EXTRA: str = r#"
+pub fn changed() -> senketsu.pubsub.Topic<onboarding.SignupEvent> {
+    senketsu.pubsub.Topic.new<onboarding.SignupEvent>("order.shipped")
+}
+
+pub fn similar() -> senketsu.pubsub.Topic<onboarding.SignupEvent> {
+    senketsu.pubsub.Topic.new<onboarding.SignupEvent>("order_shipped")
+}
+
+fn notify() -> senketsu.pubsub.TopicRef<onboarding.SignupEvent> {
+    changed().reference(senketsu.pubsub.perms.Publisher {})
+}
+
+fn import_events(rows: [senketsu.pubsub.BatchMessage<onboarding.SignupEvent>])
+    -> Vec<str> needs { senketsu.pubsub.Runtime } fails { senketsu.pubsub.BatchError } {
+    similar().publish_batch(rows)?
+}
+"#
+
+priv const SECOND: str = r#"
+fn second() -> senketsu.pubsub.Subscription<onboarding.SignupEvent> {
+    senketsu.pubsub.Subscription.new(accounts.similar(), "send-welcome")
+}
+"#
+
+priv fn Check.extend(c: Check) needs { Host } fails { std.sys.IoError } {
+    let root = c.app()
+    let user = "$root/users/events.blood"
+    let users = read(user)?
+    write(user, "$users\n$EXTRA")?
+    let mail = "$root/mailer"
+    let copy = "$root/dispatch"
+    std.sys.Fs.make_dir_all(copy)?
+    for file in ["main.blood", "package.blood", "events.blood", "senketsu.service.json"] {
+        let text = read("$mail/$file")?.replace("mailer", "dispatch").replace("\"signups\"", "\"order.shipped\"")
+        write("$copy/$file", text)?
+    }
+    let manifest = read("$mail/package.blood")?
+    let dep = r#"Dep { name: "accounts", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio] }"#
+    write("$mail/package.blood", manifest.replace("deps: [", "deps: [\n        $dep"))?
+    let source = read("$mail/events.blood")?
+    let both = "$source\n$SECOND"
+    write("$mail/events.blood", both.replace("accounts.similar()", "accounts.signups()"))?
+    let duplicate = c.discover("ENC0005")?
+    require(duplicate.contains("duplicate subscription") && duplicate.contains("first declared at"), "missing pair conflict")?
+    write("$mail/events.blood", both.replace("accounts.similar(), \"send-welcome\"", "accounts.signups(), \"send_welcome\""))?
+    let _ = c.discover("duplicate subscription")?
+    write("$mail/events.blood", both)?
+    let main = read("$mail/main.blood")?
+    let start = "let peer = fork { senketsu.pubsub.subscribe(\"mailer\", second(), send_welcome, stop, assignment)? }"
+    write("$mail/main.blood", main.replace("scope {", "let assignment = senketsu.pubsub.Binding.load()?\n        scope {")
+        .replace("let result = try", "$start\n            let result = try")
+        .replace("web.join()?", "let extra = peer.join()\n            web.join()?\n            extra?"))?
+    let check = std.sys.command(std.sys.which("blood", .BinaryOnly) ?? fail std.sys.io(.Invalid, "compiler"))
+    check.cwd = c.root.clone()
+    check.args = ["--frozen", "check", "examples/onboarding"]
+    check.stderr = .Inherit
+    let _ = std.sys.Process.run(check) ?? fail std.sys.io(.Invalid, "extended application did not compile")
+    let text = c.discover()?
+    for site in ["\"operation\":\"publish_batch\"", "\"operation\":\"reference\"", "\"name\":\"order.shipped.send-welcome\"",
+        "\"name\":\"signups.send-welcome\"", "\"name\":\"order_shipped.send-welcome\""] {
+        require(text.contains(site), "missing qualified site $site")?
+    }
+    write(user, "$users\n$EXTRA\n${EXTRA.replace("order.shipped", "order-shipped").replace("changed", "collision")
+        .split("pub fn similar")[0]}")?
+    let _ = c.discover("duplicate topic")?
+    write(user, "$users\n$EXTRA")?
+}
+
+fn Check.pairs(c: Check) needs { Host } fails { std.sys.IoError } {
+    c.extend()?
+    let child = c.start("none()")?
+    let ids: Vec<str> = []
+    let names = ["signups", "order.shipped", "order_shipped"]
+    let users = ["ada", "eve", "kim"]
+    {
+        errdefer child.abort()
+        for i in 0..3 {
+            let _ = c.call(["pubsub", "pause", names[i].clone(), "send-welcome", "--confirm"])?
+            ids.push(c.publish(names[i], users[i])?)
+        }
+        let _ = c.call(["pubsub", "pause", "order", "shipped.send-welcome", "--confirm"], "declared topic")?
+        let _ = c.call(["pubsub", "resume", "order.shipped", "send_welcome", "--confirm"], "unknown subscription")?
+        require(c.status()?.services.all({ u => u.state == "cold" }), "paused work started a consumer")?
+        let _ = c.call(["pubsub", "resume", "order.shipped", "send-welcome", "--confirm"])?
+        c.show(ids[1], names[1], "acked")?
+        let active = c.status()?
+        require(active.unit("dispatch")?.state == "active" && active.unit("mailer")?.state == "cold" &&
+            active.unit("users")?.state == "cold", "homonym activated a sibling")?
+        c.show(ids[0], names[0], "waiting", 0)?
+        c.show(ids[2], names[2], "waiting", 0)?
+        for i in [0u64, 2] { let _ = c.call(["pubsub", "resume", names[i].clone(), "send-welcome", "--confirm"])? }
+        c.show(ids[0], names[0], "acked")?
+        c.show(ids[2], names[2], "acked")?
+        let list = c.call(["pubsub", "list"])?.stdout
+        require(list.split("\"consumers\":1").len() == 4, "three subscriptions not simultaneously connected")?
+        let history = c.call(["pubsub", "history", "--limit", "2"])?.stdout
+        let recent = std.json.decode<Vec<Message>>(history) ?? fail std.sys.io(.Invalid, "expected flat publication history")
+        require(recent.len() == 2 && recent[0].id == ids[2] && recent[1].id == ids[1], "history pagination lost topic identity")?
+        let _ = c.call(["cron", "trigger", "review-signups", "--execution-id", "pair-run"])?
+        let attached = c.status()?
+        require(attached.services.len() == 3 && attached.services.all({ u => u.state == "active" }) &&
+            attached.session == active.session && attached.nsq == active.nsq, "cron or receiver opened another Run")?
+    }
+    let text = c.stop(move child)?
+    let _ = c.call(["daemon", "stop"])?
+    for i in 0..3 {
+        handled(text, ids[i], Expected { service: if i == 1 { "dispatch" } else { "mailer" },
+            topic: names[i].clone(), user: users[i].clone() })?
+        c.show(ids[i], names[i], "acked")?
+    }
+}

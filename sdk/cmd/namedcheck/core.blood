@@ -1,0 +1,139 @@
+namespace namedcheck
+
+@derive(std.Json)
+priv struct Service { name: str, calls: Vec<str> }
+@derive(std.Json)
+priv struct Resource { kind: str, name: str, service: str, detail: str }
+@derive(std.Json)
+priv struct Site { service: str, name: str, action: str, binding: str, at: str, column: u64, topic: str = "" }
+@derive(std.Json)
+priv struct Binding { symbol: str, payload: str, target: str = "" }
+@derive(std.Json)
+priv struct Start { binding: str, handler: str }
+@derive(std.Json)
+priv struct Catalog {
+    services: Vec<Service>, resources: Vec<Resource>, sites: Vec<Site>, uses: Vec<std.json.Value>,
+    bindings: Vec<Binding>, starts: Vec<Start>,
+}
+
+fn Check.discover(c: Check, expect: str = "") -> str needs { Host } fails { std.sys.IoError } {
+    let output = c.call(["discover", "examples/onboarding", "--locations"], expect)?
+    if !expect.is_empty() {
+        require(output.stderr.contains("examples/onboarding/"), "missing source location")?
+        return output.stderr.clone()
+    }
+    output.stdout.clone()
+}
+
+priv fn Check.graph(c: Check) needs { Host } fails { std.sys.IoError } {
+    let text = c.discover()?
+    let graph = std.json.decode<Catalog>(text) ?? fail std.sys.io(.Invalid, "catalog")
+    require(graph.services.len() == 2 && graph.services.all({ s => s.calls.is_empty() }) &&
+        graph.services.any({ s => s.name == "mailer" }) && graph.services.any({ s => s.name == "users" }), "services")?
+    require(graph.resources.len() == 3 && graph.resources.any({ r => r.name == "review-signups" && r.kind == "cron" }) &&
+        graph.resources.any({ r => r.kind == "topic" && r.name == "signups" && r.detail == "json:standard" && r.service == "users" }) &&
+        graph.resources.any({ r => r.kind == "subscription" && r.name == "send-welcome" && r.detail == "signups" &&
+            r.service == "mailer" }), "topics and channels")?
+    require(graph.sites.len() == 2 && graph.uses.len() == 2 && graph.sites.all({ s =>
+        s.column > 0 && s.at.starts_with("examples/onboarding/${s.service}/events.blood:") }) &&
+        graph.sites.any({ s => s.action == "publish" && s.service == "users" && s.binding == "accounts.signups" && s.name == "signups" }) &&
+        graph.sites.any({ s => s.action == "consume" && s.service == "mailer" && s.topic == "signups" && s.name == "send-welcome" }),
+        "usage attribution")?
+    require(graph.bindings.any({ b => b.symbol == "mailer.new_users" && b.target == "accounts.signups" &&
+        b.payload == "onboarding.SignupEvent" }) && graph.starts.len() == 1 && graph.starts[0].binding == "mailer.welcome" &&
+        graph.starts[0].handler == "mailer.send_welcome", "named bind or runtime link")?
+    let stale = "${c.data}/stale.json"
+    write(stale, text.replace("mailer.send_welcome", "mailer.another"))?
+    let verify = std.sys.command("${c.root}/.senketsu/bin/discovery")
+    verify.cwd = c.root.clone()
+    verify.args = [std.sys.which("blood", .BinaryOnly) ?? fail std.sys.io(.Invalid, "compiler"), "--verify-source", stale]
+    let result = std.sys.Process.run_status(verify)?
+    require(result.status is .Code { code: 1 } && result.stderr.contains("compiled catalog does not match"), "stale catalog")?
+    std.sys.Stdio.eprintln("checked ${graph.sites.len()} positioned usages; rejected altered handler")
+}
+
+fn http_call(req: http.ClientRequest, expected: u16 = 200) -> str needs { http.Client } fails { std.sys.IoError } {
+    let response = http.Client.execute(req.clone().with_timeout(.{ headers_ms: 120_000, total_ms: 120_000 })) ??
+        fail std.sys.io(.Invalid, "HTTP request failed")
+    let text = response.text() ?? fail std.sys.io(.Invalid, "invalid response")
+    require(response.status == expected, "unexpected HTTP ${response.status}: $text")?
+    text
+}
+
+priv fn Check.setting(c: Check, s: Status, enabled: bool) needs { Host } fails { std.sys.IoError } {
+    let base = s.mcp[..s.mcp.len() - 4]
+    let body = "{\"workspace\":{\"appRoot\":${std.json.encode(c.app())}},\"job\":\"review-signups\",\"runLocally\":$enabled}"
+    let req = http.ClientRequest.post("$base/encore.daemon.v3.Workspaces/SetCronJobOverride").with_json_body(body)
+    let reply = http_call(req)?
+    require(reply.contains("\"overrideLocal\":$enabled"), "override mismatch: $reply")?
+}
+
+fn Check.core(c: Check) needs { Host } fails { std.sys.IoError } {
+    c.graph()?
+    let unprivileged = c.start("none()", false)?
+    {
+        errdefer unprivileged.abort()
+        let _ = c.call(["pubsub", "list"], "private operator disabled")?
+    }
+    let _ = c.stop(move unprivileged)?
+    let cold = c.start("none()")?
+    let _ = c.stop(move cold)?
+    let _ = c.call(["pubsub", "pause", "signups", "send-welcome", "--confirm"])?
+    let owner = c.start("users")?
+    let (sent, second) = {
+        errdefer owner.abort()
+        let initial = c.status()?
+        require(initial.unit("users")?.state == "active" && initial.unit("mailer")?.state == "cold", "wrong pin set")?
+        let app = initial.app_port ?? fail std.sys.io(.Invalid, "no Run listener")
+        let _ = c.call(["exec", "--", "publish", "forbidden"], "no checked publisher", "mailer")?
+        let _ = c.call(["exec", "-s", "users", "--", "publish", "forbidden"], "another service", "mailer")?
+        let _ = c.call(["pubsub", "resume", "signups", "send-welcome"], "requires --confirm")?
+        let sent = c.send("ada")?
+        let id = http_call(http.ClientRequest.post("$app/users/signup/real"))?
+        require(id.len() == 20 && id != sent.id, "HTTP sender did not return a new SDK message ID")?
+        c.show(sent.id, "signups", "waiting", 0)?
+        c.show(id, "signups", "waiting", 0)?
+        let paused = c.status()?
+        require(paused.unit("mailer")?.pid.is_none() && paused.nsq == initial.nsq, "paused demand started mailer")?
+        let _ = c.call(["pubsub", "resume", "signups", "send-welcome", "--confirm"])?
+        c.show(sent.id, "signups", "acked")?
+        c.show(id, "signups", "acked")?
+        let warm = c.status()?
+        require(initial.session == warm.session && warm.nsq == initial.nsq && warm.nsq.is_some() &&
+            initial.unit("users")?.pid == warm.unit("users")?.pid && warm.unit("mailer")?.state == "active" &&
+            warm.unit("mailer")?.pid != warm.unit("users")?.pid && warm.unit("mailer")?.port != warm.unit("users")?.port,
+            "subscriber did not join the same Run independently")?
+        let _ = c.call(["cron", "trigger", "review-signups", "--execution-id", "manual-run"])?
+        c.setting(warm, true)?
+        let until = std.sys.Clock.now() + 95_000_000_000
+        let base = warm.mcp[..warm.mcp.len() - 4].clone()
+        let body = "{\"workspace\":{\"appRoot\":${std.json.encode(c.app())}}}"
+        loop {
+            let req = http.ClientRequest.post("$base/senketsu.Workspaces/RequestFeed").with_json_body(body)
+            if http_call(req)?.contains("ran cron job on schedule: HTTP 200") { break }
+            require(std.sys.Clock.now() < until, "scheduled Run call missing")?
+            std.sys.Clock.sleep(std.time.seconds(1))
+        }
+        c.setting(warm, false)?
+        require(c.status()?.session == initial.session, "cron replaced Run")?
+        (sent, id)
+    }
+    let text = c.stop(move owner)?
+    handled(text, sent.id, Expected { user: "ada", trace: sent.traceparent.clone() })?
+    handled(text, second, Expected { user: "real" })?
+    require(text.contains("review-signups manual manual-run") && text.contains("review-signups scheduled "), "cron target")?
+    let _ = c.call(["daemon", "stop"])?
+    c.show(sent.id, "signups", "acked")?
+    let other = c.start("none()", true, "another")?
+    {
+        errdefer other.abort()
+        let _ = c.call(["pubsub", "show", sent.id.clone(), "-n", "another"], "unknown publication")?
+        let _ = c.call(["exec", "--", "publish", "foreign"], "another namespace")?
+    }
+    let _ = c.stop(move other)?
+    let tests = c.call(["test"])?
+    require(tests.stderr.contains("service journal, explicit shared memory and temporary system session passed"),
+        "isolated delivery modes did not settle")?
+    c.show(second, "signups", "acked")?
+    let _ = c.call(["daemon", "stop"])?
+}

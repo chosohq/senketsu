@@ -7,6 +7,13 @@ struct Programs {
     input: str,
     expected: str,
     repair: str,
+    producer: appcli.Main,
+}
+
+fn Programs.sender(programs: Programs, r: Registration, endpoint: str) -> senketsu.pubsub.Binding fails { Error } {
+    if !programs.producer.topics.contains(r.topic) { fail problem("test publisher has no grant for ${r.topic}") }
+    senketsu.pubsub.Binding { service: programs.producer.name.clone(), topic: r.topic.clone(),
+        endpoint: endpoint.clone(), publish: true, observe: true }
 }
 
 @derive(std.Json)
@@ -31,6 +38,7 @@ fn Programs.publish(programs: Programs, binding: senketsu.pubsub.Binding, probe:
     let event = std.json.decode<senketsu.pubsub.Event>(output.stderr.trim()) ?? fail problem("missing publication event")
     if event.operation != "publish" || event.id.len() != 20 || event.provider != "nsq" ||
         event.status != "accepted" || event.topic != binding.topic || event.test_id != binding.test_id ||
+        event.service != programs.producer.name ||
         std.log.SpanContext.parse_traceparent(event.traceparent).is_none() {
         fail problem("publication was not observed on the assigned broker")
     }
@@ -162,9 +170,8 @@ priv fn Programs.receive(programs: Programs, b: nsq.Broker, binding: senketsu.pu
 
 priv fn Programs.exercise(programs: Programs, b: nsq.Broker, r: Registration, endpoint: str, system: bool)
     -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
-    let producer = r.assign(endpoint, false)
-    let consumer = r.assign(endpoint, true)
-    producer.observe = true
+    let producer = programs.sender(r, endpoint)?
+    let consumer = r.assign(endpoint)
     consumer.observe = true
     if system {
         producer.system = true
@@ -212,12 +219,14 @@ fn Plan.test_sessions(plan: Plan) needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
     let cmd = plan.command(["test", plan.source.clone(), "--show-output"])
     let _ = std.sys.Process.run(cmd) ?? fail problem("service tests failed")
-    if plan.registration.is_none() { return }
+    if plan.registrations.is_empty() { return }
     let dir = std.r#test.TempDir.with_prefix("senketsu-system") ?? fail problem("cannot create test session")
     defer std.r#test.TempDir.close_quiet(move dir)
     let root = dir.path()
-    let registration = plan.subscriber()?
-    let entry = registration.entry
+    let registration = plan.registrations[0].clone()
+    let producer = plan.producer()?
+    if !producer.topics.contains(registration.topic) { fail problem("no publisher for test subscription") }
+    let entry = producer.entry
     let probe = "$root/probe"
     plan.build("${entry[..entry.len() - 5]}.probe.main", probe)?
     let spec = std.sys.command(probe)
@@ -227,11 +236,11 @@ fn Plan.test_sessions(plan: Plan) needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     let result = std.sys.Process.run(spec) ?? fail problem("could not read the application test case")
     let expectation = std.json.decode<Expectation>(result.stdout) ?? fail problem("invalid application test case")
     let programs = Programs {
-        service: "$root/service", publisher: "$root/publisher", probe,
+        service: "$root/service", publisher: "$root/publisher", probe, producer: producer.clone(),
         input: expectation.input.clone(), expected: expectation.expected.clone(), repair: "$root/repair",
     }
-    plan.build(entry, programs.service)?
-    plan.build(plan.publisher()?, programs.publisher)?
+    plan.build(registration.entry, programs.service)?
+    plan.build(producer.publisher, programs.publisher)?
     plan.build("pubsubd.repair.main", programs.repair)?
     let _ = programs.session(nsq.Options {}, registration)?
     let system = nsq.Options { dir: "$root/pubsub" }
@@ -244,7 +253,7 @@ fn Plan.test_sessions(plan: Plan) needs { std.sys.Env, std.sys.Fs, std.sys.Proce
 }
 
 fn Plan.test_http(plan: Plan, args: Vec<str>) -> u8 needs { Host } fails { Error } {
-    if plan.registration.is_some() { fail problem("expected a service without a registered subscriber") }
+    if !plan.topics.is_empty() || plan.mains.len() != 1 { fail problem("expected one HTTP service without Pub/Sub") }
     let dir = std.r#test.TempDir.with_prefix("senketsu-system") ?? fail problem("cannot create test session")
     defer std.r#test.TempDir.close_quiet(move dir)
     let state = State { path: dir.path(), fingerprint: "" }
@@ -252,13 +261,13 @@ fn Plan.test_http(plan: Plan, args: Vec<str>) -> u8 needs { Host } fails { Error
     let listener = http.listen(0) ?? fail problem("cannot bind Test app port")
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener) ?? fail problem("cannot locate Test app port")
-    let route_state = route()
+    let route_state = plan.routes()
     let history = feed()
     defer { let _ = std.sync.Mutex.into_inner(move history.state) }
     let brokers = Vec.new_linear<nsq.Broker>()
     defer { for broker in move brokers { nsq.Broker.close(move broker) } }
     let env = app_environment("${plan.root}/${plan.source}")
-    let service = start_service(state, .None, brokers, route_state, plan.guard_environment(env)?)?
+    let service = start_service(state, .None, brokers, route_state.units[0], plan.guard_environment(plan.mains[0], env)?)?
     defer { let _ = service.stop()? }
     let cmd = std.sys.command(args[1])
     cmd.args = args.slice(2, args.len())
@@ -267,7 +276,7 @@ fn Plan.test_http(plan: Plan, args: Vec<str>) -> u8 needs { Host } fails { Error
     cmd.stdout = .Inherit
     cmd.stderr = .Inherit
     let result = scope {
-        let port_task = fork { try serve_app(listener, port, plan.service, "test", route_state, history) }
+        let port_task = fork { try serve_app(listener, port, "test", route_state, history) }
         let result = try std.sys.Process.run_status(cmd)
         route_state.closing.store(true, .Release)
         port_task.join_ok()?

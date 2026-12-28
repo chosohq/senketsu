@@ -74,7 +74,9 @@ priv fn selectable(name: str, release: bool) -> nsq.DeliveryState fails { Error 
     }
 }
 
-priv fn parse_query(r: Registration, args: [str]) -> Query fails { Error } {
+priv struct QueueTarget { topic: str, subscription: str = "", service: str = "" }
+
+priv fn parse_query(r: QueueTarget, args: [str]) -> Query fails { Error } {
     if args.is_empty() { fail problem("expected a Pub/Sub operation") }
     let action = args[0]
     let q = Query { action: action.clone() }
@@ -100,7 +102,7 @@ priv fn parse_query(r: Registration, args: [str]) -> Query fails { Error } {
         if i >= args.len() { fail problem("expected JSON message") }
         q.body = args[i].clone()
         i += 1
-    } else if i == 2 && i < args.len() && args[i] == r.subscription && action != "purge" {
+    } else if i == 2 && i < args.len() && !r.subscription.is_empty() && args[i] == r.subscription && action != "purge" {
         q.channel = .Some(r.subscription.clone())
         i += 1
     }
@@ -142,7 +144,7 @@ priv fn lookup(b: nsq.Broker, key: str) -> i64 needs { std.sys.Fs, std.sys.Clock
     found ?? fail problem("unknown publication")
 }
 
-priv fn read_queue(b: nsq.Broker, r: Registration, q: Query) -> str
+priv fn read_queue(b: nsq.Broker, r: QueueTarget, q: Query) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let records = Vec.new<Record>()
     if q.action == "queue" {
@@ -165,6 +167,60 @@ priv fn read_queue(b: nsq.Broker, r: Registration, q: Query) -> str
 }
 
 fn operate(b: nsq.Broker, r: Registration, args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    operate_target(b, QueueTarget { topic: r.topic.clone(), subscription: r.subscription.clone(), service: r.service.clone() }, args)?
+}
+
+fn operate_catalog(b: nsq.Broker, plan: Plan, args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let action = args.get_cloned(0) ?? fail problem("missing operator command")
+    let topic = args.get_cloned(1) ?? ""
+    let channel = args.get_cloned(2) ?? ""
+    if action == "show" {
+        if args.len() != 2 { fail problem("expected one publication ID") }
+        let item = (b.message(lookup(b, topic)?) ?? fail problem("cannot read publication")) ?? fail problem("missing publication")
+        topic = item.summary.topic.clone()
+    }
+    let all = action == "list" || (action == "history" && (topic.is_empty() || topic.starts_with("-")))
+    if !all && !plan.topics.contains(topic) {
+        if action != "purge" || plan.topics.len() != 1 || !topic.starts_with("-") { fail problem("expected a declared topic") }
+        topic = plan.topics[0].clone()
+    }
+    let pair = action != "publish" && !channel.is_empty() && !channel.starts_with("-") && !all
+    if pair && !plan.registrations.any({ r => r.topic == topic && r.subscription == channel }) {
+        fail problem("unknown subscription '$channel' on topic '$topic'")
+    }
+    if action == "history" {
+        let target = QueueTarget { topic: if all { "" } else { topic.clone() }, subscription: if pair { channel.clone() } else { "" } }
+        let q = parse_query(target, args)?
+        let query = nsq.HistoryQuery { topic: if all { .None } else { .Some(topic.clone()) }, channel: q.channel.clone(), limit: q.limit }
+        if q.before is .Some(key) { query.before = .Some(lookup(b, key)?) }
+        let items = b.history(query) ?? fail problem("history unavailable")
+        let records = Vec.new<Record>()
+        for item in items {
+            if !plan.topics.contains(item.topic) { continue }
+            let before = records.len()
+            for r in plan.registrations {
+                if r.topic == item.topic && (!pair || r.subscription == channel) { records.push(record(item, r.subscription)) }
+            }
+            if records.len() == before { records.push(record(item, "")) }
+        }
+        return std.json.encode(records)
+    }
+    let results: Vec<str> = []
+    for r in plan.registrations {
+        if !all && r.topic != topic || pair && r.subscription != channel { continue }
+        let value = operate(b, r, args)?
+        if action != "list" && action != "show" { return value }
+        results.push(value)
+    }
+    if results.len() == 1 { return results[0].clone() }
+    if !results.is_empty() { return "[${std.text.join(results, ",")}]" }
+    if action == "list" && args.len() == 1 { return "[]" }
+    operate_target(b, QueueTarget { topic }, args)?
+}
+
+priv fn operate_target(b: nsq.Broker, r: QueueTarget, args: [str]) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let q = parse_query(r, args)?
     if q.action == "list" {

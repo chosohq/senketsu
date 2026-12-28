@@ -22,10 +22,11 @@ fn Workspace.take_store(mut w: Workspace, name: str) -> Store needs { Host } fai
             return w.stores.swap_remove(i) ?? fail problem("missing namespace store")
         }
     }
-    let .Some(r) = w.plan.registration else { return Store { state, brokers: Vec.new_linear<nsq.Broker>() } }
+    if w.plan.topics.is_empty() { return Store { state, brokers: Vec.new_linear<nsq.Broker>() } }
     let broker = nsq.Broker.open(.{ dir: state.path.clone() }) ?? fail problem("cannot open private NSQ store")
     errdefer nsq.Broker.close(move broker)
-    r.configure(broker)?
+    for topic in w.plan.topics { broker.create_topic(topic) ?? fail problem("cannot configure NSQ topic $topic") }
+    for r in w.plan.registrations { r.configure(broker)? }
     let brokers = Vec.new_linear<nsq.Broker>()
     brokers.push(move broker)
     Store { state, brokers: move brokers }
@@ -43,7 +44,7 @@ priv fn Workspace.offline(mut w: Workspace, cmd: Invocation) -> str needs { Host
 
 fn manage_broker(store: Store, plan: Plan, tail: Vec<str>) -> str needs { Host } fails { Error } {
     if store.brokers.is_empty() { fail problem("no broker for this service") }
-    operate(store.brokers[0], plan.subscriber()?, tail)?
+    operate_catalog(store.brokers[0], plan, tail)?
 }
 
 @derive(std.Json)
@@ -73,6 +74,14 @@ fn Workspace.status(w: Workspace, cmd: Invocation, live: Option<Status>) -> str 
 
 fn Workspace.validate(w: Workspace, call: Call) fails { Error } {
     if call.cmd.management() { return }
+    if !call.service.is_empty() { let _ = w.plan.main_service(call.service)? }
+    if !call.caller.is_empty() && call.service.is_empty() && w.plan.mains.len() != 1 {
+        fail problem("missing service target")
+    }
+    if call.cmd.command == "exec" {
+        if call.caller != "senketsu exec" || call.service.is_empty() || call.grant { fail problem("invalid publisher caller") }
+        let _ = w.plan.producer(call.service)?
+    }
     if !call.caller.is_empty() && call.cmd.command != "exec" {
         if call.identity != w.plan.identity() || call.caller == "senketsu run" || call.grant || call.cmd.observe ||
             !call.cmd.cold || call.cmd.port.is_some() ||
@@ -82,7 +91,7 @@ fn Workspace.validate(w: Workspace, call: Call) fails { Error } {
         return
     }
     if call.fingerprint != w.root.fingerprint { fail problem("application changed; use run new") }
-    if call.cmd.services is .Some(name) && name != "none()" && name != "all()" && name != w.plan.service {
+    if call.cmd.services is .Some(name) && name != "none()" && name != "all()" && !w.plan.mains.any({ u => u.name == name }) {
         fail problem("expected the registered service, all() or none()")
     }
 }
@@ -99,7 +108,7 @@ fn Workspace.other(mut w: Workspace, cmd: Invocation, live: Option<Status>) -> s
 priv fn Workspace.refresh(mut w: Workspace, call: Call) needs { Host } fails { Error } {
     if call.fingerprint != w.root.fingerprint && (call.cmd.command == "new" || call.cmd.command == "run" ||
         call.cmd.command == "exec") {
-        let plan = load_plan()?
+        let plan = load_plan(true)?
         let root = workspace_state(plan.state(call.cmd.namespace_name)?.fingerprint)?
         if root.path != w.root.path || root.fingerprint != call.fingerprint { fail problem("checkout changed") }
         while !w.stores.is_empty() {
@@ -158,7 +167,7 @@ fn daemon() needs { Host } fails { Error } {
     let socket = control_socket(root, true) catch { e => { watcher.close() ?? (); fail e } }
     let path = "${root.path}/owner.sock"
     defer std.sys.Fs.remove(path) ?? ()
-    let plan = load_plan() catch {
+    let plan = load_plan(true) catch {
         e => {
             std.sys.Net.close_quiet(move socket)
             watcher.close() ?? ()

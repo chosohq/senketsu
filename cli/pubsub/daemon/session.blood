@@ -8,23 +8,28 @@ priv struct Client {
     failed: bool = false,
 }
 
+priv struct Slot {
+    environment: Vec<str>,
+    revision: str = "",
+    build_error: str = "",
+    failed: bool = false,
+    last_activity: u64 = 0,
+    event_ms: i64 = 0,
+}
+
 priv struct Session {
     id: str,
     name: str,
     port: u16,
-    binding: Option<senketsu.pubsub.Binding>,
+    endpoint: str,
+    observe: bool,
     plan: Plan,
-    revision: str = "",
-    build_error: str = "",
-    environment: Vec<str>,
+    slots: Vec<Slot>,
     app_root: str,
     clients: Vec<Client>,
     serial: u64 = 0,
-    worker: Option<Service> = .None,
-    failed: bool = false,
+    workers: Vec<Service>,
     last_needed: u64,
-    last_activity: u64 = 0,
-    event_ms: i64 = 0,
     idle: u64,
     expiry: u64,
 }
@@ -34,19 +39,24 @@ priv fn seconds(key: str, fallback: u64) -> u64 needs { std.sys.Env } {
     (if value == 0 { fallback } else { value }).saturating_mul(1_000_000_000)
 }
 
-priv fn Session.snapshot(s: Session, plan: Plan, route: Route) -> Status needs { Host } {
+priv fn Session.snapshot(s: Session, plan: Plan, routes: Routes) -> Status needs { Host } {
     let status = Status {
         app: plan.app.clone(), r#namespace: s.name.clone(), owner: std.sys.Process.pid(), open: true,
         session: .Some(s.id.clone()), app_port: .Some("http://127.0.0.1:${s.port}"),
     }
-    if s.binding is .Some(binding) { status.nsq = .Some(binding.endpoint.clone()) }
-    let unit = Unit { name: s.plan.service.clone(), state: if s.failed { "failed" } else { "cold" }, pid: .None, port: .None }
-    if s.worker is .Some(worker) {
-        unit.pid = .Some(worker.pid)
-        unit.port = .Some(route.port.load(.Acquire).to_u16())
-        unit.state = "active"
+    if !s.endpoint.is_empty() { status.nsq = .Some(s.endpoint.clone()) }
+    for i in 0..s.slots.len() {
+        let name = s.plan.mains[i].name
+        let unit = Unit { name: name.clone(), state: if s.slots[i].failed { "failed" } else { "cold" }, pid: .None, port: .None }
+        for worker in s.workers {
+            if worker.name != name { continue }
+            unit.pid = .Some(worker.pid)
+            let route = routes.units.get_view(i) ?? continue
+            unit.port = .Some(route.port_number().to_u16())
+            unit.state = "active"
+        }
+        status.services.push(unit)
     }
-    status.services.push(unit)
     for c in s.clients { status.clients.push(c.info.clone()) }
     status
 }
@@ -60,51 +70,76 @@ priv fn Session.log(mut s: Session, text: str) needs { Host } {
     }
 }
 
-priv fn Session.put_worker(mut s: Session, move worker: Service) needs { Host } fails { Error } {
-    let previous = std.mem.replace(mut s.worker, .Some(move worker))
-    if move previous is .Some(old) { s.log(old.stop()?) }
+priv fn Session.active(s: Session, i: u64) -> bool {
+    s.workers.any({ w => w.name == s.plan.mains[i].name })
 }
 
-priv fn Session.ensure(mut s: Session, store: Store, route: Route) needs { Host } fails { Error } {
-    if s.worker.is_some() { return }
-    if s.binding.is_none() { s.rebuild(store.state, route, s.plan.revision()?)? }
-    let worker = start_service(store.state, s.binding, store.brokers, route, s.plan.guard_environment(s.environment)?)?
-    s.put_worker(move worker)?
-    s.failed = false
-    s.last_activity = std.sys.Clock.now()
-    if s.binding is .Some(b) { s.log("${b.service} subscribed to ${b.topic}.${b.subscription}\n") }
-    else { s.log("${s.plan.service} started\n") }
+priv fn Session.ensure(mut s: Session, store: Store, route: Route, i: u64) needs { Host } fails { Error } {
+    if s.active(i) { return }
+    let unit = s.plan.mains[i].clone()
+    let state = s.plan.directory(store.state, unit.name)?
+    let revision = s.plan.revision()?
+    s.rebuild(state, route, i, revision)?
+    let binding = s.plan.assignment(unit, s.endpoint, s.observe, .Service)
+    let env = s.plan.guard_environment(unit, s.slots[i].environment)?
+    let worker = start_service(state, binding, store.brokers, route, env)?
+    s.workers.push(move worker)
+    s.slots[i].failed = false
+    route.failed.store(false, .Release)
+    s.slots[i].last_activity = std.sys.Clock.now()
+    s.log(s.ready(i))
 }
 
-priv fn Session.rebuild(mut s: Session, state: State, route: Route, revision: str) needs { Host } fails { Error } {
-    if revision == s.revision { return }
+priv fn Session.ready(s: Session, i: u64) -> str {
+    let service = s.plan.mains[i].name
+    let text = ""
+    for r in s.plan.registrations {
+        if r.service == service { text.push("$service subscribed to ${r.topic}.${r.subscription}\n") }
+    }
+    if text.is_empty() { "$service started\n" } else { text }
+}
+
+priv fn Session.rebuild(mut s: Session, state: State, route: Route, i: u64, revision: str) needs { Host } fails { Error } {
+    if revision == s.slots[i].revision { return }
+    if !s.endpoint.is_empty() && s.plan.checked_revision != revision {
+        let _ = discovery.verify_source(s.plan.compiler, s.plan.catalog) catch { e => fail problem(e.message) }
+    }
+    let unit = s.plan.mains[i].clone()
     let stage = "${state.path}/service.next"
     defer std.sys.Fs.remove(stage) ?? ()
-    s.plan.build(s.plan.entry, stage)?
+    s.plan.build(unit.entry, stage)?
+    let publisher = "${state.path}/publisher.next"
+    defer std.sys.Fs.remove(publisher) ?? ()
+    let build_publisher = !unit.publisher.is_empty() && !unit.topics.is_empty()
+    if build_publisher { s.plan.build(unit.publisher, publisher)? }
     if revision != s.plan.revision()? { fail problem("source changed during build") }
     std.sys.Fs.rename(stage, "${state.path}/service") ?? fail problem("cannot install service")
-    s.stop_service(route)
-    s.revision = revision.clone()
-    s.build_error = ""
-    s.failed = false
+    if build_publisher { std.sys.Fs.rename(publisher, "${state.path}/publisher") ?? fail problem("cannot install publisher") }
+    s.stop_service(route, i)
+    s.slots[i].revision = revision.clone()
+    s.slots[i].build_error = ""
+    s.slots[i].failed = false
 }
 
-priv fn Session.stop_service(mut s: Session, route: Route) needs { Host } {
+priv fn Session.stop_service(mut s: Session, route: Route, i: u64) needs { Host } {
     route.port.store(0, .Release)
-    if move s.worker.take() is .Some(worker) {
+    for j in 0..s.workers.len() {
+        if s.workers[j].name != route.name { continue }
+        let worker = s.workers.swap_remove(j) ?? return
         let output = worker.stop() catch {
             e => {
-                s.failed = true
+                s.slots[i].failed = true
                 s.log("${e.reason}\n")
                 return
             }
         }
         s.log(output)
+        return
     }
 }
 
-priv fn Session.pinned(s: Session) -> bool {
-    s.clients.any({ c => !c.info.services.is_empty() })
+priv fn Session.pinned(s: Session, name: str) -> bool {
+    s.clients.any({ c => c.info.services.contains(name) })
 }
 
 priv fn disconnected(c: Client) -> bool needs { Host } {
@@ -116,66 +151,82 @@ priv fn disconnected(c: Client) -> bool needs { Host } {
     }
 }
 
-fn Session.detach(mut s: Session, route: Route) needs { Host } fails { Error } {
+fn Session.detach(mut s: Session, routes: Routes) needs { Host } fails { Error } {
     let i: u64 = 0
     while i < s.clients.len() {
         if !disconnected(s.clients[i]) { i += 1; continue }
         let c = s.clients.swap_remove(i) ?? fail problem("missing session client")
-        if !c.info.services.is_empty() && !s.pinned() { s.stop_service(route) }
+        for j in 0..routes.units.len() {
+            let r = routes.units.get_view(j) ?? continue
+            if c.info.services.contains(r.name) && !s.pinned(r.name) { s.stop_service(r, j) }
+        }
         s.last_needed = std.sys.Clock.now()
         answer(c.socket, Reply { text: "detached: session ${s.id} is still running\n" }) ?? ()
         std.sys.Net.close_quiet(move c.socket)
     }
 }
 
-priv fn Session.join(mut s: Session, store: Store, route: Route, move call: Call) needs { Host } {
+priv fn Session.join(mut s: Session, store: Store, routes: Routes, move call: Call) needs { Host } {
     let cmd = call.cmd
     if cmd.port is .Some(port) && port != 0 && port != s.port {
         complete(move call, .Err(problem("session already running at 127.0.0.1:${s.port}; use run new")))
         return
     }
-    if s.worker.is_none() {
-        if call.environment.is_empty() { s.environment = app_environment(s.app_root) }
-        else { s.environment = call.environment.clone() }
-    }
-    if !cmd.cold {
-        if (try s.ensure(store, route)) is .Err(err) {
-            s.failed = true
-            complete(move call, .Err(err))
-            return
+    let services: Vec<str> = []
+    let same = true
+    let selected: u64 = 0
+    for i in 0..routes.units.len() {
+        let name = routes.units[i].name
+        if !call.service.is_empty() && call.service != name { continue }
+        if cmd.services is .Some(filter) && !cmd.cold && filter != "all()" && filter != name { continue }
+        selected = i
+        if !s.active(i) {
+            s.slots[i].environment = if call.environment.is_empty() { app_environment(s.app_root) } else { call.environment.clone() }
+        }
+        if !call.environment.is_empty() && call.environment != s.slots[i].environment { same = false }
+        if !cmd.cold {
+            if (try s.ensure(store, routes.units[i], i)) is .Err(err) {
+                s.slots[i].failed = true
+                complete(move call, .Err(err))
+                return
+            }
+            services.push(name.clone())
         }
     }
     s.serial += 1
     let exec = cmd.command == "exec"
     let info = ClientInfo { id: s.serial, name: if call.caller.is_empty() { "senketsu run" } else { call.caller.clone() },
-        environment: call.environment.is_empty() || call.environment == s.environment,
-        services: if cmd.cold { [] } else { [s.plan.service.clone()] } }
+        environment: same, services }
     let reply = Reply { stream: true }
     if !call.caller.is_empty() {
         let stale = false
-        if !exec && s.worker.is_some() {
+        let unit = s.plan.mains[selected].clone()
+        if exec || s.active(selected) {
             let current = s.plan.revision() ?? ""
-            stale = current.is_empty() || current != s.revision
-            if stale && call.rebuild && !current.is_empty() {
-                match try s.rebuild(store.state, route, current) {
+            stale = current.is_empty() || current != s.slots[selected].revision
+            if stale && (call.rebuild || exec) && !current.is_empty() {
+                match try {
+                    let state = s.plan.directory(store.state, unit.name)?
+                    s.rebuild(state, routes.units[selected], selected, current)?
+                } {
                     .Ok(()) => stale = false,
-                    .Err(e) => s.build_error = e.reason.clone(),
+                    .Err(e) => s.slots[selected].build_error = e.reason.clone(),
                 }
             }
         }
-        reply.address = .Some(RunAddress { generation: s.id.clone(), service: s.plan.service.clone(), port: s.port,
-            stale, problem: if stale { s.build_error.clone() } else { "" } })
+        if exec && stale { complete(move call, .Err(problem("stale publisher; use run new"))); return }
+        reply.address = .Some(RunAddress { generation: s.id.clone(), service: unit.name.clone(), port: s.port,
+            stale, problem: if stale { s.slots[selected].build_error.clone() } else { "" } })
     }
     if exec {
-        let .Some(binding) = s.binding.clone() else { complete(move call, .Err(problem("no publisher"))); return }
-        binding.subscription = ""
-        reply.publisher = .Some(binding)
+        reply.publisher = s.plan.assignment(s.plan.mains[selected], s.endpoint, s.observe, .Publisher)
     } else if call.caller.is_empty() {
         reply.text = "Session ${s.id} http://127.0.0.1:${s.port}\n"
-        if s.binding is .Some(b) {
-            let readiness = if s.worker.is_some() { "${b.service} subscribed to ${b.topic}.${b.subscription}" }
-                else { "subscriber idle" }
-            reply.text.push("Pub/Sub ready: ${b.endpoint}; $readiness\n")
+        if !s.endpoint.is_empty() {
+            let readiness = ""
+            for i in 0..s.slots.len() { if s.active(i) { readiness.push(s.ready(i)) } }
+            if readiness.is_empty() { readiness = "subscriber idle\n" }
+            reply.text.push("Pub/Sub ready: ${s.endpoint}; $readiness")
         }
     }
     let failed = (try answer(call.socket, reply)).is_err()
@@ -189,7 +240,7 @@ priv fn Session.manage(s: Session, store: Store, w: Workspace, cmd: Invocation) 
     "$text\n"
 }
 
-fn Session.request(mut s: Session, mut w: Workspace, store: Store, route: Route, move call: Call)
+fn Session.request(mut s: Session, mut w: Workspace, store: Store, route: Routes, move call: Call)
     -> Option<Call> needs { Host } {
     let cmd = call.cmd
     if cmd.command == "shutdown" || cmd.command == "new" { return .Some(move call) }
@@ -214,54 +265,68 @@ fn Session.request(mut s: Session, mut w: Workspace, store: Store, route: Route,
     .None
 }
 
-priv fn Session.update(mut s: Session, store: Store, route: Route) needs { Host } fails { Error } {
-    if s.worker.is_some() {
-        let worker = s.worker.take() ?? fail problem("missing worker")
+priv fn Session.update(mut s: Session, store: Store, routes: Routes) needs { Host } fails { Error } {
+    let remaining = s.workers.len()
+    while remaining > 0 {
+        remaining -= 1
+        let worker = s.workers.swap_remove(remaining) ?? fail problem("missing worker")
         let output = try worker.output()
-        s.put_worker(move worker)?
         match output {
-            .Ok(text) => s.log(text),
-            .Err(_) => s.stop_service(route),
+            .Ok(text) => { s.workers.push(move worker); s.log(text) },
+            .Err(_) => {
+                for i in 0..routes.units.len() {
+                    let r = routes.units.get_view(i) ?? continue
+                    if worker.name == r.name { r.set_port(0) }
+                }
+                let name = worker.name.clone()
+                let reason = worker.stop() catch { e => e.reason.clone() }
+                s.log("service $name exited; checking demand: $reason\n")
+            },
         }
     }
-    let demand = route.requests.load(.Acquire) != 0
-    let busy = false
-    if !store.brokers.is_empty() && s.binding is .Some(b) {
-        let channels = store.brokers[0].channels() ?? fail problem("cannot inspect queued work")
-        for c in channels {
-            if c.topic != b.topic || c.channel != b.subscription { continue }
-            busy = c.in_flight != 0
-            if !c.paused && !c.topic_paused && c.waiting > 0 { demand = true }
-        }
-    }
+    let channels = if store.brokers.is_empty() { Vec.new<nsq.ChannelSummary>() }
+        else { store.brokers[0].channels() ?? fail problem("cannot inspect queued work") }
     let now = std.sys.Clock.now()
-    if busy || demand { s.last_activity = now }
-    if demand && !s.failed && s.worker.is_none() {
-        if (try s.ensure(store, route)) is .Err(err) {
-            s.failed = true
-            route.failed.store(true, .Release)
-            s.log("${err.reason}\n")
-        }
-    }
-    if !demand && s.failed && s.binding.is_none() { s.failed = false; route.failed.store(false, .Release) }
-    if s.worker.is_some() && !s.pinned() && !busy && !demand {
-        if !store.brokers.is_empty() && s.binding is .Some(b) {
-            let events = store.brokers[0].events(b.topic, b.subscription, 1) ?? fail problem("cannot inspect broker activity")
-            if !events.is_empty() && events[0].at_ms != s.event_ms {
-                s.event_ms = events[0].at_ms
-                if events[0].state != "published" { s.last_activity = now }
+    for i in 0..routes.units.len() {
+        let route = routes.units.get_view(i) ?? fail problem("missing service route")
+        let demand = route.busy()
+        let busy = false
+        let event_ms: i64 = 0
+        for c in channels {
+            if !s.plan.registrations.any({ r => r.service == route.name && r.topic == c.topic && r.subscription == c.channel }) {
+                continue
+            }
+            if c.in_flight != 0 { busy = true }
+            if !c.paused && !c.topic_paused && c.waiting > 0 { demand = true }
+            if s.active(i) && !s.pinned(route.name) && !busy && !demand {
+                let events = store.brokers[0].events(c.topic, c.channel, 1) ?? fail problem("cannot inspect broker activity")
+                if !events.is_empty() && events[0].state != "published" {
+                    event_ms = std.num.max(event_ms, events[0].at_ms)
+                }
             }
         }
-        let last = std.num.max(route.last.load(.Acquire), s.last_activity)
-        if now.saturating_sub(last) >= s.idle {
-            s.stop_service(route)
-            s.log("stopped service ${s.plan.service}: idle\n")
+        if busy || demand || event_ms > s.slots[i].event_ms { s.slots[i].last_activity = now }
+        if event_ms > s.slots[i].event_ms { s.slots[i].event_ms = event_ms }
+        if demand && !s.slots[i].failed && !s.active(i) {
+            if (try s.ensure(store, route, i)) is .Err(err) {
+                s.slots[i].failed = true
+                route.set_failed(true)
+                s.log("${route.name}: ${err.reason}\n")
+            }
+        }
+        if !demand && s.slots[i].failed { s.slots[i].failed = false; route.set_failed(false) }
+        if s.active(i) && !s.pinned(route.name) && !busy && !demand {
+            let last = std.num.max(route.last_request(), s.slots[i].last_activity)
+            if now.saturating_sub(last) >= s.idle {
+                s.stop_service(route, i)
+                s.log("stopped service ${route.name}: idle\n")
+            }
         }
     }
-    if !s.clients.is_empty() || s.worker.is_some() { s.last_needed = now }
+    if !s.clients.is_empty() || !s.workers.is_empty() { s.last_needed = now }
 }
 
-priv fn Session.drive(mut s: Session, mut w: Workspace, store: Store, route: Route, failed: std.sync.Atomic<bool>, cron: Cron)
+priv fn Session.drive(mut s: Session, mut w: Workspace, store: Store, route: Routes, failed: std.sync.Atomic<bool>, cron: Cron)
     -> End needs { Host } fails { Error } {
     let missing: Option<u64> = .None
     let next_check: u64 = 0
@@ -292,17 +357,11 @@ priv fn open(w: Workspace, store: Store, call: Call) -> (std.os.Fd, Vec<nsq.Serv
     let id = "s-${std.enc.hex_str(std.sys.Random.bytes(8) ?? fail problem("cannot create session ID"))}"
     let state = store.state
     w.root.put("last-port", "$port")?
-    let revision = ""
-    let binding: Option<senketsu.pubsub.Binding> = .None
-    let servers = if w.plan.registration is .Some(r) {
-        revision = w.plan.revision()?
-        w.plan.build(r.entry, "${state.path}/service")?
-        w.plan.build(w.plan.publisher()?, "${state.path}/publisher")?
+    let endpoint = ""
+    let servers = if !store.brokers.is_empty() {
         let server = nsq.Server.bind(0) ?? fail problem("cannot start local NSQ listener")
         errdefer nsq.Server.close(move server)
-        let assigned = r.assign(server.endpoint(), true)
-        assigned.observe = call.cmd.observe
-        binding = .Some(assigned)
+        endpoint = server.endpoint()
         if call.cmd.command != "exec" && call.caller.is_empty() {
             state.put("operator", if call.grant { state.fingerprint.clone() } else { "" })?
         }
@@ -310,8 +369,11 @@ priv fn open(w: Workspace, store: Store, call: Call) -> (std.os.Fd, Vec<nsq.Serv
         list.push(move server)
         move list
     } else { Vec.new_linear<nsq.Server>() }
-    let session = Session { id, name: call.cmd.namespace_name.clone(), port, binding, revision, plan: w.plan.clone(), clients: Vec.new_linear<Client>(),
-        app_root: "${w.plan.root}/${w.plan.source}", environment: app_environment("${w.plan.root}/${w.plan.source}"),
+    let slots: Vec<Slot> = []
+    for _ in w.plan.mains { slots.push(Slot { environment: app_environment("${w.plan.root}/${w.plan.source}") }) }
+    let session = Session { id, name: call.cmd.namespace_name.clone(), port, endpoint, observe: call.cmd.observe,
+        slots, workers: Vec.new_linear<Service>(), plan: w.plan.clone(), clients: Vec.new_linear<Client>(),
+        app_root: "${w.plan.root}/${w.plan.source}",
         last_needed: std.sys.Clock.now(), idle: seconds("SENKETSU_SERVICE_IDLE_SECS", 900),
         expiry: seconds("SENKETSU_WORKSPACE_IDLE_SECS", 1800) }
     (move app, move servers, move session)
@@ -323,9 +385,8 @@ fn serve(mut w: Workspace, store: Store, move first: Call, cron: Cron) -> End ne
     }
     let stop = std.sync.Atomic.new(false)
     let failed = std.sync.Atomic.new(false)
-    let route_state = route()
+    let route_state = w.plan.routes()
     let port = session.port
-    let service = w.plan.service.clone()
     let run = OpenRun { generation: session.id.clone(), workspace: w.root.clone(), identity: w.plan.identity() }
     let outcome = scope {
         let nsq_task = fork {
@@ -337,7 +398,7 @@ fn serve(mut w: Workspace, store: Store, move first: Call, cron: Cron) -> End ne
             let ports = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..4 {
                 let http_task = fork {
-                    if (try serve_app(app, port, service, run.generation, route_state, cron.feed)).is_err() { failed.store(true, .Release) }
+                    if (try serve_app(app, port, run.generation, route_state, cron.feed)).is_err() { failed.store(true, .Release) }
                 }
                 ports.push(move http_task)
             }
@@ -351,15 +412,15 @@ fn serve(mut w: Workspace, store: Store, move first: Call, cron: Cron) -> End ne
             for task in move ports { task.cancel() }
             result
         }
-        session.stop_service(route_state)
+        for i in 0..route_state.units.len() { session.stop_service(route_state.units[i], i) }
         stop.store(true, .Release)
         nsq_task.join_ok()
         result
     }
     std.sys.Net.close_quiet(move app)
     for listener in move server { nsq.Server.close(move listener) }
-    let Session { clients, worker, id, .. } = move session
-    if move worker is .Some(left) {
+    let Session { clients, workers, id, .. } = move session
+    for left in move workers {
         if (try left.stop()) is .Err(err) { std.sys.Stdio.eprintln(err.reason) }
     }
     for c in move clients {

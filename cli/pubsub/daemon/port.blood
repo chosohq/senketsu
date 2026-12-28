@@ -15,16 +15,32 @@ fn app_listener(workspace: State, wanted: Option<u16>) -> std.os.Fd needs { Host
 }
 
 struct Route {
+    name: str,
     port: std.sync.Atomic<u64>,
     requests: std.sync.Atomic<u64>,
     last: std.sync.Atomic<u64>,
-    closing: std.sync.Atomic<bool>,
     failed: std.sync.Atomic<bool>,
 }
 
-fn route() -> Route {
-    Route { port: std.sync.Atomic.new<u64>(0), requests: std.sync.Atomic.new<u64>(0),
-        last: std.sync.Atomic.new<u64>(0), closing: std.sync.Atomic.new(false), failed: std.sync.Atomic.new(false) }
+struct Routes { units: Vec<Route>, closing: std.sync.Atomic<bool> }
+
+fn Route.set_port(r: Route, port: u64) { r.port.store(port, .Release) }
+
+fn Route.set_failed(r: Route, failed: bool) { r.failed.store(failed, .Release) }
+
+fn Route.port_number(r: Route) -> u64 { r.port.load(.Acquire) }
+
+fn Route.busy(r: Route) -> bool { r.requests.load(.Acquire) != 0 }
+
+fn Route.last_request(r: Route) -> u64 { r.last.load(.Acquire) }
+
+fn Plan.routes(plan: Plan) -> Routes {
+    let units: Vec<Route> = []
+    for main in plan.mains {
+        units.push(Route { name: main.name.clone(), port: std.sync.Atomic.new<u64>(0),
+            requests: std.sync.Atomic.new<u64>(0), last: std.sync.Atomic.new<u64>(0), failed: std.sync.Atomic.new(false) })
+    }
+    Routes { units, closing: std.sync.Atomic.new(false) }
 }
 
 priv fn destination(req: http.Request, service: str) -> Option<str> {
@@ -48,78 +64,98 @@ fn cron_source(req: http.Request) -> bool {
     false
 }
 
-priv layer AppPort(service: str, port: u16, generation: str, state: Route, history: Feed): http.App
+priv fn target(req: http.Request, routes: Routes) -> Option<(u64, str)> {
+    for i in 0..routes.units.len() {
+        if destination(req, routes.units[i].name) is .Some(path) { return .Some((i, path.clone())) }
+    }
+    .None
+}
+
+priv layer AppPort(port: u16, generation: str, routes: Routes, history: Feed): http.App
     needs { std.sys.Clock, std.sys.Random, http.Client } {
     fn routes(mut _b: http.RouterBuilder) {}
 
     fn handle(mut req: http.Request) -> http.Response {
-        if state.closing.load(.Acquire) { return http.Response.status(503) }
+        if routes.closing.load(.Acquire) { return http.Response.status(503) }
         if req.header("X-Senketsu-Run") is .Some(expected) && expected != generation { return http.Response.status(409) }
-        let .Some(path) = destination(req, service) else {
+        let .Some((selected, path)) = target(req, routes) else {
             if (std.bytes.to_str(req.path()) ?? "") != "/" ||
                 (req.header("Host") ?? "").split(":")[0].ends_with(".localhost") { return http.Response.status(404) }
-            let label = if state.port.load(.Acquire) == 0 { "not running" } else { "running" }
-            return http.Response.ok("<!doctype html><title>Services</title><a href=\"http://$service.localhost:$port/\">$service</a> $label <a href=\"http://localhost:$port/$service/\">/$service</a>")
+            let body = "<!doctype html><title>Services</title>"
+            for i in 0..routes.units.len() {
+                let r = routes.units.get_view(i) ?? continue
+                let service = r.name
+                let label = if r.port_number() == 0 { "not running" } else { "running" }
+                body.push("<a href=\"http://$service.localhost:$port/\">$service</a> $label <a href=\"http://localhost:$port/$service/\">/$service</a>")
+            }
+            return http.Response.ok(body)
                 .with_content_type("text/html; charset=utf-8")
         }
-        let _ = state.requests.fetch_add(1, .AcqRel)
-        defer {
-            state.last.store(std.sys.Clock.now(), .Release)
-            let _ = state.requests.fetch_sub(1, .AcqRel)
-        }
-        let cron = cron_source(req)
-        let began = std.sys.Clock.now()
-        let incoming = std.log.SpanContext.parse_traceparent(req.header("traceparent") ?? "")
-        let trace = if incoming is .Some(ctx) { ctx.trace_id.to_hex() } else { identifier(16) ?? return http.Response.status(500) }
-        let parent = if incoming is .Some(ctx) { ctx.span_id.to_hex() } else { "" }
-        let span = identifier(8) ?? return http.Response.status(500)
-        let source = if cron { "REQUEST_SOURCE_CRON" } else { "REQUEST_SOURCE_HTTP" }
-        let start = RequestStart { id: span.clone(), trace: trace.clone(), span: span.clone(), parent, source,
-            method: http.method_name(req.method()), path: std.bytes.to_str(req.path()) ?? "", service: service.clone() }
-        history.event(trace, .Some(start), .None)
-        let status: u16 = 502
-        defer history.event(trace, .None, .Some(RequestEnd { id: span.clone(), status, error: status >= 400,
-            duration: "${(std.sys.Clock.now() - began) / 1_000_000}" }))
-        let deadline = began + 60_000_000_000
-        while state.port.load(.Acquire) == 0 {
-            if state.failed.load(.Acquire) { return http.Response.status(502) }
-            if state.closing.load(.Acquire) || std.sys.Clock.now() >= deadline { return http.Response.status(503) }
-            std.sys.Clock.sleep(std.time.millis(10))
-        }
-        let upstream = state.port.load(.Acquire)
-        let query = std.bytes.to_str(req.query()) ?? return http.Response.status(400)
-        let suffix = if query.is_empty() { "" } else { "?$query" }
-        let call = http.ClientRequest.new(req.method(), "http://127.0.0.1:$upstream$path$suffix")
-            .with_timeout(timeout(if cron { 600_000 } else { 5000 }))
-        if req.body_bytes().len() != 0 { call.body = .Bytes { data: std.slice.to_vec(req.body_bytes()) } }
-        for name in ["Content-Type", "Accept", "X-Request-Id", "tracestate",
-            "x-encore-meta-caller", senketsu.cron.TRIGGER_HEADER, senketsu.cron.IDEMPOTENCY_KEY_HEADER] {
-            if req.header(name) is .Some(value) { call.headers.set(name, value) ?? return http.Response.status(400) }
-        }
-        call.headers.set("traceparent", "00-$trace-$span-01") ?? return http.Response.status(400)
-        let response = http.Client.execute(call) ?? return http.Response.status(502)
-        status = response.status
-        let content = response.header("Content-Type") ?? "application/octet-stream"
-        let out = http.Response.bytes(status, move response.body).with_content_type(content)
-        for h in response.headers.entries() {
-            let name = std.text.ascii_lower_str(h.name)
-            match name {
-                "content-type" | "content-length" | "connection" | "date" | "transfer-encoding" | "upgrade" |
-                "keep-alive" | "trailer" | "te" | "proxy-authenticate" | "proxy-authorization" => continue,
-                _ => {
-                    let value = std.text.from_utf8_slice(h.value) ?? continue
-                    out = out.with_added_header(name, value)
-                },
-            }
-        }
-        move out
+        let state = routes.units.get_view(selected) ?? return http.Response.status(404)
+        state.forward(mut req, path, history, routes)
     }
 }
 
-fn serve_app(listener: std.os.Fd, port: u16, service: str, generation: str, state: Route, history: Feed)
+priv fn Route.forward(state: Route, mut req: http.Request, path: str, history: Feed, routes: Routes)
+    -> http.Response needs { std.sys.Clock, std.sys.Random, http.Client } {
+    let service = state.name
+    let _ = state.requests.fetch_add(1, .AcqRel)
+    defer {
+        state.last.store(std.sys.Clock.now(), .Release)
+        let _ = state.requests.fetch_sub(1, .AcqRel)
+    }
+    let cron = cron_source(req)
+    let began = std.sys.Clock.now()
+    let incoming = std.log.SpanContext.parse_traceparent(req.header("traceparent") ?? "")
+    let trace = if incoming is .Some(ctx) { ctx.trace_id.to_hex() } else { identifier(16) ?? return http.Response.status(500) }
+    let parent = if incoming is .Some(ctx) { ctx.span_id.to_hex() } else { "" }
+    let span = identifier(8) ?? return http.Response.status(500)
+    let source = if cron { "REQUEST_SOURCE_CRON" } else { "REQUEST_SOURCE_HTTP" }
+    let start = RequestStart { id: span.clone(), trace: trace.clone(), span: span.clone(), parent, source,
+        method: http.method_name(req.method()), path: std.bytes.to_str(req.path()) ?? "", service: service.clone() }
+    history.event(trace, .Some(start), .None)
+    let status: u16 = 502
+    defer history.event(trace, .None, .Some(RequestEnd { id: span.clone(), status, error: status >= 400,
+        duration: "${(std.sys.Clock.now() - began) / 1_000_000}" }))
+    let deadline = began + 60_000_000_000
+    while state.port.load(.Acquire) == 0 {
+        if state.failed.load(.Acquire) { return http.Response.status(502) }
+        if routes.closing.load(.Acquire) || std.sys.Clock.now() >= deadline { return http.Response.status(503) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let upstream = state.port.load(.Acquire)
+    let query = std.bytes.to_str(req.query()) ?? return http.Response.status(400)
+    let suffix = if query.is_empty() { "" } else { "?$query" }
+    let call = http.ClientRequest.new(req.method(), "http://127.0.0.1:$upstream$path$suffix")
+        .with_timeout(timeout(if cron { 600_000 } else { 5000 }))
+    if req.body_bytes().len() != 0 { call.body = .Bytes { data: std.slice.to_vec(req.body_bytes()) } }
+    for name in ["Content-Type", "Accept", "X-Request-Id", "tracestate",
+        "x-encore-meta-caller", senketsu.cron.TRIGGER_HEADER, senketsu.cron.IDEMPOTENCY_KEY_HEADER] {
+        if req.header(name) is .Some(value) { call.headers.set(name, value) ?? return http.Response.status(400) }
+    }
+    call.headers.set("traceparent", "00-$trace-$span-01") ?? return http.Response.status(400)
+    let response = http.Client.execute(call) ?? return http.Response.status(502)
+    status = response.status
+    let content = response.header("Content-Type") ?? "application/octet-stream"
+    let out = http.Response.bytes(status, move response.body).with_content_type(content)
+    for h in response.headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        match name {
+            "content-type" | "content-length" | "connection" | "date" | "transfer-encoding" | "upgrade" |
+            "keep-alive" | "trailer" | "te" | "proxy-authenticate" | "proxy-authorization" => continue,
+            _ => {
+                let value = std.text.from_utf8_slice(h.value) ?? continue
+                out = out.with_added_header(name, value)
+            },
+        }
+    }
+    move out
+}
+
+fn serve_app(listener: std.os.Fd, port: u16, generation: str, state: Routes, history: Feed)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { http.LiteralLookup, http.ClientFetch(local), AppPort(service, port, generation, state, history) } {
+    provide { http.LiteralLookup, http.ClientFetch(local), AppPort(port, generation, state, history) } {
         http.serve_on(listener, tick_ms: .Some(20), drain_ms: 5000) { _ =>
             if state.closing.load(.Acquire) { .Stop } else { .Continue }
         } ?? fail problem("app listener stopped")

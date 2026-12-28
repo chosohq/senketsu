@@ -12,10 +12,11 @@ fn process(binary: str, binding: senketsu.pubsub.Binding, args: Vec<str>) -> std
 
 fn Plan.exec(plan: Plan, state: State, args: [str], binding: senketsu.pubsub.Binding)
     -> u8 needs { Host } fails { Error } {
-    let expected = plan.subscriber()?.assign(binding.endpoint, false)
-    expected.observe = binding.observe
+    let unit = plan.producer(binding.service)?
+    let expected = plan.assignment(unit, binding.endpoint, binding.observe, .Publisher) ?? fail problem("no publisher grant")
     if std.json.encode(expected) != std.json.encode(binding) { fail problem("unexpected publisher assignment") }
-    let cmd = process("${state.path}/publisher", binding, [args[2].clone()])?
+    let dir = plan.directory(state, unit.name)?
+    let cmd = process("${dir.path}/publisher", binding, [args[2].clone()])?
     cmd.timeout_ns = 30_000_000_000
     let output = std.sys.Process.run_status(cmd) ?? fail problem("could not invoke publisher")
     let .Code { code } = output.status else { fail problem("publisher did not exit normally") }
@@ -44,7 +45,6 @@ fn guard() needs { Host } fails { Error } {
     let env = service_environment(cmd.cwd)?
     if std.sys.Env.var("SENKETSU_PUBSUB_BINDING").is_some() {
         let binding = senketsu.pubsub.Binding.load() ?? fail problem("invalid guarded assignment")
-        if binding.subscription.is_empty() { fail problem("missing subscriber") }
         env.push("SENKETSU_PUBSUB_BINDING=${std.json.encode(binding)}")
     }
     env.push("SENKETSU_LISTEN_ADDR=127.0.0.1:0")
@@ -70,13 +70,14 @@ fn guard() needs { Host } fails { Error } {
 }
 
 struct Service {
+    name: str,
     guard: std.sys.IoChild,
     pid: u32,
     pending: std.bytes.Bytes,
 }
 
 fn Service.stop(move worker: Service) -> str needs { Host } fails { Error } {
-    let Service { guard: child, pid: _, pending } = move worker
+    let Service { guard: child, pending, .. } = move worker
     child.write_all([1]) ?? ()
     if (child.wait_within(8_000_000_000) ?? .None).is_none() {
         child.abort()
@@ -141,10 +142,13 @@ fn start_service(state: State, binding: Option<senketsu.pubsub.Binding>, brokers
                 route.port.store(port.to_u64(), .Release)
                 break
             }
+            if b.subscription.is_empty() { route.port.store(port.to_u64(), .Release); break }
             while std.sys.Clock.now() < deadline {
                 if brokers.is_empty() { fail problem("missing assigned broker") }
                 let channels = brokers[0].channels() ?? fail problem("cannot inspect subscriber readiness")
-                if channels.any({ c => c.topic == b.topic && c.channel == b.subscription && c.consumers > 0 }) {
+                if channels.any({ c => c.topic == b.topic && c.channel == b.subscription && c.consumers > 0 }) &&
+                    b.receivers.all({ r => channels.any({ c => c.topic == r.topic &&
+                        c.channel == r.subscription && c.consumers > 0 }) }) {
                     route.port.store(port.to_u64(), .Release)
                     break
                 }
@@ -153,7 +157,7 @@ fn start_service(state: State, binding: Option<senketsu.pubsub.Binding>, brokers
             }
             break
         }
-        if route.port.load(.Acquire) == 0 { fail problem("subscriber never connected to NSQ") }
+        if route.port.load(.Acquire) == 0 { fail problem("${route.name}: subscriber never connected to NSQ") }
     }
-    Service { guard: move child, pid, pending }
+    Service { name: route.name.clone(), guard: move child, pid, pending }
 }
