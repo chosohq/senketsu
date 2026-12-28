@@ -1,0 +1,172 @@
+namespace discovery
+
+priv fn compiler_command(compiler: str, args: [str]) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(compiler)
+    cmd.args = ["--frozen", "--json"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    let env: Vec<str> = ["BLOOD_TOOLCHAIN=local"]
+    for key in ["HOME", "PATH", "TMPDIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "BLOOD_DB", "BLOOD_CPU", "BLOOD_CC"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 300_000_000_000
+    cmd
+}
+
+priv fn diagnostic_digits(text: str, start: u64) -> u64 {
+    let end = start
+    while end < text.len() && std.text.is_ascii_digit(text.byte(end)) { end += 1 }
+    end
+}
+
+priv fn diagnostic_location(diagnostic: str, fallback: str) -> str {
+    for line in diagnostic.lines() {
+        let start = if (try line.find(" --> ")) is .Ok(pos) { pos + 5 } else { 0 }
+        let end = start
+        while end < line.len() {
+            let c = line.byte(end)
+            if !std.text.is_ascii_alnum(c) && c != '_' && c != '/' && c != '.' && c != '-' { break }
+            end += 1
+        }
+        let file = line[start..end]
+        if !file.ends_with(".blood") { continue }
+        for _ in 0..2 {
+            if end == line.len() || line.byte(end) != ':' { return file.clone() }
+            let next = diagnostic_digits(line, end + 1)
+            if next == end + 1 { return file.clone() }
+            end = next
+        }
+        return line[start..end].clone()
+    }
+    fallback.clone()
+}
+
+priv fn compiler_diagnostic(reply: std.json.Value) -> str {
+    let first = ""
+    if reply.get_view("diagnostics") is .Some(diagnostics) && diagnostics.is_array() {
+        for i in 0..diagnostics.len() {
+            let .Some(.Str { value }) = diagnostics.at_view(i) else { continue }
+            if value.starts_with("[load] rejected syntax_error:") { return value.clone() }
+            if i == 0 { first = value.clone() }
+        }
+    }
+    if first.is_empty() && reply.get_view("message") is .Some(.Str { value }) { return value.clone() }
+    first
+}
+
+priv fn compiler_failure(label: str, reply: std.json.Value) -> Error {
+    let diagnostic = compiler_diagnostic(reply)
+    let at = diagnostic_location(diagnostic, label)
+    let prefix = "[load] rejected syntax_error: duplicate field `"
+    let marker = "`, first written at byte "
+    if diagnostic.starts_with(prefix) && (try diagnostic.find(marker)) is .Ok(pos) && pos > prefix.len() {
+        let start = pos + marker.len()
+        let end = diagnostic_digits(diagnostic, start)
+        if end > start {
+            return problem(at, "duplicate resource option or field, first written at byte ${diagnostic[start..end]}")
+        }
+    }
+    problem(at, "$label failed; run bin/senketsu check")
+}
+
+fn query(compiler: str, args: [str]) -> std.json.Value needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if args.is_empty() { fail problem("blood", "missing compiler command") }
+    let label = "blood ${args[0]}"
+    let cmd = compiler_command(compiler, args)
+    let output = std.sys.run_bytes(cmd, 32 * 1024 * 1024) ??
+        fail problem(label, "command failed; check the workspace with bin/senketsu check")
+    if output.truncated { fail problem(label, "compiler output exceeded 32 MiB") }
+    let reply = std.json.Value.parse_bytes(output.stdout) ?? fail problem(label, "invalid compiler output")
+    if !reply.is_object() { fail problem(label, "invalid compiler output") }
+    if !(output.status is .Code { code: 0 }) || reply.get_view("ok") is .Some(.Bool { value: false }) {
+        fail compiler_failure(label, reply)
+    }
+    move reply
+}
+
+priv fn append_symbols(mut result: Vec<std.json.Value>, move reply: std.json.Value, count: u64) fails { Error } {
+    if reply.get_view("items") is .Some(items) {
+        if !items.is_array() || items.len() != count { fail problem("blood show", "unresolved symbol") }
+        for i in 0..count {
+            let item = items.at(i) ?? fail problem("blood show", "unresolved symbol")
+            if !item.is_object() || item.get_view("ok") is .Some(.Bool { value: false }) {
+                fail problem("blood show", "unresolved symbol")
+            }
+            result.push(move item)
+        }
+    } else {
+        if count != 1 { fail problem("blood show", "unresolved symbol") }
+        result.push(move reply)
+    }
+}
+
+fn symbols(compiler: str, names: [str], args: [str]) -> Vec<std.json.Value>
+    needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let seen: Set<str> = Set.new()
+    for name in names { let _ = seen.insert(name.clone()) }
+    let all = seen.items_view()
+    let result: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let end = std.num.min<u64>(all.len(), i + 96)
+        let batch: Vec<str> = ["show"]
+        for arg in args { batch.push(arg.clone()) }
+        for name in all[i..end] { batch.push(name.clone()) }
+        append_symbols(mut result, query(compiler, batch)?, end - i)?
+        i = end
+    }
+    result
+}
+
+priv fn edges(compiler: str, app: App, names: [str], mut definitions: Map<str, Definition>)
+    needs { std.sys.Process, std.sys.Env } fails { Error } {
+    for item in symbols(compiler, names, ["--callers", "--kind", "all"])? {
+        let target = field(item, "target")?
+        let callers = item.get("callers") ?? fail problem(target, "missing callers")
+        for caller in decode<Vec<Caller>>(callers, target)? {
+            if !caller.accept(app) { continue }
+            let def = definitions.remove(caller.name) ?? Definition { caller: caller.clone() }
+            if def.caller.file != caller.file || def.caller.line != caller.line {
+                fail problem(caller.at(), "ambiguous compiler symbol, first declared at ${def.caller.at()}")
+            }
+            let _ = def.edges.insert(target.clone())
+            definitions.insert(caller.name.clone(), move def)
+        }
+    }
+}
+
+fn definitions(compiler: str, app: App) -> Map<str, Definition> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let defs = Map.new<str, Definition>()
+    let sdk = query(compiler, ["pkg", "info", "senketsu"])?
+    let source = sdk.get("source") ?? fail problem("senketsu", "missing SDK")
+    if field(source, "kind")? != "workspace" { fail problem("senketsu", "expected a local SDK") }
+    let api = query(compiler, ["map", "--sig", field(source, "path")?])?
+    let .Some(.List { items }) = api.get_view("sigs") else { fail problem("senketsu", "missing SDK symbols") }
+    let targets = Vec.new<str>()
+    for i in 0..items.len() {
+        let name = field(items[i], "name")?
+        if !name.starts_with("senketsu.pubsub.") || field(items[i], "visibility")? != "pub" { continue }
+        match name {
+            "senketsu.pubsub.Topic" | "senketsu.pubsub.Subscription" | "senketsu.pubsub.Message" |
+            "senketsu.pubsub.Topic.new" | "senketsu.pubsub.Subscription.new" | "senketsu.pubsub.Topic.publish" |
+            "senketsu.pubsub.Topic.publish_with" | "senketsu.pubsub.run" => targets.push(name.clone()),
+            _ => (),
+        }
+    }
+    if targets.is_empty() { fail problem("senketsu", "missing canonical senketsu.pubsub SDK") }
+    edges(compiler, app, targets, mut defs)?
+    let bindings = Vec.new<str>()
+    for (name, def) in defs.entries() {
+        if def.edges.contains("senketsu.pubsub.Topic") || def.edges.contains("senketsu.pubsub.Subscription") ||
+            def.edges.contains("senketsu.pubsub.Message") { bindings.push(name.clone()) }
+    }
+    edges(compiler, app, bindings, mut defs)?
+    let names = defs.keys()
+    for body in symbols(compiler, names, [])? {
+        let name = field(body, "name")?
+        let def = defs.remove(name) ?? fail problem(name, "unexpected compiler binding")
+        def.text = field(body, "text")?
+        defs.insert(name.clone(), move def)
+    }
+    move defs
+}

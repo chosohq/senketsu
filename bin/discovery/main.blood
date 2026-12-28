@@ -1,0 +1,91 @@
+namespace discovery
+
+pub const MAX_CATALOG_BYTES: u64 = 122880
+
+fn matches(expected: std.json.Value, supplied: std.json.Value) -> bool {
+    if expected.kind() != supplied.kind() || expected.len() != supplied.len() { return false }
+    match expected {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(value) = supplied.get_view(keys[i]) else { return false }
+                if !matches(values[i], value) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(value) = supplied.at_view(i) else { return false }
+                if !matches(items[i], value) { return false }
+            }
+            true
+        },
+        _ => expected.encode() == supplied.encode(),
+    }
+}
+
+fn check_model(result: str, supplied: str, root: str) fails { Error } {
+    if supplied.len() > MAX_CATALOG_BYTES { fail problem(root, "catalog exceeds 120 KiB") }
+    let doc = object(supplied, "catalog")?
+    let expected = object(result, root)?
+    if !matches(expected, doc) {
+        fail problem(root, "compiled catalog does not match Pub/Sub declarations, permissions or registrations")
+    }
+}
+
+pub fn discover(compiler: str, root: str, locations: bool, catalog: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let app = workspace(compiler, root)?
+    if std.sys.Env.var("SENKETSU_ROOT") is .Some(checkout) {
+        let cwd = std.sys.Fs.resolve(".") ?? fail problem(root, "unknown checkout")
+        if checkout != cwd { fail problem(root, "checkout does not match SENKETSU_ROOT") }
+    }
+    if std.sys.Env.var("SENKETSU_SOURCES") is .Some(scope) && scope != app.root {
+        fail problem(root, "application does not match SENKETSU_SOURCES")
+    }
+    if std.sys.Env.var("SENKETSU_ENTRY") is .Some(entry) && !app.packages.any({ p => p.entry == entry && !entry.is_empty() }) {
+        fail problem(root, "entrypoint does not match SENKETSU_ENTRY")
+    }
+    let defs = definitions(compiler, app)?
+    let report = analyze(app, defs, locations)?
+    let text = std.json.encode(report)
+    if text.len() >= MAX_CATALOG_BYTES { fail problem(root, "catalog exceeds 120 KiB") }
+    if catalog is .Some(supplied) { check_model(text, supplied, app.root)? }
+    text
+}
+
+pub fn verify_source(compiler: str, catalog: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    if catalog.len() > MAX_CATALOG_BYTES { fail problem("catalog", "catalog exceeds 120 KiB") }
+    let doc = object(catalog, "catalog")?
+    let metadata = doc.get("source") ?? fail problem("catalog", "missing source metadata")
+    let root = field(metadata, "root")?
+    discover(compiler, root, doc.get_view("sites").is_some(), .Some(catalog.clone()))?
+}
+
+priv fn command() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let usage = problem("usage", "discovery COMPILER ROOT [--locations | --check CATALOG] or COMPILER --verify-source CATALOG")
+    let compiler = std.sys.Env.arg(0) ?? fail usage
+    let root = std.sys.Env.arg(1) ?? fail usage
+    let mode = std.sys.Env.arg(2)
+    let path = std.sys.Env.arg(3)
+    if std.sys.Env.arg(4).is_some() || compiler.is_empty() || root.is_empty() { fail usage }
+    if root == "--verify-source" && path.is_none() { return verify_source(compiler, read_document(mode ?? fail usage)?)? }
+    if mode == .Some("--check") {
+        let input = read_document(path ?? fail usage)?
+        let doc = object(input, "catalog")?
+        return discover(compiler, root, doc.get_view("sites").is_some(), .Some(move input))?
+    }
+    if path.is_some() || (mode.is_some() && mode != .Some("--locations")) { fail usage }
+    discover(compiler, root, mode.is_some(), .None)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let output = command() catch { e => {
+            std.sys.Stdio.eprintln("senketsu discover: ${e.message}")
+            return 1
+        } }
+        std.sys.Stdio.write_out_no_sigpipe("$output\n") ?? return 1
+        0
+    }
+}

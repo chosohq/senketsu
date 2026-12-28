@@ -1,0 +1,187 @@
+namespace discovery
+
+@derive(Show)
+pub struct Error { pub message: str }
+
+fn problem(at: str, reason: str) -> Error { Error { message: "$at: $reason" } }
+
+@derive(std.Json)
+struct Member {
+    name: str,
+    root: str,
+    entry: str,
+}
+
+@derive(std.Json)
+struct Component {
+    name: str,
+    root: str,
+    at: str,
+    calls: Vec<str> = [],
+}
+
+struct App {
+    root: str,
+    name: str,
+    packages: Vec<Member>,
+    components: Vec<Component>,
+}
+
+fn within(path: str, root: str) -> bool {
+    if root == "." { return path != ".." && !path.starts_with("/") && !path.starts_with("../") }
+    path.starts_with("$root/")
+}
+
+fn App.owner(app: App, file: str) -> str fails { Error } {
+    for c in app.components {
+        if within(file, c.root) { return c.name.clone() }
+    }
+    fail problem(file, "ENC0035: resource outside a service")
+}
+
+fn label(name: str, topic: bool = false) -> bool {
+    if name.is_empty() || name.len() > 63 || name.contains("--") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' { continue }
+        if i == 0 { return false }
+        if std.text.is_ascii_digit(b) { continue }
+        if i == name.len() - 1 || (b != '-' && !(topic && b == '.')) { return false }
+    }
+    true
+}
+
+priv fn local_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") || path.contains("//") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '/' { return false }
+    }
+    true
+}
+
+fn unique(value: std.json.Value) -> bool {
+    if value is .Object { keys, values } {
+        let names = Set.new<str>()
+        for i in 0..keys.len() {
+            if !names.insert(keys[i].clone()) || !unique(values[i]) { return false }
+        }
+    } else if value is .List { items } {
+        for i in 0..items.len() { if !unique(items[i]) { return false } }
+    }
+    true
+}
+
+fn object(text: str, at: str) -> std.json.Value fails { Error } {
+    let invalid = problem(at, "expected one JSON object without duplicate keys")
+    let doc = std.json.Value.parse(text) ?? fail invalid
+    if !doc.is_object() || !unique(doc) { fail invalid }
+    move doc
+}
+
+fn field(doc: std.json.Value, key: str) -> str fails { Error } {
+    let invalid = problem(key, "expected a string")
+    let value = doc.get(key) ?? fail invalid
+    value.as_str() ?? fail invalid
+}
+
+fn decode<T: std.Json>(value: std.json.Value, at: str) -> T fails { Error } {
+    std.json.decode<T>(value.encode()) ?? fail problem(at, "unexpected data shape")
+}
+
+fn read_document(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let error = problem(path, "expected a regular document of at most 1 MiB")
+    let cwd = std.sys.Fs.resolve(".") ?? fail error
+    let resolved = std.sys.Fs.resolve(path) ?? fail error
+    if resolved != std.path.normalize(std.path.join(cwd, path)) { fail error }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) ?? fail error
+    bytes.to_str() ?? fail error
+}
+
+priv fn add_component(mut app: App, doc: std.json.Value, folder: str, at: str, local: bool)
+    needs { std.sys.Fs } fails { Error } {
+    let bad = problem(at, "invalid service manifest")
+    let .Object { keys, .. } = doc else { fail bad }
+    for i in 0..keys.len() {
+        if keys[i] != "name" && keys[i] != "calls" && (local || keys[i] != "root") { fail bad }
+    }
+    let name = field(doc, "name") ?? fail bad
+    if !label(name) || name == "all" || name == "shared" { fail bad }
+    let calls = if doc.get_view("calls") is .Some(list) { decode<Vec<str>>(list, at)? } else { [] }
+    calls.sort()
+    let cwd = std.sys.Fs.resolve(".") ?? fail bad
+    let path = std.sys.Fs.resolve(folder) ?? fail bad
+    let stat = std.sys.Fs.stat(folder) ?? fail bad
+    if !(stat.kind is .Dir) || path != std.path.normalize(std.path.join(cwd, folder)) ||
+        !app.packages.any({ p => folder == p.root || within(folder, p.root) || within(p.root, folder) }) {
+        fail problem(at, "invalid service directory or workspace membership")
+    }
+    for c in app.components {
+        if c.name == name { fail problem(at, "ENC0005: duplicate service, first declared at ${c.at}") }
+        if folder == c.root || within(folder, c.root) || within(c.root, folder) {
+            fail problem(at, "overlapping service roots with ${c.at}")
+        }
+    }
+    app.components.push(Component { name, root: folder.clone(), at: at.clone(), calls })
+}
+
+fn workspace(compiler: str, path: str) -> App needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let invalid = problem("ROOT", "expected a local application directory")
+    let base = std.sys.Fs.resolve(".") ?? fail invalid
+    let real = std.sys.Fs.resolve(path) ?? fail invalid
+    let root = if real == base { "." } else { std.path.relative(base, real) }
+    if root != "." && !local_path(root) { fail invalid }
+    let manifest = std.path.normalize(std.path.join(root, "senketsu.app.json"))
+    let doc = object(read_document(manifest)?, manifest)?
+    let name = field(doc, "app") ?? fail problem(manifest, "missing app name")
+    let has_services = doc.get_view("services").is_some()
+    if !label(name) || doc.len() != (if has_services { 2 } else { 1 }) { fail problem(manifest, "expected app and services") }
+    let app = App { root: root.clone(), name, components: [], packages: [] }
+    let _ = query(compiler, ["check", root.clone()])?
+    let declarations = query(compiler, ["map", "--sig", root.clone()])?
+    let .Some(.List { items }) = declarations.get_view("sigs") else { fail invalid }
+    let names = Set.new<str>()
+    for i in 0..items.len() {
+        let qualified = field(items[i], "name")?
+        let package_name = std.text.split_once(qualified, ".") ?? fail invalid
+        let _ = names.insert(package_name.before.clone())
+    }
+    for package_name in names.items_view() {
+        if package_name == "senketsu" || package_name == "discovery" { continue }
+        let info = query(compiler, ["pkg", "info", package_name.clone()])?
+        let source = info.get("source") ?? fail invalid
+        if field(source, "kind")? != "workspace" || info.get_view("test_only") is .Some(.Bool { value: true }) { continue }
+        let folder = field(source, "path")?
+        if folder == root || within(folder, root) {
+            app.packages.push(Member { name: package_name.clone(), root: folder, entry: field(info, "entry") ?? "" })
+        }
+    }
+    if app.packages.is_empty() { fail problem(root, "expected a local Blood workspace member") }
+    app.packages.sort_by_key({ p => p.name.clone() })
+    if doc.get_view("services") is .Some(services) {
+        let .List { items } = services else { fail problem(manifest, "expected app and services") }
+        for i in 0..items.len() {
+            let at = "$manifest:services[$i]"
+            let dir = field(items[i], "root") ?? fail problem(at, "missing service root")
+            if !local_path(dir) { fail problem(at, "invalid service directory") }
+            add_component(mut app, items[i], std.path.normalize(std.path.join(root, dir)), at, false)?
+        }
+    }
+    for pkg in app.packages.clone() {
+        let at = "${pkg.root}/senketsu.service.json"
+        if std.sys.Fs.exists(at) ?? fail problem(at, "unreadable service manifest") {
+            add_component(mut app, object(read_document(at)?, at)?, pkg.root, at, true)?
+        }
+    }
+    if app.components.is_empty() { fail problem(manifest, "expected at least one service") }
+    app.components.sort_by_key({ c => c.name.clone() })
+    for c in app.components {
+        let seen = Set.new<str>()
+        for target in c.calls {
+            if target == c.name || !seen.insert(target.clone()) || !app.components.any({ s => s.name == target }) {
+                fail problem(c.at, "invalid service call")
+            }
+        }
+    }
+    move app
+}
