@@ -1,0 +1,224 @@
+namespace signupcheck
+
+priv bundle Host = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+
+priv struct Check { root: str, data: str }
+
+@derive(std.Json)
+priv struct Event {
+    operation: str, service: str, topic: str, provider: str, id: str, attempt: u64, status: str,
+    traceparent: str, subscription: str,
+}
+
+@derive(std.Json)
+priv struct Published { id: str, channels: Vec<str> }
+
+@derive(std.Json)
+priv struct Attempt { n: u64, attempt: u64, outcome: str }
+
+@derive(std.Json)
+priv struct Record {
+    id: str, wire_id: str, topic: str, subscription: str, state: str, attempts: u64, log: Vec<Attempt> = [],
+}
+
+@derive(Copy, std.Json)
+priv struct Channel { paused: bool, waiting: u64, consumers: u64 }
+
+priv fn require(ok: bool, reason: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io(.Invalid, reason) }
+}
+
+priv fn Check.command(c: Check, args: Vec<str>, nested: bool) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("${c.root}/.senketsu/bin/senketsu")
+    cmd.cwd = if nested { "${c.root}/examples/signups/users" } else { c.root.clone() }
+    cmd.args = args.clone()
+    cmd.timeout_ns = 900_000_000_000
+    let env: Vec<str> = ["BLOOD_TOOLCHAIN=local", "XDG_DATA_HOME=${c.data}", "DOCKER_HOST=unix:///dev/null",
+        "SENKETSU_ROOT=/stale", "SENKETSU_CATALOG=stale", "SENKETSU_PUBSUB_BINDING=stale", "SENKETSU_PUBSUB=1"]
+    if !nested { env.push("SENKETSU_SOURCES=examples/signups") }
+    for key in ["HOME", "PATH", "XDG_CACHE_HOME", "BLOOD_DB", "BLOOD_CPU", "BLOOD_CC", "TMPDIR"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(move env)
+    move cmd
+}
+
+priv fn Check.call(c: Check, args: Vec<str>, refusal: str = "") -> std.sys.Output needs { Host } fails { std.sys.IoError } {
+    let result = std.sys.Process.run_status(c.command(args, true))?
+    let ok = if refusal.is_empty() { result.status is .Code { code: 0 } }
+        else { result.status is .Code { code: 1 } && result.stderr.contains(refusal) }
+    if !ok {
+        std.sys.Stdio.eprintln(result.stderr)
+        fail std.sys.io(.Invalid, "unexpected result for ${args[0]}")
+    }
+    move result
+}
+
+priv fn stop(move owner: std.sys.IoChild) -> std.sys.Output needs { Host } fails { std.sys.IoError } {
+    {
+        errdefer owner.abort()
+        require(owner.try_wait()?.is_none(), "owner exited before shutdown")?
+        std.sys.Process.kill(owner.pid().to_u64(), std.sys.Signal.Term.number()) ?? fail std.sys.io(.Invalid, "signal owner")
+        require(owner.wait_within(15_000_000_000)?.is_some(), "session did not stop")?
+    }
+    let output = owner.close()?
+    require(output.status is .Code { code: 0 }, "owner exit")?
+    move output
+}
+
+priv fn Check.start(c: Check, cold: bool) -> std.sys.IoChild needs { Host } fails { std.sys.IoError } {
+    let args: Vec<str> = ["run", "--observe", "-n", "check"]
+    if cold { args.push("--services"); args.push("none()") }
+    let owner = std.sys.spawn_io(c.command(args, cold), .{
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    })?
+    errdefer { let _ = try stop(move owner) }
+    let data = std.bytes.Bytes.new()
+    let ready = if cold { "subscriber idle" } else { "users subscribed to signups.send-welcome" }
+    while data.len() < 65536 {
+        if owner.read_stdout_within(mut data, 300_000_000_000)? == 0 { break }
+        let text = data.to_str() ?? continue
+        if !text.contains(ready) { continue }
+        let pid = owner.pid()
+        require(std.sys.Fs.read_link("/proc/$pid/exe")? == "${c.root}/.senketsu/bin/pubsubd", "owner PID changed")?
+        let cwd = if cold { "${c.root}/examples/signups/users" } else { c.root.clone() }
+        require(std.sys.Fs.read_link("/proc/$pid/cwd")? == cwd, "session lost its working directory")?
+        std.sys.Stdio.write_out("Owner $pid: $ready\n")?
+        return move owner
+    }
+    std.sys.Stdio.eprintln(data.to_str() ?? "invalid session output")
+    fail std.sys.io(.Invalid, "owner did not become ready")
+}
+
+priv fn Check.publish(c: Check, user: str) -> Event needs { Host } fails { std.sys.IoError } {
+    let result = c.call(["exec", "-n", "check", "--", "publish", user.clone()])?
+    let event = std.json.decode<Event>(result.stderr.trim()) ?? fail std.sys.io(.Invalid, "publisher observation")
+    require(event.operation == "publish" && event.status == "accepted" && event.provider == "nsq" &&
+        event.topic == "signups" && event.service == "users" && !event.id.is_empty() && !event.traceparent.is_empty(),
+        "SDK did not report publication")?
+    move event
+}
+
+priv fn Check.operator(c: Check, body: str) -> str needs { Host } fails { std.sys.IoError } {
+    let result = c.call(["pubsub", "publish", "signups", body.clone(), "--attr", "source=cli", "--confirm", "-n", "check"])?
+    let op = std.json.decode<Published>(result.stdout) ?? fail std.sys.io(.Invalid, "operator publication")
+    require(!op.id.is_empty() && op.channels.len() == 1 && op.channels[0] == "send-welcome", "unmatched publication")?
+    op.id.clone()
+}
+
+priv fn Check.waiting(c: Check, ada: str, grace: str) -> Vec<Record> needs { Host } fails { std.sys.IoError } {
+    let status = c.call(["pubsub", "list", "-n", "check"])?
+    let channel = std.json.decode<Channel>(status.stdout) ?? fail std.sys.io(.Invalid, "channel status")
+    require(channel.paused && channel.consumers == 0 && channel.waiting == 2, "expected paused backlog")?
+    let result = c.call(["pubsub", "queue", "signups", "send-welcome", "-n", "check"])?
+    let queue = std.json.decode<Vec<Record>>(result.stdout) ?? fail std.sys.io(.Invalid, "waiting queue")
+    require(queue.len() == 2 && ada != grace && queue[0].wire_id != queue[1].wire_id, "identical publication IDs")?
+    for id in [ada.clone(), grace.clone()] {
+        require(queue.any({ item => item.id == id && item.attempts == 0 && item.state == "waiting" &&
+            item.wire_id.len() == 16 && item.topic == "signups" && item.subscription == "send-welcome" }), "missing waiting $id")?
+    }
+    move queue
+}
+
+priv fn Check.detail(c: Check, id: str) -> Record needs { Host } fails { std.sys.IoError } {
+    let result = c.call(["pubsub", "show", id.clone(), "-n", "check"])?
+    let item = std.json.decode<Record>(result.stdout) ?? fail std.sys.io(.Invalid, "publication detail")
+    require(item.id == id && item.wire_id.len() == 16 && item.topic == "signups" &&
+        item.subscription == "send-welcome", "wrong delivery identity")?
+    move item
+}
+
+priv fn Check.settled(c: Check, id: str) -> Record needs { Host } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 90_000_000_000
+    loop {
+        let item = c.detail(id)?
+        if !item.log.is_empty() && item.log[0].outcome != "in-flight" { return move item }
+        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "no settled delivery for $id") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn Check.acked(c: Check, id: str, expected_wire: str = "") needs { Host } fails { std.sys.IoError } {
+    let item = c.settled(id)?
+    require(item.state == "acked" && item.attempts == 1 && item.log.len() == 1 &&
+        item.log[0].n == 1 && item.log[0].attempt == 1 && item.log[0].outcome == "acked" &&
+        (expected_wire.is_empty() || item.wire_id == expected_wire), "missing ACK for $id")?
+    std.sys.Stdio.write_out("Broker ACK $id wire=${item.wire_id} attempt=1\n")?
+}
+
+priv fn handled(output: str, user: str, id: str, trace: Option<str>) fails { std.sys.IoError } {
+    let count = 0u64
+    let greetings = 0u64
+    for line in output.lines() {
+        if line == "welcome, $user" { greetings += 1 }
+        let event = std.json.decode<Event>(line) ?? continue
+        if event.operation == "process" && event.status == "handled" && event.id == id && event.traceparent == (trace ?? "")
+            && event.service == "users" && event.subscription == "send-welcome" && event.provider == "nsq"
+            && event.topic == "signups" && event.attempt == 1 { count += 1 }
+    }
+    require(count == 1 && greetings == 1, "missing or repeated handler for $user")?
+}
+
+priv fn Check.exercise(c: Check) needs { Host } fails { std.sys.IoError } {
+    let first = c.start(false)?
+    let pid = first.pid()
+    let ada = {
+        errdefer { let _ = try stop(move first) }
+        let _ = c.call(["pubsub", "pause", "signups", "send-welcome", "-n", "check"], "--confirm")?
+        let _ = c.call(["pubsub", "pause", "signups", "send-welcome", "-n", "check", "--confirm"])?
+        c.publish("ada")?
+    }
+    let prior = stop(move first)?
+    require(!prior.stdout.contains("welcome,"), "paused delivery reached the handler")?
+    let _ = c.call(["exec", "-n", "check", "--", "publish", "offline"], "no running session")?
+    let grace = c.operator(r#"{"user_id":"grace"}"#)?
+    let backlog = c.waiting(ada.id, grace)?
+    let _ = c.call(["pubsub", "show", ada.id.clone(), "-n", "other"], "no matching local session or grant")?
+    let second = c.start(true)?
+    let recovered = {
+        errdefer { let _ = try stop(move second) }
+        require(second.pid() != pid, "owner was not replaced")?
+        let restored = c.waiting(ada.id, grace)?
+        for item in backlog {
+            require(restored.any({ r => r.id == item.id && r.wire_id == item.wire_id }), "reopened a different message")?
+        }
+        let _ = c.call(["pubsub", "resume", "signups", "send-welcome", "--confirm", "-n", "check"])?
+        for item in backlog { c.acked(item.id, item.wire_id)? }
+        let broken = c.operator(r#"{"user_id":7}"#)?
+        let failure = c.settled(broken)?
+        require(failure.log[0].outcome == "failed", "decode failure not recorded")?
+        let _ = c.call(["pubsub", "discard", "signups", "send-welcome", "--id", broken, "--confirm", "-n", "check"])?
+        let event = c.publish("back online")?
+        c.acked(event.id)?
+        event
+    }
+    let logs = stop(move second)?
+    handled(logs.stdout, "ada", ada.id, .Some(ada.traceparent.clone()))?
+    handled(logs.stdout, "grace", grace, .None)?
+    handled(logs.stdout, "back online", recovered.id, .Some(recovered.traceparent.clone()))?
+    require(logs.stdout.contains("decode-error"), "no decode-error event")?
+    let reopened = c.start(true)?
+    {
+        errdefer { let _ = try stop(move reopened) }
+        for item in backlog { c.acked(item.id, item.wire_id)? }
+        c.acked(recovered.id)?
+    }
+    let final = stop(move reopened)?
+    require(!final.stdout.contains("welcome,"), "unexpected redelivery after reopen")?
+    let tests = c.call(["test"])?
+    require(tests.stderr.contains("service journal, explicit shared memory and temporary system session passed"),
+        "selected suite did not complete all three test modes")?
+    std.sys.Stdio.write_out(tests.stderr)?
+    std.sys.Stdio.write_out("Signup: typed and offline publishes, handler, failure recovery, reopened ACKs and app tests passed\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host } {
+        let data = "/tmp/senketsu-signup-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+        std.sys.Fs.create_dir_mode(data, 0o700)?
+        defer std.sys.Fs.remove_tree(data)?
+        let check = Check { root: std.sys.Fs.resolve(".")?, data: data.clone() }
+        check.exercise()?
+        0
+    }
+}

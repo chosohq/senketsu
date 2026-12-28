@@ -3787,3 +3787,277 @@ test "proof tools-grpc-expiry" {
         assert_rule<ChannelStream, ChannelFlow, ChannelEvent>("tools-grpc-release", ChannelStream { timeout: false })
     }
 }
+
+@derive(Copy, Eq, Hash)
+priv struct NativeInstall {
+    owner: u8 = 0,
+    stage: u8 = 0,
+    live: u8 = 0,
+    built: u8 = 0,
+    prior: u8 = 0,
+    failed: bool = false,
+}
+
+@derive(Copy)
+priv struct NativeSetup {}
+
+impl SafetyRule<NativeInstall, u8> for NativeSetup {
+    fn init(_m: Self, mut out: Vec<NativeInstall>) { out.push(NativeInstall {}) }
+    fn actions(_m: Self, _s: NativeInstall, mut out: Vec<u8>) {
+        for i in 1..7 { out.push(i.to_u8()) }
+    }
+    fn step(_m: Self, s: NativeInstall, action: u8) -> Option<NativeInstall> {
+        let writer = if action % 2 == 1 { 1u8 } else { 2u8 }
+        let n = s
+        if action <= 2 {
+            if s.owner != 0 { return .None }
+            n.owner = writer
+            n.prior = s.live
+            n.failed = false
+        } else if s.owner != writer { return .None }
+        else if action > 4 {
+            n.owner = 0
+            n.stage = 0
+            n.failed = true
+        } else if s.stage == 0 {
+            n.stage = writer
+            n.built |= writer
+        } else {
+            n.live = s.stage
+            n.stage = 0
+            n.owner = 0
+        }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: NativeInstall) -> Observation {
+        if s.stage != 0 && s.stage != s.owner || s.live & s.built != s.live { return .Violation }
+        if s.owner != 0 { return if s.live == s.prior { .Pending } else { .Violation } }
+        if s.failed { return observe(s.live == s.prior && s.stage == 0, true) }
+        if s.prior != 0 && s.live != s.prior { return observe(s.live != 0, false) }
+        .Pending
+    }
+}
+
+priv fn launcher_identity(i: u64) -> Observation {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.senketsu/bin") ?? return .Violation
+        std.sys.Fs.make_dir_all("/repo/cli/pubsub/daemon") ?? return .Violation
+        if i != 1 { std.sys.write_text("/repo/workspace.blood", "") ?? return .Violation }
+        if i != 2 { std.sys.write_text("/repo/cli/pubsub/daemon/package.blood", "") ?? return .Violation }
+        let path = "/repo/.senketsu/bin/pubsubd"
+        match i {
+            3 => {},
+            4 => std.sys.Fs.symlink("/repo/workspace.blood", path) ?? return .Violation,
+            5 => std.sys.Fs.make_dir_all(path) ?? return .Violation,
+            _ => std.sys.write_text(path, "") ?? return .Violation,
+        }
+        let exe = match i {
+            6 => "/repo/bin/senketsu",
+            7 => "/repo/.senketsu/bin/senketsu.old",
+            8 => "repo/.senketsu/bin/senketsu",
+            _ => "/repo/.senketsu/bin/senketsu",
+        }
+        let root = appcli.installation(exe) ?? return tool_gate(false, i != 1 && i < 6)
+        let name = if i == 9 { "../pubsubd" } else { "pubsubd" }
+        let selected = appcli.component(root, name) ?? ""
+        observe(root == "/repo" && (selected == path) == (i == 0) && (i == 0 || selected.is_empty()), i != 0)
+    }
+}
+
+priv fn launcher_dispatch(i: u64) -> Observation {
+    let selected = i >= 18
+    let index = i % 18
+    let cases: Vec<Vec<str>> = [[], ["help"], ["setup"], ["verify"], ["test"], ["test", "--settings", "files"],
+        ["discover", "app"], ["discover", "app", "--locations"], ["exec", "--", "publish", "ada"],
+        ["pubsub", "list", "-n", "name"], ["run", "--services", "none()"], ["test", "--system"],
+        ["test", "--settings", ""], ["test", "--settings", "-bad"], ["setup", "x"], ["verify", "x"],
+        ["discover", "app", "--bad"], ["other"]]
+    let expected: Option<appcli.Action> = match index {
+        0 | 1 => .Some(.Help),
+        2 => .Some(.Setup),
+        3 => .Some(.Gate),
+        4 | 5 => .Some(if selected { .Session } else { .Gate }),
+        6 | 7 => .Some(.Discover),
+        _ if selected && index < 14 => .Some(.Session),
+        _ => .None,
+    }
+    let result: Option<appcli.Action> = try appcli.action(cases[index], selected)
+    observe(result == expected, expected.is_none())
+}
+
+priv fn launcher_scope(i: u64) -> Observation {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/app/users") ?? return .Violation
+        std.sys.Fs.make_dir_all("/w2/app") ?? return .Violation
+        std.sys.write_text("/w2/app/senketsu.app.json", "{}") ?? return .Violation
+        let marker = "/w/app/senketsu.app.json"
+        match i {
+            7 => std.sys.Fs.symlink("/w2/app/senketsu.app.json", marker) ?? return .Violation,
+            8 => std.sys.Fs.make_dir_all(marker) ?? return .Violation,
+            9 => std.sys.Fs.symlink("/missing", marker) ?? return .Violation,
+            _ => std.sys.write_text(marker, "{}") ?? return .Violation,
+        }
+        if i == 1 { std.sys.write_text("/w/app/users/senketsu.app.json", "{}") ?? return .Violation }
+        let cwd = if i == 4 { "/w" } else { "/w/app/users" }
+        let requested: Option<str> = match i {
+            2 => .Some("./app"),
+            3 => .Some("/w/app"),
+            5 => .Some("/w2/app"),
+            6 => .Some(""),
+            10 => .Some("app/users"),
+            11 => .Some("../w/app"),
+            _ => .None,
+        }
+        let actual = appcli.source_root("/w", cwd, requested) ?? return tool_gate(false, i < 5)
+        if i == 4 { return observe(actual.is_none(), false) }
+        let expected = if i == 1 { "app/users" } else { "app" }
+        observe(i < 4 && actual == .Some(expected.clone()), false)
+    }
+}
+
+priv fn launcher_local(i: u64) -> Observation {
+    let env = std.sys.EnvMap.empty()
+    let keys = [("SENKETSU_SECURITY_PROFILE", "local"), ("SENKETSU_TARGET", "self-hosted"),
+        ("SENKETSU_BIND_ALL", "0"), ("SENKETSU_DATA_MODE", "mtls"), ("SENKETSU_DEV", "1"),
+        ("SENKETSU_RUNTIME", ""), ("SENKETSU_PREVIEW_HOST", "")]
+    for index in 0..keys.len() {
+        let (key, value) = keys[index]
+        if !tool_bit(i, 1 << index) {
+            if index < 5 && i >= 128 { env = env.set(key, value) ?? return .Violation }
+        } else { env = env.set(key, "invalid") ?? return .Violation }
+    }
+    tool_gate(appcli.local(env), i % 128 == 0)
+}
+
+priv fn launcher_discovery(i: u64) -> Observation {
+    let env = std.sys.EnvMap.from([("HOME", "/me"), ("PWD", "/wrong"), ("BLOOD_TOOLCHAIN", "auto")]) ?? return .Violation
+    let keys = ["SENKETSU_ROOT", "SENKETSU_ENTRY", "SENKETSU_SOURCES", "SENKETSU_CATALOG", "SENKETSU_SECRET_TEST"]
+    for j in 0..keys.len() {
+        if tool_bit(i, 1 << j) { env = env.set(keys[j], "stale") ?? return .Violation }
+    }
+    let entries = appcli.discovery_env(env, "/repo")
+    observe(entries.len() == 3 && entries.contains("PWD=/repo") && entries.contains("BLOOD_TOOLCHAIN=local")
+        && entries.contains("HOME=/me"), i != 0)
+}
+
+priv fn launcher_result(i: u64) -> Observation {
+    let output = std.sys.BytesOutput { stdout: [123, 125, 10], status: .Code { code: 0 } }
+    match i {
+        1 => output.status = .Code { code: 23 },
+        2 => output.status = .Signal { number: 15 },
+        3 => output.status = .Unknown,
+        4 => output.truncated = true,
+        5 => output.stdout = [255],
+        _ => {},
+    }
+    let text = appcli.discovery_result(output) catch { e => {
+        let status = [0u8, 23, 143, 1, 1, 1]
+        return observe(e.code == status[i], true)
+    } }
+    observe(i == 0 && text == "{}", false)
+}
+
+priv const NATIVE_CATALOG: str = r#"{
+    "app":"mail","services":[{"name":"user"}],
+    "resources":[{"service":"user","kind":"topic","name":"new"},{"service":"user","kind":"subscription","name":"send","detail":"new"}],
+    "packages":[{"entry":"mail.main","root":"demo"}],
+    "uses":[{"service":"user","kind":"topic","name":"new","action":"publish"},{"service":"user","kind":"subscription","name":"send","action":"consume"}],
+    "source":{"version":1,"root":"demo","registrations":[{"service":"user","topic":"new","subscription":"send",
+        "binding":"mail.send","handler":"mail.welcome","payload":"mail.Event","entry":"mail.main","max_attempts":100,
+        "ack_deadline_ms":30000,"message_retention_ms":604800000,"min_retry_backoff_ms":10000,"max_retry_backoff_ms":600000}]},
+    "bindings":[{"symbol":"mail.new","service":"user","payload":"mail.Event","resource":{"service":"user","kind":"topic","name":"new"}},
+        {"symbol":"mail.send","service":"user","payload":"mail.Event","resource":{"service":"user","kind":"subscription","name":"send","detail":"new"}}],
+    "sites":[{"service":"user","kind":"topic","name":"new","action":"publish","binding":"mail.new","operation":"publish"},
+        {"service":"user","kind":"subscription","name":"send","action":"consume","binding":"mail.send","operation":"new","topic":"new"}],
+    "starts":[{"binding":"mail.send","handler":"mail.welcome"}]
+}"#
+
+priv fn launcher_catalog(i: u64) -> Observation {
+    let c = NATIVE_CATALOG
+    let text = match i {
+        0 => c.clone(),
+        1 | 2 => "$c${" ".repeat(122878 + i - c.len())}",
+        3 => c.replace("\"version\":1", "\"version\":2"),
+        4 => c.replace("\"root\":\"demo\",\"registrations\"", "\"root\":\"foreign\",\"registrations\""),
+        5 => c.replace("\"entry\":\"mail.main\",\"root\"", "\"entry\":\"other.main\",\"root\""),
+        6 => c.replace("mail.main", "no-main"),
+        7 => c.replace("\"name\":\"user\"", "\"name\":\"other\""),
+        8 => c.replace("\"resources\":[", "\"resources\":[{\"kind\":\"sql\",\"name\":\"db\",\"service\":\"user\"},"),
+        9 => c.replace("\"resources\":[", "\"resources\":[{\"kind\":\"topic\",\"name\":\"new\",\"service\":\"user\"},"),
+        10 => c.replace("\"resources\":[", "\"resources\":[{\"kind\":\"subscription\",\"name\":\"extra\",\"service\":\"user\",\"detail\":\"new\"},"),
+        11 => c.replace("\"services\":[", "\"services\":[{\"name\":\"user\"},"),
+        _ => "{}",
+    }
+    let entry = appcli.check_catalog(text, "demo", "") ?? ""
+    observe(if i < 2 { entry == "mail.main" } else { entry.is_empty() }, i >= 2)
+}
+
+priv fn launcher_link(i: u64) -> Observation {
+    let changes = [("mail.welcome", "mail.welcome"), ("\"handler\":\"mail.welcome\",\"payload\"", "\"handler\":\"mail.bad\",\"payload\""),
+        ("\"symbol\":\"mail.send\"", "\"symbol\":\"mail.other\""), ("\"payload\":\"mail.Event\",\"entry\"", "\"payload\":\"mail.Other\",\"entry\""),
+        ("\"subscription\":\"send\"", "\"subscription\":\"stale\""), ("\"topic\":\"new\",\"subscription\"", "\"topic\":\"other\",\"subscription\""),
+        ("\"max_attempts\":100", "\"max_attempts\":0"), ("\"max_attempts\":100", "\"max_attempts\":101"),
+        ("\"ack_deadline_ms\":30000", "\"ack_deadline_ms\":0"), ("\"message_retention_ms\":604800000", "\"message_retention_ms\":0"),
+        ("\"max_retry_backoff_ms\":600000", "\"max_retry_backoff_ms\":1"), ("mail.welcome", "mail.send"),
+        ("\"starts\":[", "\"starts\":[{\"binding\":\"mail.send\",\"handler\":\"mail.welcome\"},"),
+        ("\"service\":\"user\",\"topic\"", "\"service\":\"foreign\",\"topic\""), ("mail.welcome", "mail..welcome")]
+    let (from, to) = changes[i]
+    let entry = appcli.check_catalog(NATIVE_CATALOG.replace(from, to), "demo", "mail.main") ?? ""
+    tool_gate(entry == "mail.main", i == 0)
+}
+
+priv fn launcher_grants(i: u64) -> Observation {
+    let changes = [("publish", "publish"), ("\"operation\":\"publish\"", "\"operation\":\"publish_with\""),
+        ("\"action\":\"consume\"}", "\"action\":\"read\"}"), ("\"action\":\"publish\"}", "\"action\":\"write\"}"),
+        ("\"binding\":\"mail.new\"", "\"binding\":\"mail.send\""), ("\"operation\":\"new\"", "\"operation\":\"inspect\""),
+        ("\"binding\":\"mail.send\",\"operation\"", "\"binding\":\"mail.other\",\"operation\""),
+        ("\"uses\":[", "\"uses\":[{\"kind\":\"topic\",\"name\":\"new\",\"service\":\"user\",\"action\":\"publish\"},"),
+        ("\"sites\":[{\"service\":\"user\"", "\"sites\":[{\"service\":\"foreign\""), ("\"operation\":\"publish\"", "\"operation\":\"inspect\"")]
+    let (from, to) = changes[i]
+    let entry = appcli.check_catalog(NATIVE_CATALOG.replace(from, to), "demo", "") ?? ""
+    tool_gate(entry == "mail.main", i < 2)
+}
+
+priv fn launcher_environment(i: u64) -> Observation {
+    let env = std.sys.EnvMap.from([("SENKETSU_ROOT", "/bad"), ("SENKETSU_SOURCES", "wrong"),
+        ("SENKETSU_CATALOG", if tool_bit(i, 1) { NATIVE_CATALOG } else { "broken" }),
+        ("SENKETSU_PUBSUB_BINDING", "stale"), ("SENKETSU_NSQ_ENDPOINT", "old"), ("SENKETSU_NSQ_TEST_SOCKET", "old"),
+        ("SENKETSU_TEST", "system"), ("PWD", "/w/demo"), ("USER_OPTION", "a b=c")]) ?? return .Violation
+    if tool_bit(i, 2) { env = env.set("SENKETSU_ENTRY", "mail.main") ?? return .Violation }
+    if tool_bit(i, 4) { env = env.set("SENKETSU_ENTRY", "mail.publisher.main") ?? return .Violation }
+    if tool_bit(i, 8) { env = env.set("SENKETSU_TARGET", "cloud") ?? return .Violation }
+    let fresh = if tool_bit(i, 16) { "{}" } else { NATIVE_CATALOG }
+    let result = appcli.handoff(move env, "/w", "demo", fresh) ?? return tool_gate(false, i < 4)
+    observe(i < 4 && result.get("SENKETSU_ENTRY") == .Some("mail.main") && result.get("SENKETSU_ROOT") == .Some("/w")
+        && result.get("SENKETSU_SOURCES") == .Some("demo") && result.get("SENKETSU_CATALOG") == .Some(NATIVE_CATALOG)
+        && result.get("PWD") == .Some("/w/demo") && result.get("SENKETSU_TEST") == .Some("system")
+        && result.get("USER_OPTION") == .Some("a b=c") && result.get("SENKETSU_PUBSUB_BINDING").is_none()
+        && result.get("SENKETSU_NSQ_ENDPOINT").is_none() && result.get("SENKETSU_NSQ_TEST_SOCKET").is_none(), false)
+}
+
+priv fn launcher_arguments(i: u64) -> Observation {
+    let cases: Vec<Vec<str>> = [["run", "--services", "none()"], ["test"], ["exec", "-n", "dev", "--", "publish", "a b"],
+        ["pubsub", "publish", "new", "{\"id\":\"$()\"}", "--attr", "k=a b", "--confirm"], ["exec", "--", "", "--", "-n"]]
+    let tail = cases[i]
+    let argv = appcli.arguments("/w dir/bin/pubsubd", tail)
+    if argv.len() != tail.len() + 1 || argv[0] != "/w dir/bin/pubsubd" { return .Violation }
+    for j in 0..tail.len() { if argv[j + 1] != tail[j] { return .Violation } }
+    observe(true, i >= 2)
+}
+
+test "proof tools-launcher-install" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<NativeSetup, NativeInstall, u8>("tools-launcher-install", NativeSetup {})
+        assert_inputs("tools-launcher-identity", 10, launcher_identity)
+        assert_inputs("tools-launcher-dispatch", 36, launcher_dispatch)
+        assert_inputs("tools-launcher-scope", 12, launcher_scope)
+        assert_inputs("tools-launcher-local", 256, launcher_local)
+        assert_inputs("tools-launcher-discovery", 32, launcher_discovery)
+        assert_inputs("tools-launcher-result", 6, launcher_result)
+        assert_inputs("tools-launcher-catalog", 13, launcher_catalog)
+        assert_inputs("tools-launcher-link", 15, launcher_link)
+        assert_inputs("tools-launcher-grants", 10, launcher_grants)
+        assert_inputs("tools-launcher-environment", 32, launcher_environment)
+        assert_inputs("tools-launcher-arguments", 5, launcher_arguments)
+    }
+}

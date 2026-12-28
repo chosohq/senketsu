@@ -1,0 +1,202 @@
+namespace appcli
+
+pub struct Error {
+    pub message: str,
+    pub code: u8 = 1,
+}
+
+priv fn problem(message: str) -> Error { Error { message: message.clone() } }
+
+@derive(Copy, Eq)
+pub enum Action { Help, Setup, Gate, Discover, Session }
+
+pub fn action(argv: Vec<str>, selected: bool) -> Action fails { Error } {
+    let usage = Error { message: "expected setup, verify, discover, run, exec, pubsub or test", code: 2 }
+    if argv.is_empty() { return .Help }
+    match argv[0] {
+        "help" | "-h" | "--help" if argv.len() == 1 => .Help,
+        "setup" if argv.len() == 1 => .Setup,
+        "verify" if argv.len() == 1 => .Gate,
+        "test" if !selected && (argv.len() == 1 || (argv.len() == 3 && argv[1] == "--settings"
+            && !argv[2].is_empty() && !argv[2].starts_with("-"))) => .Gate,
+        "discover" if argv.len() == 2 || (argv.len() == 3 && argv[2] == "--locations") => .Discover,
+        "run" | "exec" | "pubsub" | "test" if selected => .Session,
+        "run" | "exec" | "pubsub" | "test" => fail problem("select an app with SENKETSU_SOURCES or run inside its directory"),
+        _ => fail usage,
+    }
+}
+
+pub fn local(env: std.sys.EnvMap) -> bool {
+    for (key, value) in [("SENKETSU_SECURITY_PROFILE", "local"), ("SENKETSU_TARGET", "self-hosted"),
+        ("SENKETSU_BIND_ALL", "0"), ("SENKETSU_DEV", "1"), ("SENKETSU_DATA_MODE", "mtls")] {
+        if env.get_bytes(key).is_some() && env.get(key) != .Some(value.clone()) { return false }
+    }
+    env.get_bytes("SENKETSU_RUNTIME").is_none() && env.get_bytes("SENKETSU_PREVIEW_HOST").is_none()
+}
+
+pub fn source_root(root: str, cwd: str, requested: Option<str>) -> Option<str>
+    needs { std.sys.Fs } fails { Error } {
+    let invalid = problem("expected a local application with senketsu.app.json")
+    let path = cwd.clone()
+    if requested is .Some(dir) {
+        if dir.is_empty() || dir.split("/").any({ part => part == ".." }) { fail invalid }
+        path = std.path.normalize(if dir.starts_with("/") { dir.clone() } else { "$root/$dir" })
+    }
+    while path == root || path.starts_with("$root/") {
+        let marker = "$path/senketsu.app.json"
+        let stat = std.sys.Fs.lstat(marker) catch {
+            std.sys.IoError { kind: .NotFound, .. } if requested.is_none() => {
+                if path == root { break }
+                path = std.path.parent(path) ?? fail invalid
+                continue
+            },
+            _ => fail invalid,
+        }
+        if !(stat.kind is .File) || (std.sys.Fs.resolve(marker) ?? "") != marker { fail invalid }
+        return .Some(std.path.relative(root, path))
+    }
+    if requested.is_some() { fail invalid }
+    .None
+}
+
+pub fn handoff(move env: std.sys.EnvMap, root: str, sources: str, text: str) -> std.sys.EnvMap fails { Error } {
+    if !local(env) { fail problem("native sessions require a local self-hosted profile") }
+    let requested = env.get("SENKETSU_ENTRY") ?? ""
+    if requested.is_empty() && env.get_bytes("SENKETSU_ENTRY").is_some() { fail problem("invalid application entry") }
+    let entry = check_catalog(text, sources, requested)?
+    let invalid = problem("invalid session environment")
+    env = env.unset("SENKETSU_PUBSUB_BINDING")
+    env = env.unset("SENKETSU_NSQ_ENDPOINT")
+    env = env.unset("SENKETSU_NSQ_TEST_SOCKET")
+    env = env.set("SENKETSU_ROOT", root) ?? fail invalid
+    env = env.set("SENKETSU_SOURCES", sources) ?? fail invalid
+    env = env.set("SENKETSU_ENTRY", entry) ?? fail invalid
+    env.set("SENKETSU_CATALOG", text) ?? fail invalid
+}
+
+pub fn installation(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let err = problem("run the installed .senketsu/bin/senketsu executable")
+    let suffix = "/.senketsu/bin/senketsu"
+    if !path.starts_with("/") || !path.ends_with(suffix) || path.len() <= suffix.len() { fail err }
+    let root = path[..path.len() - suffix.len()].clone()
+    if !(std.sys.Fs.exists("$root/workspace.blood") ?? false) { fail err }
+    root
+}
+
+priv fn compiler() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let invalid = problem("put Blood 0.0.25 on PATH")
+    let path = std.sys.which("blood", .BinaryOnly) ?? fail invalid
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "--version")
+    let out = std.sys.Process.run(cmd) ?? fail invalid
+    if !out.stdout.starts_with("blood 0.0.25 ") { fail invalid }
+    path
+}
+
+pub fn component(root: str, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    let package = match name {
+        "discovery" => "bin/discovery",
+        "pubsubd" => "cli/pubsub/daemon",
+        _ => fail problem("unknown native component"),
+    }
+    let path = "$root/.senketsu/bin/$name"
+    let absent = Error { code: 127, message: "missing or linked $name; check the workspace and run senketsu setup" }
+    if !(std.sys.Fs.exists("$root/$package/package.blood") ?? false)
+        || !((std.sys.Fs.lstat(path) ?? fail absent).kind is .File)
+        || (std.sys.Fs.resolve(path) ?? "") != path { fail absent }
+    path
+}
+
+pub fn discovery_env(env: std.sys.EnvMap, root: str) -> Vec<str> {
+    let entries: Vec<str> = ["BLOOD_TOOLCHAIN=local", "PWD=$root"]
+    for pair in env.entries_bytes() {
+        let key = pair.key.to_str() ?? continue
+        if key.starts_with("SENKETSU_") || key == "BLOOD_TOOLCHAIN" || key == "PWD" { continue }
+        let value = pair.value.to_str() ?? continue
+        entries.push("$key=$value")
+    }
+    entries
+}
+
+pub fn discovery_result(output: std.sys.BytesOutput) -> str fails { Error } {
+    if output.truncated { fail problem("catalog exceeds the 120 KiB local launch limit") }
+    match output.status {
+        .Code { code: 0 } => {},
+        .Code { code } => fail Error { code, message: "source discovery failed" },
+        .Signal { number } => fail Error { code: 128 + number, message: "source discovery interrupted" },
+        .Unknown => fail problem("source discovery did not finish"),
+    }
+    let text = std.text.from_utf8(output.stdout) ?? fail problem("invalid catalog encoding")
+    text.trim()
+}
+
+priv fn discover(root: str, sources: str, locations: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd = std.sys.command(component(root, "discovery")?)
+    cmd.cwd = root.clone()
+    cmd.stderr = .Inherit
+    cmd.args = [compiler()?, sources.clone()]
+    if locations { cmd.args.push("--locations") }
+    cmd.env = .Some(discovery_env(std.sys.Env.snapshot(), root))
+    let output = std.sys.run_bytes(cmd, CATALOG_LIMIT) ?? fail problem("cannot start discovery")
+    discovery_result(output)?
+}
+
+pub fn arguments(exe: str, args: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = [exe.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    argv
+}
+
+priv fn replace(exe: str, args: Vec<str>, env: std.sys.EnvMap) needs { std.sys.ProcSys } fails { Error } {
+    std.sys.exec_replace(exe, arguments(exe, args), env) catch {
+        std.os.Errno { code } => fail Error {
+            code: if code == std.os.ENOENT { 127 } else { 126 },
+            message: "could not execute $exe (errno $code)",
+        },
+    }
+}
+
+priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.ProcSys } fails { Error } {
+    let path = std.sys.Fs.read_link("/proc/self/exe") ?? fail problem("cannot find executable through /proc/self/exe")
+    let root = installation(path)?
+    let env = std.sys.Env.snapshot()
+    let command = args.get_cloned(0) ?? "help"
+    let selected: Option<str> = match command {
+        "run" | "exec" | "test" | "pubsub" => {
+            let cwd = std.sys.Fs.resolve(".") ?? fail problem("cannot resolve the working directory")
+            let scope = env.get("SENKETSU_SOURCES")
+            if scope.is_none() && env.get_bytes("SENKETSU_SOURCES").is_some() { fail problem("invalid application root") }
+            source_root(root, cwd, scope)?
+        },
+        _ => .None,
+    }
+    match action(args, selected.is_some())? {
+        .Help => std.sys.Stdio.write_out_no_sigpipe(
+            "Usage: senketsu setup | verify | discover ROOT [--locations]\n       senketsu run | exec | pubsub | test [args...]\n"
+        ) ?? fail problem("cannot print help"),
+        .Gate => replace("$root/bin/senketsu", args, env)?,
+        .Setup => replace(compiler()?, ["$root/cli/bootstrap.blood", root.clone()], env)?,
+        .Discover => {
+            let sources = source_root(root, root, .Some(args[1].clone()))? ?? fail problem("missing application")
+            let result = discover(root, sources, args.len() == 3)?
+            std.sys.Stdio.write_out_no_sigpipe("$result\n") ?? fail problem("cannot write discovery catalog")
+        },
+        .Session => {
+            if !local(env) { fail problem("native sessions require a local self-hosted profile") }
+            let sources = selected ?? fail problem("missing application")
+            let catalog = discover(root, sources, true)?
+            let checked = handoff(move env, root, sources, catalog)?
+            replace(component(root, "pubsubd")?, args, checked)?
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        dispatch(std.os.args()) catch {
+            Error { message, code } => { std.sys.Stdio.eprintln("senketsu: $message"); return code },
+        }
+        0
+    }
+}
