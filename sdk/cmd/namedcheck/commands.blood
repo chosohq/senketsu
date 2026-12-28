@@ -1,0 +1,77 @@
+namespace namedcheck
+
+priv const MAINTENANCE: str = r#"namespace mailer.maintenance
+
+priv layer Maintenance: senketsu.Managed needs { std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    fn run(stop: senketsu.Shutdown) -> bool {
+        std.sys.Stdio.eprintln("reconciliation started")
+        while !stop.wait(50_000_000) {}
+        std.sys.Stdio.eprintln("reconciliation finished")
+        true
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, senketsu.ShutdownHost, senketsu.FinalExport.None, Maintenance } {
+        senketsu.run_worker()?.code()
+    }
+}
+"#
+
+fn dev_command() -> u8 needs { Host, std.sys.Signals } fails { std.sys.IoError } {
+    require(std.sys.Env.var("SENKETSU_WORKER") == .Some("reconciler") && std.sys.Env.var("PORT").is_none() &&
+        std.sys.Env.var("SENKETSU_LISTEN_ADDR").is_none() && std.sys.Env.arg(1).is_none(), "bad command environment")?
+    match read(".mode")? {
+        "fast" => { std.sys.Stdio.eprintln("finishing early"); return 0 },
+        "fail" => return 42,
+        _ => (),
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let _ = std.sys.Signals.wait(signals, .None)?
+    0
+}
+
+fn Check.commands(c: Check) needs { Host } fails { std.sys.IoError } {
+    c.assign()?
+    let root = "${c.app()}/mailer"
+    let exe = std.sys.Fs.read_link("/proc/self/exe")?
+    let cmd = "\"dev\":{\"cmd\":[\"$exe\",\"--dev-worker\"]},\"args\":[\"ignored\"],\"start\":[\"release\"]"
+    let config = ONLY.replace("\"bin\":\"standby\"", cmd).replace("\"reconciler\":", "\"maintenance\":{\"bin\":\"maintenance\"},\"reconciler\":")
+    std.sys.Fs.make_dir_all("$root/maintenance")?
+    let package = "$root/package.blood"
+    write(package, read(package)?.replace("deps: [", "ffi: Ffi {}\n    deps: ["))?
+    write("$root/maintenance/main.blood", MAINTENANCE)?
+    c.manifest(config)?
+    write("$root/invalid.blood", "namespace mailer\nconst BAD: senketsu.cron.Job = senketsu.cron.Job.new(\"bad\", \"/jobs\", .Every(\"1m\"))\n")?
+    let _ = c.discover("ENC0053")?
+    std.sys.Fs.remove("$root/invalid.blood")?
+    c.mark("mode", "fast")?
+    let client = c.start("none()")?
+    {
+        errdefer client.abort()
+        let _ = c.call(["run", "ready", "mailer"], "not ready")?
+        let quick = c.await_unit(STANDBY, "cold")?
+        require(quick.last_exit == "exit 0" && quick.problem.contains("before readiness"), "early exit marked ready")?
+        let _ = c.call(["run", "retry", STANDBY])?
+        require(c.status()?.unit(STANDBY)?.starts == quick.starts, "retried a cold worker")?
+        let maintenance = c.await_unit("mailer.maintenance", "active")?
+        c.mark("mode", "fail")?
+        let _ = c.call(["run", "restart", STANDBY])?
+        let failed = c.await_unit(STANDBY, "failed")?
+        require(failed.last_exit == "exit 42", "lost command exit")?
+        c.mark("mode", "run")?
+        let _ = c.call(["run", "retry", "mailer"])?
+        let up = c.await_unit(STANDBY, "active")?
+        let _ = c.call(["run", "ready", "mailer"])?
+        require(up.starts == quick.starts + 2 && c.status()?.unit("mailer.maintenance")?.pid == maintenance.pid, "group retry scope")?
+        require(c.call(["run", "rebuild", "--wait", "mailer"])?.stdout.trim() == "{}", "rebuilding a fresh worker group")?
+        let _ = c.call(["run", "stop-unit", "mailer"])?
+        require(c.await_unit("mailer.maintenance", "cold")?.last_exit == "exit 0", "cooperative worker failed")?
+        let _ = c.call(["run", "warm", "mailer"])?
+        let _ = c.await_unit(STANDBY, "active", up.process()?)?
+        let _ = c.await_unit("mailer.maintenance", "active", maintenance.process()?)?
+    }
+    let output = c.stop(move client)?
+    require(output.contains("finishing early") && output.contains("reconciliation finished"), "incomplete process output")?
+}

@@ -1,0 +1,272 @@
+namespace pubsubd
+
+struct Managed {
+    service: u64,
+    name: str,
+    spec: processplan.Process,
+    state: processplan.Runtime = processplan.Runtime {},
+    version: str = "",
+    installed: str = "",
+    requested_version: str = "",
+    error: str = "",
+    last_exit: str = "",
+    after: str = "",
+    starts: u64 = 0,
+    batch: u64 = 0,
+    retry_after: u64 = 0,
+}
+
+fn Session.index(s: Session, name: str) -> Option<u64> {
+    for i in 0..s.units.len() { if s.units[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn Managed.main(m: Managed) -> bool { m.spec.name.is_empty() }
+
+fn Session.stale(s: Session, i: u64) -> bool {
+    for m in s.units {
+        if m.service != i || m.state.held { continue }
+        if m.state.serving != 0 && m.version != s.slots[i].version { return true }
+        if m.state.serving == 0 && (m.state.failed || !m.main() && s.slots[i].group && m.state.ticket != 0) &&
+            m.requested_version != s.slots[i].version { return true }
+    }
+    false
+}
+
+fn Session.describe(s: Session, m: Managed, routes: Routes) -> Unit {
+    let service = s.plan.mains[m.service].name
+    let state = if m.state.failed { "failed" } else if m.state.pending != 0 { "building" } else { "cold" }
+    let unit = Unit { name: m.name.clone(), service: service.clone(), worker: m.spec.name.clone(), state,
+        starts: m.starts, held: m.state.held, problem: m.error.clone(), last_exit: m.last_exit.clone(),
+        after: m.after.clone(), stale: m.main() && s.stale(m.service) }
+    for w in s.workers {
+        if w.name != m.name { continue }
+        if w.stopping {
+            if unit.pid.is_none() && (m.state.serving == 0 || m.state.serving == w.launch.ticket) {
+                unit.state = "stopping"
+                unit.instance = w.launch.id.clone()
+            }
+            continue
+        }
+        if w.launch.ticket == m.state.serving && w.active {
+            unit.pid = .Some(w.pid)
+            unit.instance = w.launch.id.clone()
+            unit.state = "active"
+            if m.main() { unit.port = .Some(routes.units[m.service].port_number().to_u16()) }
+            unit.previous_build = m.state.pending != 0 || m.version != s.slots[m.service].version
+        } else if w.launch.ticket == m.state.pending && m.state.serving == 0 {
+            unit.state = if w.pid == 0 { "building" } else { "starting" }
+            unit.instance = w.launch.id.clone()
+            if w.pid != 0 { unit.pid = .Some(w.pid) }
+        }
+    }
+    move unit
+}
+
+fn Session.layout(mut s: Session, routes: Routes) needs { Host } fails { Error } {
+    let next: Vec<Managed> = []
+    for i in 0..s.plan.mains.len() {
+        let service = s.plan.mains[i]
+        let specs: Vec<processplan.Process> = [service.main.clone()]
+        for p in service.workers { specs.push(p.clone()) }
+        for spec in specs {
+            let name = spec.unit(service.name)
+            let m = if s.index(name) is .Some(j) { s.units[j].clone() }
+                else { Managed { name, spec: spec.clone(), service: i } }
+            m.spec = spec.clone()
+            next.push(move m)
+        }
+        s.slots[i].version = s.plan.service_version(i)?
+        if service.entry.is_empty() { routes.units[i].set_port(0) }
+    }
+    s.units = move next
+    for i in 0..s.workers.len() {
+        let name = s.workers[i].name.clone()
+        if s.index(name).is_none() { s.workers[i].terminate() }
+    }
+    for i in 0..s.units.len() {
+        let m = s.units[i]
+        if m.main() && m.spec.entry.is_empty() && (m.state.pending != 0 || m.state.serving != 0) {
+            s.intent(i, .Stop, routes)
+        }
+    }
+}
+
+fn Session.intent(mut s: Session, index: u64, action: processplan.Intent, routes: Routes, batch: u64 = 0) needs { Host } {
+    let i = s.units[index].service
+    let main = s.units[index].main()
+    let stop = action is .Stop | .Hold
+    if !stop && main && s.units[index].spec.entry.is_empty() { return }
+    if action == .Demand && s.units[index].retry_after > std.sys.Clock.now() { return }
+    if !s.units[index].state.request(action, s.ticket + 1) { return }
+    s.ticket += 1
+    s.units[index].batch = batch
+    s.units[index].requested_version = s.slots[i].version.clone()
+    s.units[index].error = ""
+    s.units[index].retry_after = 0
+    if main {
+        if stop { routes.units[i].set_port(0) }
+        routes.units[i].set_failed(false)
+        s.slots[i].failed = false
+    }
+    if batch != 0 && !main && !stop { return }
+    let name = s.units[index].name.clone()
+    for j in 0..s.workers.len() {
+        if s.workers[j].name == name && (stop || !main || !s.workers[j].active) { s.workers[j].terminate() }
+    }
+}
+
+fn Session.group(mut s: Session, i: u64, action: processplan.Intent, routes: Routes, main: bool = true) needs { Host } {
+    let stop = action == .Stop
+    if action != .Retry { s.slots[i].group = !stop && !s.plan.mains[i].workers.is_empty() }
+    let batch = if action == .Replace { s.generation } else { 0 }
+    for j in 0..s.units.len() {
+        if s.units[j].service != i || s.units[j].main() && !main { continue }
+        s.intent(j, action, routes, batch)
+    }
+}
+
+priv fn Session.start(mut s: Session, store: Store, member: Managed) needs { Host } fails { Error } {
+    let i = member.service
+    let unit = s.plan.mains[i].clone()
+    let state = s.plan.directory(store.state, unit.name)?
+    if !member.main() { state = state.unit(member.spec.name)? }
+    let revision = s.plan.revision()?
+    if !s.endpoint.is_empty() && s.plan.checked_revision != revision {
+        let _ = discovery.verify_source(s.plan.compiler, s.plan.catalog) catch { e => fail problem(e.message) }
+    }
+    let id = identifier(16)?
+    let launch = Launch { app: s.plan.app.clone(), service: unit.name.clone(), spec: member.spec.clone(), ticket: member.state.pending,
+        id: id.clone(), source: s.plan.source.clone(), revision, version: s.slots[i].version.clone(),
+        checkout: s.plan.root.clone(), compiler: s.plan.compiler.clone(), port: s.port, testing: s.testing,
+        build: member.spec.cmd.is_empty() && (member.installed != s.slots[i].version ||
+            !(std.sys.Fs.exists("${state.path}/service") ?? false)) }
+    for other in s.plan.mains { launch.services.push(other.name.clone()) }
+    let env = s.plan.guard_environment(unit, s.slots[i].environment)?
+    let binding = s.plan.assignment(unit, s.endpoint, s.observe, .Service)
+    if move binding is .Some(b) {
+        b.process_id = id
+        b.system = s.testing
+        b.worker = member.spec.name.clone()
+        b.shutdown_timeout_ms = member.spec.shutdown_timeout_ms
+        binding = .Some(move b)
+    } else { binding = .None }
+    let child = launch_service(state, binding, launch, env)?
+    s.workers.push(move child)
+    s.log("starting ${member.name} ${launch.id}\n")
+}
+
+priv fn Session.failed(mut s: Session, j: u64, ticket: u64, reason: str, routes: Routes) needs { Host } {
+    if !s.units[j].state.down(ticket, true) { return }
+    let i = s.units[j].service
+    s.units[j].error = reason.clone()
+    s.units[j].retry_after = std.sys.Clock.now() + 2_000_000_000
+    if s.units[j].main() {
+        s.slots[i].build_error = reason.clone()
+        s.slots[i].failed = true
+        if s.units[j].state.serving == 0 { routes.units[i].set_port(0); routes.units[i].set_failed(true) }
+    }
+    s.log("${s.units[j].name}: $reason\n")
+}
+
+fn Session.schedule(mut s: Session, store: Store, routes: Routes) needs { Host } {
+    let busy = Set.new<u64>()
+    for j in 0..s.units.len() {
+        let member = s.units[j].clone()
+        if member.state.pending == 0 { continue }
+        if member.batch != 0 && !member.main() && !busy.insert(member.service) { continue }
+        let blocked = false
+        for k in 0..s.workers.len() {
+            if s.workers[k].name != member.name { continue }
+            if s.workers[k].launch.ticket == member.state.pending { blocked = true; continue }
+            if !member.main() || !s.workers[k].active {
+                s.workers[k].terminate()
+                blocked = true
+            }
+        }
+        if blocked { continue }
+        s.units[j].starts += 1
+        s.units[j].installed = ""
+        if (try s.start(store, member)) is .Err(e) { s.failed(j, member.state.pending, e.reason, routes) }
+    }
+}
+
+priv fn Session.activated(mut s: Session, mut child: Service, j: u64, routes: Routes) needs { Host } {
+    let i = s.units[j].service
+    if !s.units[j].state.ready(child.launch.ticket) { child.terminate(); return }
+    child.active = true
+    s.units[j].version = child.launch.version.clone()
+    s.units[j].installed = child.launch.version.clone()
+    if s.units[j].main() {
+        s.slots[i].revision = child.launch.revision.clone()
+        s.slots[i].last_activity = std.sys.Clock.now()
+        s.slots[i].build_error = ""
+        routes.units[i].set_port(child.port.to_u64())
+        routes.units[i].set_failed(false)
+        for k in 0..s.workers.len() {
+            if s.workers[k].name == child.name { s.workers[k].terminate() }
+        }
+        s.log(s.ready(i))
+    } else {
+        s.log("${child.name} active pid ${child.pid} instance ${child.launch.id}\n")
+    }
+}
+
+priv fn Session.reap(mut s: Session, move child: Service, status: Lifecycle, routes: Routes) needs { Host } {
+    let name = child.name.clone()
+    let ticket = child.launch.ticket
+    let solicited = child.stopping && child.problem.is_empty()
+    let was_active = child.active
+    let reason = if !child.problem.is_empty() { child.problem.clone() } else if !status.error.is_empty() { status.error.clone() }
+        else if !child.active { "start failed: ${status.exit} before readiness" } else { "exited: ${status.exit}" }
+    let text = child.stop() ?? ""
+    s.log(text)
+    s.log("$name stopped ${status.exit} after: ${status.hook}\n")
+    let j = s.index(name) ?? return
+    if ticket < s.units[j].state.serving { return }
+    s.units[j].last_exit = status.exit.clone()
+    s.units[j].after = status.hook.clone()
+    if !solicited && !s.units[j].main() && status.exit == "exit 0" && status.error.is_empty() {
+        if s.units[j].state.down(ticket, false) && !was_active {
+            s.units[j].error = reason.clone()
+            s.units[j].retry_after = std.sys.Clock.now() + 2_000_000_000
+            s.log("$name: $reason\n")
+        }
+        return
+    }
+    if !solicited || s.units[j].state.pending == ticket {
+        s.failed(j, ticket, reason, routes)
+        if !was_active && s.units[j].main() && s.units[j].state.serving == 0 { s.units[j].retry_after = std.u64.MAX }
+    } else { let _ = s.units[j].state.down(ticket, false) }
+}
+
+fn Session.progress(mut s: Session, store: Store, routes: Routes) needs { Host } fails { Error } {
+    let remaining = s.workers.len()
+    while remaining > 0 {
+        remaining -= 1
+        let child = s.workers.swap_remove(remaining) ?? fail problem("missing child")
+        let output = child.output() catch { e => { child.problem = e.reason.clone(); child.terminate(); "" } }
+        s.log(output)
+        let done = (child.guard.try_wait() ?? .Some(.Unknown)).is_some()
+        let status = child.status()
+        if done { s.reap(move child, status, routes); continue }
+        if child.active && !child.stopping && !status.exit.is_empty() {
+            child.stopping = true
+            child.problem = "exited: ${status.exit}"
+            if s.index(child.name) is .Some(j) && s.units[j].state.serving == child.launch.ticket {
+                if s.units[j].main() { routes.units[s.units[j].service].set_port(0) }
+            }
+        }
+        if !child.stopping && !child.active {
+            if s.index(child.name) is .Some(j) && s.units[j].state.pending == child.launch.ticket {
+                match try child.probe(status, output, store.brokers, s.plan.registrations) {
+                    .Ok(true) => s.activated(mut child, j, routes),
+                    .Ok(false) => (),
+                    .Err(e) => { child.problem = e.reason.clone(); child.terminate() },
+                }
+            } else { child.terminate() }
+        }
+        s.workers.push(move child)
+    }
+    s.schedule(store, routes)
+}

@@ -12,6 +12,8 @@ struct Member {
     entry: str,
     @std.Json(omit_empty)
     publisher: str = "",
+    @std.Json(omit_empty)
+    binaries: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -26,6 +28,10 @@ struct Component {
     role: str = "",
     @std.Json(omit_empty)
     entry: str = "",
+    @std.Json(omit_empty)
+    main: Option<processplan.Process> = .None,
+    @std.Json(omit_empty)
+    workers: Vec<processplan.Process> = [],
 }
 
 struct App {
@@ -197,11 +203,11 @@ priv fn add_component(mut app: App, file: apppolicy.Document, doc: std.json.Valu
     let .Object { keys, .. } = doc else { fail bad }
     for i in 0..keys.len() {
         match keys[i] {
-            "name" | "calls" | "clients" | "tags" => (),
+            "name" | "calls" | "clients" | "tags" | "bin" | "args" | "start" | "dev" => (),
             "description" | "$$schema" if doc.get_view(keys[i]) is .Some(.Str { .. }) => (),
             "root" if !local => (),
             "gateway" | "workers" if doc.get_view(keys[i]) is .Some(.Object { .. }) => (),
-            "api" if doc.get_view("api") is .Some(.Bool { .. }) => (),
+            "api" if doc.get_view("api") is .Some(.Bool { value: false }) => (),
             _ => fail bad,
         }
     }
@@ -234,16 +240,29 @@ priv fn add_component(mut app: App, file: apppolicy.Document, doc: std.json.Valu
         location: .Some(if local { apppolicy.Location { file: file.file.clone() } } else { file.place(prefix) }),
         tags: tags(app.root, file, doc, prefix, "ENC0010")?, doc: field(doc, "description") ?? "" }
     let workers: Vec<str> = []
+    let processes: Vec<processplan.Process> = []
     if doc.get_view("workers") is .Some(.Object { keys, values }) {
         for i in 0..keys.len() {
-            if !label(keys[i]) || !values[i].is_object() { fail bad }
+            if !processplan.worker_name(keys[i]) || !values[i].is_object() { fail bad }
+            let loc = file.place("$prefix/workers/${keys[i]}")
+            let site = "$at:${loc.line}:${loc.column}.workers.${keys[i]}"
+            processes.push(process_spec(values[i], keys[i], site) catch { e => fail problem(site, "ENC0010: ${e.message}") })
             workers.push(keys[i].clone())
         }
         workers.sort()
+        processes.sort_by_key({ p => p.name.clone() })
+    }
+    let main: Option<processplan.Process> = .None
+    if doc.get_view("api") is .Some(.Bool { value: false }) {
+        if role != "worker" || ["bin", "args", "start", "dev"].any({ k => doc.get_view(k).is_some() }) {
+            fail problem(at, "ENC0010: api:false requires workers and forbids a main, gateway or frontend")
+        }
+    } else if ["bin", "args", "start", "dev"].any({ k => doc.get_view(k).is_some() }) {
+        main = .Some(process_spec(doc, "", at) catch { e => fail problem(at, "ENC0010: ${e.message}") })
     }
     app.policy.services.push(apppolicy.Component { declaration, root: std.path.relative(app.root, folder),
         calls: calls.clone(), workers, traffic: role != "worker", gateway: role == "gateway" })
-    app.components.push(Component { name, root: folder.clone(), at: at.clone(), calls, domain, role })
+    app.components.push(Component { name, root: folder.clone(), at: at.clone(), calls, domain, role, main, workers: processes })
 }
 
 fn workspace(compiler: str, path: str) -> App needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
@@ -292,8 +311,15 @@ fn workspace(compiler: str, path: str) -> App needs { std.sys.Process, std.sys.E
         if folder == root || within(folder, root) {
             let publisher = "$package_name.publisher.main"
             let linked = entries.lookup(publisher) is .Some(file) && within(file, folder)
+            let binaries: Vec<str> = []
+            for (symbol, file) in entries.entries() {
+                if symbol.starts_with("$package_name.") && symbol.ends_with(".main") && within(file, folder) {
+                    binaries.push(symbol.clone())
+                }
+            }
+            binaries.sort()
             app.packages.push(Member { name: package_name.clone(), root: folder, entry: field(info, "entry") ?? "",
-                publisher: if linked { publisher } else { "" } })
+                publisher: if linked { publisher } else { "" }, binaries })
         }
     }
     if app.packages.is_empty() { fail problem(root, "expected a local Blood workspace member") }
@@ -321,13 +347,23 @@ fn workspace(compiler: str, path: str) -> App needs { std.sys.Process, std.sys.E
         let c = app.components[i].clone()
         for pkg in app.packages.clone() {
             if pkg.root != c.root && !(app.components.len() == 1 && pkg.root == app.root) { continue }
-            if pkg.entry.is_empty() || c.role != "" { continue }
-            if !(entries.lookup(pkg.entry) is .Some(file) && within(file, pkg.root)) {
-                if pkg.root != app.root { fail problem(c.at, "ENC0053: missing main ${pkg.entry} for ${c.name}") }
+            let roles = c.workers.clone()
+            for j in 0..roles.len() { roles[j].entry = roles[j].target(pkg.name, pkg.entry) }
+            app.components[i].workers = move roles
+            if c.role != "" { continue }
+            let main = c.main.clone() ?? processplan.Process {}
+            let entry = main.target(pkg.name, pkg.entry)
+            if entry.is_empty() { continue }
+            if !(entries.lookup(entry) is .Some(file) && within(file, pkg.root)) {
+                if pkg.root != app.root { fail problem(c.at, "ENC0053: missing main $entry for ${c.name}") }
                 continue
             }
             if !app.components[i].entry.is_empty() { fail problem(c.at, "ambiguous main for ${c.name}") }
-            app.components[i].entry = pkg.entry.clone()
+            app.components[i].entry = entry.clone()
+            if c.main.is_some() {
+                main.entry = entry.clone()
+                app.components[i].main = .Some(move main)
+            }
         }
         let seen = Set.new<str>()
         for target in c.calls {

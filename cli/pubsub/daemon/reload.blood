@@ -1,0 +1,199 @@
+namespace pubsubd
+
+struct TargetTicket { name: str, ticket: u64 }
+struct Waiter { call: Call, targets: Vec<TargetTicket>, started: bool = false }
+
+@derive(std.Json)
+priv struct Rebuild {
+    started: bool = false,
+    @std.Json(omit_empty)
+    stale: Vec<str> = [],
+}
+
+fn Plan.named(plan: Plan) -> bool {
+    plan.mains.any({ m => !m.workers.is_empty() })
+}
+
+priv fn Session.replace_stale(mut s: Session, routes: Routes, filter: Vec<str>) -> Vec<TargetTicket> needs { Host } {
+    s.generation += 1
+    let targets: Vec<TargetTicket> = []
+    for i in 0..s.slots.len() {
+        let service = s.plan.mains[i].name.clone()
+        if !filter.is_empty() && !filter.contains(service) { continue }
+        let pinned = s.clients.any({ c => c.info.services.contains(service) })
+        let running = s.units.any({ m => m.service == i && (m.state.pending != 0 || m.state.serving != 0 || m.state.failed) })
+        if !running && !pinned && !s.slots[i].group { continue }
+        let version = s.slots[i].version.clone()
+        let serving = s.units.any({ m => m.service == i && m.main() && (m.state.serving != 0 || m.state.pending != 0) })
+        let pending = s.units.any({ m => m.service == i && m.batch != 0 && m.state.pending != 0 && m.requested_version == version })
+        let failed = s.units.any({ m => m.service == i && m.state.failed && m.requested_version == version })
+        if pending || failed {
+            for m in s.units {
+                if m.service != i || m.requested_version != version || m.state.pending == 0 && !m.state.failed { continue }
+                if serving && !m.main() { continue }
+                targets.push(TargetTicket { name: m.name.clone(), ticket: m.state.ticket })
+            }
+            continue
+        }
+        if !s.stale(i) && !s.units.any({ m => m.service == i && m.state.pending != 0 &&
+            s.workers.any({ w => w.launch.ticket == m.state.pending && w.launch.version != s.slots[i].version }) }) &&
+            !s.units.any({ m => m.service == i && m.state.ticket == 0 && (if m.main() { pinned && !m.spec.entry.is_empty() }
+                else { pinned || s.slots[i].group }) }) { continue }
+        let affected = false
+        for j in 0..s.units.len() {
+            let member = s.units[j].clone()
+            if member.service != i || member.state.held { continue }
+            if member.main() && (member.spec.entry.is_empty() || !pinned && member.state.serving == 0 &&
+                member.state.pending == 0 && !member.state.failed) { continue }
+            if !member.main() && !pinned && !s.slots[i].group { continue }
+            s.intent(j, .Replace, routes, s.generation)
+            if member.main() || !serving { targets.push(TargetTicket { name: member.name.clone(), ticket: s.units[j].state.ticket }) }
+            affected = true
+        }
+        if affected { s.log("rebuilding $service\n") }
+    }
+    targets
+}
+
+priv fn Session.install(mut s: Session, mut w: Workspace, store: Store, routes: Routes, update: Update)
+    needs { Host } fails { Error } {
+    let plan = parse_plan(Scope { root: s.plan.root.clone(), source: s.plan.source.clone(),
+        entry: "", compiler: s.plan.compiler.clone() }, update.catalog)?
+    if !s.plan.named() && !plan.named() { return }
+    if plan.identity() != s.plan.identity() || plan.mains.len() != s.plan.mains.len() ||
+        plan.topics.is_empty() != s.plan.topics.is_empty() { fail problem("workspace layout changed; use run new") }
+    for i in 0..s.plan.mains.len() {
+        if plan.mains[i].name != s.plan.mains[i].name { fail problem("service set changed; use run new") }
+    }
+    if plan.revision()? != update.revision { fail problem("source changed during discovery") }
+    plan.checked_revision = update.revision.clone()
+    plan.policy = update.report.clone()
+    if !store.brokers.is_empty() {
+        for topic in plan.topics { store.brokers[0].create_topic(topic) ?? fail problem("cannot configure topic") }
+        for registration in plan.registrations { registration.configure(store.brokers[0])? }
+    }
+    let changed = Set.new<str>()
+    for old in s.plan.registrations {
+        if !plan.registrations.any({ r => r.service == old.service && r.topic == old.topic &&
+            r.subscription == old.subscription && r.worker == old.worker }) {
+            let _ = changed.insert(if old.worker is .Some(role) { "${old.service}.$role" } else { old.service.clone() })
+        }
+    }
+    for i in 0..s.workers.len() {
+        if changed.contains(s.workers[i].name) { s.workers[i].terminate() }
+    }
+    s.report(update)
+    s.plan = plan.clone()
+    s.layout(routes)?
+    w.root.fingerprint = std.enc.hex_str(std.crypto.sha256(plan.catalog))
+    w.plan = move plan
+    if s.clients.any({ c => c.watch && c.info.name == "senketsu run" }) {
+        let _ = s.replace_stale(routes, [])
+    }
+}
+
+fn Session.adopt(mut s: Session, mut w: Workspace, store: Store, routes: Routes, update: Update) needs { Host } {
+    if (s.plan.revision() ?? "") != update.revision { return }
+    if !update.error.is_empty() || s.plan.checked_revision == update.revision && s.structural_error.is_empty() {
+        s.report(update)
+        return
+    }
+    if (try s.install(mut w, store, routes, update)) is .Err(e) {
+        let rejected = Update { revision: update.revision.clone(), error: e.reason.clone() }
+        s.report(rejected)
+    } else if s.plan.checked_revision != update.revision { s.report(update) }
+}
+
+priv fn Session.change(mut s: Session, routes: Routes, cmd: Invocation) -> Vec<TargetTicket> needs { Host } fails { Error } {
+    let target = cmd.tail.get_cloned(0) ?? ""
+    if cmd.command == "rebuild" {
+        for name in cmd.tail {
+            if !s.plan.mains.any({ it => it.name == name }) { fail problem("NotFound: unknown service '$name'") }
+        }
+        return s.replace_stale(routes, cmd.tail)
+    }
+    if !target.is_empty() && s.index(target).is_none() { fail problem("NotFound: unknown unit '$target'") }
+    let tickets: Vec<TargetTicket> = []
+    for j in 0..s.units.len() {
+        let m = s.units[j].clone()
+        let owner = s.plan.mains[m.service].name.clone()
+        if target != m.name && target != owner && !target.is_empty() { continue }
+        let individual = !m.main() && target == m.name
+        if individual && (cmd.command == "warm" || cmd.command == "ready") { fail problem("NotFound: expected a service") }
+        if m.main() && m.spec.entry.is_empty() { continue }
+        let action: processplan.Intent = match cmd.command {
+            "stop-unit" => if individual { .Hold } else { .Stop },
+            "restart" => .Restart,
+            "retry" => .Retry,
+            "warm" | "ready" => .Demand,
+            _ => fail problem("InvalidArgument: unknown control"),
+        }
+        if !m.main() && !individual {
+            if action == .Stop { s.slots[m.service].group = false }
+            else if action != .Retry { s.slots[m.service].group = true }
+            if action == .Restart && m.state.held { continue }
+        }
+        if individual && action == .Restart { s.slots[m.service].group = true }
+        s.intent(j, action, routes)
+        if cmd.command == "ready" {
+            tickets.push(TargetTicket { name: m.name.clone(), ticket: s.units[j].state.ticket })
+        }
+    }
+    tickets
+}
+
+fn Session.apply_control(mut s: Session, mut w: Workspace, store: Store, routes: Routes, move call: Call) needs { Host } {
+    if call.cmd.command != "stop-unit" {
+        let current = s.plan.revision() ?? ""
+        if current != s.plan.checked_revision || !s.structural_error.is_empty() {
+            match try discovery.reviewed(s.plan.compiler, s.plan.source) {
+                .Err(e) => { complete(move call, .Err(problem(e.message))); return },
+                .Ok((catalog, report)) => s.adopt(mut w, store, routes,
+                    Update { revision: current.clone(), catalog: catalog.clone(), report: report.clone() }),
+            }
+            if !s.structural_error.is_empty() || (s.plan.revision() ?? "") != current {
+                complete(move call, .Err(problem("source changed or invalid")))
+                return
+            }
+        }
+    }
+    let ticket = s.ticket
+    let targets = s.change(routes, call.cmd) catch { e => { complete(move call, .Err(e)); return } }
+    let started = ticket != s.ticket
+    if !targets.is_empty() && (call.cmd.wait || call.cmd.command == "ready") {
+        s.waiters.push(Waiter { call: move call, targets, started })
+    } else {
+        let result = if !started || targets.is_empty() { "{}\n" } else { "{\"started\":true}\n" }
+        complete(move call, .Ok(result))
+    }
+}
+
+fn Session.settle(mut s: Session) needs { Host } {
+    let remaining = s.waiters.len()
+    while remaining > 0 {
+        remaining -= 1
+        let queued = s.waiters.swap_remove(remaining) ?? return
+        let busy = false
+        let stale: Vec<str> = []
+        let ready = queued.call.cmd.command == "ready"
+        for target in queued.targets {
+            let owner = target.name.split(".")[0]
+            if s.index(target.name) is .Some(i) {
+                let m = s.units[i]
+                match m.state.completion(target.ticket, m.version == s.slots[m.service].version) {
+                    .Pending => { busy = true; continue },
+                    .Ready => continue,
+                    .Stale => (),
+                }
+            }
+            if !stale.contains(owner) { stale.push(owner.clone()) }
+        }
+        if busy { s.waiters.push(move queued); continue }
+        if ready && !stale.is_empty() {
+            complete(move queued.call, .Err(problem("not ready: ${std.text.join(stale, ", ")}")))
+        } else {
+            let text = if ready { "{\"ready\":true}" } else { std.json.encode(Rebuild { started: queued.started, stale }) }
+            complete(move queued.call, .Ok("$text\n"))
+        }
+    }
+}

@@ -81,6 +81,11 @@ loopback listeners belong to the Run, not to a terminal or a subscriber.
 | `run attach [ID]` | Require an existing session. Attachments may also name this app. An unknown ID cannot reopen or stop a replacement. |
 | `run -s users` | Keep the registered service up until this client's pin is released. The default and `all()` do the same for this one-service app. |
 | `run -s 'none()'` | Keep no service up. Eligible queued deliveries and direct service requests can still start it. |
+| `run ready [SERVICE]` | Warm selected services and wait for the main (if present) and each worker. This is not a delivery barrier. |
+| `run warm [SERVICE]` | Request startup without waiting for readiness. |
+| `run stop-unit UNIT` | Stop a service group, or hold one qualified worker across demand and rebuild. |
+| `run restart UNIT`, `run retry [UNIT]` | Restart a unit (releasing that worker’s hold) or retry failed units. A cold stopped unit is not a failed unit. |
+| `run rebuild [SERVICE ...] [--wait]` | Rebuild stale services. With `--wait`, inspect `stale` and `status` for outcomes. |
 | `run new` | Drain and replace this Run, releasing its clients, with fresh options and caller environment. |
 | `run stop [ID]` | End the Run, drain its process and release both listeners. Retain the broker and authorized operator access. |
 | `exec -n demo -- publish ada` | Join an existing `demo` Run or open one on demand, execute the typed publisher without a subscriber assignment, then release the caller. |
@@ -105,14 +110,15 @@ and `SENKETSU_WORKSPACE_IDLE_SECS` overrides at startup. A cold attachment
 can supply a new environment; a running service keeps its own. The status
 comparison is a boolean, never environment contents.
 
-The scope is a local Linux checkout, one main per service, local jobs
-and standard JSON topics. A named service pin controls only that service.
-The default and `all()` pin every main. `none()` pins none. The app listener
+The scope is a local Linux checkout, zero or one main per service, named
+[workers](../../../examples/onboarding/README.md#worker-placement), local jobs
+and standard JSON topics. A named service pin controls that service group.
+The default and `all()` pin every service. `none()` pins none. The app listener
 routes by service prefix or host; pins do not change grants. `exec -s SERVICE`
 selects a checked publisher in a multi-publisher app. Invoking `exec` inside
 a service directory restricts selection to that service. No
-a machine-wide worktree registry, generic service expression engine,
-file watcher, multi-service HTTP gateway, interactive TUI, independent
+machine-wide worktree registry, generic service expression engine,
+multi-service HTTP gateway, interactive TUI, independent
 telemetry history or deployed scheduler. Local app and NSQ traffic is trusted
 loopback. Do not grant untrusted applications or users access to your
 local development environment.

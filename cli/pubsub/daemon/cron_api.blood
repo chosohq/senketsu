@@ -28,6 +28,44 @@ priv struct Ref {
 priv struct Target { workspace: Ref }
 
 @derive(std.Json)
+priv struct UnitRequest { unit: str = "", service: str = "", services: Vec<str> = [], wait: bool = false }
+
+priv fn unit_rpc(route: u32, selector: Ref, text: str) -> http.Response needs { Host } fails { Error } {
+    let request = std.json.decode<UnitRequest>(text) ?? fail problem("InvalidArgument: invalid unit request")
+    if selector.test_session { fail problem("NotFound: not a Run workspace") }
+    let action = match route {
+        7 => "stop-unit", 8 => "restart", 9 => "retry", 10 => "warm", 11 => "rebuild",
+        _ => fail problem("InvalidArgument: unknown unit operation"),
+    }
+    let args: Vec<str> = ["run", action]
+    if !selector.r#namespace.is_empty() { args.push("-n"); args.push(selector.r#namespace.clone()) }
+    let names: Vec<str> = []
+    if route == 11 { names = request.services.clone() }
+    else if route == 10 { names.push(request.service.clone()) }
+    else { names.push(request.unit.clone()) }
+    for name in names {
+        if name.starts_with("-") || name.contains("\0") { fail problem("InvalidArgument: invalid target") }
+        if !name.is_empty() { args.push(name.clone()) }
+    }
+    if route == 11 && request.wait { args.push("--wait") }
+    let _ = parse(args)?
+    let socket = control_socket(workspace_state("")?, false)?
+    defer std.sys.Net.close_quiet(move socket)
+    transmit(socket, std.json.encode(Request { args, fingerprint: "", grant: false }))?
+    let bytes = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 660_000_000_000
+    while std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+        if line(socket, mut bytes)? is .Some(message) {
+            let reply = std.json.decode<Reply>(message) ?? fail problem("Internal: invalid unit reply")
+            if !reply.error.is_empty() { fail problem(reply.error) }
+            return http.Response.ok(reply.text).with_content_type("application/json")
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail problem("DeadlineExceeded: workspace control timed out")
+}
+
+@derive(std.Json)
 priv struct Failure { code: str, message: str }
 
 priv fn local_request(req: http.Request, port: u16) -> bool {
@@ -88,6 +126,7 @@ priv fn Cron.call_rpc(c: Cron, root: str, req: http.Request, text: str) -> http.
             http.Response.json(200, c.trigger(request)?)
         },
         4 => http.Response.json(200, c.feed.state.with { data => data.clone() }),
+        7 | 8 | 9 | 10 | 11 => unit_rpc(req.route_id, selector, text)?,
         _ => http.Response.status(404),
     }
 }
@@ -120,11 +159,16 @@ priv layer CronApi(port: u16, root: str, cron: Cron): http.App needs { std.sys.N
         b.add(.Post, "/senketsu.Workspaces/RequestFeed", 4)?
         b.add(.Post, "/mcp", 5)?
         b.add(.Delete, "/mcp", 6)?
+        b.add(.Post, "/encore.daemon.v3.Workspaces/Stop", 7)?
+        b.add(.Post, "/encore.daemon.v3.Workspaces/Restart", 8)?
+        b.add(.Post, "/encore.daemon.v3.Workspaces/Retry", 9)?
+        b.add(.Post, "/encore.daemon.v3.Workspaces/Warm", 10)?
+        b.add(.Post, "/encore.daemon.v3.Workspaces/Rebuild", 11)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if !local_request(req, port) { return http.Response.status(403) }
-        if req.route_id < 1 || req.route_id > 6 { return http.Response.status(404) }
+        if req.route_id < 1 || req.route_id > 11 { return http.Response.status(404) }
         let result = std.sync.Channel.new<http.Response>(1)
         defer result.release()
         let query = Control.Api { request: req.clone(), root: root.clone(), reply: result.sink() }

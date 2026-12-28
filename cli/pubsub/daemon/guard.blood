@@ -1,0 +1,202 @@
+namespace pubsubd
+
+@derive(std.Json)
+struct Launch {
+    service: str,
+    app: str = "",
+    spec: processplan.Process,
+    id: str,
+    ticket: u64 = 0,
+    version: str = "",
+    checkout: str = "",
+    compiler: str = "",
+    source: str = "",
+    revision: str = "",
+    build: bool = false,
+    port: u16 = 0,
+    services: Vec<str> = [],
+    testing: bool = false,
+}
+
+fn Launch.file(l: Launch) -> str { "lifecycle-${l.id}" }
+
+@derive(std.Json)
+struct Lifecycle {
+    pid: u32 = 0,
+    started: u64 = 0,
+    exit: str = "",
+    hook: str = "",
+    error: str = "",
+    managed: bool = false,
+}
+
+fn Service.status(s: Service) -> Lifecycle needs { std.sys.Fs } {
+    std.json.decode<Lifecycle>(s.state.read(s.launch.file()) ?? "") ?? Lifecycle {}
+}
+
+priv fn Launch.record(l: Launch, status: Lifecycle) needs { std.sys.Fs } fails { Error } {
+    let state = State { path: ".", fingerprint: "" }
+    state.put(l.file(), std.json.encode(status))?
+}
+
+priv fn result_name(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn stopping(mut poll: std.sys.Poller, wait: u64) -> bool needs { Host } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = []
+    if (std.sys.Poll.wait(mut poll, mut events, .Some(wait)) ?? fail problem("lost owner")) == 0 { return false }
+    let bytes = std.bytes.Bytes.new()
+    if (std.sys.Stdio.read_in_max(mut bytes, 1) ?? 0) != 1 { fail problem("owner exited") }
+    true
+}
+
+priv fn execute(move cmd: std.sys.Command, mut poll: std.sys.Poller, launch: Launch, mut status: Lifecycle, stage: str)
+    -> str needs { Host, std.sys.ProcSys } fails { Error } {
+    let running = stage == "process"
+    let after = stage == "after"
+    if !after && stopping(mut poll, 0)? { fail problem("cancelled before $stage") }
+    let child = std.sys.spawn_io(cmd, .{
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }) ?? fail problem("cannot spawn $stage")
+    {
+        errdefer child.abort()
+        let start = std.sys.Clock.now()
+        let deadline = if after { start + 10_000_000_000 } else if running { std.u64.MAX } else { start + 300_000_000_000 }
+        if running {
+            status.pid = child.pid()
+            status.started = start
+            launch.record(status)?
+        }
+        loop {
+            if (child.try_wait() ?? fail problem("cannot check $stage")).is_some() { break }
+            if std.sys.Clock.now() >= deadline {
+                if !running { fail problem("$stage timed out") }
+                let _ = std.sys.ProcSys.kill(-status.pid.to_i32(), 9)
+                break
+            }
+            if stopping(mut poll, 10_000_000)? && !after {
+                if !running { fail problem("cancelled $stage") }
+                if !status.managed {
+                    status.managed = true
+                    deadline = std.sys.Clock.now() + 10_000_000_000
+                    let _ = std.sys.ProcSys.kill(-status.pid.to_i32(), 15)
+                }
+            }
+        }
+    }
+    result_name(child.close_exit() ?? fail problem("cannot reap $stage"))
+}
+
+priv fn invoke(hook: processplan.Hook, dir: str, env: Vec<str>, mut poll: std.sys.Poller, launch: Launch,
+    mut status: Lifecycle, stage: str) -> str needs { Host, std.sys.ProcSys } fails { Error } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.cwd = dir.clone()
+    cmd.args = ["-c", hook.command.clone()]
+    let vars: Vec<str> = []
+    for pair in env {
+        let key = std.text.split_once(pair, "=") ?? continue
+        if !hook.env.contains(key.before) { vars.push(pair.clone()) }
+    }
+    for (k, v) in hook.env.entries() { vars.push("$k=$v") }
+    if stage == "after" {
+        let code = if !status.managed && status.exit.starts_with("exit ") { status.exit[5..].clone() } else { "" }
+        vars.push("SENKETSU_EXIT_CODE=$code")
+        vars.push("ENCORE_EXIT_CODE=$code")
+    }
+    cmd.env = .Some(move vars)
+    execute(move cmd, mut poll, launch, mut status, stage)?
+}
+
+priv fn build_lock(root: str, mut poll: std.sys.Poller) -> std.sys.Fs.Lock needs { Host } fails { Error } {
+    loop {
+        let lease = std.sys.Fs.try_lock_path("$root/.senketsu/build.lock") ?? fail problem("cannot lock build")
+        if move lease is .Some(held) { return move held }
+        if stopping(mut poll, 25_000_000)? { fail problem("cancelled build") }
+    }
+}
+
+priv fn Launch.compile(l: Launch, mut poll: std.sys.Poller, mut status: Lifecycle) needs { Host, std.sys.ProcSys } fails { Error } {
+    let lock = build_lock(l.checkout, mut poll)?
+    defer lock.release()
+    let temp = std.sys.Fs.resolve(".") ?? fail problem("invalid unit directory")
+    let path = "$temp/service-${l.id}"
+    defer std.sys.Fs.remove(path) ?? ()
+    let cmd = std.sys.command(l.compiler)
+    cmd.cwd = l.checkout.clone()
+    cmd.args = ["--frozen", "build", "--dev", l.spec.entry.clone(), "-o", path.clone()]
+    cmd.env = .Some(compiler_env())
+    let result = execute(move cmd, mut poll, l, mut status, "build")?
+    if result != "exit 0" { fail problem("build ${l.spec.entry}: $result") }
+    if source_revision(l.checkout, l.source)? != l.revision { fail problem("source changed during build") }
+    std.sys.Fs.rename(path, "$temp/service") ?? fail problem("cannot install binary")
+}
+
+priv fn Launch.run(l: Launch, mut poll: std.sys.Poller, mut status: Lifecycle) needs { Host, std.sys.ProcSys } fails { Error } {
+    let root = std.sys.Env.var("SENKETSU_ROOT") ?? fail problem("missing app directory")
+    let dir = std.sys.Env.var("SENKETSU_SERVICE_ROOT") ?? fail problem("missing service directory")
+    let env = service_environment(root)?
+    env.push("SENKETSU_APP=${l.app}")
+    env.push("SENKETSU_SERVICE=${l.service}")
+    env.push("SENKETSU_SERVICE_INSTANCE_ID=${l.id}")
+    env.push("SENKETSU_SHUTDOWN_MS=${l.spec.shutdown_timeout_ms}")
+    if l.testing { env.push("SENKETSU_TEST_SESSION=1") }
+    if l.spec.name.is_empty() {
+        env.push("SENKETSU_LISTEN_ADDR=127.0.0.1:0")
+        env.push("PORT=0")
+    }
+    else { env.push("SENKETSU_WORKER=${l.spec.name}") }
+    let urls = Map.new<str, str>()
+    for name in l.services {
+        let key = std.text.ascii_upper_str(name).replace("-", "_")
+        let url = "http://127.0.0.1:${l.port}/$name"
+        if key != "INSTANCE_ID" { env.push("SENKETSU_SERVICE_$key=$url") }
+        urls.insert(name.clone(), url)
+    }
+    env.push("SENKETSU_DISCOVERY=${std.json.encode(urls)}")
+    if std.sys.Env.var("SENKETSU_PUBSUB_BINDING") is .Some(raw) {
+        env.push("SENKETSU_PUBSUB_BINDING=$raw")
+    }
+    if l.spec.before is .Some(h) {
+        let result = invoke(h, dir, env, mut poll, l, mut status, "before")?
+        if result != "exit 0" { fail problem("before hook: $result") }
+    }
+    if l.build { l.compile(mut poll, mut status)? }
+    if !l.source.is_empty() && source_revision(l.checkout, l.source)? != l.revision {
+        fail problem("source changed before launch")
+    }
+    let custom = !l.spec.cmd.is_empty()
+    let path = if custom { l.spec.cmd[0].clone() } else { std.sys.Fs.resolve("./service") ?? fail problem("missing executable") }
+    let cmd = std.sys.command(path)
+    cmd.args = if custom { l.spec.cmd.slice(1, l.spec.cmd.len()) } else { l.spec.args.clone() }
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(env.clone())
+    let exit = execute(move cmd, mut poll, l, mut status, "process")?
+    status.exit = exit
+    l.record(status)?
+    if l.spec.after is .Some(h) {
+        let result = invoke(h, dir, env, mut poll, l, mut status, "after") catch { e => e.reason.clone() }
+        status.hook = result
+        l.record(status)?
+    }
+}
+
+fn guard() needs { Host, std.sys.ProcSys } fails { Error } {
+    let poll = std.sys.Poll.open() ?? fail problem("cannot monitor owner")
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register(mut poll, 0, .{ raw: 0 }, .of(.Readable)) ?? fail problem("cannot watch owner pipe")
+    let launch = std.json.decode<Launch>(std.sys.Env.var("SENKETSU_LAUNCH") ?? "") ?? fail problem("invalid launch")
+    if launch.id.is_empty() || launch.id.contains("/") { fail problem("invalid launch id") }
+    let status = Lifecycle {}
+    launch.run(mut poll, mut status) catch {
+        e => {
+            status.error = e.reason.clone()
+            launch.record(status)?
+            fail e
+        }
+    }
+}

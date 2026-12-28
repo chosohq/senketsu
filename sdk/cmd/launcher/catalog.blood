@@ -23,6 +23,7 @@ priv struct Registration {
     handler: str,
     entry: str,
     payload: str,
+    worker: Option<str> = .None,
     ack_deadline_ms: u64,
     message_retention_ms: u64,
     min_retry_backoff_ms: u64,
@@ -34,22 +35,30 @@ priv struct Registration {
 priv struct Source { version: u64, root: str, registrations: Vec<Registration> }
 
 @derive(std.Json)
-priv struct Member { root: str, entry: str, publisher: str = "", name: str = "" }
+priv struct Member { root: str, entry: str, publisher: str = "", name: str = "", binaries: Vec<str> = [] }
 
 @derive(std.Json)
-priv struct Component { name: str, root: str, entry: str = "", role: str = "" }
+priv struct Component {
+    name: str, root: str, entry: str = "", role: str = "",
+    main: Option<processplan.Process> = .None, workers: Vec<processplan.Process> = [],
+}
 
 @derive(std.Json)
 pub struct Main {
     pub name: str, pub root: str, pub entry: str, pub publisher: str = "", pub topics: Vec<str> = [],
     pub package_root: str = "",
+    pub package_entry: str = "",
+    pub main: processplan.Process = processplan.Process {},
+    pub workers: Vec<processplan.Process> = [],
 }
 
 @derive(std.Json)
-priv struct Binding { symbol: str, service: str, payload: str, resource: Resource, target: str = "" }
+priv struct Binding {
+    symbol: str, service: str, payload: str, resource: Resource, target: str = "", worker: Option<str> = .None,
+}
 
 @derive(std.Json)
-priv struct Start { binding: str, handler: str }
+priv struct Start { binding: str, handler: str, entry: str = "" }
 
 @derive(std.Json)
 priv struct Site {
@@ -94,10 +103,12 @@ priv fn linked(catalog: Catalog, registration: Registration, entry: str) -> bool
     }
     let name = if catalog.resources.any({ it => it.kind == "subscription" && it.name == r.subscription &&
         it.detail != r.topic }) { "${r.topic}.${r.subscription}" } else { r.subscription.clone() }
-    catalog.packages.any({ p => p.entry == entry && (catalog.source.root == "." ||
+    !entry.is_empty() && catalog.packages.any({ p => (p.entry == entry || p.binaries.contains(entry)) && (catalog.source.root == "." ||
         p.root == catalog.source.root || p.root.starts_with("${catalog.source.root}/")) })
-        && catalog.starts.any({ s => s.binding == r.binding && s.handler == r.handler })
-        && catalog.bindings.any({ b => b.symbol == r.binding && b.service == r.service && b.payload == r.payload
+        && catalog.starts.any({ s => s.binding == r.binding && s.handler == r.handler &&
+            (s.entry == entry || s.entry.is_empty() && r.worker.is_none() &&
+                catalog.components.all({ c => c.workers.is_empty() }) && catalog.packages.all({ p => p.binaries.is_empty() })) })
+        && catalog.bindings.any({ b => b.symbol == r.binding && b.worker == r.worker && b.service == r.service && b.payload == r.payload
             && b.resource.kind == "subscription" && b.resource.service == r.service
             && b.resource.name == r.subscription && b.resource.detail == r.topic })
         && catalog.bindings.any({ b => b.resource.kind == "topic" && b.resource.name == r.topic && b.payload == r.payload
@@ -126,29 +137,46 @@ priv fn mains(c: Catalog) -> Vec<Main> fails { Error } {
     for service in c.services {
         let root = c.source.root.clone()
         let entry = ""
+        let only = false
+        let main = processplan.Process {}
+        let workers: Vec<processplan.Process> = []
         if !c.components.is_empty() {
             let .Some(unit) = c.components.find({ it => it.name == service.name }) else { fail problem("missing service root") }
-            if !unit.role.is_empty() { fail problem("ENC0053: ${unit.name} has no service main") }
+            only = unit.role == "worker"
+            if only && (!unit.entry.is_empty() || unit.main.is_some() || unit.workers.is_empty()) ||
+                !only && !unit.role.is_empty() { fail problem("ENC0053: invalid service layout for ${unit.name}") }
+            main = unit.main.clone() ?? processplan.Process {}
+            workers = unit.workers.clone()
             root = unit.root.clone()
             entry = unit.entry.clone()
         }
-        if single && entry.is_empty() { entry = c.packages[0].entry.clone() }
-        let .Some(pkg) = c.packages.find({ p => p.entry == entry && (single || p.root == root) }) else {
+        if single && !only && entry.is_empty() { entry = c.packages[0].entry.clone() }
+        let .Some(pkg) = c.packages.find({ p => single || p.root == root }) else {
             fail problem("ENC0053: expected a checked package entry for ${service.name}")
         }
-        if !symbol(entry) || !seen.insert(entry.clone()) ||
+        if !only && (!symbol(entry) || !seen.insert(entry.clone()) || !main.valid(false) ||
+            !main.entry.is_empty() && main.entry != entry || main.target(pkg.name, pkg.entry) != entry ||
+            entry != pkg.entry && !pkg.binaries.contains(entry) ||
+            !pkg.name.is_empty() && !entry.starts_with("${pkg.name}.")) ||
             (c.source.root != "." && root != c.source.root && !root.starts_with("${c.source.root}/")) ||
             root.split("/").any({ part => part == ".." || part.is_empty() }) ||
-            !pkg.name.is_empty() && !entry.starts_with("${pkg.name}.") ||
             !pkg.publisher.is_empty() && (pkg.publisher != "${pkg.name}.publisher.main" || !symbol(pkg.publisher)) {
             fail problem("invalid or ambiguous service entrypoint for ${service.name}")
+        }
+        main.entry = entry.clone()
+        for i in 0..workers.len() {
+            let p = workers[i]
+            if !p.valid(true) || i > 0 && workers[i - 1].name >= p.name ||
+                p.entry != p.target(pkg.name, pkg.entry) || !p.entry.is_empty() && !symbol(p.entry) {
+                fail problem("invalid or duplicate worker ${service.name}.${p.name}")
+            }
         }
         let topics: Vec<str> = []
         for g in c.uses {
             if g.kind == "topic" && g.service == service.name && g.action == "publish" { topics.push(g.name.clone()) }
         }
         result.push(Main { name: service.name.clone(), root, entry, publisher: pkg.publisher.clone(), topics,
-            package_root: pkg.root.clone() })
+            main, workers, package_root: pkg.root.clone(), package_entry: pkg.entry.clone() })
     }
     result
 }
@@ -181,7 +209,8 @@ pub fn processes(text: str, root: str, requested: str) -> Vec<Main> fails { Erro
                 !subscriptions.insert("${resource.detail}/${resource.name.replace("_", "-")}") { fail problem("invalid or duplicate subscription") },
             "cron" => {
                 let def = resource.cron ?? fail problem("missing cron definition")
-                if !jobs.insert(resource.name.replace("_", "-")) ||
+                if !units.any({ u => u.name == resource.service && !u.entry.is_empty() }) ||
+                    !jobs.insert(resource.name.replace("_", "-")) ||
                     !def.valid(resource.name, resource.service, resource.detail) ||
                     !catalog.bindings.any({ b => symbol(b.symbol) && b.service == resource.service &&
                         std.json.encode(b.resource) == std.json.encode(resource) }) {
@@ -237,7 +266,15 @@ pub fn processes(text: str, root: str, requested: str) -> Vec<Main> fails { Erro
     if !grants.is_empty() { fail problem("missing Pub/Sub grant") }
     for registration in source.registrations {
         let .Some(unit) = units.find({ u => u.name == registration.service }) else { fail problem("unassigned handler") }
-        if !linked(catalog, registration, unit.entry) ||
+        let entry = if registration.worker is .Some(name) {
+            let .Some(p) = unit.workers.find({ it => it.name == name }) else { fail problem("ENC0052: unknown worker") }
+            if !p.cmd.is_empty() { fail problem("cannot verify a custom command's handler link") }
+            p.entry.clone()
+        } else {
+            if !unit.main.cmd.is_empty() { fail problem("cannot verify a custom command's handler link") }
+            unit.entry.clone()
+        }
+        if !linked(catalog, registration, entry) ||
             !subscriptions.remove("${registration.topic}/${registration.subscription.replace("_", "-")}") {
             fail problem("subscription has an invalid or duplicate runtime link")
         }
