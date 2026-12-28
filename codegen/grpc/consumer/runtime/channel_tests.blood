@@ -1,0 +1,73 @@
+namespace rpcchannel
+
+test "base URL controls scheme authority and method prefix without changing the wire service" {
+    let strict = Policy {}
+    for bad in ["http://test/base", "ftp://test", "https://host/path?query", "https://host/#fragment",
+        "https://user@host", "https://host/a/../b", "https://host/%2Fadmin", "https://host:0"] {
+        assert (try target(bad, strict)) is .Err
+    }
+    let t = target("https://example.org:9443/catalog///", strict)?
+    assert t.scheme == "https" && t.authority == "example.org:9443" && t.base == "https://example.org:9443/catalog"
+    let headers = Headers { fields: request(t, "/shop.Products/List", grpc.Metadata.new(), 120, 20)? }
+    assert headers.get(":path") == .Some("/catalog/shop.Products/List")
+    assert headers.get("grpc-timeout") == .Some("100n")
+    assert (try request(t, "/shop.Products/List", grpc.Metadata.new(), 20, 20)) is .Err(grpc.Status { code: .DeadlineExceeded, .. })
+    assert target("http://example.org", Policy { allow_http: true })?.scheme == "http"
+}
+
+test "inheritance and header overrides leave clients unchanged and reject reserved fields" {
+    let c = Client.new("https://example.org").header("X-Test", "first").header("a-bin", "AQI=")
+    let defaults = Options.new()
+    let opts = defaults.clone().no_timeout().header("X-test", "second").header("x-test", "third").header("A-Bin", "AP8Q")
+    assert deadline(c, defaults, 20) == 30_000_000_020
+    assert deadline(c, opts, 20) == std.u64.MAX
+    assert deadline(c, opts.clone().timeout_ms(1), 20) == 1_000_020
+    assert deadline(c, Options.new().timeout_ms(0), 20) == 20
+    assert deadline(c, Options.new().timeout_ms(std.u64.MAX), 20) == std.u64.MAX
+    let meta = metadata(c, opts)?
+    assert meta.len() == 2 && meta.get("x-test") == .Some("third")
+    assert meta.get_bin("a-bin") == .Some([0, 255, 16])
+    let original = metadata(c, defaults)?
+    assert original.get("x-test") == .Some("first") && original.get_bin("a-bin") == .Some([1, 2])
+    for name in [":path", "host", "grpc-status", "te", "content-type", "connection", "x-foo-bin"] {
+        assert (try metadata(c, Options.new().header(name, "?"))) is .Err
+    }
+    let many = Options.new()
+    for _ in 0..255 { many = many.header("x", "test") }
+    assert (try metadata(c, many)) is .Err(grpc.Status { code: .ResourceExhausted, .. })
+}
+
+test "status mapping keeps actual response status separate from the error code" {
+    let statuses: Vec<u16> = [499, 500, 400, 504, 404, 409, 403, 429, 400, 409, 400, 501, 500, 503, 500, 401]
+    for i in 0..statuses.len() {
+        let .Some(code) = grpc.Code.from_u8((i + 1).to_u8()) else { assert false; return }
+        let st = grpc.Status.from_code(code)
+        assert failure(st).status == 0
+        let err = failure(st, ResponseInfo { status: 200 }, true)
+        assert err.status == statuses[i] && err.info.status == 200 && err.grpc_details.is_empty()
+    }
+    for status in [400u16, 401, 403, 404, 429, 502, 503, 504] {
+        let err = proxy_error(ResponseInfo { status }, b"ignored")
+        assert err.status == status && err.grpc_details.is_empty() && !err.message.contains("ignored")
+    }
+}
+
+test "Any parsing retains multiple details and does not publish a malformed prefix" {
+    let wire = proto.Writer.new()
+    wire.int32(1, 5)
+    for n in 1..=2 {
+        let item = proto.Writer.new()
+        item.string(1, "type.example/item$n")
+        item.bytes(2, [8, n.to_u8()])
+        wire.bytes(3, item.finish())
+    }
+    let bytes = wire.finish()
+    let status = grpc.Status.not_found("gone").with_details_bin(bytes)?
+    let info = ResponseInfo { status: 200 }
+    let data = failure(status, info, true).grpc_details
+    assert data.len() == 2 && data[0].type_url == "type.example/item1" && data[1].value == [8, 2]
+    assert failure(status, info, false).grpc_details.is_empty()
+    bytes.push(26)
+    let malformed = grpc.Status.not_found("gone").with_details_bin(bytes)?
+    assert failure(malformed, info, true).grpc_details.is_empty()
+}

@@ -1,0 +1,119 @@
+namespace rpcchannel
+
+pub struct Headers { pub fields: Vec<http.H2Field> = [] }
+
+pub fn Headers.get(headers: Headers, key: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(key)
+    for field in headers.fields {
+        if std.bytes.eq(field.name, name) { return .Some(std.text.from_utf8_lossy(field.value)) }
+    }
+    .None
+}
+
+pub fn Headers.get_bin(headers: Headers, key: str) -> Option<Vec<u8>> {
+    if !std.text.ascii_lower_str(key).ends_with("-bin") { return .None }
+    let value = headers.get(key) ?? return .None
+    let first = value.find(",") ?? value.len()
+    .Some(binary(value[0..first].trim()) ?? return .None)
+}
+
+pub struct ResponseInfo {
+    pub status: u16 = 0
+    pub headers: Headers = Headers {}
+    pub trailers: Headers = Headers {}
+}
+
+pub struct Reply<T> {
+    pub value: T
+    pub info: ResponseInfo
+}
+
+pub struct Detail {
+    pub type_url: str = ""
+    pub value: Vec<u8> = []
+}
+
+pub fn Detail.to_msg<T, D: grpc.Decoder<T>>(d: Detail, name: str, decoder: D) -> T fails { grpc.Status } {
+    if name.is_empty() || name.contains("/") || !d.type_url.ends_with("/$name") {
+        fail grpc.Status.invalid_argument("unexpected detail type")
+    }
+    grpc.Decoder.decode_message(decoder, d.value, 4_194_304)?
+}
+
+priv fn detail(data: [u8]) -> Detail fails { proto.Error } {
+    let d = Detail {}
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => d.type_url = r.string(data, f)?,
+            2 => d.value = r.bytes(data, f)?,
+            _ => {},
+        }
+    }
+    d
+}
+
+priv fn details(data: [u8]) -> Vec<Detail> fails { proto.Error } {
+    let out: Vec<Detail> = []
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => { let _ = r.int32(data, f)? },
+            2 => { let _ = r.string(data, f)? },
+            3 => out.push(detail(r.bytes_view(data, f)?)?),
+            _ => {},
+        }
+    }
+    out
+}
+
+pub struct CallError {
+    pub code: grpc.Code
+    pub message: str
+    pub status: u16 = 0
+    pub grpc_details: Vec<Detail> = []
+    pub info: ResponseInfo = ResponseInfo {}
+}
+
+pub fn unless_not_found<T>(move result: Result<T, CallError>) -> Option<T> fails { CallError } {
+    match move result {
+        .Ok(value) => .Some(move value),
+        .Err(err) => if err.code is .NotFound { .None } else { fail err },
+    }
+}
+
+priv fn http_status(code: grpc.Code) -> u16 {
+    match code {
+        .Cancelled => 499,
+        .InvalidArgument | .FailedPrecondition | .OutOfRange => 400,
+        .DeadlineExceeded => 504,
+        .NotFound => 404,
+        .AlreadyExists | .Aborted => 409,
+        .PermissionDenied => 403,
+        .ResourceExhausted => 429,
+        .Unimplemented => 501,
+        .Unavailable => 503,
+        .Unauthenticated => 401,
+        _ => 500,
+    }
+}
+
+priv fn failure(status: grpc.Status, info: ResponseInfo = ResponseInfo {}, sent: bool = false) -> CallError {
+    let err = CallError { code: status.code, message: status.message.clone(), info: info.clone() }
+    if sent {
+        err.status = http_status(status.code)
+        if status.details_wire() is .Some(data) { err.grpc_details = details(data) ?? [] }
+    }
+    err
+}
+
+priv fn proxy_error(info: ResponseInfo, body: [u8]) -> CallError {
+    let code = grpc.Code.from_http_status(info.status)
+    let content_type = info.headers.get("content-type") ?? "no content type"
+    let message = std.text.from_utf8_lossy(body).trim()
+    if message.is_empty() || !std.text.ascii_lower_str(content_type).starts_with("text/") {
+        message = "service responded with ${info.status} ($content_type), not gRPC"
+    }
+    let status = if info.status >= 400 && info.status <= 599 { info.status } else { http_status(code) }
+    CallError { code, message, status, info: info.clone() }
+}

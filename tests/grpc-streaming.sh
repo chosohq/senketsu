@@ -156,3 +156,5 @@ try {
 JS
 finish
 printf 'Typed gRPC server, client and bidi streaming over h2c passed\n'
+cd "$fixtures/../../.."
+bash tests/grpc-channel.sh
