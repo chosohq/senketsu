@@ -1,6 +1,6 @@
 # Senketsu CLI
 
-Use `bin/senketsu` from the checkout, or put its `bin/` directory on `PATH`.
+For the database-free signup app use [`.senketsu/bin/senketsu`](../sdk/cmd/launcher/README.md). This page describes the separate `bin/senketsu` repository adapter.
 Commands run from the repository root, including when invoked through a symlink.
 The CLI orchestrates the Blood workspace and local services; the Blood app
 owns migrations and serves both the API and dashboard.

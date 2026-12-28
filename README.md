@@ -2,7 +2,7 @@
 
 Declare services and infrastructure in Blood. Run them with local PostgreSQL, Redis, durable messages and object storage. Inspect the resulting application in a browser.
 
-**Experimental, not a production release.** The SDK and example services are native [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). The CLI uses Bash and jq to supervise processes and Docker. Blood serves the local Nuxt and Nuxt UI dashboard as static files alongside the API. The project is independent of Encore, not a drop-in implementation of its managed platform.
+**Experimental, not a production release.** The SDK and example services are native [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). For a database-free local Pub/Sub app, use the [native application CLI](sdk/cmd/launcher/README.md), installed as `.senketsu/bin/senketsu`. The existing `bin/senketsu` repository commands below use Bash and jq to supervise processes and Docker. Blood serves the local Nuxt and Nuxt UI dashboard as static files alongside the API. The project is independent of Encore, not a drop-in implementation of its managed platform.
 
 ## Run a service
 
