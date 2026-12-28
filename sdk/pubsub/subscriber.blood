@@ -58,7 +58,10 @@ priv service Shutdown {
 
 priv layer Watching(watcher: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>): Shutdown needs { std.sys.Signals } {
     fn requested() -> bool fails { Error } {
-        stop.load(.Acquire) || (std.sys.Signals.try_recv(watcher) ?? fail Error.Unavailable("signal watch failed")).is_some()
+        if stop.load(.Acquire) { return true }
+        if (std.sys.Signals.try_recv(watcher) ?? fail Error.Unavailable("signal watch failed")).is_none() { return false }
+        stop.store(true, .Release)
+        true
     }
 }
 
@@ -67,7 +70,7 @@ priv layer Following(stop: std.sync.Atomic<bool>): Shutdown {
 }
 
 priv fn next_delivery(client: nsq.Consumer, active: std.sync.Atomic<u64>,
-    capacity: u64) -> Option<nsq.Delivery>
+    capacity: u64, drain_pull: bool) -> Option<nsq.Delivery>
     needs { Shutdown, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let failures: u64 = 0
     while !Shutdown.requested()? {
@@ -88,6 +91,7 @@ priv fn next_delivery(client: nsq.Consumer, active: std.sync.Atomic<u64>,
                 if !(signal is .Ok(false)) {
                     stopped = true
                     watch_failed = signal.is_err()
+                    if drain_pull && active.load(.Acquire) > 0 { continue }
                     std.tasks.scope_token().cancel()
                     break
                 }
@@ -95,6 +99,7 @@ priv fn next_delivery(client: nsq.Consumer, active: std.sync.Atomic<u64>,
             pull.join_ok()
         }
         if stopped {
+            while drain_pull && active.load(.Acquire) > 0 { std.sys.Clock.sleep(std.time.millis(10)) }
             if outcome is .Ok(.Some(item)) { client.abandon(item.receipt) }
             if watch_failed { fail Error.Unavailable("signal watch failed") }
             break
@@ -128,9 +133,30 @@ pub fn run<T: std.Json + std.Shareable>(
     fails { Error } {
     defer stopping.store(true, .Release)
     let binding = Binding.load()?.select(service, sub)?
+    if !binding.worker.is_empty() { fail .Invalid("expected the service main") }
+    supervise<T>(binding, handler, stopping)?
+}
+
+@inline
+pub fn run_worker<T: std.Json + std.Shareable>(
+    service: str, sub: Subscription<T>, handler: (Message<T>) -> Result<(), Error> from { handler },
+    stopping: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+) needs { std.sys.Env, std.sys.Signals, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+          std.sys.Process } fails { Error } {
+    defer stopping.store(true, .Release)
+    let binding = Binding.load()?.select(service, sub)?
+    if binding.worker.is_empty() { fail .Invalid("expected a worker process") }
+    supervise<T>(binding, handler, stopping)?
+}
+
+@inline
+priv fn supervise<T: std.Json + std.Shareable>(
+    binding: Binding, handler: (Message<T>) -> Result<(), Error> from { handler }, stopping: std.sync.Atomic<bool>
+) needs { std.sys.Signals, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+          std.sys.Process } fails { Error } {
     let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail Error.Unavailable("signal watch failed")
     defer watcher.close() ?? ()
-    provide { Watching(watcher, stopping) } { intake<T>(binding, handler)? }
+    provide { Watching(watcher, stopping) } { bounded_intake<T>(binding, handler, stopping)? }
 }
 
 @inline
@@ -140,15 +166,43 @@ pub fn subscribe<T: std.Json + std.Shareable>(
 ) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Process }
     fails { Error } {
     defer stopping.store(true, .Release)
-    provide { Following(stopping) } { intake<T>(assignment.select(service, sub)?, handler)? }
+    provide { Following(stopping) } { bounded_intake<T>(assignment.select(service, sub)?, handler, stopping)? }
+}
+
+@inline
+priv fn bounded_intake<T: std.Json + std.Shareable>(
+    binding: Binding, handler: (Message<T>) -> Result<(), Error> from { handler }, stopping: std.sync.Atomic<bool>
+) needs { Shutdown, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Process }
+    fails { Error } {
+    let drained = std.sync.Latch.new(1)
+    scope {
+        let guard = fork {
+            while !stopping.load(.Acquire) && !drained.wait_timeout(std.time.millis(5)) {}
+            if !drained.wait_timeout(std.time.nanos(binding.shutdown_timeout_ms.saturating_mul(1_000_000))) {
+                std.sys.Stdio.eprintln("Pub/Sub handler drain deadline exceeded")
+                std.sys.Process.exit(1)
+            }
+        }
+        let result = try intake<T>(binding, handler, stopping)
+        drained.count_down()
+        guard.join_ok()
+        result?
+    }
 }
 
 @inline
 priv fn intake<T: std.Json + std.Shareable>(
-    binding: Binding, handler: (Message<T>) -> Result<(), Error> from { handler }
-) needs { Shutdown, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Process }
+    binding: Binding, handler: (Message<T>) -> Result<(), Error> from { handler }, stopping: std.sync.Atomic<bool>
+) needs { Shutdown, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
     fails { Error } {
     let capacity = binding.policy.capacity()
+    if binding.assigned_worker != binding.worker {
+        if binding.observe {
+            std.sys.Stdio.eprintln("${binding.service}.${binding.worker}: not subscribing to ${binding.topic}.${binding.subscription}")
+        }
+        while !Shutdown.requested()? { std.sys.Clock.sleep(std.time.millis(20)) }
+        return
+    }
     if capacity == 0 { fail .Invalid("invalid subscription capacity") }
     let client = nsq.Consumer.new([binding.endpoint.clone()], binding.physical(binding.topic),
         binding.physical(binding.subscription), capacity) ?? fail Error.Invalid("invalid NSQ subscription")
@@ -161,7 +215,7 @@ priv fn intake<T: std.Json + std.Shareable>(
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let failed = false
         loop {
-            let next = try next_delivery(client, active, capacity)
+            let next = try next_delivery(client, active, capacity, !binding.worker.is_empty())
             if next.is_err() { failed = true; break }
             let .Ok(.Some(delivery)) = move next else { break }
             let running = active.fetch_add(1, .AcqRel)
@@ -177,18 +231,10 @@ priv fn intake<T: std.Json + std.Shareable>(
             }
             if inbox.try_send(move delivery).is_err() { failed = true; break }
         }
+        stopping.store(true, .Release)
         stopped.store(true, .Release)
         inbox.close()
-        let drained = std.sync.Latch.new(1)
-        let guard = fork {
-            if !drained.wait_timeout(std.time.millis(5000)) {
-                std.sys.Stdio.eprintln("Pub/Sub handler drain deadline exceeded")
-                std.sys.Process.exit(1)
-            }
-        }
         for worker in move workers { worker.join_ok() }
-        drained.count_down()
-        guard.join_ok()
         if failed { fail Error.Unavailable("subscription intake stopped unexpectedly") }
     }
 }

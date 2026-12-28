@@ -39,5 +39,5 @@ regular expressions, compiler correctness, unbounded liveness or external IAM.
 | policy-origin | sdk/internal/apppolicy/report.blood:224 | Trace the deciding tag to its domain or override and the precise expression through JSON escapes. |
 | policy-operation | bin/discovery/policy.blood:9 | Publish violations point at the actual usage, not a topic declaration or an alias; names alone authorize no writes. |
 | policy-replay | sdk/internal/apppolicy/report.blood:271 | Repeating judgement or removing and restoring a publish edge does not accumulate or retain obsolete results. |
-| policy-reload | cli/pubsub/daemon/session.blood:77 | Only stable current edits may replace findings. Invalid structural edits preserve the last checked model until repair. |
-| policy-delivery | cli/pubsub/daemon/session.blood:125 | Policy results do not stop a valid Run, restart for descriptive edits, create a grant or change whether an authorized message can be acknowledged. |
+| policy-reload | cli/pubsub/daemon/session.blood:76 | Only stable current edits may replace findings. Invalid structural edits preserve the last checked model until repair. |
+| policy-delivery | cli/pubsub/daemon/reload.blood:58 | Policy results do not stop a valid Run, restart for descriptive edits, create a grant or change whether an authorized message can be acknowledged. |

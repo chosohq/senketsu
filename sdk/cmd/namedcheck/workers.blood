@@ -1,0 +1,368 @@
+namespace namedcheck
+
+const DISPATCH: str = "mailer.fulfillment"
+const STANDBY: str = "mailer.reconciler"
+const AUDIT: str = "mailer.fulfilment"
+
+const ONLY: str = r#"{
+    "name":"mailer", "api":false,
+    "workers":{
+        "reconciler":{"bin":"standby","instances":"one"},
+        "fulfillment":{"bin":"dispatch","args":["delivery"],"shutdown_timeout":"12s"}
+    }
+}"#
+
+priv const RECEIPT: str = r#"
+fn receipt() -> senketsu.pubsub.Subscription<onboarding.SignupEvent> {
+    senketsu.pubsub.Subscription.new(new_users(), "welcome")
+}
+
+fn received(msg: senketsu.pubsub.Message<onboarding.SignupEvent>) -> Result<(), senketsu.pubsub.Error>
+    needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("receipt, ${msg.data.user_id}\n") ?? return .Err(.Handler("receipt failed"))
+    .Ok(())
+}
+"#
+
+fn Check.manifest(c: Check, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write("${c.app()}/mailer/senketsu.service.json", text)?
+}
+
+fn Check.assign(c: Check) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${c.app()}/mailer/events.blood"
+    let events = read(path)?
+    write(path, events.replace("\"send-welcome\")", "\"send-welcome\").worker(\"fulfillment\")"))?
+    c.manifest(ONLY)?
+}
+
+fn Check.await_unit(c: Check, name: str, state: str, old: u32 = 0) -> Unit needs { Host } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + 240_000_000_000
+    loop {
+        let output = std.sys.Process.run_status(c.cmd(["status", "--json"]))?
+        let status = std.json.decode<Status>(output.stdout) ?? fail std.sys.io(.Invalid, output.stderr)
+        let current = status.unit(name)?
+        if current.state == state && current.pid != .Some(old) {
+            std.sys.Stdio.eprintln(std.json.encode(current))
+            return current
+        }
+        require(std.sys.Clock.now() < end && (state != "active" || current.state != "failed" || old != 0),
+            "expected $name $state; ${output.stdout}")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+fn Unit.process(u: Unit) -> u32 fails { std.sys.IoError } {
+    u.pid ?? fail std.sys.io(.Invalid, "missing pid ${u.name}")
+}
+
+fn Check.pause(c: Check, name: str, pause: bool) needs { Host } fails { std.sys.IoError } {
+    let _ = c.call(["pubsub", if pause { "pause" } else { "resume" }, "signups", name.clone(), "--confirm"])?
+}
+
+fn Check.rpc(c: Check, name: str, unit: str, code: u16 = 200) -> str needs { Host } fails { std.sys.IoError } {
+    let s = c.status()?
+    let base = s.mcp[..s.mcp.len() - 4]
+    let body = "{\"workspace\":{\"appRoot\":${std.json.encode(c.app())}},\"unit\":${std.json.encode(unit)}}"
+    http_call(http.ClientRequest.post("$base/encore.daemon.v3.Workspaces/$name").with_json_body(body), code)?
+}
+
+priv fn process_config(c: Check, u: Unit, app: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pid = u.process()?
+    let path = std.sys.Fs.read_link("/proc/$pid/exe")?
+    require(path.starts_with("${c.data}/") && path.ends_with("/service-mailer/service-${u.worker}/service") &&
+        u.service == "mailer" && u.name == "mailer.${u.worker}" && u.port.is_none() && !u.instance.is_empty(), "worker executable")?
+    let vars = (std.sys.Fs.read_text("/proc/$pid/environ") ?? fail std.sys.io(.Invalid, "environment")).split("\0")
+    require(vars.contains("SENKETSU_SERVICE=mailer") && vars.contains("SENKETSU_WORKER=${u.worker}") &&
+        vars.contains("SENKETSU_SERVICE_INSTANCE_ID=${u.instance}") && vars.contains("SENKETSU_SERVICE_USERS=$app/users") &&
+        vars.contains("SENKETSU_SERVICE_MAILER=$app/mailer") && !vars.any({ v => v.starts_with("PORT=") ||
+            v.starts_with("SENKETSU_LISTEN_ADDR=") }), "wrong process environment")?
+    let .Some(raw) = vars.find({ v => v.starts_with("SENKETSU_PUBSUB_BINDING=") }) else { fail std.sys.io(.Invalid, "missing runtime") }
+    require(raw.contains("\"publish\":false") && raw.contains("\"assigned_worker\":\"fulfillment\"") &&
+        raw.contains("\"worker\":\"${u.worker}\""), "service grants or worker selection")?
+    if u.name == DISPATCH {
+        require(raw.contains("\"shutdown_timeout_ms\":12000") &&
+            (std.sys.Fs.read_text("/proc/$pid/cmdline") ?? "").split("\0").contains("delivery"), "dispatch args")?
+    }
+    let sockets = Set.new<str>()
+    for entry in std.sys.Fs.list("/proc/$pid/fd")? {
+        let fd = std.sys.Fs.read_link("/proc/$pid/fd/${entry.name}") ?? continue
+        if fd.starts_with("socket:[") { let _ = sockets.insert(fd) }
+    }
+    for table in ["tcp", "tcp6"] {
+        for row in (std.sys.Fs.read_text("/proc/$pid/net/$table") ?? fail std.sys.io(.Invalid, "TCP table")).lines() {
+            let fields: Vec<str> = []
+            for item in row.split(" ") { if !item.is_empty() { fields.push(item.clone()) } }
+            if fields.len() < 10 || fields[3] != "0A" { continue }
+            require(!sockets.contains("socket:[${fields[9]}]"), "worker owns a TCP listener")?
+        }
+    }
+}
+
+fn processed(log: str, id: str, channel: str, owner: Unit, trace: str = "") fails { std.sys.IoError } {
+    let seen: u64 = 0
+    for line in log.lines() {
+        let e = std.json.decode<Event>(line) ?? continue
+        if e.id != id || e.operation != "process" || e.subscription != channel { continue }
+        require(e.status == "handled" && e.provider == "nsq" && e.service == "mailer" && e.topic == "signups" &&
+            e.attempt == 1 && e.worker == owner.worker && e.process_id == owner.instance &&
+            (trace.is_empty() || e.traceparent == trace), "wrong process handled $id")?
+        seen += 1
+    }
+    require(seen == 1, "expected exactly one observed handler for $id $channel")?
+}
+
+fn Check.authority(c: Check) needs { Host } fails { std.sys.IoError } {
+    c.assign()?
+    let path = "${c.app()}/mailer/standby/main.blood"
+    let start = r#"let binding = senketsu.pubsub.Binding.load()?
+        let local = provide { senketsu.pubsub.Runtime.Local(binding) } {
+            mailer.new_users().publish(onboarding.SignupEvent { user_id: "background" })?
+        }
+        let peer = senketsu.env.service("users") ?? fail senketsu.pubsub.Error.Invalid("missing users")
+        let remote = provide { http.LiteralLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+            let req = http.ClientRequest.post("${peer.url}/signup/remote").with_timeout(.{ headers_ms: 120000, total_ms: 120000 })
+            let response = http.Client.execute(req) ?? fail senketsu.pubsub.Error.Invalid("request failed")
+            if response.status != 200 { fail senketsu.pubsub.Error.Invalid("wrong status") }
+            response.text() ?? fail senketsu.pubsub.Error.Invalid("invalid body")
+        }
+        std.sys.Fs.write(".sent", std.bytes.of_str("$local $remote")) ?? fail senketsu.pubsub.Error.Invalid("write failed")
+        senketsu.pubsub.run_worker"#
+    write(path, read(path)?.replace("senketsu.pubsub.run_worker", start))?
+    c.eval("app.service_links.size()", "service:mailer", ("int", "1"))?
+    c.eval("self.access", "resource_link:mailer->pubsub_topic:signups", ("Access", "\"WRITE\""))?
+    let client = c.start("none()")?
+    let (ids, owner, sibling, users) = {
+        errdefer client.abort()
+        let _ = c.call(["run", "warm", "mailer"])?
+        let owner = c.await_unit(DISPATCH, "active")?
+        let sibling = c.await_unit(STANDBY, "active")?
+        let file = "${c.app()}/mailer/.sent"
+        let end = std.sys.Clock.now() + 120_000_000_000
+        while !(std.sys.Fs.exists(file) ?? false) {
+            require(std.sys.Clock.now() < end, "worker did not publish and call users")?
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        let ids = read(file)?.split(" ")
+        require(ids.len() == 2 && ids[0] != ids[1] && ids.all({ id => id.len() == 20 }), "expected two independent SDK sends")?
+        let snapshot = c.status()?
+        let users = snapshot.unit("users")?
+        require(snapshot.unit("mailer")?.pid.is_none() && users.pid.is_some() && users.pid != sibling.pid, "worker discovery")?
+        for unit in [owner.clone(), sibling.clone()] {
+            let vars = std.sys.Fs.read_text("/proc/${unit.process()?}/environ") ?? fail std.sys.io(.Invalid, "environment")
+            require(vars.contains("\"publish\":true"), "worker grant missing")?
+        }
+        for id in ids { c.show(id, "signups", "acked")? }
+        let _ = c.call(["exec", "--", "publish", "not-an-entry"], "no checked publisher", "mailer")?
+        (ids, owner, sibling, users)
+    }
+    let logs = c.stop(move client)?
+    let publishers = [sibling, users]
+    for i in 0..ids.len() {
+        let source = publishers[i]
+        let trace = ""
+        for line in logs.lines() {
+            let event = std.json.decode<Event>(line) ?? continue
+            if event.operation != "publish" || event.id != ids[i] { continue }
+            require(event.status == "accepted" && event.worker == source.worker && event.process_id == source.instance &&
+                event.service == source.service, "publisher attribution")?
+            trace = event.traceparent.clone()
+        }
+        require(!trace.is_empty(), "missing producer trace")?
+        processed(logs, ids[i], "send-welcome", owner, trace)?
+    }
+}
+
+priv fn Check.check_workers(c: Check) needs { Host } fails { std.sys.IoError } {
+    for invalid in [ONLY.replace("fulfillment", "bad--role"), ONLY.replace("\"bin\":\"dispatch\"", "\"entry\":\"dispatch\""),
+        ONLY.replace("12s", "0ms"), ONLY.replace("\"instances\":\"one\"", "\"instances\":\"many\""),
+        ONLY.replace("\"api\":false", "\"api\":true"), ONLY.replace("\"api\":false", "\"api\":false,\"bin\":\"mailer\""),
+        ONLY.replace("\"api\":false", "\"api\":false,\"gateway\":{}"), r#"{"name":"mailer","api":false}"#] {
+        c.manifest(invalid)?
+        let _ = c.discover("ENC0010")?
+    }
+    c.manifest(ONLY)?
+    let _ = c.discover("ENC0053")?
+    c.assign()?
+    let path = "${c.app()}/mailer/events.blood"
+    let linked = read(path)?
+    write(path, linked.replace(".worker(\"fulfillment\")", ".worker(\"fulfillment\").worker(\"fulfillment\")"))?
+    let _ = c.discover("ENC0003")?
+    write(path, linked.replace(".worker(\"fulfillment\")", ".worker(std.text.ascii_lower_str(\"FULFILLMENT\"))"))?
+    let _ = c.discover("ENC0003")?
+    write(path, linked)?
+    c.manifest(ONLY.replace("fulfillment", "fulfilment"))?
+    let _ = c.discover("ENC0052")?
+    c.manifest(ONLY.replace("dispatch", "absent"))?
+    let _ = c.discover("has no bound runtime handler")?
+    c.manifest(ONLY)?
+    let text = c.discover()?
+    require(text.contains("\"entry\":\"mailer.dispatch.main\"") && text.contains("\"worker\":\"fulfillment\""), "checked worker")?
+    c.eval("self.workers", "service:mailer", ("list of string", "[\"fulfillment\",\"reconciler\"]"))?
+    c.eval("self.serves_traffic", "service:mailer", ("bool", "false"))?
+    c.eval("self.pubsub_subscription.worker", "resource:pubsub_subscription:signups.send-welcome", ("string", "\"fulfillment\""))?
+    c.eval("app.service_links.size()", "service:mailer", ("int", "0"))?
+}
+
+fn Check.workers(c: Check) needs { Host } fails { std.sys.IoError } {
+    let main = c.start("none()")?
+    let old = {
+        errdefer main.abort()
+        c.pause("send-welcome", true)?
+        c.publish("signups", "old")?
+    }
+    let _ = c.stop(move main)?
+    c.check_workers()?
+    let run = c.start("none()")?
+    let (dispatch, sent, pending, next) = {
+        errdefer run.abort()
+        let before = c.status()?
+        let app = before.app_port ?? fail std.sys.io(.Invalid, "app")
+        let sent = c.send("ada")?
+        c.show(old, "signups", "waiting", 0)?
+        c.show(sent.id, "signups", "waiting", 0)?
+        require(c.status()?.services.all({ u => u.state == "cold" }), "paused demand activated a role")?
+        c.pause("send-welcome", false)?
+        c.show(old, "signups", "acked")?
+        c.show(sent.id, "signups", "acked")?
+        let owner = c.await_unit(DISPATCH, "active")?
+        let sibling = c.await_unit(STANDBY, "active")?
+        process_config(c, owner, app)?
+        process_config(c, sibling, app)?
+        require(owner.pid != sibling.pid && c.status()?.unit("mailer")?.pid.is_none(), "wrong role startup")?
+        let _ = http_call(http.ClientRequest.get("$app/mailer/health"), 502)?
+        let _ = c.rpc("Stop", DISPATCH)?
+        require(c.await_unit(DISPATCH, "cold")?.held, "missing hold")?
+        let pending = c.publish("signups", "held")?
+        let _ = http_call(http.ClientRequest.get("$app/mailer/health"), 502)?
+        let _ = c.rpc("Retry", DISPATCH)?
+        c.show(pending, "signups", "waiting", 0)?
+        require(c.status()?.unit(STANDBY)?.pid == sibling.pid && c.status()?.unit(DISPATCH)?.held, "standby takeover")?
+        let _ = c.rpc("Restart", DISPATCH)?
+        let next = c.await_unit(DISPATCH, "active", owner.process()?)?
+        c.show(pending, "signups", "acked")?
+        let _ = c.call(["run", "stop-unit", "mailer"])?
+        let _ = c.await_unit(DISPATCH, "cold")?
+        let _ = c.await_unit(STANDBY, "cold")?
+        let _ = http_call(http.ClientRequest.get("$app/mailer/health"), 502)?
+        let _ = c.await_unit(DISPATCH, "active")?
+        let _ = c.await_unit(STANDBY, "active")?
+        require(c.status()?.session == before.session, "unexpected replacement")?
+        (owner, sent, pending, next)
+    }
+    let logs = c.stop(move run)?
+    processed(logs, old, "send-welcome", dispatch)?
+    processed(logs, sent.id, "send-welcome", dispatch, sent.traceparent)?
+    processed(logs, pending, "send-welcome", next)?
+    require(logs.contains("welcome, ada") && logs.contains("not subscribing"), "wrong callbacks")?
+    let _ = c.call(["daemon", "stop"])?
+    c.show(pending, "signups", "acked")?
+    let _ = c.rpc("Restart", DISPATCH, 400)?
+    let isolation = c.call(["test"])?
+    require(isolation.stderr.contains("signups.send-welcome worker fulfillment acked") &&
+        isolation.stderr.contains("temporary system session passed"), "missing isolated worker Test")?
+    c.show(pending, "signups", "acked")?
+    c.dual()?
+}
+
+priv fn Check.dual(c: Check) needs { Host } fails { std.sys.IoError } {
+    let mailer = "${c.app()}/mailer"
+    let main = read("$mailer/main.blood")?
+    let events = read("$mailer/events.blood")?
+    let mixed = ONLY.replace("\"api\":false", "\"bin\":\"mailer\"")
+    c.manifest(mixed)?
+    let job = "const RECORD: senketsu.cron.Job = senketsu.cron.Job.new(\"record-run\", \"/jobs/record\", .Every(\"1h\"))"
+    write("$mailer/events.blood", "$events\n$RECEIPT\n$job\n")?
+    write("$mailer/main.blood", main.replace("welcome(), send_welcome", "receipt(), received"))?
+    let _ = c.call(["daemon", "stop"])?
+    let first = c.start("none()", true, "default", .On, "", 2)?
+    let (a, b, id) = {
+        errdefer first.abort()
+        c.pause("welcome", true)?
+        let id = c.publish("signups", "mixed")?
+        let a = c.await_unit(DISPATCH, "active")?
+        require(c.status()?.unit("mailer")?.state == "cold", "assigned work woke main")?
+        c.pause("welcome", false)?
+        let b = c.await_unit("mailer", "active")?
+        require(b.port.is_some() && a.pid != b.pid, "mixed placement")?
+        c.fanout(id)?
+        let _ = c.await_unit("mailer", "cold")?
+        let _ = c.call(["cron", "trigger", "record-run", "--execution-id", "worker-control"], "HTTP 404")?
+        let woken = c.status()?
+        require(woken.unit("mailer")?.process()? != b.process()? && woken.unit(DISPATCH)?.pid == a.pid,
+            "cron did not target an independent replacement main")?
+        (a, b, id)
+    }
+    let logs = c.stop(move first)?
+    processed(logs, id, "send-welcome", a)?
+    processed(logs, id, "welcome", b)?
+    let dual = ONLY.replace("\"reconciler\":", "\"fulfilment\":{\"bin\":\"audit\"},\"reconciler\":")
+    let audit = read("$mailer/dispatch/main.blood")?.replace("mailer.dispatch", "mailer.audit")
+        .replace("mailer.welcome(), mailer.send_welcome", "mailer.receipt(), mailer.received")
+    std.sys.Fs.make_dir_all("$mailer/audit")?
+    write("$mailer/audit/main.blood", audit)?
+    write("$mailer/events.blood", "$events\n${RECEIPT.replace("\"welcome\")", "\"welcome\").worker(\"fulfilment\")")}")?
+    c.manifest(dual)?
+    let second = c.start("none()")?
+    let (left, right, sent) = {
+        errdefer second.abort()
+        c.pause("send-welcome", true)?
+        let sent = c.send("dual")?
+        let left = c.await_unit(DISPATCH, "active")?
+        let right = c.await_unit(AUDIT, "active")?
+        let standby = c.await_unit(STANDBY, "active")?
+        require(left.pid != right.pid && left.pid != standby.pid && right.pid != standby.pid, "shared worker")?
+        let paused = c.call(["pubsub", "show", sent.id.clone()])?.stdout
+        require(paused.contains("\"waiting\"") && paused.contains("\"acked\""), "independent queues")?
+        c.pause("send-welcome", false)?
+        c.fanout(sent.id)?
+        (left, right, sent)
+    }
+    let text = c.stop(move second)?
+    processed(text, sent.id, "send-welcome", left, sent.traceparent)?
+    processed(text, sent.id, "welcome", right, sent.traceparent)?
+    let isolation = c.call(["test"])?
+    require(isolation.stderr.contains("signups.send-welcome worker fulfillment acked") &&
+        isolation.stderr.contains("signups.welcome worker fulfilment acked"), "missing dual worker Test")?
+    c.fanout(sent.id)?
+    write("$mailer/main.blood", main)?
+    write("$mailer/events.blood", events)?
+    std.sys.Fs.remove("$mailer/audit/main.blood")?
+    c.manifest(ONLY)?
+    let removed = c.start("none()")?
+    let pending = {
+        errdefer removed.abort()
+        let _ = c.call(["pubsub", "queue", "signups", "welcome"], "unknown subscription")?
+        require(!c.call(["pubsub", "list"])?.stdout.contains("\"subscription\":\"welcome\""), "listed retired channel")?
+        let _ = c.call(["run", "restart", AUDIT], "NotFound")?
+        let pending = c.publish("signups", "after")?
+        let _ = c.await_unit(DISPATCH, "active")?
+        pending
+    }
+    let _ = c.stop(move removed)?
+    let _ = c.call(["daemon", "stop"])?
+    let history = c.call(["pubsub", "show", pending.clone()])?.stdout
+    require(history.contains("\"waiting\"") && history.contains("\"acked\""), "retired channel lost durable fan-out")?
+    write("$mailer/audit/main.blood", audit)?
+    write("$mailer/events.blood", "$events\n${RECEIPT.replace("\"welcome\")", "\"welcome\").worker(\"fulfilment\")")}")?
+    c.manifest(dual)?
+    let restored = c.start("none()")?
+    {
+        errdefer restored.abort()
+        c.fanout(pending)?
+        c.fanout(sent.id)?
+    }
+    let output = c.stop(move restored)?
+    require(output.contains("receipt, after") && !output.contains("welcome, after"), "replayed prior acknowledgement")?
+}
+
+priv fn Check.fanout(c: Check, id: str) needs { Host } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 180_000_000_000
+    loop {
+        let text = c.call(["pubsub", "show", id.clone()])?.stdout
+        let messages = std.json.decode<Vec<Message>>(text) ?? fail std.sys.io(.Invalid, text)
+        if messages.len() == 2 && messages.all({ m => m.id == id && m.state == "acked" && m.attempts == 1 &&
+            m.log.len() == 1 && m.log[0].outcome == "acked" }) { return }
+        require(std.sys.Clock.now() < until, "fan-out did not settle")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
