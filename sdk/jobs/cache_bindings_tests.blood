@@ -1,0 +1,105 @@
+namespace senketsu
+
+priv layer CacheBindingFixture(resource: Resource): ResourceBindings {
+    fn lookup(kind: str, name: str) -> Resource fails { InvalidPlan } {
+        if kind != resource.kind || name != resource.name { fail InvalidPlan { reason: "unbound resource" } }
+        resource.clone()
+    }
+}
+
+test "Redis bindings: named access resolves the declared cache and refuses unknown names" {
+    let binding = Resource { kind: "cache", name: "user-sessions", service: "accounts" }
+    provide { CacheBindingFixture(binding) } {
+        assert Cache.named("user-sessions")?.env_key() == "SENKETSU_CACHE_USER_SESSIONS"
+        assert (try Cache.named("sessions")) is .Err(InvalidPlan { reason: "unbound resource" })
+    }
+}
+
+test "Redis bindings: read-only ACL works without writer credentials and never falls back on failed authorization" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let admin = redis.Client.connect(cache_config(cache)?)?
+        defer admin.close()
+        let user = "reader-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        let password = std.enc.hex_str(std.sys.Random.bytes(16)?)
+        let _ = admin.cmd_strs(["ACL", "SETUSER", user.clone(), "on", ">$password", "+get", "+ttl", "+select",
+            "~senketsu:test-redis:$key"])?
+        defer { let _ = admin.cmd_strs(["ACL", "DELUSER", user.clone()])? }
+        let writer = cache.connect()?
+        defer writer.close()
+        writer.set(key, "saved", 60)?
+        let variable = "SENKETSU_CACHE__READ_TEST_REDIS"
+        let denied = channel_env(cache, url, "shop").set(variable, url.replace("://", "://$user:invalid@"))?
+        provide { std.sys.Env.Fixed(denied) } {
+            match move (try cache.read()) {
+                .Err(e) => assert e == .Unauthorized,
+                .Ok(unexpected) => { unexpected.close(); assert false },
+            }
+            let primary = cache.read_primary()?
+            defer primary.close()
+            assert primary.get(key)? == .Some("saved")
+        }
+        let restricted = url.replace("://", "://$user:$password@")
+        let only = std.sys.EnvMap.empty().set(variable, restricted)?
+        provide { std.sys.Env.Fixed(only) } {
+            let reader = cache.read()?
+            defer reader.close()
+            assert reader.get(key)? == .Some("saved")
+            assert (try reader.get("outside")) == .Err(.Unauthorized)
+            assert reader.ttl(key)? > 0 && reader.get(key)? == .Some("saved")
+            match move (try cache.read_primary()) {
+                .Err(e) => assert e == .MissingConfig,
+                .Ok(unexpected) => { unexpected.close(); assert false },
+            }
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty().set(cache.env_key(), restricted)?) } {
+            let primary = cache.read_primary()?
+            defer primary.close()
+            assert (try primary.get("outside")) == .Err(.Unauthorized)
+            assert primary.get(key)? == .Some("saved")
+        }
+    }
+}
+
+test "Redis bindings: primary fallback, scoped subscriptions and reconnect after reader disconnect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (_, key) = test_cache()
+        let binding = Resource { kind: "cache", name: "test-redis", service: "shop" }
+        let cache = provide { CacheBindingFixture(binding) } { Cache.named("test-redis")? }
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let admin = redis.Client.connect(cache_config(cache)?)?
+        defer admin.close()
+        let env = channel_env(cache, url, "reader")
+        let writer = provide { std.sys.Env.Fixed(env.clone()) } { cache.connect()? }
+        defer writer.close()
+        writer.set(key, "live", 60)?
+        let fallback = provide { std.sys.Env.Fixed(env.clone()) } { cache.read()? }
+        defer fallback.close()
+        assert fallback.get(key)? == .Some("live")
+        let name = "bound-${std.sys.Clock.wall().ns}"
+        let separator = if url.contains("?") { "&" } else { "?" }
+        let both = env.set("SENKETSU_CACHE__READ_TEST_REDIS", "$url${separator}client_name=$name")?
+        provide { std.sys.Env.Fixed(both) } {
+            let primary = cache.read_primary()?
+            defer primary.close()
+            assert primary.get(key)? == .Some("live") && channel_clients(mut admin, name)?.is_empty()
+            let reader = cache.read()?
+            defer reader.close()
+            let ids = channel_clients(mut admin, name)?
+            assert ids.len() == 1 && reader.get(key)? == .Some("live")
+            let sub = reader.subscriptions()?.subscribe([key.clone()])?
+            defer sub.close()
+            assert channel_clients(mut admin, name)?.len() == 2
+            assert writer.publish(key, "update")? == 1
+            let .Some(event) = sub.next() else { fail CacheError.Closed }
+            assert event.decode<str>()? == "update"
+            assert admin.cmd_strs(["CLIENT", "KILL", "ID", ids[0].clone()])? == .Int(1)
+            assert (try reader.get(key)) is .Err(.Connection) | .Err(.Closed)
+            let fresh = cache.read()?
+            defer fresh.close()
+            assert fresh.get(key)? == .Some("live")
+        }
+        assert channel_drained(mut admin, name)?
+    }
+}

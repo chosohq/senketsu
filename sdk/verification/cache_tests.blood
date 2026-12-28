@@ -2718,3 +2718,125 @@ test "proof cache-session-stuck" {
         assert_inputs("cache-session-diagnostics", 32, session_diagnostics_rule)
     }
 }
+
+priv fn cache_named_rule(i: u64) -> Observation {
+    let names = ["a", "a-b", "a--b"]
+    let binding = Resource { service: "shop", kind: if i < 9 { "cache" } else { "database" },
+        name: names[i / 3 % 3].clone() }
+    let name = names[i % 3]
+    let known = i < 9 && i % 3 == i / 3
+    provide { CacheBindingFixture(binding) } {
+        let result = try Cache.named(name)
+        let ok = match result {
+            .Ok(cache) => known && cache.name == name,
+            .Err(plan) => !known && plan.reason == "unbound resource",
+        }
+        observe(ok, !known)
+    }
+}
+
+priv fn cache_reader_routing_rule(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let profile = i % 3
+        let primary = i / 3 % 4
+        let reader = i / 12 % 7
+        let bad_name = i >= 84
+        let cache = Cache { name: if bad_name { "a_b" } else { "a-b" } }
+        let writers = ["", "redis://127.0.0.1:6380/0", "redis://127.0.0.1:6380/1", "bad"]
+        let readers = ["", "redis://127.0.0.1:6381/0", "redis://127.0.0.1:6381/1", "redis://remote:6381/0",
+            "redis://reader:pw@127.0.0.1:6381/0", ""]
+        std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", ["local", "external", "other"][profile])
+        std.sys.Env.Test.set("SENKETSU_CACHE__READ_A", "redis://other:6382/0")
+        if primary != 0 { std.sys.Env.Test.set("SENKETSU_CACHE_A_B", writers[primary]) }
+        if reader == 6 { std.sys.Env.Test.set_bytes("SENKETSU_CACHE__READ_A_B", b"\xff") ?? return .Violation }
+        else if reader != 0 { std.sys.Env.Test.set("SENKETSU_CACHE__READ_A_B", readers[reader]) }
+        let result = try cache_read_target(cache)
+        if profile == 2 { return observe(result is .Err(.InvalidConfig), true) }
+        if bad_name { return observe(result is .Err(.InvalidName), true) }
+        if primary == 0 && reader == 0 { return observe(result is .Err(.MissingConfig), true) }
+        let mismatch = primary != 0 && reader != 0 && (primary == 2) != (reader == 2)
+        let unsafe = profile == 1 && (primary == 2 || reader >= 2)
+        if primary == 3 || reader >= 5 || mismatch || unsafe { return observe(result is .Err(.InvalidConfig), true) }
+        let .Ok(target) = result else { return .Violation }
+        let db: u32 = if primary == 2 || reader == 2 { 1 } else { 0 }
+        let port: u16 = if reader == 0 { 6380 } else { 6381 }
+        observe(target.config.db == db && target.config.port == port &&
+            target.config.username == (if reader == 4 { "reader" } else { "" }) &&
+            target.config.read_timeout_ms == 5000 && target.config.write_timeout_ms == 5000, false)
+    }
+}
+
+priv fn cache_primary_port(cache: Cache, operation: u64) -> u16
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { CacheError } {
+    if operation == 0 {
+        let reader: CacheRead = cache.read_primary()?
+        defer reader.close()
+        return reader.subscriptions()?.config.port
+    }
+    if operation == 1 {
+        let writer = cache.connect()?
+        defer writer.close()
+        return writer.subscriptions()?.config.port
+    }
+    let pool = cache.pool(1)?
+    defer pool.close()
+    pool.subscriptions().config.port
+}
+
+priv fn cache_reader_authority_rule(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let primary = i % 2 == 1
+        if primary { std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2") }
+        if i / 2 % 3 == 1 { std.sys.Env.Test.set("SENKETSU_CACHE__READ_A", "redis://127.0.0.1:6381/0?protocol=2") }
+        if i / 2 % 3 == 2 { std.sys.Env.Test.set("SENKETSU_CACHE__READ_A", "bad") }
+        let listener = redis_listener() ?? return .Violation
+        defer std.sys.Net.close_quiet(move listener)
+        let port = try cache_primary_port(Cache { name: "a" }, i / 6)
+        observe(if primary { port == .Ok(6380) } else { port == .Err(.MissingConfig) }, !primary)
+    }
+}
+
+priv fn cache_reader_scope_rule(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let cache = Cache { name: "a-b" }
+        let mode = i % 4
+        let refused = i / 4 % 2 == 1
+        let app = i / 8 % 2 == 1
+        let key = if i < 16 { "k" } else { "senketsu:other:k" }
+        if app { std.sys.Env.Test.set("SENKETSU_REDIS_APP", "shop") }
+        if mode != 0 { std.sys.Env.Test.set("SENKETSU_CACHE_A_B", "redis://127.0.0.1:6380/0?protocol=2") }
+        if mode != 2 { std.sys.Env.Test.set("SENKETSU_CACHE__READ_A_B", "redis://127.0.0.1:6381/0?protocol=2") }
+        let selected: u16 = if mode < 2 { 6381 } else { 6380 }
+        let port: u16 = if !refused { selected } else if mode < 2 { 6380 } else { 6381 }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1 }) ?? return .Violation
+        defer std.sys.Net.close_quiet(move listener)
+        let result: Result<CacheRead, CacheError> = if mode == 3 { try cache.read_primary() } else { try cache.read() }
+        let ok = match move result {
+            .Err(e) => refused && e == .Connection,
+            .Ok(reader) => {
+                defer reader.close()
+                if refused { return .Violation }
+                let peer = std.sys.Net.accept(listener) ?? return .Violation
+                defer std.sys.Net.close_quiet(move peer)
+                let target = reader.subscriptions() ?? return .Violation
+                let prefix: Result<str, CacheError> = if app { .Ok("senketsu:channel:shop:0:senketsu:a-b:") } else { .Err(.MissingConfig) }
+                redis_reply(peer, redis_blob("v")) ?? return .Violation
+                target.config.port == selected && target.prefix == prefix && (try reader.get(key)) == .Ok(.Some("v")) &&
+                    (redis_received(peer) ?? return .Violation) == redis_frame(["GET", "senketsu:a-b:$key"])
+            },
+        }
+        observe(ok && std.sim.NetCtrl.open_socket_count() == 1, refused)
+    }
+}
+
+test "proof cache-named-binding" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("cache-named-binding", 18, cache_named_rule)
+        assert_inputs("cache-reader-routing", 168, cache_reader_routing_rule)
+        assert_inputs("cache-reader-authority", 18, cache_reader_authority_rule)
+        assert_inputs("cache-reader-scope", 32, cache_reader_scope_rule)
+    }
+}

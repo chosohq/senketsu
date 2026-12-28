@@ -7,7 +7,8 @@ import { select } from "./envset.mjs"
 const [compiler, directory, mode, compiled] = process.argv.slice(2)
 const types = {
   Database: { read: "read read_primary", write: "open pool" },
-  Cache: { "read write": "connect pool" },
+  ClickHouse: { read: "query prepare", write: "exec" },
+  Cache: { read: "read read_primary", "read write": "connect pool" },
   Bucket: {
     read: "attrs attrs_version exists download download_if_etag download_range download_range_if_match download_range_if_etag download_version download_version_range",
     write: "upload upload_with upload_if_absent upload_if_match upload_if_etag upload_stream replace_metadata_if_match replace_metadata_if_etag extend_retention release_expired_retention",
@@ -17,9 +18,18 @@ const types = {
   Secret: { read: "value optional read" },
   OptionalSecret: { read: "value" },
   Topic: { publish: "publish publish_batch publish_ordered" },
+  OrderedTopic: { publish: "publish publish_batch" },
   Subscription: { consume: "claim deliver deliver_renewing dead_letters replay release register register_filtered register_expression set_paused inspect" },
   Job: { run: "durable manual" },
 }
+const topicCodecs = {new:"json", protobuf:"protobuf", raw:"raw", utf8:"utf8"}
+const namedTypes = ["Database", "ClickHouse", "Bucket", "Cache", "Topic", "OrderedTopic"]
+const constructors = [
+  ...namedTypes.map(type => `senketsu.${type}.named`),
+  ...["Topic", "OrderedTopic"].flatMap(type =>
+    [...Object.keys(topicCodecs), "named_utf8", "named_raw", "named_protobuf", "exactly_once", "subscription"]
+      .map(method => `senketsu.${type}.${method}`))
+]
 const actions = new Map()
 for (const [type, groups] of Object.entries(types)) {
   for (const [permissions, methods] of Object.entries(groups)) {
@@ -191,42 +201,50 @@ function secretFields(body, binding, doc) {
   if (tags.length) resource.secret_tags = tags
 }
 
-function declaration(item, type, source, service, root) {
+function declaration(item, type, source, service, root, invoked) {
   const at = location(item)
-  const kind = type === "Job" ? "cron" : type === "OptionalSecret" ? "secret" : type.toLowerCase()
+  const kind = type === "Job" ? "cron" : type === "OptionalSecret" ? "secret" : type === "OrderedTopic" ? "topic" : type.toLowerCase()
   const doc = []
   if (kind === "secret") source = source.replace(/^\/\/\/([^\n]*)\n/gm, (_, line) => { doc.push(line.trim()); return "" })
   const fn = item.name.split(".").at(-1)
-  const match = source.match(/^(?:namespace [\w.]+;\s*)?(?:(?:pub|priv) )?fn (\w+)\(\)\s*->\s*senketsu\.(\w+)(?:<[\w.]+(?:<u8>)?>)?\s*\{([\s\S]*)\}$/)
+  const match = source.match(/^(?:namespace [\w.]+;\s*)?(?:(?:pub|priv) )?fn (\w+)\(\)\s*->\s*senketsu\.(\w+)(?:<([\w.]+(?:<u8>)?)>)?\s*(?:needs\s*\{\s*senketsu\.ResourceBindings\s*\}\s*fails\s*\{\s*senketsu\.InvalidPlan\s*\}\s*)?\{([\s\S]*)\}$/)
   if (item.kind !== "fn" || !match || match[1] !== fn || match[2] !== type) fail(at, "expected a top-level zero-argument resource binding")
-  const body = match[3].trim()
+  const body = match[4].trim()
   const resource = {kind, name: "", service}
   const binding = {symbol: item.name, type, at, service, resource, named: false}
-  const named = body.match(/^senketsu\.Database\.named\("([\w-]+)"\)$/)
-  if (type === "Database" && named) {
-    resource.name = named[1]
+  const called = method => invoked.has(`${item.name}:senketsu.${type}.${method}`)
+  if (kind === "topic") {
+    const payload = match[3]
+    binding.payload = /^[A-Z]/.test(payload) && !payload.includes(".") && !payload.startsWith("Vec<")
+      ? `${item.name.slice(0, item.name.lastIndexOf("."))}.${payload}` : payload
+  }
+  const named = body.match(/^senketsu\.(\w+)\.(named(?:_protobuf|_raw|_utf8)?)(?:<[\w.]+>)?\(\s*"([\w.-]+)"\s*\)\??$/)
+  if (namedTypes.includes(type) && /^senketsu\.\w+\.named/.test(body)) {
+    if (!named || named[1] !== type || !called(named[2])) fail(at, "expected a literal named reference without options")
+    resource.name = named[3]
     binding.named = true
+    if (kind === "topic") binding.codec = named[2].split("_")[1] ?? "json"
   } else if (kind === "secret") {
     secretFields(body, binding, doc.join("\n"))
   } else if (!service) {
     fail(at, "resource declaration outside a service")
-  } else if (type === "Topic") {
-    const topic = body.match(/^senketsu\.Topic\.(new|protobuf|raw|utf8)(?:<[\w.]+>)?\("([\w.-]+)"\)(\.exactly_once\(\))?$/)
-    resource.name = topic?.[2]
-    if (topic) {
-      const wire = {new:"json", protobuf:"protobuf", raw:"raw", utf8:"raw"}[topic[1]]
-      resource.detail = `${wire}:${topic[3] ? "confirmed" : "standard"}`
-    }
+  } else if (kind === "topic") {
+    const topic = body.match(/^senketsu\.(\w+)\.(new|protobuf|raw|utf8)(?:<[\w.]+>)?\(\s*"([\w.-]+)"\s*\)(\.exactly_once\(\))?$/)
+    if (!topic || topic[1] !== type || !called(topic[2])) fail(at, "expected a direct literal topic constructor")
+    resource.name = topic[3]
+    binding.codec = topicCodecs[topic[2]]
+    const wire = binding.codec === "utf8" ? "raw" : binding.codec
+    resource.detail = `${wire}:${topic[4] ? "confirmed" : "standard"}${type === "OrderedTopic" ? ":ordered" : ""}`
   } else if (type === "Subscription") {
-    const sub = body.match(/^([\w.]+)\(\)\.subscription\("([\w-]+)"\)$/)
+    const sub = body.match(/^([\w.]+)\(\)\??\.subscription\(\s*"([\w-]+)"\s*\)$/)
     resource.name = sub?.[2]
     binding.topic = sub?.[1]
   } else {
     const fields = body.match(/^senketsu\.(\w+)\s*\{([\s\S]*)\}$/)
     if (!fields || fields[1] !== type) fail(at, "expected a direct literal constructor")
     const options = new Map()
-    const allowed = {Database:["migrations"], Bucket:["versioned", "object_retention"], Job:["path", "schedule", "run_in_local"]}
-    const field = /\s*(\w+)\s*:\s*(?:"([a-zA-Z0-9_./* -]+)"|(true|false))\s*(,|$)/y
+    const allowed = {Database:["migrations"], ClickHouse:["migrations", "port"], Bucket:["versioned", "object_retention", "storage_class", "public_base_url"], Job:["path", "schedule", "run_in_local"]}
+    const field = /\s*(\w+)\s*:\s*(?:"([a-zA-Z0-9_./* -]+)"|(true|false)|([0-9]+)|\.(Standard|Infrequent|Cold|Auto)|\.Some\("(https:\/\/[a-zA-Z0-9_./:-]+)"\))\s*(,|$)/y
     let pos = 0
     while (fields[2].slice(pos).trim()) {
       field.lastIndex = pos
@@ -234,10 +252,22 @@ function declaration(item, type, source, service, root) {
       if (!option || (option[1] !== "name" && !allowed[type]?.includes(option[1])) || options.has(option[1])) {
         fail(at, "expected unique literal resource options")
       }
-      options.set(option[1], option[2] ?? (option[3] === "true"))
+      const [, key, text, flag, number, storage, url] = option
+      if (key === "port") {
+        if (!number || Number(number) < 1 || Number(number) > 65535) fail(at, "invalid ClickHouse port")
+        options.set(key, Number(number))
+      } else if (key === "storage_class" && storage) options.set(key, storage)
+      else if (key === "public_base_url" && url) options.set(key, url)
+      else if (text !== undefined || flag !== undefined) options.set(key, text ?? (flag === "true"))
+      else fail(at, "unexpected resource option")
       pos = field.lastIndex
     }
     resource.name = options.get("name")
+    if (type === "ClickHouse" && options.has("port")) resource.port = options.get("port")
+    if (type === "Bucket" && options.size > 1) {
+      options.delete("name")
+      resource.bucket = {versioned:false, object_retention:false, storage_class:"Standard", ...Object.fromEntries(options)}
+    }
     if (type === "Job") {
       if (!options.get("path")?.startsWith("/") || !options.get("schedule")) fail(at, "expected cron path and schedule")
       resource.detail = options.get("schedule")
@@ -255,10 +285,14 @@ function declaration(item, type, source, service, root) {
 
 function validateName({type, at, resource}) {
   const pattern = {
-    Secret:/^[a-zA-Z_]\w*$/, OptionalSecret:/^[a-zA-Z_]\w*$/, Database:/^[a-z](?:[a-z0-9_]*[a-z0-9])?$/, Topic:/^[a-z](?:[a-z0-9.-]*[a-z0-9])?$/,
-  }[type] ?? label
+    Secret:/^[a-zA-Z_]\w*$/, OptionalSecret:/^[a-zA-Z_]\w*$/, Database:/^[a-z](?:[a-z0-9_]*[a-z0-9])?$/, ClickHouse:/^[a-z](?:[a-z0-9_-]*[a-z0-9])?$/,
+    Topic:/^[a-z](?:[a-z0-9.-]*[a-z0-9])?$/,
+  }[type === "OrderedTopic" ? "Topic" : type] ?? label
   if (resource.name.length > 63 || !pattern.test(resource.name) ||
-      (type === "Database" && resource.name.startsWith("senketsu_"))) fail(at, "invalid or nonliteral resource name")
+      (type === "Database" && ["template0","template1"].includes(resource.name)) ||
+      (["Database","ClickHouse","Cache"].includes(type) && /^(?:senketsu|encore)[_-]/.test(resource.name))) {
+    fail(at, "invalid or nonliteral resource name")
+  }
 }
 
 function sourceLocation(item, body, index) {
@@ -271,11 +305,15 @@ function analyze() {
   if (root !== "." && !/^[a-zA-Z0-9_/-]+$/.test(root)) fail("ROOT", "expected a local application directory")
   const {packages, production} = workspace(root)
   const {app, services, owner, roots} = manifest(root, packages)
+  for (const method of blood("map", "--sig", "sdk/clickhouse").sigs) {
+    if (method.visibility === "pub" && ["senketsu.ClickHouse.prepare_exec", "senketsu.ClickHouse.insert"].includes(method.name)) {
+      actions.set(method.name, ["write"])
+    }
+  }
   const callers = (names, kind) => symbols(names, "--callers", "--kind", kind)
     .flatMap(result => result.callers.filter(production).map(c => ({...c, target:result.target})))
   const refs = callers(Object.keys(types).map(t => `senketsu.${t}`), "types")
-  const methods = callers([...actions.keys(), "senketsu.Database.named", "senketsu.Topic.new", "senketsu.Topic.utf8",
-    "senketsu.Topic.raw", "senketsu.Topic.protobuf", "senketsu.Topic.exactly_once", "senketsu.Topic.subscription",
+  const methods = callers([...actions.keys(), ...constructors,
     "senketsu.Catalog.resolve", "senketsu.Catalog.client", "senketsu.Catalog.resolve_peer"], "all")
   const invoked = new Set(methods.map(m => `${m.name}:${m.target}`))
   const sources = names => new Map(symbols(names).map(x => [x.name, x.text]))
@@ -287,17 +325,11 @@ function analyze() {
     return `${r.kind}:${scope}:${r.name.replaceAll("_", "-")}`
   }
   for (const ref of refs) {
-    const binding = declaration(ref, ref.target.split(".")[1], text.get(ref.name), owner(ref, false), root)
+    const binding = declaration(ref, ref.target.split(".")[1], text.get(ref.name), owner(ref, false), root, invoked)
     bindings.set(ref.name, binding)
   }
   const calls = callers(bindings.keys(), "all")
-  for (const binding of bindings.values()) {
-    if (binding.named) continue
-    if (binding.topic) {
-      const topics = calls.filter(c => c.name === binding.symbol && bindings.get(c.target)?.type === "Topic")
-      if (topics.length !== 1) fail(binding.at, `unresolved subscription topic: ${binding.topic}`)
-      binding.resource.detail = bindings.get(topics[0].target).resource.name
-    }
+  function register(binding) {
     const id = key(binding.resource)
     const prior = resources.get(id)
     if (prior) {
@@ -310,17 +342,32 @@ function analyze() {
   const optional = [...bindings.values()].filter(b => b.type === "OptionalSecret")
   const checked = select(compiler, optional.map(b => b.resource.required_in), "local", "local")
   checked.forEach((match, i) => { if (match === null) fail(optional[i].at, "invalid required_in environment selector") })
+  for (const binding of bindings.values()) {
+    if (!binding.named && !binding.topic) register(binding)
+  }
   for (const b of bindings.values()) {
+    if (b.topic) continue
     validateName(b)
     if (b.resource.kind === "secret" && b.resource.service && resources.has(key({...b.resource, service:""}))) {
       fail(b.at, "secret name has multiple scopes")
     }
     if (b.named) {
       const target = resources.get(key(b.resource))
-      if (!target || target.resource.name !== b.resource.name) fail(b.at, "unresolved named resource")
+      if (!target || target.resource.name !== b.resource.name) fail(b.at, `unresolved named resource: ${b.type} ${b.resource.name}`)
+      if (target.type !== b.type || target.codec !== b.codec || target.payload !== b.payload) {
+        fail(b.at, `incompatible named topic ordering, encoding or payload; declared at ${target.at}`)
+      }
       b.resource = target.resource
     }
   }
+  for (const binding of bindings.values()) {
+    if (!binding.topic) continue
+    const topics = calls.filter(c => c.name === binding.symbol && bindings.get(c.target)?.resource.kind === "topic")
+    if (topics.length !== 1) fail(binding.at, `unresolved subscription topic: ${binding.topic}`)
+    binding.resource.detail = bindings.get(topics[0].target).resource.name
+    register(binding)
+  }
+  for (const b of bindings.values()) if (b.topic) validateName(b)
   const queues = queueNames([...resources.values()].map(b => b.resource))
   const bodies = sources([...calls, ...methods].map(c => c.name))
   const helpers = [...bodies].filter(([name, body]) => !bindings.has(name) && /^(?:namespace [\w.]+;\s*)?(?:priv )?fn /.test(body))
@@ -344,7 +391,7 @@ function analyze() {
     if (!matches.length) fail(location(call), "cannot attribute binding")
     for (const match of matches) {
       const suffix = body.slice(match.index + match[0].length)
-      const operation = suffix.match(/^\s*\(\s*\)\s*\.\s*(\w+)\s*\(/)?.[1]
+      const operation = suffix.match(/^\s*\(\s*\)\s*\??\s*\.\s*(\w+)\s*(?:<[\w.]+>)?\s*\(/)?.[1]
       const target = `senketsu.${binding.type}.${operation}`
       const at = sourceLocation(call, body, match.index)
       if (kind === "secret" && operation === "resource") continue
@@ -378,27 +425,46 @@ function analyze() {
     }
     fail(location(method), "unattributed SDK operation or indirect service lookup")
   }
-  const catalog = {app, services, resources:sorted([...resources.values()].map(b => b.resource)), uses:sorted([...uses.values()])}
+  const operations = new Map()
+  const readers = new Map()
+  for (const {service, kind, name, operation} of sites) {
+    if (kind === "bucket" || kind === "cache") {
+      operations.set(`${service}:${kind}:${name}:${operation}`, {service, kind, name, action:operation})
+    } else if (kind === "database" && operation.startsWith("read")) {
+      readers.set(`${service}:${name}:${operation}`, {service, kind, name, action:operation})
+    }
+  }
+  const source = {version:1, root, operations:sorted([...operations.values()])}
+  const catalog = {app, source, services, resources:sorted([...resources.values()].map(b => b.resource)), uses:sorted([...uses.values()])}
   if (mode === "--check") {
-    const other = JSON.parse(readFileSync(compiled, "utf8"))
+    const other = readManifest(compiled)
     const mismatch = at => fail(at, "compiled catalog does not match source permissions or ownership")
     const path = `${root}/senketsu.app.json`
     if (catalog.app !== other.app) mismatch(path)
-    const check = (field, identity, at) => {
-      if (!Array.isArray(other[field])) mismatch(path)
-      const ids = new Set(other[field].map(item => JSON.stringify(identity(item))))
-      for (const item of catalog[field]) {
+    const check = (field, identity, at, expected = catalog, supplied = other) => {
+      if (!Array.isArray(supplied[field])) mismatch(path)
+      const ids = new Set(supplied[field].map(item => JSON.stringify(identity(item))))
+      for (const item of expected[field]) {
         if (!ids.delete(JSON.stringify(identity(item)))) mismatch(at(item))
       }
-      if (other[field].length !== catalog[field].length) mismatch(path)
+      if (supplied[field].length !== expected[field].length) mismatch(path)
     }
     check("services", ({name, calls = []}) => ({name, calls:calls.sort()}), s => roots.get(s.name).at)
-    check("resources", ({kind, name, service, detail, secret_scope, required_in, secret_tags}) => ({
+    check("resources", ({kind, name, service, detail, bucket, port, secret_scope, required_in, secret_tags}) => ({
       kind, name, service, detail:["subscription","topic","cron"].includes(kind) ? detail : "",
       secret_scope:secret_scope ?? "", required_in:required_in ?? null, secret_tags:secret_tags ?? [],
+      port, bucket:bucket && sorted(Object.entries(bucket)),
     }), r => resources.get(key(r)).at)
     const use = ({service, kind, name, action}) => ({service, kind, name, action})
     check("uses", use, u => sites.find(site => JSON.stringify(use(site)) === JSON.stringify(u)).at)
+    source.readers = sorted([...readers.values()])
+    if ("source" in other) {
+      if (other.source?.root !== root || other.source.version !== 1) mismatch(path)
+      const site = u => sites.find(s => s.service === u.service && s.kind === u.kind && s.name === u.name && s.operation === u.action).at
+      check("operations", use, site, source, other.source)
+      if ("readers" in other.source) check("readers", use, site, source, other.source)
+    }
+    console.log(JSON.stringify({...other, source}))
     return
   }
   if (mode === "--locations") {

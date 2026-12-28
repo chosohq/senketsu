@@ -72,7 +72,7 @@ Reversible migration models check the native selector, sparse step planner, pref
 | sql-pg-cli-action | bin/postgres:41 | One database and exactly one action for migrate, no actions for inspection, counts only by equals, bounded targets and review tokens only for set. |
 | sql-pg-cli-scope | bin/postgres:65 | Only loopback checkout-managed declared databases and local namespace targets are admitted; no arbitrary connection, database or migration-directory overrides. |
 | sql-pg-cli-ownership | bin/postgres:114 | A stopped namespace requires exclusive run ownership and an unused local volume; a running one requires a matching managed session and database. |
-| sql-pg-cli-pending | bin/senketsu:357 | Merely adding up or down SQL cannot trigger a watched restart and thereby apply pending migrations. |
+| sql-pg-cli-pending | bin/senketsu:354 | Merely adding up or down SQL cannot trigger a watched restart and thereby apply pending migrations. |
 | sql-pg-cli-mcp | sdk/cmd/pgcli/mcp.blood:31 | The opt-in stdio server scopes status and mutation to its selected database, requires confirmation for mutation and preserves target and review requirements. |
 | sql-explorer-input | sdk/database/explorer.blood:141 | Invalid JSON requests and bodies over 1 MiB return an error without executing database actions. |
 | sql-explorer-actions | sdk/database/explorer.blood:113 | Only tables, structure and rows are available by default, query and insert require allow_sql and unknown actions always fail. |
