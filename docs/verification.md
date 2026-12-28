@@ -32,6 +32,7 @@ they do not share a verdict.
 | [Delivery](../sdk/verification/delivery.md) | [Blood](../sdk/verification/delivery_tests.blood) | Publication, ordering, retry, fencing, acknowledgment, UTC jobs |
 | [Local broker](../sdk/verification/broker.md) | [Blood](../sdk/verification/broker_tests.blood) | Protobuf, attribute expressions, pause, structural journal and release |
 | [Embedded NSQ](../sdk/verification/nsq.md) | [Blood](../sdk/verification/nsq_tests.blood) | NSQ V2, private SQLite queues, control, delivery and recovery |
+| [Native JSON Pub/Sub](../sdk/verification/signups.md) | [Blood](../sdk/verification/signups_tests.blood) | Typed declarations, registration, scoped journals, NSQ envelope, delivery and session lifecycle |
 | [Pub/Sub operator](../sdk/verification/operator.md) | [Blood](../sdk/verification/operator_tests.blood) | Private checkout, consent, selectors, delivery administration and bounded history |
 | [Telemetry](../sdk/verification/telemetry.md) | [Blood](../sdk/verification/telemetry_tests.blood) | Context, spans, logs, redaction, metrics, OTLP and dashboard projections |
 | [Tools](../sdk/verification/tools.md) | [Blood](../sdk/verification/tools_tests.blood) | Runner, scaffolding, sessions, namespace forks, inspection, MCP, client and streaming RPC generation |

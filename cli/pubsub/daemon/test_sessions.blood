@@ -1,0 +1,242 @@
+namespace pubsubd
+
+struct Programs {
+    service: str,
+    publisher: str,
+    probe: str,
+    input: str,
+    expected: str,
+    repair: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Expectation {
+    input: str,
+    expected: str,
+}
+
+fn Programs.publish(programs: Programs, binding: senketsu.pubsub.Binding, probe: bool)
+    -> senketsu.pubsub.Event needs { std.sys.Process } fails { Error } {
+    let binary = if probe { programs.probe } else { programs.publisher }
+    let command = process(binary, binding, if probe { [] } else { [programs.input.clone()] })?
+    command.stdout = .Capture
+    command.stderr = .Capture
+    command.timeout_ns = 20_000_000_000
+    let output = std.sys.Process.run_status(command) ?? fail problem("publisher invocation failed")
+    let expected: u8 = if probe { 101 } else { 0 }
+    if !(output.status is .Code { code } && code == expected) || output.timed_out {
+        fail problem("unexpected publisher or service journal result")
+    }
+    let event = std.json.decode<senketsu.pubsub.Event>(output.stderr.trim()) ?? fail problem("missing publication event")
+    if event.operation != "publish" || event.id.len() != 20 || event.provider != "nsq" ||
+        event.status != "accepted" || event.topic != binding.topic || event.test_id != binding.test_id ||
+        std.log.SpanContext.parse_traceparent(event.traceparent).is_none() {
+        fail problem("publication was not observed on the assigned broker")
+    }
+    move event
+}
+
+priv fn before_delivery(b: nsq.Broker, binding: senketsu.pubsub.Binding, publication: senketsu.pubsub.Event)
+    needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let topic = binding.physical(binding.topic)
+    let channel = binding.physical(binding.subscription)
+    let queue = b.queue(topic, channel) ?? fail problem("cannot read the test queue")
+    if queue.total != 1 || queue.messages.len() != 1 || queue.messages[0].state != .Waiting ||
+        queue.messages[0].key != .Some(publication.id.clone()) || queue.messages[0].attempts != 0 {
+        fail problem("test publication was not waiting on its assigned channel")
+    }
+    let entry = b.message(queue.messages[0].id) ?? fail problem("test envelope inaccessible")
+    let stored = entry ?? fail problem("test envelope missing")
+    let description = senketsu.pubsub.describe(stored.body)
+    if description.key != .Some(publication.id.clone()) ||
+        description.attrs.lookup("encore_content_type") != .Some("application/json") ||
+        description.attrs.lookup("encore_traceparent") != .Some(publication.traceparent.clone()) {
+        fail problem("stored SDK envelope does not match the observed publication")
+    }
+    if binding.system {
+        let scoped = b.pending(.Some(publication.test_id.clone())) ?? fail problem("cannot read scoped work")
+        let other = b.pending(.Some("unrelated")) ?? fail problem("cannot read independent scope")
+        let all = b.pending() ?? fail problem("cannot read shared work")
+        if publication.test_id.is_empty() || scoped.len() != 1 || scoped[0].waiting != 1 || all.len() != 1 || !other.is_empty() {
+            fail problem("system work is attributed to the wrong test")
+        }
+    }
+}
+
+fn settled(b: nsq.Broker, scope_id: Option<str>, timeout_ms: u64, mut service: std.sys.IoChild) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    let quiet: Option<u64> = .None
+    let stuck: Option<u64> = .None
+    loop {
+        let work = b.pending(scope_id) ?? fail problem("system broker unavailable")
+        let now = std.sys.Clock.now()
+        if !work.is_empty() { quiet = .None }
+        else if quiet is .Some(since) {
+            if now - since >= 60_000_000 { return true }
+        } else { quiet = .Some(now) }
+        if !work.is_empty() && !work.any({ c => c.channel_active != 0 }) &&
+            (service.try_wait() ?? fail problem("cannot check test subscriber")).is_some() &&
+            !(b.channels() ?? fail problem("cannot check test channel")).any({ c => c.consumers != 0 }) {
+            if stuck is .Some(since) {
+                if now - since >= 2_000_000_000 { return false }
+            } else { stuck = .Some(now) }
+        } else { stuck = .None }
+        if now - start >= timeout_ms.saturating_mul(1_000_000) { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn assert_ack(b: nsq.Broker, id: str, channel: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let key = b.resolve(id) ?? fail problem("could not resolve test message")
+    let index = key ?? fail problem("test message was not committed")
+    let row = b.message(index) ?? fail problem("could not read test history")
+    let detail = row ?? fail problem("test message disappeared")
+    if detail.summary.key != .Some(id.clone()) || detail.summary.deliveries.len() != 1 {
+        fail problem("test message has the wrong identity or fanout")
+    }
+    let delivery = detail.summary.deliveries[0]
+    if delivery.channel != channel || delivery.state != .Acked || delivery.attempts != 1 ||
+        delivery.attempt_log.len() != 1 || delivery.attempt_log[0].outcome != .Some(.Acked) {
+        fail problem("expected one durable successful attempt")
+    }
+}
+
+priv fn Programs.rejected_assignment(programs: Programs, b: nsq.Broker, binding: senketsu.pubsub.Binding, id: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let invalid = binding.clone()
+    invalid.subscription = "unassigned"
+    let child = process(programs.service, invalid, [])?
+    let rejected = std.sys.spawn_io(child, .{
+        stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }) ?? fail problem("cannot start misassigned service")
+    {
+        errdefer rejected.abort()
+        if !settled(b, .Some("unrelated"), 1_000, mut rejected)? ||
+            settled(b, .None, 120, mut rejected)? {
+            fail problem("system settlement scoped the queued work incorrectly")
+        }
+        let start = std.sys.Clock.now()
+        if settled(b, .Some(id.clone()), 10_000, mut rejected)? ||
+            std.sys.Clock.now() - start >= 10_000_000_000 {
+            fail problem("missing failed-subscriber settlement result")
+        }
+    }
+    let status = rejected.close_exit() ?? fail problem("cannot reap misassigned service")
+    if !(status is .Code { code } && code != 0) { fail problem("misassigned service accepted a subscription") }
+}
+
+priv fn Programs.receive(programs: Programs, b: nsq.Broker, binding: senketsu.pubsub.Binding,
+    publication: senketsu.pubsub.Event)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Error } {
+    before_delivery(b, binding, publication)?
+    let cmd = process(programs.service, binding, [])?
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 45_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }) ?? fail problem("cannot start test service")
+    {
+        errdefer child.abort()
+        let scope_id: Option<str> = if binding.system { .Some(publication.test_id.clone()) } else { .None }
+        if !settled(b, scope_id, 30_000, mut child)? { fail problem("service failed to settle") }
+        assert_ack(b, publication.id, binding.physical(binding.subscription))?
+        std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Term.number()) ?? fail problem("cannot stop test service")
+    }
+    let output = child.close() ?? fail problem("cannot join test service")
+    if !(output.status is .Code { code: 0 }) || output.timed_out {
+        fail problem("test subscriber did not drain")
+    }
+    let event = std.json.decode<senketsu.pubsub.Event>(output.stderr.trim()) ?? fail problem("missing handler event")
+    if event.operation != "process" || event.provider != "nsq" || event.id != publication.id ||
+        event.attempt != 1 || event.status != "handled" || event.subscription != binding.subscription ||
+        event.service != binding.service || event.topic != binding.topic || event.traceparent != publication.traceparent ||
+        event.test_id != publication.test_id || output.stdout.trim() != programs.expected {
+        fail problem("handler observation did not match the actual publication")
+    }
+    std.sys.Stdio.eprintln("matched ${event.service} process ${event.subscription}: ${event.id}, attempt 1, handled and acked")
+}
+
+priv fn Programs.exercise(programs: Programs, b: nsq.Broker, r: Registration, endpoint: str, system: bool)
+    -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let producer = r.assign(endpoint, false)
+    let consumer = r.assign(endpoint, true)
+    producer.observe = true
+    consumer.observe = true
+    if system {
+        producer.system = true
+        producer.test_id = "2938eb44b9cf7a13"
+        consumer.system = true
+        r.configure(b)?
+    } else {
+        let channels = b.channels() ?? fail problem("cannot read explicit test server")
+        if !channels.is_empty() { fail problem("new instance server was not empty") }
+        producer.instance = "beta"
+        consumer.instance = "alpha"
+        b.create_channel(consumer.physical(r.topic), consumer.physical(r.subscription)) ??
+            fail problem("cannot provision isolated subscription")
+        let _ = programs.publish(producer, false)?
+        producer.instance = "alpha"
+    }
+    let publication = programs.publish(producer, false)?
+    if system { programs.rejected_assignment(b, consumer, publication.test_id)? }
+    programs.receive(b, consumer, publication)?
+    let negative = programs.publish(producer, true)?
+    if negative.id == publication.id { fail problem("publisher reused a message identity") }
+    programs.receive(b, consumer, negative)?
+    std.sys.Stdio.eprintln("service-only journal rejected after a distinct accepted send: exit 101")
+    publication.id.clone()
+}
+
+priv fn Programs.session(programs: Programs, opts: nsq.Options, registration: Registration)
+    -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll,
+        std.tasks.Tasks } fails { Error } {
+    let broker = nsq.Broker.open(opts) ?? fail problem("cannot create isolated test broker")
+    defer nsq.Broker.close(move broker)
+    let server = nsq.Server.bind(0) ?? fail problem("cannot bind isolated test broker")
+    defer nsq.Server.close(move server)
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let serving = fork { try server.serve(broker, stop, .Some(senketsu.pubsub.describe)) }
+        let result = try programs.exercise(broker, registration, server.endpoint(), !opts.dir.is_empty())
+        stop.store(true, .Release)
+        if serving.join_ok().is_err() { fail problem("test listener failed") }
+        result?
+    }
+}
+
+fn Plan.test_sessions(plan: Plan) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let cmd = plan.command(["test", plan.source.clone(), "--show-output"])
+    let _ = std.sys.Process.run(cmd) ?? fail problem("service tests failed")
+    let dir = std.r#test.TempDir.with_prefix("senketsu-system") ?? fail problem("cannot create test session")
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.path()
+    let entry = plan.registration.entry
+    let probe = "$root/probe"
+    plan.build("${entry[..entry.len() - 5]}.probe.main", probe)?
+    let spec = std.sys.command(probe)
+    spec.env = .Some([])
+    spec.args = ["--case"]
+    spec.timeout_ns = 5_000_000_000
+    let result = std.sys.Process.run(spec) ?? fail problem("could not read the application test case")
+    let expectation = std.json.decode<Expectation>(result.stdout) ?? fail problem("invalid application test case")
+    let programs = Programs {
+        service: "$root/service", publisher: "$root/publisher", probe,
+        input: expectation.input.clone(), expected: expectation.expected.clone(), repair: "$root/repair",
+    }
+    plan.build(entry, programs.service)?
+    plan.build(plan.publisher()?, programs.publisher)?
+    plan.build("pubsubd.repair.main", programs.repair)?
+    let _ = programs.session(nsq.Options {}, plan.registration)?
+    let system = nsq.Options { dir: "$root/pubsub" }
+    let id = programs.session(system, plan.registration)?
+    programs.recover("$root/recovery", plan.registration)?
+    let reopened = nsq.Broker.open(system) ?? fail problem("cannot reopen system broker")
+    defer nsq.Broker.close(move reopened)
+    assert_ack(reopened, id, plan.registration.subscription)?
+    std.sys.Stdio.eprintln("Pub/Sub: service journal, explicit shared memory and temporary system session passed")
+}

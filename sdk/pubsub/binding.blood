@@ -1,0 +1,86 @@
+namespace senketsu.pubsub
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Policy {
+    pub ack_deadline_ms: u64 = 30_000,
+    pub message_retention_ms: u64 = 604_800_000,
+    pub min_retry_backoff_ms: u64 = 10_000,
+    pub max_retry_backoff_ms: u64 = 600_000,
+    pub max_attempts: u16 = 100,
+    pub max_concurrency: Option<u64> = .None,
+}
+
+pub fn Policy.capacity(policy: Policy) -> u64 { policy.max_concurrency ?? 100 }
+
+pub fn Policy.check(policy: Policy) fails { Error } {
+    if policy.capacity() < 1 || policy.capacity() > 2_147_483_647 ||
+        policy.max_attempts < 1 || policy.max_attempts > 100 || policy.ack_deadline_ms == 0 ||
+        policy.ack_deadline_ms > 9_223_372_036_854 || policy.message_retention_ms == 0 ||
+        policy.message_retention_ms > 9_223_372_036_854 || policy.min_retry_backoff_ms > policy.max_retry_backoff_ms ||
+        policy.max_retry_backoff_ms > 9_223_372_036_854 { fail .Invalid("invalid subscription policy") }
+}
+
+fn Policy.backoff(policy: Policy, attempt: u32) -> u64 {
+    let count = std.num.min<u32>(attempt.saturating_sub(1), 31)
+    let delay = policy.min_retry_backoff_ms.saturating_mul(1 << count.to_u64())
+    std.num.min(std.num.min(delay, policy.max_retry_backoff_ms), 3_600_000)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Binding {
+    pub endpoint: str,
+    pub service: str,
+    pub topic: str,
+    pub subscription: str = "",
+    pub publish: bool = false,
+    pub policy: Policy = Policy {},
+    pub instance: str = "",
+    pub system: bool = false,
+    pub test_id: str = "",
+    pub observe: bool = false,
+}
+
+fn valid_test_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != 45 && c != 95 { return false }
+    }
+    true
+}
+
+pub fn Binding.check(binding: Binding) fails { Error } {
+    let addr = std.sys.SocketAddr.parse(binding.endpoint) ?? fail Error.Invalid("invalid NSQ endpoint")
+    if addr.port() == 0 || binding.endpoint != "127.0.0.1:${addr.port()}" || !valid_name(binding.service, false) ||
+        !valid_name(binding.topic, true) || binding.subscription.is_empty() && !binding.publish ||
+        !binding.subscription.is_empty() && !valid_name(binding.subscription, false) ||
+        !binding.instance.is_empty() && (binding.system || !valid_test_id(binding.instance)) ||
+        !binding.test_id.is_empty() && (!binding.system || !valid_test_id(binding.test_id)) {
+        fail .Invalid("invalid local Pub/Sub assignment")
+    }
+    binding.policy.check()?
+}
+
+pub fn Binding.load() -> Binding needs { std.sys.Env } fails { Error } {
+    let raw = std.sys.Env.var("SENKETSU_PUBSUB_BINDING") ?? fail Error.FailedPrecondition("no active Pub/Sub session")
+    let binding = std.json.decode<Binding>(raw) ?? fail Error.Invalid("invalid Pub/Sub configuration")
+    binding.check()?
+    move binding
+}
+
+pub fn Binding.physical(binding: Binding, name: str) -> str {
+    if binding.instance.is_empty() { return name.clone() }
+    let bound = "${name}__${binding.instance}"
+    if bound.len() <= 64 { return bound }
+    let hash_input = std.bytes.Bytes.new()
+    hash_input.push_str(bound)
+    hash_input.push_byte(255)
+    "enc_${std.text.fmt_hex_u64(std.crypto.siphash13(0, 0, hash_input.view_of()), 16)}"
+}
+
+fn Binding.assigned<T: std.Json>(binding: Binding, service: str, sub: Subscription<T>) -> bool {
+    service == binding.service && sub.topic.name == binding.topic && sub.name == binding.subscription &&
+        !binding.subscription.is_empty()
+}

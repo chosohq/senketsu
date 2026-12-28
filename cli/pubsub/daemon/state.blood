@@ -1,0 +1,109 @@
+namespace pubsubd
+
+struct State {
+    path: str,
+    fingerprint: str,
+}
+
+fn private_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.create_dir_mode(path, 0o700) catch {
+        e => if !(e.kind is .Exists) { fail problem("cannot create local state") }
+    }
+    let stat = std.sys.Fs.lstat(path) ?? fail problem("invalid local state")
+    if !(stat.kind is .Dir) || stat.mode & 0o777 != 0o700 || (std.sys.Fs.resolve(path) ?? "") != path {
+        fail problem("expected a private canonical state directory")
+    }
+}
+
+fn namespace_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+fn Plan.state(plan: Plan, name: str) -> State needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if !namespace_name(name) { fail problem("invalid namespace") }
+    let home = std.sys.Env.var("HOME") ?? fail problem("missing HOME")
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"
+    if !base.starts_with("/") || std.path.normalize(base) != base { fail problem("invalid data home") }
+    std.sys.Fs.make_dir_all(base) ?? fail problem("cannot create data home")
+    let private = "$base/senketsu/pubsub"
+    std.sys.Fs.make_dir_all("$base/senketsu") ?? fail problem("cannot create data root")
+    private_dir(private)?
+    let identity = "${plan.root}\0${plan.source}\0${plan.registration.entry}\0${plan.app}"
+    let key = std.enc.hex_str(std.crypto.sha256(identity))
+    private_dir("$private/$key")?
+    let path = "$private/$key/$name"
+    private_dir(path)?
+    State { path, fingerprint: std.enc.hex_str(std.crypto.sha256(plan.catalog)) }
+}
+
+fn State.put(s: State, name: str, value: str) needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.AtomicFile.create("${s.path}/$name", 0o600) ?? fail problem("cannot create session record")
+    file.write_all(value) catch { _ => { file.abort(); fail problem("cannot write session record") } }
+    file.commit() ?? fail problem("cannot commit session record")
+}
+
+fn State.read(s: State, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = "${s.path}/$name"
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail problem("no matching local session or grant")
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file) ?? fail problem("invalid session record")
+    if !(stat.kind is .File) || stat.mode & 0o777 != 0o600 || stat.nlink != 1 || stat.len > 4096 {
+        fail problem("unsafe session record")
+    }
+    let bytes = std.sys.Fs.read_exact_at(file, 0, stat.len) ?? fail problem("cannot read session")
+    std.text.from_utf8(bytes) ?? fail problem("invalid session encoding")
+}
+
+fn State.authorize(s: State) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if s.read("operator")? != s.fingerprint { fail problem("private operator disabled or application changed") }
+    operator_environment()?
+}
+
+fn operator_environment() needs { std.sys.Env } fails { Error } {
+    if (std.sys.Env.var("SENKETSU_SECURITY_PROFILE") ?? "local") != "local" ||
+        (std.sys.Env.var("SENKETSU_TARGET") ?? "self-hosted") != "self-hosted" ||
+        (std.sys.Env.var("SENKETSU_DEV") ?? "1") != "1" ||
+        (std.sys.Env.var("SENKETSU_DATA_MODE") ?? "mtls") != "mtls" {
+        fail problem("operator requires private local development")
+    }
+    for key in ["SENKETSU_PREVIEW_HOST", "SENKETSU_RUNTIME", "ENCORE_RUNTIME_CONFIG", "ENCORE_RUNTIME_CONFIG_PATH",
+                "ENCORE_INFRA_CONFIG_PATH", "SENKETSU_RUNTIME_SCOPE", "SENKETSU_RUNTIME_SHA256"] {
+        if std.sys.Env.var_bytes(key).is_some() { fail problem("operator unavailable for this environment") }
+    }
+    for key in ["SENKETSU_BIND_ALL", "SENKETSU_REDACT", "SENKETSU_SQL"] {
+        if std.sys.Env.var_bytes(key).is_some() && std.sys.Env.var(key) != .Some("0") {
+            fail problem("operator requires private local development")
+        }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Session {
+    fingerprint: str,
+    endpoint: str,
+    observer: bool,
+}
+
+fn State.live(s: State) -> Session needs { std.sys.Fs } fails { Error } {
+    let lease = std.sys.Fs.try_lock_path("${s.path}/run.lock") ?? fail problem("cannot check running session")
+    if move lease is .Some(lock) {
+        lock.release()
+        fail problem("no running session")
+    }
+    let active = std.json.decode<Session>(s.read("session")?) ?? fail problem("invalid session metadata")
+    if active.fingerprint != s.fingerprint { fail problem("application changed; restart the session") }
+    move active
+}
+
+fn Registration.configure(r: Registration, b: nsq.Broker) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = b.configure(r.topic, r.subscription, nsq.ChannelConfig {
+        wire: "json", max_attempts: .Some(r.max_attempts), retention_ms: r.message_retention_ms.to_i64(),
+        retry_ms: r.min_retry_backoff_ms.to_i64(), max_retry_ms: r.max_retry_backoff_ms.to_i64(),
+    }) ?? fail problem("cannot configure NSQ subscription")
+}

@@ -1,0 +1,133 @@
+namespace pubsubd
+
+fn process(binary: str, binding: senketsu.pubsub.Binding, args: Vec<str>) -> std.sys.Command fails { Error } {
+    binding.check() ?? fail problem("invalid local service assignment")
+    let cmd = std.sys.command(binary)
+    cmd.args = args.clone()
+    cmd.env = .Some(["SENKETSU_PUBSUB_BINDING=${std.json.encode(binding)}"])
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    move cmd
+}
+
+fn launch(binary: str, binding: senketsu.pubsub.Binding) -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    let cmd = process(binary, binding, [])?
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, options) ?? fail problem("could not start subscriber")
+}
+
+fn drain(move child: std.sys.IoChild) needs { std.sys.Process } fails { Error } {
+    let pid = child.pid().to_u64()
+    std.sys.Process.kill(pid, std.sys.Signal.Term.number()) ?? ()
+    let exit = child.wait_within(6_000_000_000) ?? .None
+    if exit.is_none() {
+        child.abort()
+        fail problem("subscriber drain deadline exceeded")
+    }
+    let status = child.close_exit() ?? fail problem("could not reap subscriber")
+    if !(status is .Code { code: 0 }) { fail problem("subscriber shutdown failed") }
+}
+
+fn Plan.exec(plan: Plan, state: State, args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if args.len() != 3 || args[0] != "--" || args[1] != "publish" || args[2].is_empty() {
+        fail problem("usage: exec [-n NAME] -- publish USER_ID")
+    }
+    let active = state.live()?
+    let binding = plan.registration.assign(active.endpoint, false)
+    binding.observe = active.observer
+    let cmd = process("${state.path}/publisher", binding, [args[2].clone()])?
+    cmd.timeout_ns = 30_000_000_000
+    let output = std.sys.Process.run_status(cmd) ?? fail problem("could not invoke publisher")
+    let .Code { code } = output.status else { fail problem("publisher did not exit normally") }
+    code
+}
+
+fn subscribed(broker: nsq.Broker, binding: senketsu.pubsub.Binding) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let channels = broker.channels() ?? fail problem("cannot inspect subscriber readiness")
+    channels.any({ c => c.topic == binding.topic && c.channel == binding.subscription && c.consumers > 0 })
+}
+
+priv fn await_start(broker: nsq.Broker, binding: senketsu.pubsub.Binding, mut child: std.sys.IoChild)
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    while !subscribed(broker, binding)? {
+        if (child.try_wait() ?? fail problem("cannot check subscriber")).is_some() ||
+            std.sys.Clock.now() - start > 10_000_000_000 {
+            fail problem("subscriber never connected to NSQ")
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn supervise(plan: Plan, state: State, broker: nsq.Broker, watcher: std.sys.SignalWatcher,
+    session: Session, cold: bool, failed: std.sync.Atomic<bool>)
+    needs { std.sys.Signals, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { Error } {
+    let binding = plan.registration.assign(session.endpoint, true)
+    binding.observe = session.observer
+    if cold {
+        state.put("session", std.json.encode(session))?
+        std.sys.Stdio.eprintln("Pub/Sub ready: ${session.endpoint}; subscriber idle")
+        loop {
+            if failed.load(.Acquire) { fail problem("NSQ listener stopped") }
+            if (std.sys.Signals.wait(watcher, .Some(50_000_000)) ?? fail problem("cannot wait for shutdown")).is_some() { return }
+            let pending = broker.pending() ?? fail problem("cannot inspect queued work")
+            if pending.any({ c => c.topic == binding.topic && c.channel == binding.subscription && c.waiting > 0 }) { break }
+        }
+    }
+    let child = launch("${state.path}/service", binding)?
+    {
+        errdefer child.abort()
+        await_start(broker, binding, mut child)?
+        if !cold { state.put("session", std.json.encode(session))? }
+        std.sys.Stdio.eprintln("Pub/Sub ready: ${session.endpoint}; ${binding.service} subscribed to ${binding.topic}.${binding.subscription}")
+        loop {
+            if failed.load(.Acquire) { fail problem("NSQ listener stopped") }
+            if (child.try_wait() ?? fail problem("cannot check service")).is_some() { fail problem("subscriber stopped") }
+            if (std.sys.Signals.wait(watcher, .Some(50_000_000)) ?? fail problem("cannot wait for shutdown")).is_some() { break }
+        }
+    }
+    drain(move child)?
+}
+
+fn Plan.run(plan: Plan, state: State, invocation: Invocation)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
+            std.sys.Process, std.tasks.Tasks } fails { Error } {
+    let lock = std.sys.Fs.try_lock_path("${state.path}/run.lock") ?? fail problem("cannot lock session")
+    let .Some(owner) = move lock else { fail problem("already running in this namespace") }
+    defer owner.release()
+    std.sys.Fs.remove("${state.path}/session") ?? ()
+    defer std.sys.Fs.remove("${state.path}/session") ?? ()
+    state.put("operator", "")?
+    plan.build(plan.registration.entry, "${state.path}/service")?
+    plan.build(plan.publisher()?, "${state.path}/publisher")?
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) ?? fail problem("cannot watch for shutdown")
+    defer watcher.close() ?? ()
+    let broker = nsq.Broker.open(.{ dir: state.path.clone() }) ?? fail problem("cannot open private NSQ store")
+    defer nsq.Broker.close(move broker)
+    plan.registration.configure(broker)?
+    if std.sys.Env.var("SENKETSU_PUBSUB") == .Some("1") {
+        operator_environment()?
+        state.put("operator", state.fingerprint)?
+    }
+    let server = nsq.Server.bind(0) ?? fail problem("cannot start local NSQ listener")
+    defer nsq.Server.close(move server)
+    let session = Session { endpoint: server.endpoint(), fingerprint: state.fingerprint.clone(), observer: invocation.observe }
+    let stop = std.sync.Atomic.new(false)
+    let failed = std.sync.Atomic.new(false)
+    scope {
+        let task = fork {
+            let result = try server.serve(broker, stop, .Some(senketsu.pubsub.describe))
+            failed.store(result.is_err(), .Release)
+        }
+        let served = try supervise(plan, state, broker, watcher, session, invocation.cold, failed)
+        stop.store(true, .Release)
+        task.join_ok()
+        served?
+        if failed.load(.Acquire) { fail problem("NSQ listener failed") }
+    }
+}

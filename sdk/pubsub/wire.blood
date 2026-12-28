@@ -1,0 +1,115 @@
+namespace senketsu.pubsub
+
+pub const MAX_MESSAGE_BYTES: u64 = 10_485_760
+
+fn message_id() -> str needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be((std.sys.Clock.wall().ns / 1_000_000_000).to_u32())
+    bytes.push_bytes(std.sys.Random.bytes(8) ?? fail Error.Unavailable("message identity unavailable"))
+    let alphabet = "0123456789abcdefghijklmnopqrstuv"
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let bits: u64 = 0
+    for b in bytes.view_of() {
+        n = (n << 8) | b.to_u64()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            out.push_byte(alphabet.byte((n >> bits) & 31))
+        }
+        n = n & ((1 << bits) - 1)
+    }
+    if bits > 0 { out.push_byte(alphabet.byte(n << (5 - bits))) }
+    out.to_str() ?? fail Error.Invalid("invalid message id")
+}
+
+@derive(std.Json)
+priv struct Header {
+    id: str,
+    attrs: Map<str, str>,
+    body_base64: Option<str>,
+    ordering_key: Option<str>,
+}
+
+fn size_check(size: u64) fails { Error } {
+    if size > MAX_MESSAGE_BYTES { fail .Invalid("encoded publication is $size bytes, limit is $MAX_MESSAGE_BYTES bytes") }
+}
+
+fn seal(id: str, payload: [u8], attrs: Map<str, str>) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":${std.json.encode(id)},\"attrs\":${std.json.encode(attrs)},\"body\":")
+    let cursor = std.json.Cursor.new(payload)
+    let raw = cursor.raw() ?? []
+    if !payload.is_empty() && raw.len() == payload.len() && (try std.bytes.validate_utf8(payload)).is_ok() {
+        out.push_bytes(payload)
+    } else {
+        out.push_str("null,\"body_base64\":\"${std.enc.base64_str(payload, .Standard)}\"")
+    }
+    out.push_byte(125)
+    size_check(out.len())?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn open_envelope(body: [u8], fallback: str, topic: str, published_ns: i64) -> Publication fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let header = std.json.decode_bytes<Header>(body) ?? {
+        bytes.push_bytes(body)
+        return Publication {
+            id: fallback.clone(), topic: topic.clone(), data: std.bytes.Bytes.into_vec(move bytes),
+            attributes: Map.new(), published_ns,
+        }
+    }
+    let data = if header.body_base64 is .Some(encoded) {
+        std.enc.base64_decode_vec(encoded, .Standard) ?? fail Error.Decode("invalid base64 message")
+    } else {
+        let cursor = std.json.Cursor.new(body)
+        if (cursor.get_field("body") ?? fail Error.Decode("invalid envelope")) is .Some(value) {
+            bytes.push_bytes(value.raw() ?? fail Error.Decode("invalid JSON body"))
+        } else {
+            bytes.push_str("null")
+        }
+        std.bytes.Bytes.into_vec(move bytes)
+    }
+    Publication {
+        id: header.id.clone(), topic: topic.clone(), data, attributes: header.attrs.clone(), published_ns,
+    }
+}
+
+fn test_field(test_id: str) -> str {
+    std.enc.base64_str(std.json.encode(test_id), .UrlNoPad)
+}
+
+fn test_id(attrs: Map<str, str>) -> Option<str> {
+    let field = attrs.lookup("encore_ctx_encore-test") ?? return .None
+    let bytes = std.enc.base64_decode_vec(field, .UrlNoPad) ?? return .None
+    let id = std.json.decode_bytes<str>(bytes) ?? return .None
+    if !valid_test_id(id) { return .None }
+    .Some(move id)
+}
+
+pub fn describe(body: [u8]) -> nsq.Description {
+    let item = open_envelope(body, "", "", 0) ?? return nsq.Description {}
+    if item.id.is_empty() { return nsq.Description {} }
+    let trace = item.attributes.lookup("encore_traceparent") ?? ""
+    let identity = std.log.SpanContext.parse_traceparent(trace)
+    nsq.Description {
+        key: .Some(item.id.clone()),
+        scope: test_id(item.attributes),
+        bytes: .Some(item.data.len()),
+        trace_id: if identity is .Some(ctx) { ctx.trace_id.to_hex() } else { "" },
+        attrs: item.attributes.clone(),
+    }
+}
+
+pub fn operator_message(json: str, attributes: Map<str, str>) -> (str, Vec<u8>)
+    needs { std.sys.Random } fails { Error } {
+    let doc = std.json.Doc.parse(json) ?? fail Error.Invalid("expected a JSON message")
+    for key in attributes.keys_view() {
+        if key.is_empty() || key.starts_with("encore_ctx_") || key.starts_with("encore_trace") {
+            fail .Invalid("invalid operator attribute")
+        }
+    }
+    let id = std.enc.hex_str(std.sys.Random.bytes(12) ?? fail Error.Unavailable("message identity unavailable"))
+    let bytes = seal(id, doc.root().raw_bytes(), attributes)?
+    (move id, move bytes)
+}

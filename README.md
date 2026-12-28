@@ -4,6 +4,8 @@ Declare services and infrastructure in Blood. Run them with local PostgreSQL, Re
 
 **Experimental, not a production release.** The SDK and example services are native [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). The CLI uses Bash and jq to supervise processes and Docker. Blood serves the local Nuxt and Nuxt UI dashboard as static files alongside the API. The project is independent of Encore, not a drop-in implementation of its managed platform.
 
+For a [database-free Pub/Sub application](examples/signups/README.md), run the native Blood signup service. It uses an embedded NSQ-compatible listener, not the PostgreSQL queue in the older storefront. It needs no Docker, installed `nsqd`, Redis, frontend build or cloud account.
+
 ## Run a service
 
 On Linux x86-64 with an AVX2-capable CPU, Clang 16+, OpenSSL 3 development headers (`libssl-dev` on Ubuntu), Bash, curl, jq and `flock`, install [Bun 1.5.0](https://bun.com/docs/installation) for the dashboard build:

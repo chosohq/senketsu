@@ -1,0 +1,62 @@
+namespace senketsu.pubsub
+
+@derive(std.Json)
+pub struct Event {
+    pub operation: str,
+    pub service: str,
+    pub topic: str,
+    pub subscription: str,
+    pub provider: str = "nsq",
+    pub id: str,
+    pub attempt: u32,
+    pub status: str,
+    pub traceparent: str,
+    pub test_id: str,
+}
+
+fn observe(binding: Binding, item: Publication, attempt: u32, status: str) needs { std.sys.Stdio } {
+    if !binding.observe { return }
+    let trace = item.attributes.lookup("encore_traceparent") ?? ""
+    let event = Event {
+        operation: if attempt == 0 { "publish" } else { "process" },
+        service: binding.service.clone(), topic: item.topic.clone(),
+        subscription: if attempt == 0 { "" } else { binding.subscription.clone() },
+        id: if valid_test_id(item.id) { item.id.clone() } else { "" }, attempt, status: status.clone(),
+        traceparent: if std.log.SpanContext.parse_traceparent(trace).is_some() { trace.clone() } else { "" },
+        test_id: if binding.system { test_id(item.attributes) ?? "" } else { "" },
+    }
+    std.sys.Stdio.eprintln(std.json.encode(event))
+}
+
+priv fn journal_error(binding: Binding) -> Error {
+    if binding.system { return .Unimplemented("system tests deliver to services; wait for settlement") }
+    .FailedPrecondition("there is no current service test")
+}
+
+pub layer Runtime.Local(binding: Binding): Runtime
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    fn send(topic: str, move bytes: Vec<u8>, move attributes: Map<str, str>) -> str fails { Error } {
+        binding.check()?
+        if !binding.publish || topic != binding.topic { fail .FailedPrecondition("topic not granted") }
+        let id = message_id()?
+        let ctx = senketsu.Context.start(senketsu.RequestInfo {
+            service: binding.service.clone(), method: "PUBLISH", pattern: topic.clone(),
+        }) ?? fail Error.Unavailable("cannot start publish context")
+        attributes.insert("encore_traceparent", ctx.traceparent())
+        if !binding.test_id.is_empty() { attributes.insert("encore_ctx_encore-test", test_field(binding.test_id)) }
+        let item = Publication {
+            id: id.clone(), topic: topic.clone(), published_ns: std.sys.Clock.wall().ns, attributes, data: bytes,
+        }
+        let body = seal(id, item.data, item.attributes)?
+        let publisher = nsq.Publisher.new([binding.endpoint.clone()]) ?? fail Error.Invalid("invalid NSQ binding")
+        defer nsq.Publisher.close(move publisher)
+        let result = try publisher.publish(binding.physical(topic), body)
+        observe(binding, item, 0, if result.is_ok() { "accepted" } else { "unavailable" })
+        if result.is_err() { fail .Unavailable("NSQ publish was not acknowledged") }
+        id
+    }
+
+    fn published(_topic: str) -> Vec<Publication> fails { Error } { fail journal_error(binding) }
+    fn take(_topic: str, _subscription: str) -> Option<(Publication, u32)> fails { Error } { fail journal_error(binding) }
+    fn complete(_topic: str, _subscription: str, _success: bool) {}
+}

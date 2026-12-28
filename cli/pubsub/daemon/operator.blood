@@ -1,0 +1,211 @@
+namespace pubsubd
+
+@derive(std.Json)
+priv struct Attempt {
+    n: i64,
+    attempt: u16,
+    outcome: str,
+}
+
+@derive(std.Json)
+priv struct Record {
+    id: str,
+    wire_id: str,
+    topic: str,
+    subscription: str,
+    state: str,
+    attempts: u16,
+    discarding: bool,
+    log: Vec<Attempt> = [],
+}
+
+priv fn delivery_name(state: nsq.DeliveryState) -> str {
+    match state {
+        .Waiting => "waiting", .Retrying => "retrying", .Dead => "dead", .InFlight => "in-flight",
+        .Acked => "acked", .Discarded => "discarded", .Expired => "expired",
+    }
+}
+
+priv fn record(item: nsq.MessageSummary, selected: str) -> Record {
+    let wire_id = nsq.wire_id(item.id)
+    let out = Record {
+        id: item.key.clone() ?? wire_id.clone(), wire_id, topic: item.topic.clone(), subscription: selected.clone(),
+        state: "unmatched", attempts: 0, discarding: false,
+    }
+    for d in item.deliveries {
+        if d.channel != selected { continue }
+        out.state = delivery_name(d.state)
+        out.attempts = d.attempts
+        out.discarding = d.discarding
+        for entry in d.attempt_log {
+            let outcome = match entry.outcome {
+                .Some(.Acked) => "acked",
+                .Some(.Failed) => "failed",
+                .Some(.TimedOut) => "timed-out",
+                .Some(.Interrupted) => "interrupted",
+                .None => "in-flight",
+            }
+            out.log.push(Attempt { n: entry.n, attempt: entry.attempt, outcome })
+        }
+    }
+    move out
+}
+
+priv struct Query {
+    action: str,
+    channel: Option<str> = .None,
+    body: str = "",
+    attrs: Map<str, str> = Map.new(),
+    ids: Vec<str> = [],
+    states: Vec<nsq.DeliveryState> = [],
+    before: Option<str> = .None,
+    limit: u64 = 0,
+    all: bool = false,
+    confirmed: bool = false,
+}
+
+priv fn selectable(name: str, release: bool) -> nsq.DeliveryState fails { Error } {
+    match name {
+        "waiting" if !release => .Waiting,
+        "in-flight" if !release => .InFlight,
+        "retrying" => .Retrying,
+        "dead" => .Dead,
+        _ => fail problem("invalid delivery state for this action"),
+    }
+}
+
+priv fn parse_query(r: Registration, args: [str]) -> Query fails { Error } {
+    if args.is_empty() { fail problem("expected a Pub/Sub operation") }
+    let action = args[0]
+    let q = Query { action: action.clone() }
+    let select = action == "release" || action == "discard"
+    let publish = action == "publish"
+    let write = select || publish || action == "pause" || action == "resume" || action == "purge"
+    if !write && action != "queue" && action != "show" && action != "list" && action != "history" {
+        fail problem("unknown Pub/Sub operation")
+    }
+    let i: u64 = 1
+    if action == "show" {
+        if args.len() != 2 { fail problem("expected one publication ID") }
+        q.ids.push(args[1].clone())
+        return move q
+    }
+    if action == "list" {
+        if args.len() != 1 { fail problem("list takes no arguments") }
+        return move q
+    }
+    if i < args.len() && args[i] == r.topic { i += 1 }
+    else if action != "history" && action != "purge" { fail problem("expected a declared topic") }
+    if publish {
+        if i >= args.len() { fail problem("expected JSON message") }
+        q.body = args[i].clone()
+        i += 1
+    } else if i == 2 && i < args.len() && args[i] == r.subscription && action != "purge" {
+        q.channel = .Some(r.subscription.clone())
+        i += 1
+    }
+    if action == "queue" && q.channel.is_none() { fail problem("expected subscription") }
+    while i < args.len() {
+        let option = args[i]
+        i += 1
+        if option == "--confirm" && write && !q.confirmed { q.confirmed = true; continue }
+        if option == "--all" && action == "discard" && !q.all { q.all = true; continue }
+        if i == args.len() { fail problem("expected option value") }
+        let value = args[i]
+        i += 1
+        match option {
+            "--id" if select && !value.is_empty() => q.ids.push(value.clone()),
+            "--state" if select || action == "queue" => q.states.push(selectable(value, action == "release")?),
+            "--before" if action == "history" && q.before.is_none() => q.before = .Some(value.clone()),
+            "--limit" | "-l" if (action == "history" || action == "queue") && q.limit == 0 => {
+                let count = std.num.parse_u64(value) ?? fail problem("invalid limit")
+                if count < 1 || count > 200 { fail problem("limit must be 1 to 200") }
+                q.limit = count
+            }
+            "--attr" if publish => {
+                let end = value.find("=") ?? fail problem("expected name=value")
+                q.attrs.insert(value[..end].clone(), value[end + 1..].clone())
+            }
+            _ => fail problem("invalid option"),
+        }
+    }
+    if write && !q.confirmed { fail problem("write requires --confirm") }
+    if action == "discard" && q.all != (q.ids.is_empty() && q.states.is_empty()) {
+        fail problem("select --all or specific deliveries")
+    }
+    if q.limit == 0 { q.limit = if action == "history" { 20 } else { 100 } }
+    move q
+}
+
+priv fn lookup(b: nsq.Broker, key: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let found = b.resolve(key) ?? fail problem("publication lookup failed")
+    found ?? fail problem("unknown publication")
+}
+
+priv fn read_queue(b: nsq.Broker, r: Registration, q: Query) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let records = Vec.new<Record>()
+    if q.action == "queue" {
+        let page = b.queue(r.topic, r.subscription, nsq.QueueQuery { states: q.states.clone(), limit: q.limit }) ??
+            fail problem("queue unavailable")
+        for item in page.messages {
+            let wire_id = nsq.wire_id(item.id)
+            records.push(Record {
+                id: item.key.clone() ?? wire_id.clone(), wire_id, topic: r.topic.clone(), subscription: r.subscription.clone(),
+                state: delivery_name(item.state), attempts: item.attempts, discarding: item.discarding,
+            })
+        }
+    } else {
+        let query = nsq.HistoryQuery { topic: .Some(r.topic.clone()), channel: q.channel.clone(), limit: q.limit }
+        if q.before is .Some(key) { query.before = .Some(lookup(b, key)?) }
+        let items = b.history(query) ?? fail problem("history unavailable")
+        for item in items { records.push(record(item, r.subscription)) }
+    }
+    std.json.encode(records)
+}
+
+fn operate(b: nsq.Broker, r: Registration, args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let q = parse_query(r, args)?
+    if q.action == "list" {
+        let channels = b.channels() ?? fail problem("queue list unavailable")
+        for c in channels {
+            if c.topic == r.topic && c.channel == r.subscription {
+                return "{\"topic\":\"${c.topic}\",\"subscription\":\"${c.channel}\",\"service\":\"${r.service}\",\"paused\":${c.paused || c.topic_paused},\"waiting\":${c.waiting},\"in_flight\":${c.in_flight},\"retrying\":${c.retrying},\"dead\":${c.dead},\"consumers\":${c.consumers}}"
+            }
+        }
+        fail problem("subscription missing")
+    }
+    let selection = nsq.Selection { states: q.states.clone() }
+    for key in q.ids { selection.ids.push(lookup(b, key)?) }
+    match q.action {
+        "publish" => {
+            let (id, body) = senketsu.pubsub.operator_message(q.body, q.attrs) ?? fail problem("invalid publication")
+            let describe: fn([u8]) -> nsq.Description = senketsu.pubsub.describe
+            let stored = b.publish(r.topic, body, .Some(describe)) ?? fail problem("publication failed")
+            "{\"id\":\"$id\",\"channels\":${std.json.encode(stored.channels)}}"
+        }
+        "queue" | "history" => read_queue(b, r, q)?,
+        "show" => {
+            let detail = b.message(selection.ids[0]) ?? fail problem("cannot read publication")
+            let item = detail ?? fail problem("missing publication")
+            if item.summary.topic != r.topic { fail problem("foreign publication") }
+            std.json.encode(record(item.summary, r.subscription))
+        }
+        "pause" => { b.pause(r.topic, q.channel) ?? fail problem("pause failed"); "{\"paused\":true}" }
+        "resume" => { b.resume(r.topic, q.channel) ?? fail problem("resume failed"); "{\"resumed\":true}" }
+        "release" => {
+            let counts = b.release(r.topic, q.channel, selection) ?? fail problem("release failed")
+            "{\"retried\":${counts.retried},\"requeued\":${counts.requeued},\"discarded\":${counts.discarded}}"
+        }
+        "discard" => {
+            let counts = b.discard_details(r.topic, q.channel, selection) ?? fail problem("discard failed")
+            "{\"removed\":${counts.removed},\"deferred\":${counts.deferred}}"
+        }
+        "purge" => {
+            let n = b.purge(.Some(r.topic.clone())) ?? fail problem("history purge failed")
+            "{\"purged\":$n}"
+        }
+        _ => fail problem("unexpected Pub/Sub operation"),
+    }
+}
