@@ -1,0 +1,376 @@
+namespace senketsu
+
+@derive(std.Json)
+priv struct ChWriteEvent {
+    id: u64,
+    @std.Json(rename: "label")
+    name: Option<str>,
+    @std.Json(omit_empty: true)
+    note: Option<str>,
+    day: ClickHouseField,
+    at: ClickHouseField,
+    user: ClickHouseField,
+    blob: ClickHouseField,
+    pair: ClickHouseField,
+    data: Vec<u8>,
+}
+
+priv fn ch_event() -> ChWriteEvent fails { ClickHouseFetchError } {
+    let date = std.time.date(2024, 2, 29) ?? fail .Decode("date")
+    let ts = std.time.parse_rfc3339("2024-02-29T23:59:59.123456789Z") ?? fail .Decode("time")
+    let bytes: Vec<u8> = [97, 255, 0, 98]
+    ChWriteEvent {
+        id: 1, name: .None, note: .None, day: ClickHouseField.new(date)?, at: ClickHouseField.new(ts)?,
+        user: ClickHouseField.new(std.Uuid.nil())?, blob: ClickHouseField.new(bytes)?,
+        pair: ClickHouseField.new(ClickHouseValue.Tuple([.Int(-1), .String([112])]))?, data: [0, 255],
+    }
+}
+
+test "clickhouse write sends typed JSON strings distinct from arrays with escaped identifiers and omitted fields" {
+    let events = [ch_event()?]
+    let (sql, data) = ch_batch("db.we.ird`\\name", events)?
+    assert sql == "INSERT INTO `db`.`we.ird\\`\\\\name` (`id`, `label`, `day`, `at`, `user`, `blob`, `pair`, `data`) FORMAT JSONEachRow"
+    assert data.ends_with("\n") && !data.contains("note") && data.contains("\"label\":null")
+    assert data.contains("\"day\":\"2024-02-29\"") && data.contains("\"at\":\"2024-02-29T23:59:59.123456789Z\"")
+    assert data.contains("\"user\":\"00000000-0000-0000-0000-000000000000\"")
+    assert data.contains("\"data\":[0,255]") && data.contains("\"pair\":[-1,\"p\"]")
+    assert std.json.Cursor.new(data).field("blob")?.as_str()? == "a�\0b"
+    let json = ""
+    ClickHouseValue.Map([(.Int(7), .Array([.Decimal("1.20"), .Json("{\"n\":1}"), .Null]))]).write_json(mut json)?
+    assert json == "{\"7\":[\"1.20\",{\"n\":1},null]}"
+    assert (try ClickHouseValue.Json("1,\n\"bad\":23").write_json(mut json)) is .Err(.InvalidArgument(_))
+    assert json == "{\"7\":[\"1.20\",{\"n\":1},null]}"
+}
+
+test "clickhouse write rejects invalid shapes duplicate columns and unsafe settings before connecting" {
+    provide { std.sys.Host } {
+        let db = ClickHouse { name: "test", port: 0 }
+        let events = [ch_event()?]
+        for table in ["", ".db", "db.", "a\0b"] {
+            assert (try db.insert(table, events).execute()) is .Err(.InvalidArgument(_))
+        }
+        let empty: Vec<ChWriteEvent> = []
+        let zero = db.insert("", empty).query_id("not-sent").execute()?
+        assert zero == ClickHouseExecResult {} && zero == zero.clone()
+        let scalar: Vec<i32> = [1, 2]
+        assert (try db.insert("test", scalar).execute()) is .Err(.InvalidArgument(_))
+        let map: Map<str, str> = Map.new()
+        let maps = [map]
+        assert (try db.insert("test", maps).execute()) is .Err(.InvalidArgument(_))
+        let names: Set<str> = Set.new()
+        let sql = ""
+        for row in ["{\"a\":1,\"\\u0061\":2}", "{}{}", "{\"n\":", "[2]", "null"] {
+            assert (try ch_columns(row, 2, mut names, mut sql)) is .Err(.InvalidArgument(_))
+        }
+        let good = ClickHouse { name: "analytics" }
+        for setting in ["readonly", "query", "param_x", "session_id", "wait_end_of_query", "wait_for_async_insert", "alter_sync", "mutations_sync"] {
+            assert (try good.prepare_exec("SELECT 1").setting(setting, "0").execute()) is .Err(.InvalidArgument(_))
+            assert (try good.insert("t", events).setting(setting, "0").execute()) is .Err(.InvalidArgument(_))
+        }
+    }
+}
+
+test "clickhouse write parses exact string or numeric counters and rejects malformed and ambiguous summaries" {
+    let result = ch_summary("server", r#"{"read_rows":22,"written_rows":"42","written_bytes":"18446744073709551615","other":{}}"#)?
+    assert result == ClickHouseExecResult { query_id: "server", rows_read: 22, rows_written: 42, bytes_written: std.u64.MAX }
+    for value in ["null", "-1", "\"1.2\"", "\"18446744073709551616\"", "true", "0,\"read_rows\":1"] {
+        let summary = "{\"read_rows\":$value,\"written_rows\":0,\"written_bytes\":0}"
+        assert (try ch_summary("id", summary)) is .Err(.Decode(_))
+    }
+}
+
+priv fn ch_check_log(db: ClickHouse, summary: ClickHouseExecResult)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    let log = db.prepare("""
+        SELECT read_rows, written_rows, written_bytes FROM system.query_log
+        WHERE query_id={id:String} AND type='QueryFinish'
+        """).param("id", summary.query_id)
+    for _ in 0..10 {
+        let _ = db.prepare_exec("SYSTEM FLUSH LOGS").execute()?
+        if log.fetch_optional<(u64, u64, u64)>()? is .Some(counters) {
+            assert counters == (summary.rows_read, summary.rows_written, summary.bytes_written)
+            return
+        }
+    }
+    fail .NoRows
+}
+
+priv fn ch_check_execution(db: ClickHouse, id: str, executed: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    let log = db.prepare("""
+        SELECT countIf(type='QueryStart'), countIf(type='QueryFinish'), count()
+        FROM system.query_log WHERE query_id={id:String}
+        """).param("id", id)
+    for _ in 0..10 {
+        let _ = db.prepare_exec("SYSTEM FLUSH LOGS").execute()?
+        let counts = log.fetch_one<(u64, u64, u64)>()?
+        if !executed { assert counts == (0, 0, 0); return }
+        if counts.1 != 0 { assert counts == (1, 1, 2); return }
+    }
+    fail .NoRows
+}
+
+test "clickhouse write disposable parameters bind on both sides of a real streaming query" {
+    provide { std.sys.Host } {
+        let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
+        if target.is_empty() { std.r#test.skip("run bash tests/clickhouse.sh"); return }
+        let .Some(db) = clickhouse_disposable(target) else { assert false; return }
+        assert db.prepare("SELECT concat('ch_test_', hostName())").fetch_one<str>()? == db.name
+        let data: Vec<u8> = []
+        for i in 0..256 { data.push(i.to_u8()) }
+        let array: Vec<u16> = [0, 127, 255]
+        let packed = ClickHouseValue.Array([.UInt(0), .UInt(127), .UInt(255)])
+        let item: Option<i16> = .Some(-8)
+        let absent: Option<i16> = .None
+        let labels: Vec<str> = ["x'y", "a\\\t\n\rゃ", "' OR 1=1 --"]
+        let sql = """
+            SELECT {raw:String} AS binary_value, {list:Array(UInt8)}, {explicit:Array(UInt8)}, {some:Nullable(Int16)},
+              {absent:Nullable(Int16)}, {null:Nullable(Int16)}, {labels:Array(String)}, {literal:String},
+              {num:UInt8}, {ok:Bool}, {rate:Float64}, {neg:Bool}, {id:UUID}, number
+            FROM numbers(2)
+            """
+        let query = db.prepare(sql).param("raw", data.view_of()).param("list", array).param("explicit", packed)
+            .param("some", item).param("absent", absent).param("null", ClickHouseParam.null())
+            .param("labels", labels).param("literal", "\\N").param("num", 255i64).param("ok", true)
+            .param("rate", -0.125f64).param("neg", false).param("id", std.Uuid.nil()).query_id("ch-typed-stream")
+        let stream = query.fetch<ClickHouseRow>()?
+        defer stream.close()
+        assert stream.query_id() == "ch-typed-stream"
+        for i in 0..2 {
+            let .Some(row) = stream.next()? else { assert false; return }
+            assert row.get<Vec<u8>>(.Index(0)) == data
+            assert row.values()[1] == packed && row.values()[2] == packed
+            assert row.values()[3] == .Int(-8) && row.values()[4] == .Null && row.values()[5] == .Null
+            assert row.get<Vec<str>>(.Index(6)) == labels && row.get<str>(.Index(7)) == "\\N"
+            assert row.values()[8] == .UInt(255) && row.values()[9] == .Bool(true) && row.values()[10] == .Float64(-0.125)
+            assert row.values()[11] == .Bool(false) && row.get<std.Uuid>(.Index(12)) == std.Uuid.nil()
+            assert row.values()[13] == .UInt(i)
+        }
+        assert stream.next()?.is_none()
+        ch_check_execution(db, "ch-typed-stream", true)?
+        let hash: Map<str, i16> = Map.new()
+        let tree: std.BTreeMap<str, i16> = std.BTreeMap.new()
+        hash.insert("z", 1)
+        hash.insert("a'", -2)
+        tree.insert("a'", -2)
+        tree.insert("z", 1)
+        let tuple = ClickHouseValue.Tuple([.UInt(4), .String([39, 97]), .Null])
+        let day = std.time.date(2024, 2, 29)?
+        let ts = std.time.parse_rfc3339("2024-02-29T23:59:59.000001Z")?
+        let max = "340282366920938463463374607431768211455"
+        let min = "-170141183460469231731687303715884105728"
+        let row = db.prepare("""
+            SELECT {h:Map(String, Int16)}, {b:Map(String, Int16)}, {t:Tuple(UInt8,String,Nullable(Int8))},
+                {d:Decimal(8,3)}, {s:Decimal(8,3)}, {ip:IPv4}, {v6:IPv6}, {date:Date32},
+                toUnixTimestamp64Micro({utc:DateTime64(6,'America/Chicago')}),
+                toUnixTimestamp64Micro({naive:DateTime64(6,'Asia/Tokyo')}),
+                {stamp:DateTime('UTC')}, {wide:UInt128}, {neg:Int128}
+            """).param("h", hash).param("b", tree).param("t", tuple).param("d", ClickHouseValue.Decimal("-1.250"))
+            .param("s", "-1.250").param("ip", "192.0.2.1").param("v6", std.sys.IpAddr.parse("2001:db8::1")?)
+            .param("date", day).param("utc", ts).param("naive", std.time.utc(ts)).param("stamp", "2024-02-29 23:59:59")
+            .param("wide", std.bigint.BigInt.parse(max)?).param("neg", ClickHouseValue.Int128(min.clone()))
+            .fetch_one<ClickHouseRow>()?
+        for i in 0..2 {
+            let m = row.get<Map<str, i16>>(.Index(i))
+            assert m.len() == 2 && m.get("z")? == 1 && m.get("a'")? == -2
+        }
+        assert row.values()[2] == tuple && row.values()[3] == .Decimal("-1.250") && row.values()[4] == row.values()[3]
+        assert row.values()[5] == .Ipv4("192.0.2.1") && row.values()[6] == .Ipv6("2001:db8::1")
+        assert row.get<std.time.Date>(.Index(7)) == day
+        assert row.values()[8] == .Int(1709251199000001) && row.values()[9] == row.values()[8]
+        assert row.get<i64>(.Index(10)) == 1709251199
+        assert row.values()[11] == .UInt128(max) && row.values()[12] == .Int128(min)
+        assert (try db.prepare("SELECT {x:UInt8}").param("x", "nope").fetch_one<u8>()) is .Err(.Server { .. })
+        assert db.prepare("SELECT {x:UInt8}").param("x", 3u8).fetch_one<u8>()? == 3
+        let dur = ClickHouseValue.Time64 { ticks: -3601500, precision: 3 }
+        let before = ClickHouseValue.timestamp_micros(-1500000)
+        let elapsed = db.prepare("SELECT {d:Time64(3)}, toUnixTimestamp64Micro({at:DateTime64(6)}), {t:Time}")
+            .setting("enable_time_time64_type", "1").param("d", dur).param("at", before).param("t", ClickHouseValue.Time(3601))
+            .fetch_one<ClickHouseRow>()?
+        assert elapsed.values()[0] == dur && elapsed.values()[1] == .Int(-1500000) && elapsed.values()[2] == .Time(3601)
+    }
+}
+
+test "clickhouse write disposable lazy statements and inserts report server counters and recover from failures" {
+    provide { std.sys.Host } {
+        let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
+        if target.is_empty() { std.r#test.skip("run bash tests/clickhouse.sh"); return }
+        let .Some(db) = clickhouse_disposable(target) else { assert false; return }
+        assert db.prepare("SELECT concat('ch_test_', hostName())").fetch_one<str>()? == db.name
+        let _ = db.prepare_exec("""
+            CREATE TABLE writes (id UInt64, label String DEFAULT 'auto', note Nullable(String) DEFAULT 'default',
+                day Date32, at DateTime64(9, 'UTC'), user UUID, blob String, pair Tuple(x Int8, y String), data Array(UInt8))
+            ENGINE = MergeTree ORDER BY id
+            """).execute()?
+        let events = [ch_event()?]
+        let _ = db.prepare_exec("INSERT INTO writes (id) VALUES (9)").query_id("ch-unused-exec")
+        let _ = db.insert("writes", events).query_id("ch-unused-insert")
+        let count = db.prepare("SELECT count() FROM writes")
+        assert count.fetch_one<u64>()? == 0
+        let result = db.insert("${db.name}.writes", events).query_id("ch-batch").setting("max_threads", "1").execute()?
+        assert result.rows_written == 1 && result.bytes_written > 0 && result.query_id == "ch-batch"
+        ch_check_log(db, result)?
+        let row = db.prepare("SELECT * FROM writes").fetch_one<ClickHouseRow>()?
+        assert row.get<str>(.Name("label")) == "auto" && row.get<str>(.Name("note")) == "default"
+        assert row.get<str>(.Name("day")) == "2024-02-29" && row.get<std.Uuid>(.Name("user")) == std.Uuid.nil()
+        assert row.get<std.time.Timestamp>(.Name("at")).ns == 1709251199123456789
+        assert row.get<str>(.Name("blob")) == "a�\0b" && row.get<Vec<u8>>(.Name("data")) == [0, 255]
+        assert row.get<(i8, str)>(.Name("pair")) == (-1, "p")
+        let maps: Vec<Map<str, Option<str>>> = []
+        for i in 2..5 {
+            let m: Map<str, Option<str>> = Map.new()
+            m.insert("id", .Some("$i"))
+            if i == 3 { m.insert("label", .None); m.insert("note", .None) }
+            if i == 4 { m.insert("label", .Some("given")); m.insert("note", .Some("here")) }
+            maps.push(move m)
+        }
+        let batch = db.insert("writes", maps).execute()?
+        assert batch.rows_written == 3 && batch.bytes_written > 0 && !batch.query_id.is_empty()
+        ch_check_log(db, batch)?
+        let labels = db.prepare("SELECT label,note FROM writes WHERE id >= 2 ORDER BY id").fetch_all<(str, Option<str>)>()?
+        assert labels == [("auto", .Some("default")), ("auto", .None), ("given", .Some("here"))]
+        let bytes: Vec<u8> = [97, 255, 0, 98]
+        let binary = db.prepare_exec("INSERT INTO writes (id,blob) VALUES ({id:UInt64},{bin:String})")
+            .param("id", 5u8).param("bin", bytes).execute()?
+        assert binary.rows_written == 1 && !binary.query_id.is_empty()
+        ch_check_log(db, binary)?
+        let preserved = db.prepare("SELECT blob FROM writes WHERE id=5").fetch_one<ClickHouseRow>()?
+        assert preserved.get<Vec<u8>>(.Index(0)) == bytes
+        let summary = db.prepare_exec("INSERT INTO writes (id,label) SELECT number+6,{s:String} FROM numbers({n:UInt8})")
+            .query_id("ch-statement").setting("max_execution_time", "5").param("n", 3i64).param("s", "a'\t\\\n+&").execute()?
+        assert summary.query_id == "ch-statement" && summary.rows_written == 3 && summary.rows_read == 3 && summary.bytes_written > 0
+        ch_check_log(db, summary)?
+        ch_check_execution(db, "ch-statement", true)?
+        ch_check_execution(db, "ch-batch", true)?
+        ch_check_execution(db, "ch-unused-exec", false)?
+        ch_check_execution(db, "ch-unused-insert", false)?
+        let select = db.prepare_exec("SELECT * FROM writes").execute()?
+        assert select.rows_read == 8 && select.rows_written == 0 && select.bytes_written == 0
+        ch_check_log(db, select)?
+        let explicit = db.prepare_exec("SELECT '__exception__' FORMAT TabSeparated").execute()?
+        assert explicit.rows_read == 1
+        let _ = db.prepare_exec("ALTER TABLE writes DELETE WHERE id = {id:UInt64}").param("id", 8u8).setting("mutations_sync", "1").execute()?
+        assert count.fetch_one<u64>()? == 7
+        assert db.prepare("SELECT label FROM writes WHERE id=6").fetch_one<str>()? == "a'\t\\\n+&"
+        for i in 0..2 {
+            let result = if i == 0 {
+                try db.prepare_exec("INSERT INTO writes (id) VALUES (10)").setting("no_such_setting", "1").execute()
+            } else {
+                try db.insert("writes", events).setting("no_such_setting", "1").execute()
+            }
+            let .Err(.Server { name, code, .. }) = result else { assert false; return }
+            assert name == "UNKNOWN_SETTING" && code == 115
+        }
+        assert (try db.insert("missing", events).execute()) is .Err(.Server { .. })
+        assert (try db.prepare_exec("SELECT throwIf(1)").execute()) is .Err(.Server { .. })
+        let threads = db.prepare("SELECT toUInt64(getSetting('max_block_size'))")
+        let initial = threads.fetch_one<u64>()?
+        assert initial != 7
+        let _ = db.prepare_exec("SET max_block_size = 7").execute()?
+        assert threads.fetch_one<u64>()? == initial
+        let _ = db.prepare_exec("CREATE TEMPORARY TABLE gone (id UInt8)").execute()?
+        assert (try db.prepare_exec("SELECT * FROM gone").execute()) is .Err(.Server { .. })
+        assert count.fetch_one<u64>()? == 7
+        let inserted = db.insert("writes", events).setting("async_insert", "1").setting("async_insert_busy_timeout_ms", "50").execute()?
+        assert !inserted.query_id.is_empty() && count.fetch_one<u64>()? == 8
+        let _ = db.prepare_exec("DROP TABLE writes SYNC").execute()?
+        let _ = db.prepare_exec("CREATE TABLE `we.ird``name` (`k``y` UInt8) ENGINE=Memory").execute()?
+        let fields: Map<str, u8> = Map.new()
+        fields.insert("k`y", 7)
+        let rows = [fields]
+        assert db.insert("${db.name}.we.ird`name", rows).execute()?.rows_written == 1
+        assert db.prepare("SELECT `k``y` FROM `we.ird``name`").fetch_one<u8>()? == 7
+        let _ = db.prepare_exec("DROP TABLE `we.ird``name` SYNC").execute()?
+    }
+}
+
+@derive(std.Json)
+priv struct ChLoss {
+    id: u8,
+    payload: str,
+}
+
+priv shareable service ChWire {
+    fn sent(bytes: [u8])
+    fn received(bytes: [u8]) -> bool
+    fn request() -> str
+    fn reply() -> str
+}
+
+priv layer ChWireLog: ChWire {
+    let request_bytes: Mutex<std.bytes.Bytes> = Mutex.new(std.bytes.Bytes.new())
+    let reply_bytes: Mutex<std.bytes.Bytes> = Mutex.new(std.bytes.Bytes.new())
+    fn sent(bytes: [u8]) { request_bytes.with { mut data => data.push_bytes(bytes) } }
+    fn received(bytes: [u8]) -> bool {
+        reply_bytes.with { mut data =>
+            data.push_bytes(bytes)
+            std.text.from_utf8_lossy(data.view_of()).contains("\r\n\r\n")
+        }
+    }
+    fn request() -> str { request_bytes.with { data => std.text.from_utf8_lossy(data.view_of()) } }
+    fn reply() -> str { reply_bytes.with { data => std.text.from_utf8_lossy(data.view_of()) } }
+}
+
+priv layer ChDropAck: std.sys.Net needs { std.sys.Net, ChWire } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        ChWire.sent(tx.view_range(from, from + n))
+        n
+    }
+    fn recv_upto(fd: std.os.Fd, mut _into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        let reply = std.bytes.Bytes.with_capacity(limit)
+        loop {
+            let n = std.sys.Net.recv_upto(fd, mut reply, limit)?
+            if n == 0 || ChWire.received(reply.view_of()) { return 0 }
+            reply.clear()
+        }
+    }
+    ..
+}
+
+priv fn ch_confirm_drop(db: ClickHouse, id: str) needs { ChWire } {
+    let wire = ChWire.request()
+    let reply = ChWire.reply()
+    assert wire.starts_with("POST /?database=${db.name}&wait_end_of_query=1&") && !wire.contains("&session_id=")
+    assert wire.contains("&mutations_sync=1&alter_sync=1&wait_for_async_insert=1&async_insert=0")
+    assert reply.starts_with("HTTP/1.1 200 ") && reply.contains("\r\nX-ClickHouse-Query-Id: $id\r\n")
+    assert reply.contains("\"written_rows\":\"1\"") && reply.contains("\r\n\r\n")
+    if id == "lost-exec" {
+        assert wire.contains("&param_id=1&param_v=%FF%27%5Ct%5Cn%5C0%5C%5C%26%2B")
+        assert wire.ends_with("\r\n\r\nINSERT INTO losses (id, payload) VALUES ({id:UInt8}, {v:String})")
+    } else {
+        assert wire.contains("&query=INSERT%20INTO%20%60losses%60%20%28%60id%60%2C%20%60payload%60%29%20FORMAT%20JSONEachRow&")
+        assert wire.ends_with("\r\n\r\n{\"id\":2,\"payload\":\"batch\"}\n")
+    }
+}
+
+test "clickhouse write disposable lost replies do not replay committed statements or inserts" {
+    provide { std.sys.Host } {
+        let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
+        if target.is_empty() { std.r#test.skip("run bash tests/clickhouse.sh"); return }
+        let .Some(db) = clickhouse_disposable(target) else { assert false; return }
+        assert db.prepare("SELECT concat('ch_test_', hostName())").fetch_one<str>()? == db.name
+        let _ = db.prepare_exec("CREATE TABLE losses (id UInt8, payload String) ENGINE=Memory").execute()?
+        let bytes: Vec<u8> = [255, 39, 9, 10, 0, 92, 38, 43]
+        provide { ChWireLog } {
+            let result = provide { ChDropAck } {
+                try db.prepare_exec("INSERT INTO losses (id, payload) VALUES ({id:UInt8}, {v:String})")
+                    .param("id", 1u8).param("v", bytes).query_id("lost-exec").execute()
+            }
+            assert result is .Err(.Unavailable(_)) || result is .Err(.Decode(_))
+            ch_confirm_drop(db, "lost-exec")
+        }
+        provide { ChWireLog } {
+            let batch = [ChLoss { id: 2, payload: "batch" }]
+            let lost = provide { ChDropAck } { try db.insert("losses", batch).query_id("lost-insert").execute() }
+            assert lost is .Err(.Unavailable(_)) || lost is .Err(.Decode(_))
+            ch_confirm_drop(db, "lost-insert")
+        }
+        let _ = db.prepare_exec("INSERT INTO losses VALUES (3,'fresh')").execute()?
+        let rows = db.prepare("SELECT id, payload FROM losses ORDER BY id").fetch_all<(u8, Vec<u8>)>()?
+        assert rows == [(1, bytes), (2, std.bytes.of_str("batch")), (3, std.bytes.of_str("fresh"))]
+        ch_check_execution(db, "lost-exec", true)?
+        ch_check_execution(db, "lost-insert", true)?
+        let _ = db.prepare_exec("DROP TABLE losses SYNC").execute()?
+    }
+}

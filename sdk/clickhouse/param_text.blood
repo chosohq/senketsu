@@ -1,0 +1,94 @@
+namespace senketsu
+
+priv fn ch_escape(mut out: std.bytes.Bytes, bytes: [u8], nested: bool) fails { ClickHouseFetchError } {
+    if bytes.len() > 8192 { fail .TooLarge }
+    if nested { out.push_byte('\'') }
+    for c in bytes {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' if nested => out.push_str("\\'"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            0 => out.push_str("\\0"),
+            8 if !nested => out.push_str("\\b"),
+            12 if !nested => out.push_str("\\f"),
+            _ => out.push_byte(c),
+        }
+    }
+    if nested { out.push_byte('\'') }
+}
+
+priv fn ch_exact_number(s: str, decimal: bool, signed: bool = true) fails { ClickHouseFetchError } {
+    let start: u64 = if signed && s.starts_with("-") { 1 } else { 0 }
+    let point = false
+    if start == s.len() { fail .InvalidArgument("empty numeric value") }
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c >= 48 && c <= 57 { continue }
+        if decimal && !point && c == 46 && i > start && i + 1 < s.len() {
+            point = true
+            continue
+        }
+        fail .InvalidArgument("invalid numeric value")
+    }
+}
+
+priv fn ch_fixed_point(ticks: i64, precision: u8) -> str fails { ClickHouseFetchError } {
+    let .Some(unit) = ch_tick_scale(precision) else { fail .InvalidArgument("invalid timestamp precision") }
+    if precision == 0 { return "$ticks" }
+    let scale = unit.to_u64()
+    let magnitude = if ticks < 0 { (-(ticks + 1)).to_u64() + 1 } else { ticks.to_u64() }
+    let sign = if ticks < 0 { "-" } else { "" }
+    "$sign${magnitude / scale}.${ch_pad(magnitude % scale, precision.to_u64())}"
+}
+
+priv fn ch_param_text(mut out: std.bytes.Bytes, v: ClickHouseValue, depth: u64) fails { ClickHouseFetchError } {
+    if depth > 128 || out.len() > 8192 { fail .TooLarge }
+    let nested = depth != 0
+    match v {
+        .Null => out.push_str(if nested { "NULL" } else { "\\N" }),
+        .String(bytes) => ch_escape(mut out, bytes, nested)?,
+        .Enum(s) | .Json(s) => ch_escape(mut out, s, nested)?,
+        .Array(items) | .Tuple(items) => {
+            let array = v is .Array(_)
+            out.push_byte(if array { '[' } else { '(' })
+            for i in 0..items.len() {
+                if i != 0 { out.push_byte(',') }
+                ch_param_text(mut out, items[i], depth + 1)?
+            }
+            out.push_byte(if array { ']' } else { ')' })
+        },
+        .Map(entries) => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i != 0 { out.push_byte(',') }
+                ch_param_text(mut out, entries[i].0, depth + 1)?
+                out.push_byte(':')
+                ch_param_text(mut out, entries[i].1, depth + 1)?
+            }
+            out.push_byte('}')
+        },
+        .Int128(s) | .UInt128(s) | .BigInt(s) | .Decimal(s) => {
+            if s.len() > 8192 { fail .TooLarge }
+            ch_exact_number(s, v is .Decimal(_), !(v is .UInt128(_)))?
+            out.push_str(s)
+        },
+        .Bool(_) | .Int(_) | .UInt(_) | .Float32(_) | .Float64(_) => out.push_str(ch_text(v)?),
+        _ => {
+            let text = match v {
+                .DateTime { secs, .. } => "$secs",
+                .DateTime64 { ticks, precision, .. } => ch_fixed_point(ticks, precision)?,
+                _ => ch_text(v) ?? fail .InvalidArgument("invalid parameter value"),
+            }
+            ch_escape(mut out, text, nested)?
+        },
+    }
+    if out.len() > 8192 { fail .TooLarge }
+}
+
+pub fn ClickHouseValue.to_param_text(v: ClickHouseValue) -> Vec<u8> from {} fails { ClickHouseFetchError } {
+    let out = std.bytes.Bytes.new()
+    ch_param_text(mut out, v, 0)?
+    out.into_vec()
+}
