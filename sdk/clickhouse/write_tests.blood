@@ -95,6 +95,21 @@ priv fn ch_check_log(db: ClickHouse, summary: ClickHouseExecResult)
     fail .NoRows
 }
 
+priv fn ch_check_execution(db: ClickHouse, id: str, executed: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    let log = db.prepare("""
+        SELECT countIf(type='QueryStart'), countIf(type='QueryFinish'), count()
+        FROM system.query_log WHERE query_id={id:String}
+        """).param("id", id)
+    for _ in 0..10 {
+        let _ = db.prepare_exec("SYSTEM FLUSH LOGS").execute()?
+        let counts = log.fetch_one<(u64, u64, u64)>()?
+        if !executed { assert counts == (0, 0, 0); return }
+        if counts.1 != 0 { assert counts == (1, 1, 2); return }
+    }
+    fail .NoRows
+}
+
 test "clickhouse write disposable parameters bind on both sides of a real streaming query" {
     provide { std.sys.Host } {
         let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
@@ -132,6 +147,7 @@ test "clickhouse write disposable parameters bind on both sides of a real stream
             assert row.values()[13] == .UInt(i)
         }
         assert stream.next()?.is_none()
+        ch_check_execution(db, "ch-typed-stream", true)?
         let hash: Map<str, i16> = Map.new()
         let tree: std.BTreeMap<str, i16> = std.BTreeMap.new()
         hash.insert("z", 1)
@@ -224,6 +240,10 @@ test "clickhouse write disposable lazy statements and inserts report server coun
             .query_id("ch-statement").setting("max_execution_time", "5").param("n", 3i64).param("s", "a'\t\\\n+&").execute()?
         assert summary.query_id == "ch-statement" && summary.rows_written == 3 && summary.rows_read == 3 && summary.bytes_written > 0
         ch_check_log(db, summary)?
+        ch_check_execution(db, "ch-statement", true)?
+        ch_check_execution(db, "ch-batch", true)?
+        ch_check_execution(db, "ch-unused-exec", false)?
+        ch_check_execution(db, "ch-unused-insert", false)?
         let select = db.prepare_exec("SELECT * FROM writes").execute()?
         assert select.rows_read == 8 && select.rows_written == 0 && select.bytes_written == 0
         ch_check_log(db, select)?
@@ -270,25 +290,87 @@ priv struct ChLoss {
     payload: str,
 }
 
+priv shareable service ChWire {
+    fn sent(bytes: [u8])
+    fn received(bytes: [u8]) -> bool
+    fn request() -> str
+    fn reply() -> str
+}
+
+priv layer ChWireLog: ChWire {
+    let request_bytes: Mutex<std.bytes.Bytes> = Mutex.new(std.bytes.Bytes.new())
+    let reply_bytes: Mutex<std.bytes.Bytes> = Mutex.new(std.bytes.Bytes.new())
+    fn sent(bytes: [u8]) { request_bytes.with { mut data => data.push_bytes(bytes) } }
+    fn received(bytes: [u8]) -> bool {
+        reply_bytes.with { mut data =>
+            data.push_bytes(bytes)
+            std.text.from_utf8_lossy(data.view_of()).contains("\r\n\r\n")
+        }
+    }
+    fn request() -> str { request_bytes.with { data => std.text.from_utf8_lossy(data.view_of()) } }
+    fn reply() -> str { reply_bytes.with { data => std.text.from_utf8_lossy(data.view_of()) } }
+}
+
+priv layer ChDropAck: std.sys.Net needs { std.sys.Net, ChWire } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        ChWire.sent(tx.view_range(from, from + n))
+        n
+    }
+    fn recv_upto(fd: std.os.Fd, mut _into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        let reply = std.bytes.Bytes.with_capacity(limit)
+        loop {
+            let n = std.sys.Net.recv_upto(fd, mut reply, limit)?
+            if n == 0 || ChWire.received(reply.view_of()) { return 0 }
+            reply.clear()
+        }
+    }
+    ..
+}
+
+priv fn ch_confirm_drop(db: ClickHouse, id: str) needs { ChWire } {
+    let wire = ChWire.request()
+    let reply = ChWire.reply()
+    assert wire.starts_with("POST /?database=${db.name}&wait_end_of_query=1&") && !wire.contains("&session_id=")
+    assert wire.contains("&mutations_sync=1&alter_sync=1&wait_for_async_insert=1&async_insert=0")
+    assert reply.starts_with("HTTP/1.1 200 ") && reply.contains("\r\nX-ClickHouse-Query-Id: $id\r\n")
+    assert reply.contains("\"written_rows\":\"1\"") && reply.contains("\r\n\r\n")
+    if id == "lost-exec" {
+        assert wire.contains("&param_id=1&param_v=%FF%27%5Ct%5Cn%5C0%5C%5C%26%2B")
+        assert wire.ends_with("\r\n\r\nINSERT INTO losses (id, payload) VALUES ({id:UInt8}, {v:String})")
+    } else {
+        assert wire.contains("&query=INSERT%20INTO%20%60losses%60%20%28%60id%60%2C%20%60payload%60%29%20FORMAT%20JSONEachRow&")
+        assert wire.ends_with("\r\n\r\n{\"id\":2,\"payload\":\"batch\"}\n")
+    }
+}
+
 test "clickhouse write disposable lost replies do not replay committed statements or inserts" {
     provide { std.sys.Host } {
         let target = std.sys.Env.var("SENKETSU_CLICKHOUSE_TEST") ?? ""
-        let peer = std.sys.Env.var("SENKETSU_FETCH_PEER") ?? ""
-        if target.is_empty() || peer.is_empty() { std.r#test.skip("run bash tests/clickhouse.sh"); return }
+        if target.is_empty() { std.r#test.skip("run bash tests/clickhouse.sh"); return }
         let .Some(db) = clickhouse_disposable(target) else { assert false; return }
         assert db.prepare("SELECT concat('ch_test_', hostName())").fetch_one<str>()? == db.name
-        let proxy = ClickHouse { name: db.name.clone(), port: std.num.parse_u16(peer.split(":")[0])? }
         let _ = db.prepare_exec("CREATE TABLE losses (id UInt8, payload String) ENGINE=Memory").execute()?
         let bytes: Vec<u8> = [255, 39, 9, 10, 0, 92, 38, 43]
-        let result = try proxy.prepare_exec("INSERT INTO losses (id, payload) VALUES ({id:UInt8}, {v:String})")
-            .param("id", 1u8).param("v", bytes).query_id("lost-exec").execute()
-        assert result is .Err(.Unavailable(_)) || result is .Err(.Decode(_))
-        let batch = [ChLoss { id: 2, payload: "batch" }]
-        let lost = try proxy.insert("losses", batch).query_id("lost-insert").execute()
-        assert lost is .Err(.Unavailable(_)) || lost is .Err(.Decode(_))
+        provide { ChWireLog } {
+            let result = provide { ChDropAck } {
+                try db.prepare_exec("INSERT INTO losses (id, payload) VALUES ({id:UInt8}, {v:String})")
+                    .param("id", 1u8).param("v", bytes).query_id("lost-exec").execute()
+            }
+            assert result is .Err(.Unavailable(_)) || result is .Err(.Decode(_))
+            ch_confirm_drop(db, "lost-exec")
+        }
+        provide { ChWireLog } {
+            let batch = [ChLoss { id: 2, payload: "batch" }]
+            let lost = provide { ChDropAck } { try db.insert("losses", batch).query_id("lost-insert").execute() }
+            assert lost is .Err(.Unavailable(_)) || lost is .Err(.Decode(_))
+            ch_confirm_drop(db, "lost-insert")
+        }
         let _ = db.prepare_exec("INSERT INTO losses VALUES (3,'fresh')").execute()?
         let rows = db.prepare("SELECT id, payload FROM losses ORDER BY id").fetch_all<(u8, Vec<u8>)>()?
         assert rows == [(1, bytes), (2, std.bytes.of_str("batch")), (3, std.bytes.of_str("fresh"))]
+        ch_check_execution(db, "lost-exec", true)?
+        ch_check_execution(db, "lost-insert", true)?
         let _ = db.prepare_exec("DROP TABLE losses SYNC").execute()?
     }
 }
