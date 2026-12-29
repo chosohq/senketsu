@@ -1,0 +1,147 @@
+namespace rpcapp
+
+priv struct Wire {
+    priv method: str
+    priv mode: str
+    priv parent: str
+    priv context: str
+    priv body: Vec<u8> = []
+}
+
+priv shareable service Capture {
+    fn record(wire: Wire)
+    fn seen() -> Vec<Wire>
+    fn export(bytes: [u8])
+    fn batches() -> Vec<Vec<u8>>
+}
+
+priv layer CaptureLocal: Capture {
+    let requests: std.sync.Mutex<Vec<Wire>> = std.sync.Mutex.new([])
+    let sink: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new([])
+    fn record(wire: Wire) { requests.with { mut items => items.push(wire.clone()) } }
+    fn seen() -> Vec<Wire> { requests.with { items => items.clone() } }
+    fn export(bytes: [u8]) {
+        sink.with { mut batches =>
+            let data: Vec<u8> = []
+            data.push_bytes(bytes)
+            batches.push(move data)
+        }
+    }
+    fn batches() -> Vec<Vec<u8>> { sink.with { batches => batches.clone() } }
+}
+
+priv layer Receiver: http.App needs { Capture } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/v1/traces", 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        assert req.route_id == 1 && req.header("Content-Type") == .Some("application/x-protobuf")
+        Capture.export(req.body_bytes())
+        http.Response.ok("")
+    }
+}
+
+priv fn collector(listener: std.os.Fd, stop: std.sync.Atomic<bool>) -> bool
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    http.serve_on(listener, tick_ms: .Some(5), drain_ms: 100) { _ =>
+        if stop.load(.Acquire) { .Stop } else { .Continue }
+    } ?? return false
+    true
+}
+
+priv fn response_metadata(side: str) -> grpc.Metadata fails { grpc.Status } {
+    let m = grpc.Metadata.new()
+    m.append("x-safe", side)?
+    m.append("x-hide", "canary-$side")?
+    m.append("x-hide", "canary-second")?
+    m.append_bytes("x-secret-bin", b"canary-binary")?
+    m.append_bytes("x-visible-bin", b"public")?
+    m
+}
+
+priv fn answer(mut socket: http.H2Socket, id: u32, wire: Wire) fails { http.H2Error, grpc.Status } {
+    let mode = wire.mode
+    if mode == "denied" {
+        let denied = grpc.Status.permission_denied("canary-denied").with_details_bin(b"\x08\x07\x12\x06canary")?
+        socket.send_headers(id, grpc.trailers_only_headers(denied, response_metadata("only")?), true)?
+        return
+    }
+    if mode == "proxy" {
+        socket.send_headers(id, [http.H2Field.new(":status", "502"), http.H2Field.new("content-type", "text/plain")], false)?
+        socket.send_data(id, b"canary-proxy", true)?
+        return
+    }
+    if mode == "reset" { socket.reset(id, .Cancel); return }
+    let head = grpc.response_headers(.Identity, response_metadata("headers")?)
+    if mode == "nonterminal" { head.push(http.H2Field.new("grpc-status", "7")) }
+    socket.send_headers(id, move head, false)?
+    if mode == "nonterminal" { return }
+    let bad: Vec<u8> = [10, 3, 10, 99, 99]
+    let body = if mode == "malformed" { move bad } else { wire.body.clone() }
+    let payload = grpc.frame_message(body, .Identity, grpc.EnvelopeLimits.default())?
+    socket.send_data(id, payload, false)?
+    if mode == "held" { return }
+    if mode == "multiple" || mode == "list" { socket.send_data(id, payload, false)? }
+    if mode == "missing" { socket.send_data(id, b"", true)?; return }
+    if mode == "invalid" || mode == "duplicate" {
+        let trailers: Vec<http.H2Field> = []
+        if mode == "invalid" { trailers.push(http.H2Field.new("grpc-status", "07")) }
+        else {
+            trailers.push(http.H2Field.new("grpc-status", "7"))
+            trailers.push(http.H2Field.new("grpc-status", "7"))
+        }
+        socket.send_trailers(id, move trailers)?
+        return
+    }
+    let status = if mode == "late" { grpc.Status.unavailable("canary-retry") } else { grpc.Status.ok() }
+    socket.send_trailers(id, grpc.response_trailers(status, response_metadata("trailers")?))?
+}
+
+priv struct Request {
+    priv wire: Wire
+    priv decoder: grpc.Deframer
+    priv count: u64 = 0
+}
+
+priv fn peer(listener: std.os.Fd) -> bool needs { Capture, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, grpc.Status, std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    let socket = http.H2Socket.accept(move fd, http.H2Config.streaming())?
+    defer socket.close()
+    let deadline = http.read_deadline(std.sys.Clock.now(), 30_000)
+    let open: Map<u32, Request> = Map.new()
+    while socket.next_stream(deadline)? is .Some(event) {
+        match event {
+            .Headers { stream, headers, .. } => {
+                let req = grpc.parse_request_headers(headers)?
+                assert req.metadata.get("authorization") == .Some("canary-auth")
+                assert req.metadata.get("x-hide") == .Some("canary-request")
+                assert req.metadata.get_bin("x-secret-bin") == .Some(std.bytes.of_str("canary-binary"))
+                let wire = Wire {
+                    method: req.path.clone(), mode: req.metadata.get("x-mode") ?? "buy",
+                    parent: req.metadata.get("traceparent") ?? "", context: req.metadata.get("x-senketsu-meta-ctx-tenant") ?? "",
+                }
+                open.insert(stream, Request { wire, decoder: grpc.Deframer.new(.Identity, grpc.EnvelopeLimits.default()) })
+            },
+            .Data { stream, bytes, end_stream } => {
+                socket.release_stream_capacity(stream, bytes.len())?
+                let .Some(r) = open.remove(stream) else { return false }
+                let messages: Vec<Vec<u8>> = []
+                r.decoder.feed(bytes, mut messages)?
+                for msg in messages {
+                    r.wire.body = msg.clone()
+                    r.count += 1
+                }
+                if end_stream {
+                    r.decoder.finish()?
+                    assert r.count == (if r.wire.mode == "count" { 2 } else { 1 })
+                    Capture.record(r.wire)
+                    answer(mut socket, stream, r.wire)?
+                    socket.flush(deadline)?
+                } else { open.insert(stream, move r) }
+            },
+            .Reset { stream, .. } => { let _ = open.remove(stream) },
+            .GoAway { .. } => break,
+            _ => return false,
+        }
+    }
+    true
+}

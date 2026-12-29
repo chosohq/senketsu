@@ -6,6 +6,9 @@ priv struct Exchange {
     priv sent_status: bool = false
     priv proxy: bool = false
     priv body: Vec<u8> = []
+    priv grpc_response: bool = false
+    priv trailers_only: bool = false
+    priv observed: Option<u8> = .None
 }
 
 priv fn Exchange.receive_headers(mut x: Exchange, move fields: Vec<http.H2Field>, end: bool)
@@ -23,6 +26,9 @@ priv fn Exchange.receive_headers(mut x: Exchange, move fields: Vec<http.H2Field>
     let content = std.text.ascii_lower_str(x.info.headers.get("content-type") ?? "")
     let grpc_type = content == "application/grpc" || content.starts_with("application/grpc+")
         || content.starts_with("application/grpc;")
+    x.grpc_response = code == 200 && grpc_type
+    x.trailers_only = end
+    if x.grpc_response && end { x.observed = wire_code(x.info.headers.fields) }
     if (code != 200 || !grpc_type) && x.info.headers.get("grpc-status") is .None {
         x.proxy = true
         if end { x.call.apply_end_without_trailers() }
@@ -50,6 +56,7 @@ priv fn Exchange.receive_data(mut x: Exchange, bytes: [u8], end: bool) fails { g
 
 priv fn Exchange.receive_trailers(mut x: Exchange, move fields: Vec<http.H2Field>) fails { grpc.Status } {
     x.info.trailers = Headers { fields }
+    if x.grpc_response { x.observed = wire_code(x.info.trailers.fields) }
     let parsed = grpc.parse_trailers(x.info.trailers.fields)?
     x.sent_status = parsed.status.is_some() && (try x.call.deframer.finish()).is_ok()
     x.call.apply_trailers(parsed)
@@ -233,6 +240,25 @@ pub linear struct Call {
     priv link: Shared<Mutex<Session>>
     priv id: u32
     priv ended: bool = false
+    priv ticket: str = ""
+    priv protected: bool = false
+}
+
+priv fn Call.client_error(c: Call, move err: CallError) -> CallError {
+    if !c.protected { return move err }
+    CallError { code: err.code, status: err.status, message: "gRPC call failed", info: ResponseInfo { status: err.info.status } }
+}
+
+priv fn Call.complete(mut c: Call, failed: bool, dropped: bool = false) needs { Recording } {
+    if c.ticket.is_empty() { return }
+    let key = std.mem.replace(mut c.ticket, "")
+    let (info, only, status, until) = c.link.with_mutex() { mut s =>
+        if s.find(c.id) is .Some(i) {
+            let x = s.calls[i]
+            (x.info.clone(), x.trailers_only, x.observed, x.call.deadline)
+        } else { (ResponseInfo {}, false, std.Option<u8>.None, std.u64.MAX) }
+    }
+    Recording.end(key, info, only, status, failed, if dropped { until } else { std.u64.MAX })
 }
 
 pub fn Call.response_info(c: Call) -> ResponseInfo {
@@ -249,10 +275,12 @@ pub fn Call.response_info(c: Call) -> ResponseInfo {
 }
 
 pub fn Call.cancel(mut c: Call) needs { Transport } {
+    c.complete(true)
     c.link.with_mutex() { mut s => s.stop_call(c.id, false) }
 }
 
 pub fn Call.close(move c: Call) needs { Transport } {
+    c.complete(false, true)
     let Call { link, id, .. } = move c
     link.with_mutex() { mut s => s.stop_call(id, true) }
     release(move link)
@@ -267,7 +295,7 @@ priv fn Call.wait(mut c: Call, want: Want) -> Option<Vec<u8>>
             .Ok(.Progress) => {},
             .Ok(.Done) => break .None,
             .Ok(.Message(bytes)) => break .Some(move bytes),
-            .Err(err) => fail err,
+            .Err(err) => { c.complete(true); fail c.client_error(move err) },
         }
     }
 }
@@ -275,21 +303,31 @@ priv fn Call.wait(mut c: Call, want: Want) -> Option<Vec<u8>>
 priv fn Call.transmit(mut c: Call, frame: [u8], end: bool) needs { Transport, std.sys.Clock }
     fails { CallError } {
     let result = c.link.with_mutex() { mut s => try s.queue(c.id, frame, end, std.sys.Clock.now()) }
-    if result is .Err(err) { fail err }
+    if move result is .Err(err) { fail c.client_error(move err) }
     let _ = c.wait(.Flushed)?
 }
 
 pub fn Call.send(mut c: Call, bytes: [u8], end: bool = false) needs { Transport, std.sys.Clock }
     fails { CallError } {
-    let frame = grpc.frame_message(bytes, .Identity, grpc.EnvelopeLimits.default()) catch { e => fail failure(e, c.response_info()) }
+    errdefer c.complete(true)
+    if !c.ticket.is_empty() { Recording.message(c.ticket, false, bytes, false) }
+    let frame = grpc.frame_message(bytes, .Identity, grpc.EnvelopeLimits.default()) catch { e => fail c.client_error(failure(e, c.response_info())) }
     c.transmit(frame, end)?
 }
 
 pub fn Call.finish(mut c: Call) needs { Transport, std.sys.Clock } fails { CallError } {
+    errdefer c.complete(true)
     c.transmit(b"", true)?
 }
 
 pub fn Call.message<T, D: grpc.Decoder<T>>(mut c: Call, decoder: D) -> Option<T>
+    needs { Transport, std.sys.Clock } fails { CallError } {
+    let item = c.read_message(decoder)?
+    if item is .None { c.complete(false) }
+    move item
+}
+
+priv fn Call.read_message<T, D: grpc.Decoder<T>>(mut c: Call, decoder: D) -> Option<T>
     needs { Transport, std.sys.Clock } fails { CallError } {
     if c.ended { return .None }
     errdefer {
@@ -297,18 +335,24 @@ pub fn Call.message<T, D: grpc.Decoder<T>>(mut c: Call, decoder: D) -> Option<T>
         c.cancel()
     }
     let .Some(data) = c.wait(.Message)? else { c.ended = true; return .None }
-    let value = grpc.Decoder.decode_message(decoder, data, 4_194_304) catch { e => fail failure(e, c.response_info()) }
+    let value = grpc.Decoder.decode_message(decoder, data, 4_194_304) catch { e => {
+        if !c.ticket.is_empty() { Recording.message(c.ticket, true, b"", true) }
+        fail c.client_error(failure(e, c.response_info()))
+    } }
+    if !c.ticket.is_empty() { Recording.message(c.ticket, true, data, false) }
     .Some(move value)
 }
 
 pub fn Call.reply<T, D: grpc.Decoder<T>>(mut c: Call, decoder: D) -> Reply<T>
     needs { Transport, std.sys.Clock } fails { CallError } {
-    let value = c.message(decoder)? ?? fail failure(grpc.Status.internal("missing response"), c.response_info())
-    if c.message(decoder)? is .Some(_) {
+    errdefer c.complete(true)
+    let value = c.read_message(decoder)? ?? fail c.client_error(failure(grpc.Status.internal("missing response"), c.response_info()))
+    if c.read_message(decoder)? is .Some(_) {
         c.ended = true
         c.cancel()
-        fail failure(grpc.Status.internal("multiple responses"), c.response_info())
+        fail c.client_error(failure(grpc.Status.internal("multiple responses"), c.response_info()))
     }
+    c.complete(false)
     Reply { value, info: c.response_info() }
 }
 
@@ -317,12 +361,18 @@ priv fn open(pool: Pool, client: Client, path: str, opts: Options) -> Call
     let until = deadline(client, opts, std.sys.Clock.now())
     let t = target(client.base, pool.policy)?
     let fields = metadata(client, opts)?
+    let explicit = fields.get("traceparent").is_some()
+    let ticket = Recording.begin(t.base, path, opts.rule, explicit)
+    errdefer {
+        if !ticket.id.is_empty() { Recording.end(ticket.id, ResponseInfo {}, false, .None, true, std.u64.MAX) }
+    }
     let link = acquire(pool, t, until)?
     errdefer release(move link)
     let headers = request(t, path, move fields, until, std.sys.Clock.now())?
+    apply_ticket(ticket, mut headers, explicit)
     let result = link.with_mutex() { mut s => try s.start(move headers, until) }
     let id = match result { .Ok(n) => n, .Err(e) => fail e }
-    Call { link: move link, id }
+    Call { link: move link, id, ticket: ticket.id.clone(), protected: ticket.managed }
 }
 
 pub fn streaming(pool: Pool, client: Client, path: str, opts: Options) -> Call

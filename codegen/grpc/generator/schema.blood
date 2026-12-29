@@ -5,6 +5,8 @@ priv struct Inputs {
     priv originals: Map<str, Source> = Map.new()
     priv references: Map<str, Vec<Reference>> = Map.new()
     priv bytes: u64 = 0
+    priv marks: Map<str, Marks> = Map.new()
+    priv annotations: bool = false
 }
 
 priv fn Inputs.diagnostic(inputs: Inputs, diagnostics: Vec<proto.gen.Diagnostic>) -> Invalid {
@@ -25,7 +27,10 @@ priv fn Inputs.diagnostic(inputs: Inputs, diagnostics: Vec<proto.gen.Diagnostic>
 priv fn Inputs.load(mut inputs: Inputs, spec: Selection, path: str)
     needs { std.sys.Fs } fails { Invalid } {
     if inputs.originals.contains(path) { return }
-    let text = std.sys.Fs.read_text("schemas/$path") ?? fail Invalid { reason: "$path: expected UTF-8 source" }
+    let builtin = path == ANNOTATIONS && !spec.roots.contains(path) && !spec.shared.contains(path)
+    let text = if builtin { DECLARATION.clone() } else {
+        std.sys.Fs.read_text("schemas/$path") ?? fail Invalid { reason: "$path: expected UTF-8 source" }
+    }
     inputs.bytes += text.len()
     if inputs.bytes > 4194304 || inputs.sources.len() >= 256 {
         fail Invalid { reason: "compiled sources exceed 4 MiB or 256 files" }
@@ -33,20 +38,25 @@ priv fn Inputs.load(mut inputs: Inputs, spec: Selection, path: str)
     let source = Source { path: path.clone(), text }
     let (normalized, edits) = normalize(source)?
     source.edits = move edits
+    if path == ANNOTATIONS && annotation_declaration(Source { path: path.clone(), text: normalized.clone() })? {
+        inputs.annotations = true
+        normalized = "syntax = \"proto3\"; package encore;"
+    }
     let parsed = proto.gen.parse_proto(path, normalized)
     if !parsed.diagnostics.is_empty() {
         inputs.originals.insert(path.clone(), move source)
         fail inputs.diagnostic(parsed.diagnostics)
     }
     let .Some(raw) = parsed.raw else { fail Invalid { reason: "$path: invalid schema" } }
-    validate_options(Source { path: path.clone(), text: normalized.clone() }, source)?
+    let marks = validate_options(Source { path: path.clone(), text: normalized.clone() }, source)?
+    inputs.marks.insert(path.clone(), move marks)
     let refs = references(raw, source)?
     if !refs.is_empty() { inputs.references.insert(path.clone(), move refs) }
     inputs.originals.insert(path.clone(), move source)
     inputs.sources.push(proto.gen.SourceFile { path: path.clone(), source: normalized })
     let imported: Set<str> = Set.new()
     for dep in raw.imports {
-        let declared = spec.roots.contains(dep.path) || spec.shared.contains(dep.path)
+        let declared = dep.path == ANNOTATIONS || spec.roots.contains(dep.path) || spec.shared.contains(dep.path)
         if !declared || !imported.insert(dep.path.clone()) {
             let what = if declared { "duplicate import" } else { "import not found in declared roots" }
             let name = std.json.encode(dep.path)
@@ -69,7 +79,7 @@ priv fn fingerprint(mut schema: proto.gen.Schema) fails { Invalid } {
     }
 }
 
-priv fn compile_sources(spec: Selection) -> proto.gen.Schema needs { std.sys.Fs } fails { Invalid } {
+priv fn resolve_sources(spec: Selection) -> (proto.gen.Schema, Sensitivity) needs { std.sys.Fs } fails { Invalid } {
     let inputs = Inputs {}
     for path in spec.roots { inputs.load(spec, path)? }
     let sources = std.mem.replace(mut inputs.sources, [])
@@ -77,12 +87,19 @@ priv fn compile_sources(spec: Selection) -> proto.gen.Schema needs { std.sys.Fs 
     let .Some(schema) = parsed.schema else { fail inputs.diagnostic(parsed.diagnostics) }
     validate_names(inputs, schema)?
     fingerprint(mut schema)?
+    let policy = sensitivity(inputs, schema)?
+    (schema, policy)
+}
+
+priv fn compile_sources(spec: Selection) -> proto.gen.Schema needs { std.sys.Fs } fails { Invalid } {
+    let (schema, _) = resolve_sources(spec)?
     schema
 }
 
 priv fn check_outputs(files: Vec<proto.gen.GeneratedFile>) fails { Invalid } {
     let paths: Set<str> = Set.new()
     let _ = paths.insert("methods.json")
+    let _ = paths.insert("recording.json")
     for file in files {
         if !paths.insert(file.output_path.clone()) {
             fail Invalid { reason: "duplicate generated path: ${file.output_path}" }
