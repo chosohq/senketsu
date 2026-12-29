@@ -13,11 +13,11 @@ identifier uniqueness, task fairness or a deployed scheduler. The separate
 | --- | --- | --- |
 | cron-job | sdk/cron/job.blood:20 | A job is immutable metadata. Local is opt-in; tags do not alter the runtime target. |
 | cron-name | sdk/internal/cronplan/declaration.blood:50 | Validate lowercase names with interior hyphen and underscore and at most 63 characters. |
-| cron-identity | sdk/catalog.blood:191 | Equivalent hyphen and underscore spellings collide even across services. |
+| cron-identity | sdk/catalog.blood:196 | Equivalent hyphen and underscore spellings collide even across services. |
 | cron-tags | sdk/internal/cronplan/declaration.blood:55 | At most 32 labels; reject reserved keys, invalid characters and lengths. |
 | cron-projection | sdk/internal/cronplan/declaration.blood:64 | Preserve path, service, source, doc, domain, tags, title and explicit false through checked metadata. |
 | cron-binding | bin/discovery/cron.blood:80 | Require one direct compiler-resolved module-level constructor with literal options in a main service. |
-| cron-launch | sdk/cmd/launcher/catalog.blood:184 | Require a linked HTTP service and checked definition, not a callback, implicit grant or subscriber. |
+| cron-launch | sdk/cmd/launcher/catalog.blood:191 | Require a linked HTTP service and checked definition, not a callback, implicit grant or subscriber. |
 | cron-duration | sdk/internal/cronplan/duration.blood:50 | Every selects positive whole minutes dividing 1440 from checked millisecond terms. |
 | cron-nearest | sdk/internal/cronplan/duration.blood:57 | The nearest daily divisor wins and a tie prefers longer. |
 | cron-grammar | sdk/internal/cronplan/schedule.blood:76 | Five-field UTC expressions use lists, names, ascending ranges, question marks and positive steps; Sunday is zero. |

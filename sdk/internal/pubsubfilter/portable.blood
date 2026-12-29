@@ -1,0 +1,118 @@
+namespace pubsubfilter
+
+fn Node.gcp(n: Node) -> str {
+    let k = if n.attribute.contains(".") { "\"${n.attribute}\"" } else { n.attribute.clone() }
+    let not = if n.negated { "NOT " } else { "" }
+    if n.kind == .Present { return "${not}attributes:$k" }
+    if n.kind == .HasPrefix { return "${not}hasPrefix(attributes.$k, \"${n.values[0]}\")" }
+    let op = if n.negated { "!=" } else { "=" }
+    let terms: Vec<str> = []
+    for value in n.values { terms.push("attributes.$k $op \"$value\"") }
+    std.text.join(terms, if n.negated { " AND " } else { " OR " })
+}
+
+pub struct Sns {
+    pub policy: str,
+    pub combinations: u64,
+    pub keys: u64,
+}
+
+priv fn Filter.dnf(f: Filter, index: u64) -> Vec<Vec<u64>> fails { std.sys.IoError } {
+    let n = f.expr[index]
+    if !n.join() { return [[index]] }
+    let all = n.kind == .AllOf
+    let terms: Vec<Vec<u64>> = []
+    if all { terms.push([]) }
+    for child in n.children {
+        let other = f.dnf(child)?
+        let count = if all { terms.len() * other.len() } else { terms.len() + other.len() }
+        if count > 150 {
+            fail filter_error("the filter is too complex for Amazon SNS: it has more than 150 combinations of tests that must all hold, and SNS takes at most 150 combinations of values")
+        }
+        if all {
+            let expanded: Vec<Vec<u64>> = []
+            for prefix in terms {
+                for term in other {
+                    let joined = prefix.clone()
+                    for i in term { joined.push(i) }
+                    expanded.push(move joined)
+                }
+            }
+            terms = move expanded
+        } else {
+            for term in move other { terms.push(move term) }
+        }
+    }
+    terms
+}
+
+priv fn Filter.matchers(f: Filter, term: Vec<u64>, name: str) -> (str, u64) fails { std.sys.IoError } {
+    let present = false
+    let absent = false
+    let index: Option<u64> = .None
+    for i in term {
+        let n = f.expr[i]
+        if n.attribute != name { continue }
+        if n.kind == .Present {
+            if n.negated { absent = true } else { present = true }
+        } else if index is .Some(first) && f.expr[first] != n {
+            fail filter_error("`${f.expr[first].cel()}` and `${n.cel()}` must both hold, and Amazon SNS cannot test one attribute twice where both tests must hold")
+        } else { index = .Some(i) }
+    }
+    if absent {
+        let other = presence(name, false)
+        if !present && index is .Some(i) && !f.expr[i].negated {
+            other = f.expr[i].cel()
+        } else if !present { return (r#"[{"exists":false}]"#, 1) }
+        fail filter_error("`$other` and `${presence(name, true)}` must both hold, which they never do")
+    }
+    let .Some(i) = index else { return (r#"[{"exists":true}]"#, 1) }
+    let n = f.expr[i]
+    let matcher = if n.kind == .HasPrefix { "{\"prefix\":${std.json.encode(n.values[0])}}" }
+        else { std.json.encode(n.values) }
+    if !n.negated {
+        if n.kind == .HasPrefix { return ("[$matcher]", 1) }
+        return (move matcher, n.values.len())
+    }
+    let extra = if present { "" } else { r#",{"exists":false}"# }
+    ("[{\"anything-but\":$matcher}$extra]", if present { 1 } else { 2 })
+}
+
+pub fn Filter.sns(f: Filter) -> Sns fails { std.sys.IoError } {
+    let keys = Set.new<str>()
+    let alternatives: Vec<str> = []
+    let combinations = 0u64
+    for term in f.dnf(f.expr.len() - 1)? {
+        let names = Set.new<str>()
+        let object: Vec<str> = []
+        let product = 1u64
+        for i in term {
+            let name = f.expr[i].attribute
+            if !names.insert(name.clone()) { continue }
+            let _ = keys.insert(name.clone())
+            let (matchers, count) = f.matchers(term, name)?
+            product = product.saturating_mul(count)
+            object.push("\"$name\":$matchers")
+        }
+        object.sort()
+        combinations = combinations.saturating_add(product)
+        alternatives.push("{${std.text.join(object, ",")}}")
+    }
+    let policy = if alternatives.len() == 1 { alternatives[0].clone() }
+        else { "{\"${r"$or"}\":[${std.text.join(alternatives, ",")}]}" }
+    Sns { policy, keys: keys.len(), combinations }
+}
+
+fn Filter.limits(f: Filter) fails { std.sys.IoError } {
+    let gcp = f.gcp()
+    if gcp.len() > 256 {
+        fail filter_error("the filter is too long for GCP Pub/Sub, which takes filters of at most 256 bytes; as GCP takes it, it is ${gcp.len()} bytes: $gcp")
+    }
+    let sns = f.sns()?
+    if sns.keys > 5 {
+        fail filter_error("the filter tests ${sns.keys} attributes, and Amazon SNS takes filters testing at most 5")
+    }
+    if sns.combinations > 150 {
+        fail filter_error("the filter is too complex for Amazon SNS: it has ${sns.combinations} combinations of values, and SNS takes at most 150. A test of several values counts each, a negated test counts two, and the counts of tests that must all hold multiply")
+    }
+}

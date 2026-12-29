@@ -1,0 +1,204 @@
+namespace pubsubfilter
+
+@derive(Copy, Eq, std.Json)
+enum Kind { AllOf, AnyOf, Present, In, HasPrefix }
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+struct Node {
+    kind: Kind,
+    attribute: str,
+    negated: bool,
+    values: Vec<str>,
+    children: Vec<u64>,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Filter {
+    pub source: str,
+    expr: Vec<Node>,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Span {
+    pub file: str,
+    pub line: u64,
+    pub column: u64,
+    pub end_line: u64,
+    pub end_column: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Entry {
+    pub topic: str,
+    pub subscription: str,
+    pub filter: Filter,
+}
+
+pub fn Span.valid(at: Span) -> bool {
+    !at.file.is_empty() && !at.file.starts_with("/") && !at.file.split("/").contains("..") &&
+        at.line > 0 && at.column > 0 && at.end_column > 0 &&
+        (at.end_line > at.line || at.end_line == at.line && at.end_column > at.column)
+}
+
+pub fn parse(source: str) -> Filter fails { std.sys.IoError } {
+    if source.trim().is_empty() { fail filter_error("the filter is empty") }
+    let f = compile_filter(source, .Portable) catch { err => {
+        if legacy_suggestion(source) is .Some(cel) {
+            fail filter_error("filters are written in CEL, as policies are, not in expr: write `$cel`")
+        }
+        fail err
+    } }
+    f.limits()?
+    move f
+}
+
+pub fn local(source: str) -> Filter fails { std.sys.IoError } {
+    compile_filter(source, .Local)?
+}
+
+pub fn Filter.check(f: Filter) fails { std.sys.IoError } {
+    f.shape(true)?
+    f.limits()?
+}
+
+pub fn Filter.verify_source(f: Filter) fails { std.sys.IoError } {
+    if parse(f.source)? != f { fail filter_error("filter tree differs from its declaration") }
+}
+
+pub fn Filter.shape(f: Filter, portable: bool) fails { std.sys.IoError } {
+    let bad = filter_error("invalid filter tree")
+    if f.source.trim().is_empty() || f.expr.is_empty() || f.expr.len() > (if portable { 31 } else { 127 }) {
+        fail bad
+    }
+    let stack: Vec<u64> = []
+    for i in 0..f.expr.len() {
+        let n = f.expr[i]
+        if n.join() {
+            if n.negated || !n.attribute.is_empty() || !n.values.is_empty() || n.children.len() < 2 ||
+                n.children.len() > stack.len() { fail bad }
+            let base = stack.len() - n.children.len()
+            for j in 0..n.children.len() {
+                let child = n.children[j]
+                if child != stack[base + j] || f.expr[child].kind == n.kind { fail bad }
+            }
+            stack.truncate(base)
+        } else {
+            if !n.children.is_empty() || n.kind == .Present && !n.values.is_empty() ||
+                n.kind == .HasPrefix && n.values.len() != 1 || n.kind == .In && n.values.is_empty() ||
+                n.values.len() > (if portable { 16 } else { 64 }) { fail bad }
+            if portable { check_name(n.attribute)? }
+            else if !filter_sdk_name(n.attribute) { fail bad }
+            let seen = Set.new<str>()
+            for v in n.values {
+                check_value(v)?
+                if !seen.insert(v.clone()) { fail bad }
+            }
+        }
+        stack.push(i)
+    }
+    if stack.len() != 1 { fail bad }
+}
+
+fn Node.join(n: Node) -> bool { n.kind == .AllOf || n.kind == .AnyOf }
+
+fn negate_filter(mut nodes: Vec<Node>, start: u64) {
+    for i in start..nodes.len() {
+        match nodes[i].kind {
+            .AllOf => nodes[i].kind = .AnyOf,
+            .AnyOf => nodes[i].kind = .AllOf,
+            _ => nodes[i].negated = !nodes[i].negated,
+        }
+    }
+}
+
+pub fn matches(filter: Option<Filter>, attrs: Map<str, str>) -> bool {
+    if filter is .Some(f) { return f.matches(attrs) }
+    true
+}
+
+pub fn Filter.matches(f: Filter, attrs: Map<str, str>) -> bool {
+    !f.expr.is_empty() && f.evaluate(f.expr.len() - 1, attrs)
+}
+
+priv fn Filter.evaluate(f: Filter, i: u64, attrs: Map<str, str>) -> bool {
+    let n = f.expr[i]
+    if n.join() {
+        let all = n.kind == .AllOf
+        for child in n.children {
+            if f.evaluate(child, attrs) != all { return !all }
+        }
+        return all
+    }
+    let .Some(value) = attrs.get_view(n.attribute) else { return n.negated }
+    let hit = match n.kind {
+        .Present => true,
+        .In => n.values.contains(value),
+        .HasPrefix => value.starts_with(n.values[0]),
+        _ => false,
+    }
+    hit != n.negated
+}
+
+fn ident(name: str) -> bool {
+    if name.is_empty() || !filter_letter(name.byte(0)) { return false }
+    for i in 1..name.len() { if !filter_word(name.byte(i)) { return false } }
+    match name {
+        "as" | "break" | "const" | "continue" | "else" | "false" | "for" | "function" | "if" | "import" |
+        "in" | "let" | "loop" | "namespace" | "null" | "package" | "return" | "true" | "var" | "void" | "while" => false,
+        _ => true,
+    }
+}
+
+fn attribute(key: str) -> str {
+    if ident(key) { "attrs.$key" } else { "attrs[\"$key\"]" }
+}
+
+fn presence(key: str, negated: bool) -> str {
+    if ident(key) { return if negated { "!has(attrs.$key)" } else { "has(attrs.$key)" } }
+    if negated { "!(\"$key\" in attrs)" } else { "\"$key\" in attrs" }
+}
+
+fn Node.cel(n: Node) -> str {
+    let attr = attribute(n.attribute)
+    let not = if n.negated { "!" } else { "" }
+    if n.kind == .Present { return presence(n.attribute, n.negated) }
+    if n.kind == .HasPrefix { return "$not$attr.startsWith(\"${n.values[0]}\")" }
+    if n.values.len() == 1 {
+        let op = if n.negated { "!=" } else { "==" }
+        return "$attr $op \"${n.values[0]}\""
+    }
+    let list = std.text.join(n.values, "\", \"")
+    let membership = "$attr in [\"$list\"]"
+    if n.negated { "!($membership)" } else { membership }
+}
+
+pub fn Filter.canonical(f: Filter) -> str { f.render(false) }
+pub fn Filter.gcp(f: Filter) -> str { f.render(true) }
+
+priv fn Filter.render(f: Filter, gcp: bool) -> str {
+    let parts: Vec<str> = []
+    for n in f.expr {
+        if !n.join() {
+            parts.push(if gcp { n.gcp() } else { n.cel() })
+            continue
+        }
+        let text = ""
+        let op = if gcp { if n.kind == .AllOf { " AND " } else { " OR " } }
+            else { if n.kind == .AllOf { " && " } else { " || " } }
+        for i in n.children {
+            if !text.is_empty() { text.push(op) }
+            let child = f.expr[i]
+            let wrap = child.join() || gcp && child.kind == .In && child.values.len() > 1 &&
+                (n.kind == .AllOf) != child.negated
+            if wrap { text.push("(") }
+            text.push(parts[i])
+            if wrap { text.push(")") }
+        }
+        parts.push(move text)
+    }
+    parts.pop() ?? ""
+}

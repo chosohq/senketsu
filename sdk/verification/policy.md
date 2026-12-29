@@ -15,7 +15,7 @@ regular expressions, compiler correctness, unbounded liveness or external IAM.
 | --- | --- | --- |
 | policy-dispatch | sdk/cmd/launcher/main.blood:13 | Only a selected local application enters the policy path, including the plural alias. |
 | policy-document | sdk/internal/apppolicy/manifest.blood:96 | Permit comments and trailing commas only in the app, preserve source spans and reject duplicate structural keys. |
-| policy-tags | bin/discovery/source.blood:178 | Resource tags use literal unique pairs within the shared portable key, value and count limits. |
+| policy-tags | bin/discovery/source.blood:186 | Resource tags use literal unique pairs within the shared portable key, value and count limits. |
 | policy-domain | sdk/internal/apppolicy/model.blood:163 | Construct ancestry by exact parent identity, including root, refusing missing parents or sibling collisions. |
 | policy-inheritance | sdk/internal/apppolicy/model.blood:188 | Service overrides change its own effective tags, not its resources, parent or neighbors. |
 | policy-override | sdk/internal/apppolicy/model.blood:212 | A resource's direct tag, including an empty value, wins only on that resource. |
@@ -40,4 +40,4 @@ regular expressions, compiler correctness, unbounded liveness or external IAM.
 | policy-operation | bin/discovery/policy.blood:9 | Publish violations point at the actual usage, not a topic declaration or an alias; names alone authorize no writes. |
 | policy-replay | sdk/internal/apppolicy/report.blood:271 | Repeating judgement or removing and restoring a publish edge does not accumulate or retain obsolete results. |
 | policy-reload | cli/pubsub/daemon/session.blood:76 | Only stable current edits may replace findings. Invalid structural edits preserve the last checked model until repair. |
-| policy-delivery | cli/pubsub/daemon/reload.blood:58 | Policy results do not stop a valid Run, restart for descriptive edits, create a grant or change whether an authorized message can be acknowledged. |
+| policy-delivery | cli/pubsub/daemon/reload.blood:62 | Policy results do not stop a valid Run, restart for descriptive edits, create a grant or change whether an authorized message can be acknowledged. |

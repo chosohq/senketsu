@@ -1,0 +1,266 @@
+namespace namedcheck
+
+priv const FIRST: str = r#".filter("!has(attrs.region) || attrs.region in ['eu', 'both', 'eu']")"#
+priv const MAIL_FILTER: str = r#".filter("(!has(attrs.region) && attrs.region != 'blocked') || attrs.region in ['eu', 'both', 'eu'] || attrs['alt-zone'].startsWith('eu-')")"#
+priv const SECOND_FILTER: str = r#".filter("has(attrs.region) && !(attrs.region in ['none', 'eu']) && !('alt-zone' in attrs)")"#
+priv const FILTERED_PUBLISH: str = r#"
+    let attrs = Map.new<str, str>()
+    if user != "missing" {
+        let zone = if user == "ada" || user.len() > 1000 { "both" } else { user.clone() }
+        attrs.insert("region", if user == "empty" { "" } else { zone })
+        if user == "alternate" { attrs.insert("alt-zone", "eu-west") }
+    }
+    signups().publish_with(onboarding.SignupEvent { user_id: user.clone() }, move attrs)?
+"#
+priv const SERVICE_FILTER: str = r#"
+test "installed journal resolves both checked pairs even on independently rebuilt handles" {
+    let props = provide { std.sys.SystemEnv } { senketsu.pubsub.TestScope.load()? }
+    provide { std.sys.Host, senketsu.pubsub.Runtime.ServiceTest(move props) } {
+        let topic = new_users()
+        let mail = senketsu.pubsub.Subscription.new(topic, "send-welcome")
+        let log = senketsu.pubsub.Subscription.new(topic, "welcome")
+        let ids: Vec<str> = []
+        for zone in ["none", "eu", "us", "both", "empty", "alternate"] {
+            let attrs = Map.new<str, str>()
+            attrs.insert("region", if zone == "empty" { "" } else { zone.clone() })
+            if zone == "alternate" { attrs.insert("alt-zone", "eu-west") }
+            ids.push(topic.publish_with(onboarding.SignupEvent { user_id: zone.clone() }, move attrs)?)
+        }
+        let sent = topic.published()?
+        assert sent.len() == 6 && sent[0].id == ids[0] && sent[4].attributes.get("region")? == ""
+        let calls: Vec<str> = []
+        assert mail.deliver({ msg =>
+            calls.push(msg.id.clone())
+            if msg.id == ids[1] {
+                let _ = topic.publish(onboarding.SignupEvent { user_id: "feedback" }) ?? return .Err(.Handler("feedback"))
+            }
+            .Ok(())
+        })? == 4
+        assert calls[0] == ids[1] && calls[1] == ids[3] && calls[2] == ids[5] && calls[3] == topic.published()?[6].id
+        calls.clear()
+        assert log.deliver({ msg => calls.push(msg.id.clone()); .Ok(()) })? == 3
+        assert calls == [ids[2].clone(), ids[3].clone(), ids[4].clone()] && topic.published()?.len() == 7
+        assert welcome().deliver({ _ => .Err(.Handler("double")) })? == 0
+    }
+}
+"#
+
+priv fn Check.assert_route(c: Check, id: str, expected: Vec<str>, state: str) needs { Host } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + 180_000_000_000
+    loop {
+        let raw = c.call(["pubsub", "show", id.clone()])?.stdout.trim()
+        let rows: Vec<Message> = if raw.starts_with("[") { std.json.decode<Vec<Message>>(raw) ?? fail std.sys.io(.Invalid, raw) }
+            else { [std.json.decode<Message>(raw) ?? fail std.sys.io(.Invalid, raw)] }
+        require(rows.len() == expected.len() && rows.all({ d => d.topic == "signups" && d.id == id }) &&
+            expected.all({ name => rows.any({ d => d.subscription == name }) }), "recipient set for $id: $raw")?
+        if rows.all({ d => d.state == state }) {
+            if state == "acked" {
+                require(rows.all({ d => d.attempts == 1 && d.log.len() == 1 && d.log[0].outcome == "acked" }),
+                    "unexpected durable attempts")?
+            } else { require(rows.all({ d => d.attempts == 0 && d.log.is_empty() }), "charged excluded or paused work")? }
+            return
+        }
+        require(std.sys.Clock.now() < end, "expected $state for $id: $raw")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn Check.verify_filter(c: Check, text: str) needs { Host } fails { std.sys.IoError } {
+    let stale = "${c.data}/stale-filter.json"
+    let verify = std.sys.command("${c.root}/.senketsu/bin/discovery")
+    verify.cwd = c.root.clone()
+    verify.args = [std.sys.which("blood", .BinaryOnly) ?? fail std.sys.io(.Invalid, "compiler"), "--verify-source", stale.clone()]
+    for invalid in [text.replace("region", "other"), text.replace("'eu'", "'us'"),
+        text.replace("\"end_column\":", "\"end_column\":2,\"stale\":")] {
+        require(text != invalid, "filter metadata not projected")?
+        write(stale, invalid)?
+        let out = std.sys.Process.run_status(verify)?
+        require(out.status is .Code { code: 1 } && out.stdout.trim().is_empty(), "tampered filter launched")?
+    }
+    write(stale, text)?
+    let _ = std.sys.Process.run(verify) ?? fail std.sys.io(.Invalid, "corrected replay refused")
+}
+
+fn Check.filters(c: Check) needs { Host } fails { std.sys.IoError } {
+    c.assign()?
+    let mailer = "${c.app()}/mailer"
+    let user = "${c.app()}/users"
+    let path = "$mailer/events.blood"
+    let events = read(path)?
+    let options = r#".worker("fulfillment")"#
+    let source = events.replace(options, ".tag(\"zone\", \"west\")$MAIL_FILTER$options")
+    let audit = read("$mailer/dispatch/main.blood")?.replace("mailer.dispatch", "mailer.audit")
+        .replace("mailer.welcome(), mailer.send_welcome", "mailer.receipt(), mailer.received")
+    std.sys.Fs.make_dir_all("$mailer/audit")?
+    write("$mailer/audit/main.blood", audit)?
+    let second = RECEIPT.replace("\"welcome\")", "\"welcome\").worker(\"fulfilment\")$SECOND_FILTER.tag(\"zone\", \"east\")")
+    write(path, "$source\n$second")?
+    c.manifest(ONLY.replace("\"reconciler\":", "\"fulfilment\":{\"bin\":\"audit\"},\"reconciler\":"))?
+    let publish = read("$user/events.blood")?
+    write("$user/events.blood", publish.replace("    signups().publish(onboarding.SignupEvent { user_id: user.clone() })?", FILTERED_PUBLISH))?
+    let test_file = "$mailer/events_tests.blood"
+    write(test_file, "${read(test_file)?}\n$SERVICE_FILTER")?
+    let probe = "$user/probe/main.blood"
+    let cases = r#""welcome, ada","recipients":["send-welcome","welcome"],"additional":[{"input":"none","recipients":[]},{"input":"eu","recipients":["send-welcome"]},{"input":"us","recipients":["welcome"],"expected":"welcome, us"},{"input":"empty","recipients":["welcome"]},{"input":"alternate","recipients":["send-welcome"]},{"input":"missing","recipients":["send-welcome"]}]}"#
+    write(probe, read(probe)?.replace("\"welcome, ada\"}", cases))?
+    let compiler = std.sys.command(std.sys.which("blood", .BinaryOnly) ?? fail std.sys.io(.Invalid, "compiler"))
+    compiler.cwd = c.root.clone()
+    compiler.args = ["--frozen", "--all-errors", "check", "examples/onboarding"]
+    compiler.stderr = .Inherit
+    let _ = std.sys.Process.run(compiler) ?? fail std.sys.io(.Invalid, "filtered application did not compile")
+    let model = c.discover()?
+    require(model.contains("\"filter_at\"") && model.contains("\"expr\"") && model.contains("\"west\"") &&
+        model.contains("\"east\"") && model.contains("\"target\":\"accounts.signups\""), "missing checked options")?
+    c.verify_filter(model)?
+    let session = c.start("none()")?
+    let (a, b, both, eu, us, miss, absent, blank, alternate) = {
+        errdefer session.abort()
+        c.pause("send-welcome", true)?
+        c.pause("welcome", true)?
+        let both = c.send("both")?
+        let eu = c.send("eu")?
+        let us = c.send("us")?
+        let miss = c.send("none")?
+        let absent = c.send("missing")?
+        let blank = c.send("empty")?
+        let alternate = c.send("alternate")?
+        c.assert_route(miss.id, [""], "unmatched")?
+        c.assert_route(eu.id, ["send-welcome"], "waiting")?
+        c.assert_route(us.id, ["welcome"], "waiting")?
+        c.assert_route(absent.id, ["send-welcome"], "waiting")?
+        c.assert_route(blank.id, ["welcome"], "waiting")?
+        c.assert_route(alternate.id, ["send-welcome"], "waiting")?
+        c.assert_route(both.id, ["send-welcome", "welcome"], "waiting")?
+        c.pause("welcome", false)?
+        let b = c.await_unit(AUDIT, "active")?
+        c.assert_route(us.id, ["welcome"], "acked")?
+        c.assert_route(blank.id, ["welcome"], "acked")?
+        c.assert_route(eu.id, ["send-welcome"], "waiting")?
+        c.pause("send-welcome", false)?
+        let a = c.await_unit(DISPATCH, "active")?
+        require(a.pid != b.pid && a.instance != b.instance, "same worker for both channels")?
+        c.assert_route(both.id, ["welcome", "send-welcome"], "acked")?
+        c.assert_route(eu.id, ["send-welcome"], "acked")?
+        c.assert_route(absent.id, ["send-welcome"], "acked")?
+        c.assert_route(alternate.id, ["send-welcome"], "acked")?
+        (a, b, both, eu, us, miss, absent, blank, alternate)
+    }
+    let logs = c.stop(move session)?
+    processed(logs, both.id, "send-welcome", a, both.traceparent)?
+    processed(logs, both.id, "welcome", b, both.traceparent)?
+    processed(logs, eu.id, "send-welcome", a, eu.traceparent)?
+    processed(logs, us.id, "welcome", b, us.traceparent)?
+    processed(logs, absent.id, "send-welcome", a, absent.traceparent)?
+    processed(logs, blank.id, "welcome", b, blank.traceparent)?
+    processed(logs, alternate.id, "send-welcome", a, alternate.traceparent)?
+    for effect in ["welcome, eu", "receipt, us", "welcome, both", "receipt, both", "welcome, missing", "receipt, empty", "welcome, alternate"] {
+        require(logs.contains(effect), "missing $effect")?
+    }
+    for effect in ["welcome, none", "receipt, none", "receipt, eu", "welcome, us", "receipt, missing", "welcome, empty", "receipt, alternate"] {
+        require(!logs.contains(effect), "excluded $effect")?
+    }
+    let _ = c.call(["daemon", "stop"])?
+    c.assert_route(miss.id, [""], "unmatched")?
+    c.assert_route(both.id, ["send-welcome", "welcome"], "acked")?
+    let isolated = c.call(["test"])?
+    require(isolated.stderr.split("signups.send-welcome worker fulfillment acked").len() == 5 &&
+        isolated.stderr.split("signups.welcome worker fulfilment acked").len() == 4 &&
+        isolated.stderr.contains("signups unmatched") &&
+        isolated.stderr.contains("without a declared filter") &&
+        isolated.stderr.contains("five decode failures, reopen, release and ack") &&
+        isolated.stderr.contains("two real output errors") && isolated.stderr.contains("interrupted in flight"), "filtered Test recovery")?
+}
+
+priv fn Check.zoned(c: Check, zone: str) -> str needs { Host } fails { std.sys.IoError } {
+    let result = c.call(["pubsub", "publish", "signups", "{\"user_id\":\"$zone\"}", "--attr", "region=$zone", "--confirm"])?
+    let output = std.json.decode<Published>(result.stdout) ?? fail std.sys.io(.Invalid, "missing operator ID")
+    output.id.clone()
+}
+
+priv fn Check.filter_review(c: Check, invalid: bool) needs { Host } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 180_000_000_000
+    loop {
+        let out = std.sys.Process.run_status(c.cmd(["status", "--json"]))?
+        let s = std.json.decode<Status>(out.stdout) ?? fail std.sys.io(.Invalid, "missing filter status")
+        if (if invalid { s.structural_error.contains("ENC0051") } else { s.structural_error.is_empty() }) {
+            std.sys.Stdio.eprintln("filter review ${out.stdout.trim()}")
+            return
+        }
+        require(std.sys.Clock.now() < until, "missing filter review")?
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+fn Check.single_filter(c: Check) needs { Host } fails { std.sys.IoError } {
+    let path = "${c.app()}/users/events.blood"
+    let old = read(path)?
+    let declaration = "\"send-welcome\")"
+    let checked = old.replace(declaration, "$declaration\n        $FIRST")
+    let base = "$checked\nfn condition() -> str { \"has(attrs.k)\" }\n"
+    for (bad, reason, detail) in [
+        (".filter(\" \")", "17: ENC0051", "the filter is empty"),
+        (".filter(\"attrs.region == 4\")", "17: ENC0051", "at column 17"),
+        (".filter(\"has(attrs.a) &&\\n  attrs.é == 'x'\")", "17: ENC0051", "at column 25"),
+        (".filter(\"attrs.zone startsWith 'eu-'\")", "17: ENC0051", "not in expr: write"),
+        (".filter(\"attrs.k == '${"x".repeat(240)}'\")", "17: ENC0051", "257 bytes"),
+        (".filter(\"attrs.k.startsWith('a') && attrs.k != 'ab'\")", "17: ENC0051", "cannot test one attribute twice"),
+        (".filter(condition())", "17: ENC0051", "string literal"),
+        (".filter()", "10: ENC0051", "string literal"), (".filter(\"true\", \"false\")", "10: ENC0051", "string literal"),
+        ("$FIRST$FIRST", "79: ENC0003", "set more than once"),
+    ] {
+        write(path, base.replace(FIRST, bad))?
+        let result = c.call(["discover", "examples/signups", "--locations"], "users/events.blood:14:$reason")?
+        require(result.stdout.trim().is_empty() && result.stderr.contains(detail), "wrong filter diagnostic")?
+    }
+    write(path, base)?
+    let graph = c.call(["discover", "examples/signups", "--locations"])?.stdout
+    require(graph.contains("\"filter_at\":{\"file\":\"users/events.blood\",\"line\":14,\"column\":17"), "wrong argument span")?
+    c.verify_filter(graph)?
+    let owner = c.start("none()")?
+    let (first, miss, renewed) = {
+        errdefer owner.abort()
+        c.pause("send-welcome", true)?
+        let first = c.zoned("eu")?
+        let miss = c.zoned("us")?
+        c.assert_route(first, ["send-welcome"], "waiting")?
+        c.assert_route(miss, [""], "unmatched")?
+        write(path, base.replace(FIRST, ".filter(\"attrs.region == 4\")"))?
+        c.filter_review(true)?
+        write(path, base)?
+        c.filter_review(false)?
+        c.assert_route(first, ["send-welcome"], "waiting")?
+        write(path, base.replace(FIRST, ".filter(\"attrs.region == 'us'\")"))?
+        let until = std.sys.Clock.now() + 180_000_000_000
+        loop {
+            let check = std.sys.Process.run_status(c.cmd(["pubsub", "list"]))?
+            if check.stderr.contains("private operator disabled") { break }
+            require(std.sys.Clock.now() < until, "filter change kept stale operator authority")?
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+        let renewed = c.start("none()", true, "default", .On, "", 0, .Attach)?
+        (first, miss, move renewed)
+    }
+    {
+        errdefer owner.abort()
+        errdefer renewed.abort()
+        c.assert_route(first, ["send-welcome"], "discarded")?
+        c.assert_route(miss, [""], "unmatched")?
+        let fresh = c.zoned("us")?
+        c.pause("send-welcome", false)?
+        c.assert_route(fresh, ["send-welcome"], "acked")?
+    }
+    let logs = c.stop(move renewed) catch { e => { owner.abort(); fail e } }
+    let ended = owner.close()?
+    require(ended.status is .Code { code: 0 } && logs.contains("welcome, us") && !logs.contains("welcome, eu"), "single handler")?
+    let _ = c.call(["daemon", "stop"])?
+    write(path, old)?
+    let restarted = c.start("none()")?
+    {
+        errdefer restarted.abort()
+        c.assert_route(first, ["send-welcome"], "discarded")?
+        c.assert_route(miss, [""], "unmatched")?
+        let widened = c.zoned("eu")?
+        c.assert_route(widened, ["send-welcome"], "acked")?
+    }
+    let _ = c.stop(move restarted)?
+}

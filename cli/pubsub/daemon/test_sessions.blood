@@ -8,6 +8,8 @@ struct Programs {
     expected: str,
     repair: str,
     producer: appcli.Main,
+    recipients: Option<Vec<str>> = .None,
+    additional: Vec<TestPublication> = [],
 }
 
 fn Programs.sender(programs: Programs, r: Registration, endpoint: str) -> senketsu.pubsub.Binding fails { Error } {
@@ -18,9 +20,15 @@ fn Programs.sender(programs: Programs, r: Registration, endpoint: str) -> senket
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+struct TestPublication { input: str, recipients: Vec<str>, expected: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct Expectation {
     input: str,
     expected: str,
+    recipients: Option<Vec<str>> = .None,
+    additional: Vec<TestPublication> = [],
 }
 
 fn Programs.publish(programs: Programs, binding: senketsu.pubsub.Binding, probe: bool)
@@ -96,6 +104,20 @@ fn settled(b: nsq.Broker, scope_id: Option<str>, timeout_ms: u64, mut service: s
     }
 }
 
+priv fn admitted(b: nsq.Broker, id: str, r: Registration)
+    -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let key = (b.resolve(id) ?? fail problem("could not resolve test message")) ?? fail problem("missing test message")
+    let message = (b.message(key) ?? fail problem("could not read test message")) ?? fail problem("missing test history")
+    if message.summary.topic != r.topic || message.summary.key != .Some(id.clone()) { fail problem("wrong publication") }
+    let matches = pubsubfilter.matches(r.filter, senketsu.pubsub.describe(message.body).attrs)
+    if matches {
+        if message.summary.deliveries.len() != 1 || message.summary.deliveries[0].channel != r.subscription {
+            fail problem("missing eligible delivery")
+        }
+    } else if !message.summary.deliveries.is_empty() { fail problem("delivery on excluded channel") }
+    matches
+}
+
 priv fn assert_ack(b: nsq.Broker, id: str, channel: str)
     needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let key = b.resolve(id) ?? fail problem("could not resolve test message")
@@ -169,13 +191,13 @@ priv fn Programs.receive(programs: Programs, b: nsq.Broker, binding: senketsu.pu
 }
 
 priv fn Programs.exercise(programs: Programs, b: nsq.Broker, r: Registration, endpoint: str, system: bool)
-    -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } fails { Error } {
     let producer = programs.sender(r, endpoint)?
     let consumer = r.assign(endpoint)
     consumer.observe = true
     if system {
         producer.system = true
-        producer.test_id = "2938eb44b9cf7a13"
+        producer.test_id = identifier(8)?
         consumer.system = true
         r.configure(b)?
     } else {
@@ -183,23 +205,40 @@ priv fn Programs.exercise(programs: Programs, b: nsq.Broker, r: Registration, en
         if !channels.is_empty() { fail problem("new instance server was not empty") }
         producer.instance = "beta"
         consumer.instance = "alpha"
-        b.create_channel(consumer.physical(r.topic), consumer.physical(r.subscription)) ??
-            fail problem("cannot provision isolated subscription")
+        let topic = consumer.physical(r.topic)
+        let channel = consumer.physical(r.subscription)
+        b.create_channel(topic, channel) ?? fail problem("cannot provision isolated subscription")
+        let config = b.config(topic, channel) ?? fail problem("missing bare test channel")
+        if config.checked.is_some() || config.max_attempts.is_some() { fail problem("unexpected instance policy") }
         let _ = programs.publish(producer, false)?
         producer.instance = "alpha"
     }
     let publication = programs.publish(producer, false)?
-    if system { programs.rejected_assignment(b, consumer, publication.test_id)? }
-    programs.receive(b, consumer, publication)?
+    if !system || admitted(b, publication.id, r)? {
+        if system { programs.rejected_assignment(b, consumer, publication.test_id)? }
+        programs.receive(b, consumer, publication)?
+    } else { std.sys.Stdio.eprintln("no matching subscription for ${publication.id}") }
     let negative = programs.publish(producer, true)?
     if negative.id == publication.id { fail problem("publisher reused a message identity") }
-    programs.receive(b, consumer, negative)?
+    if !system || admitted(b, negative.id, r)? { programs.receive(b, consumer, negative)? }
+    if !system {
+        for other in programs.additional {
+            if other.recipients.contains(r.subscription) { continue }
+            let .Some(expected) = other.expected else { continue }
+            let alternate = programs.clone()
+            alternate.input = other.input.clone()
+            alternate.expected = expected.clone()
+            let event = alternate.publish(producer, false)?
+            alternate.receive(b, consumer, event)?
+            std.sys.Stdio.eprintln("bare instance delivered ${event.id} without a declared filter")
+        }
+    }
     std.sys.Stdio.eprintln("service-only journal rejected after a distinct accepted send: exit 101")
     publication.id.clone()
 }
 
 priv fn Programs.session(programs: Programs, opts: nsq.Options, registration: Registration)
-    -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll,
+    -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random,
         std.tasks.Tasks } fails { Error } {
     let broker = nsq.Broker.open(opts) ?? fail problem("cannot create isolated test broker")
     defer nsq.Broker.close(move broker)
@@ -217,6 +256,16 @@ priv fn Programs.session(programs: Programs, opts: nsq.Options, registration: Re
 
 fn Plan.test_sessions(plan: Plan) needs { Host } fails { Error } {
     let cmd = plan.command(["test", plan.source.clone(), "--show-output"])
+    let filters: Vec<pubsubfilter.Entry> = []
+    for r in plan.registrations {
+        if r.filter is .Some(filter) {
+            filters.push(pubsubfilter.Entry { topic: r.topic.clone(), subscription: r.subscription.clone(), filter: filter.clone() })
+        }
+    }
+    filters.sort_by_key({ f => "${f.topic}/${f.subscription}" })
+    let environment = compiler_env()
+    environment.push("SENKETSU_TEST_SUBSCRIPTION_FILTERS=${std.json.encode(filters)}")
+    cmd.env = .Some(move environment)
     let _ = std.sys.Process.run(cmd) ?? fail problem("service tests failed")
     if plan.registrations.is_empty() { return }
     let dir = std.r#test.TempDir.with_prefix("senketsu-system") ?? fail problem("cannot create test session")
@@ -238,18 +287,25 @@ fn Plan.test_sessions(plan: Plan) needs { Host } fails { Error } {
     let programs = Programs {
         service: "$root/service", publisher: "$root/publisher", probe, producer: producer.clone(),
         input: expectation.input.clone(), expected: expectation.expected.clone(), repair: "$root/repair",
+        recipients: expectation.recipients.clone(), additional: expectation.additional.clone(),
     }
     plan.build(registration.entry, programs.service)?
     plan.build(producer.publisher, programs.publisher)?
     plan.build("pubsubd.repair.main", programs.repair)?
     let _ = programs.session(nsq.Options {}, registration)?
-    if plan.named() { plan.test_placement(programs, registration, root)? }
+    if plan.named() || plan.filtered() || programs.recipients.is_some() || !programs.additional.is_empty() {
+        plan.test_placement(programs, registration, root)?
+    }
     let system = nsq.Options { dir: "$root/pubsub" }
     let id = programs.session(system, registration)?
-    programs.recover("$root/recovery", registration)?
     let reopened = nsq.Broker.open(system) ?? fail problem("cannot reopen system broker")
     defer nsq.Broker.close(move reopened)
-    assert_ack(reopened, id, registration.subscription)?
+    if admitted(reopened, id, registration)? {
+        assert_ack(reopened, id, registration.subscription)?
+        let key = (reopened.resolve(id) ?? .None) ?? fail problem("missing recovery case")
+        let message = (reopened.message(key) ?? .None) ?? fail problem("missing recovery input")
+        programs.recover("$root/recovery", registration, senketsu.pubsub.describe(message.body).attrs)?
+    } else { std.sys.Stdio.eprintln("reopened unmatched publication $id; no delivery to retry") }
     std.sys.Stdio.eprintln("Pub/Sub: service journal, explicit shared memory and temporary system session passed")
 }
 

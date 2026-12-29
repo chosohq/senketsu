@@ -1,0 +1,79 @@
+namespace nsq
+
+priv struct CachedRoute { raw: str, config: ChannelConfig }
+
+priv fn check_filter(cfg: ChannelConfig) fails { std.sys.IoError } {
+    let bad = invalid("Invalid stored NSQ filter")
+    let .Some(f) = cfg.checked else {
+        if cfg.portable || !cfg.filter.is_empty() || !cfg.filter_key.is_empty() { fail bad }
+        return
+    }
+    if cfg.portable { f.check() ?? fail bad }
+    else { f.shape(false) ?? fail bad }
+    if f.source != cfg.filter || f.canonical() != cfg.filter_key { fail bad }
+}
+
+priv fn verify_filter(cfg: ChannelConfig) fails { std.sys.IoError } {
+    check_filter(cfg)?
+    if cfg.checked is .Some(f) {
+        let expected = if cfg.portable { try pubsubfilter.parse(cfg.filter) } else { try pubsubfilter.local(cfg.filter) }
+        if !(expected is .Ok(value) && value == f) { fail invalid("Inconsistent stored NSQ filter") }
+    }
+}
+
+priv fn prepare_config(input: ChannelConfig) -> ChannelConfig fails { std.sys.IoError } {
+    if input.max_attempts == .Some(0) || input.retention_ms <= 0 { fail invalid("Invalid channel limits") }
+    let cfg = input.clone()
+    if cfg.checked.is_some() && !cfg.filter_key.is_empty() {
+        verify_filter(cfg)?
+        return move cfg
+    } else if cfg.checked is .Some(f) {
+        if !cfg.filter.is_empty() && cfg.filter != f.source { fail invalid("Inconsistent NSQ filter") }
+        f.verify_source() ?? fail invalid("Invalid portable NSQ filter")
+        cfg.filter = f.source.clone()
+        cfg.portable = true
+        cfg.filter_key = f.canonical()
+    } else if !cfg.filter.is_empty() {
+        let checked = if cfg.portable { Filter.portable(cfg.filter)? } else { Filter.parse(cfg.filter)? }
+        let f = checked.checked ?? fail invalid("Missing NSQ filter")
+        cfg.filter_key = f.canonical()
+        cfg.checked = .Some(move f)
+    }
+    check_filter(cfg)?
+    move cfg
+}
+
+priv fn read_config(value: str) -> ChannelConfig fails { std.sys.IoError } {
+    let bad = invalid("Invalid stored NSQ configuration")
+    let cfg = std.json.decode<ChannelConfig>(value) ?? fail bad
+    if std.json.encode(cfg) != value { fail bad }
+    move cfg
+}
+
+priv fn decode_config(value: str) -> ChannelConfig fails { std.sys.IoError } {
+    let cfg = read_config(value)?
+    check_filter(cfg)?
+    move cfg
+}
+
+priv fn upgrade_filters(mut db: bsqlite.Database, exclusive: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for row in channel_rows(mut db)?.rows {
+        let cfg = read_config(str_at(row, 4)?)?
+        if cfg.checked.is_none() && cfg.filter_key.is_empty() && !cfg.filter.is_empty() {
+            if !exclusive { fail invalid("Reopen NSQ with the current owner before using this channel") }
+            write_config(mut db, str_at(row, 0)?, str_at(row, 1)?, prepare_config(cfg)?)?
+        } else { verify_filter(cfg)? }
+    }
+}
+
+priv fn cached_route(b: Broker, topic: str, channel: str, raw: str) -> ChannelConfig fails { std.sys.IoError } {
+    let key = "$topic/$channel"
+    let result = b.routes.with<Map<str, CachedRoute>, Result<ChannelConfig, std.sys.IoError>> { mut entries =>
+        if entries.get_view(key) is .Some(entry) && entry.raw == raw { return .Ok(entry.config.clone()) }
+        let config = read_config(raw) catch { err => return .Err(err) }
+        verify_filter(config) catch { err => return .Err(err) }
+        entries.insert(move key, CachedRoute { raw: raw.clone(), config: config.clone() })
+        .Ok(move config)
+    }
+    result?
+}

@@ -36,6 +36,7 @@ they do not share a verdict.
 | [Local broker](../sdk/verification/broker.md) | [Blood](../sdk/verification/broker_tests.blood) | Protobuf, attribute expressions, pause, structural journal and release |
 | [Embedded NSQ](../sdk/verification/nsq.md) | [Blood](../sdk/verification/nsq_tests.blood) | NSQ V2, private SQLite queues, control, delivery and recovery |
 | [Native JSON Pub/Sub](../sdk/verification/signups.md) | [Blood](../sdk/verification/signups_tests.blood) | Typed declarations, registration, scoped journals, NSQ envelope, delivery and session lifecycle |
+| [Subscription filters](../sdk/verification/filters.md) | [Blood](../sdk/verification/filters_tests.blood) | Portable predicates, checked assignments, filtered service-test cursors and atomic channel selection |
 | [Named Pub/Sub](../sdk/verification/named.md) | [Blood](../sdk/verification/named_tests.blood) | Typed name resolution, positioned grants, per-main assignments, channel activation and recovery |
 | [Named workers](../sdk/verification/workers.md) | [Blood](../sdk/verification/workers_tests.blood) | Process layout, role assignment, service-level authority, demand, lifecycle and replacement |
 | [Architectural policy](../sdk/verification/policy.md) | [Blood](../sdk/verification/policy_tests.blood) | Checked CEL, graph projection, directed reachability, scope, diagnostic sites, nonblocking Run updates |
