@@ -1,0 +1,89 @@
+namespace senketsu
+
+@derive(std.Json)
+priv struct ProcessOverlay {
+    hosted_services: Vec<str>,
+    hosted_gateways: Vec<str>,
+    local_service_ports: Map<str, u16>,
+}
+
+priv fn overlay(mut cfg: RuntimeConfig, raw: str) fails { InvalidPlan } {
+    let bytes = std.enc.base64_decode_vec(raw, .Standard) ?? fail InvalidPlan { reason: "invalid process configuration" }
+    let spec = config_json<ProcessOverlay>(bytes)?
+    let hosted: Vec<RuntimeService> = []
+    for name in spec.hosted_services {
+        let prior = cfg.deployment.hosted_services.find({ h => h.name == name })
+        hosted.push(prior ?? RuntimeService { name: name.clone() })
+    }
+    cfg.deployment.hosted_services = hosted
+    cfg.deployment.hosted_gateways = []
+    for name in spec.hosted_gateways {
+        let gateway = cfg.infra.resources.gateways.find({ g => g.encore_name == name }) ??
+            fail InvalidPlan { reason: "unknown process gateway" }
+        cfg.deployment.hosted_gateways.push(gateway.rid.clone())
+    }
+    for (name, port) in spec.local_service_ports.entries() {
+        cfg.deployment.service_discovery.services.insert(name.clone(), RuntimeLocation {
+            base_url: "http://127.0.0.1:$port", auth_methods: cfg.deployment.auth_methods.clone() })
+    }
+}
+
+priv fn secret_bytes(data: RuntimePassword) -> Option<Vec<u8>> needs { std.sys.Env } {
+    if data.source.embedded.is_some() == data.source.env.is_some() { return .None }
+    let bytes = if data.source.embedded is .Some(value) {
+        std.enc.base64_decode_vec(value, .Standard) ?? return .None
+    } else {
+        let .Some(name) = data.source.env else { return .None }
+        std.bytes.of_str(std.sys.Env.var(name) ?? return .None)
+    }
+    let encoding = config_enum(data.encoding, ["none", "base64", "gzip"]) ?? return .None
+    if encoding != "none" { bytes = std.enc.base64_decode_vec(bytes, .Standard) ?? return .None }
+    if encoding == "gzip" { bytes = config_gzip(bytes) ?? return .None }
+    if data.sub_path is .Some(sub) {
+        let doc = config_json<std.json.Value>(bytes) ?? return .None
+        let value = doc.get(sub.json_key) ?? return .None
+        if value is .Str { value: text } { return .Some(std.bytes.of_str(text)) }
+        let .Object { keys, values } = value else { return .None }
+        for i in 0..keys.len() {
+            if keys[i] == "bytes" { return .Some(std.enc.base64_decode_vec(values[i].as_str() ?? return .None, .Standard) ?? return .None) }
+            if keys[i] == "string" { return .Some(std.bytes.of_str(values[i].as_str() ?? return .None)) }
+        }
+        return .None
+    }
+    .Some(move bytes)
+}
+
+priv fn launch_values(input: RuntimeConfig) -> appconfig.Launch needs { std.sys.Env } fails { InvalidPlan } {
+    let values = appconfig.Launch {
+        local: input.environment.cloud.as_u64() == .Some(1) || input.environment.cloud.as_str() == .Some("local"),
+    }
+    for role in input.deployment.hosted_services { values.hosted.push(role.name.clone()) }
+    let infra = input.infra.resources
+    if infra.config_source is .Some(source) { values.file = source.source.file.clone() }
+    for secret in infra.app_secrets {
+        let .Some(data) = secret.data else { continue }
+        if appconfig.fit(values.hosted, secret.services) == .None { continue }
+        let bytes = secret_bytes(data)
+        values.secrets.push(appconfig.Row { rid: secret.rid.clone(), name: secret.encore_name.clone(),
+            services: secret.services.clone(), unavailable: bytes.is_none(), bytes: .Some(bytes ?? []) })
+    }
+    for setting in infra.app_configs {
+        if appconfig.fit(values.hosted, setting.services) == .None { continue }
+        let bytes = std.enc.base64_decode_vec(setting.value, .Standard) ?? fail InvalidPlan { reason: "invalid config value encoding" }
+        values.configs.push(appconfig.Row { rid: setting.rid.clone(), name: setting.encore_name.clone(),
+            services: setting.services.clone(), schema: setting.json_schema.clone(), bytes: .Some(bytes) })
+    }
+    values
+}
+
+pub fn initialize() -> senketsu.config.Process needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { senketsu.config.Error } {
+    let .Some(source) = runtime_source() else { return senketsu.config.Process.open(appconfig.Launch {})? }
+    let data = runtime_bytes(source) catch { e => fail senketsu.config.Error.Invalid(e.reason) }
+    let cfg = decode_runtime(source, data) catch { e => fail senketsu.config.Error.Invalid(e.reason) }
+    if std.sys.Env.var("ENCORE_PROCESS_CONFIG") is .Some(raw) {
+        overlay(mut cfg, raw) catch { e => fail senketsu.config.Error.Invalid(e.reason) }
+    }
+    let values = launch_values(cfg) catch { e => fail senketsu.config.Error.Invalid(e.reason) }
+    senketsu.config.Process.open(values)?
+}

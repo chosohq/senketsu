@@ -41,7 +41,7 @@ The native HTTP, parallel and CLI scenarios exercise those boundaries separately
 | settings-secret-projection | bin/package.jq:128 | Only granted workloads receive shared keys, all workloads receive global keys, and private names retain the service prefix. |
 | settings-secret-filter | bin/settings.mjs:124 | Missing-only reports include absent required and matching optional declarations only, never a present empty value. |
 | settings-secret-run | bin/settings:9 | Local and test file loading must reject explicit target names or types belonging to a different environment; run never replaces an explicit selection. |
-| settings-secret-transport | sdk/workloads/deployment.blood:201 | Alternate runtime metadata must select identical requirements through Deployment.load and Workload.load, including recovery when an absent value becomes present. |
+| settings-secret-transport | sdk/workloads/deployment.blood:204 | Alternate runtime metadata must select identical requirements through Deployment.load and Workload.load, including recovery when an absent value becomes present. |
 | settings-file | sdk/storage/settings.blood:118 | Required typed files must read, decode and pass validation; invalid snapshots are not returned. |
 | settings-layer-path | sdk/storage/config.blood:25 | Layer names and environment selection cannot escape their configured directory. |
 | settings-overrides | sdk/storage/config.blood:32 | User overrides are local only; deployed overrides are refused in local and test modes. |

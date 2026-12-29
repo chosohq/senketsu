@@ -1,0 +1,360 @@
+namespace appconfig
+
+@derive(std.Json)
+pub struct Decl {
+    pub kind: str = "config",
+    pub name: str,
+    @std.Json(omit_empty)
+    pub service: str = "",
+    pub scope: str = "service",
+    @std.Json(omit_empty)
+    pub dir: str = "",
+    @std.Json(omit_empty)
+    pub doc: str = "",
+    pub services: Vec<str> = [],
+    pub schema: std.json.Value = .Null,
+}
+
+pub fn Decl.key(d: Decl) -> str {
+    if d.service.is_empty() { d.name.clone() } else { "${d.service}.${d.name}" }
+}
+
+pub fn Decl.file(d: Decl, overlay: str, ext: str) -> str {
+    let suffix = if overlay.is_empty() { "" } else { ".$overlay" }
+    std.path.join(d.dir, "${d.name}$suffix.config.$ext")
+}
+
+pub fn valid_name(name: str, declaration: bool = false) -> bool {
+    if name.is_empty() { return false }
+    let ascii = for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 128 { break false }
+        if b != '_' && !std.text.is_ascii_alpha(b) && !(i > 0 && std.text.is_ascii_digit(b)) { return false }
+    } else { true }
+    if ascii { return true }
+    let pattern = if declaration { r"^[\p{L}_][\p{L}\p{Nd}_]*$" } else { r"^[\p{Alphabetic}_][\p{Alphabetic}\p{N}_]*$" }
+    let matcher = regex.Matcher.compile(pattern, budget: .Runtime) ?? return false
+    regex.is_match(matcher, name)
+}
+
+pub fn types() -> Vec<str> { ["local", "test", "development", "preview", "production"] }
+
+@derive(std.Json)
+pub struct Target {
+    @std.Json(rename: "type")
+    pub kind: str = "local",
+    @std.Json(omit_empty)
+    pub name: str = "local",
+    @std.Json(rename: "userOverrides")
+    pub user: bool = true,
+}
+
+pub fn target(kind: str, name: Option<str>, user: Option<bool>) -> Target fails { Error } {
+    if !types().contains(kind) { fail error("unknown environment type; use local, test, development, preview or production") }
+    let implicit = if kind == "local" || kind == "test" { kind.clone() } else { "" }
+    Target { kind: kind.clone(), name: name.clone() ?? implicit, user: user ?? (kind == "local") }
+}
+
+pub struct File {
+    pub path: str,
+    pub dir: str,
+    pub name: str,
+    pub overlay: str,
+    pub ext: str,
+    pub text: Option<str> = .None,
+}
+
+pub fn File.rank(f: File) -> u8 {
+    if f.overlay.is_empty() { 0 } else if f.overlay == "user" { 4 }
+    else if f.overlay.starts_with("@") { 2 } else { 1 }
+}
+
+pub fn File.applies(f: File, t: Target) -> bool {
+    match f.rank() {
+        0 => true,
+        1 => t.kind == f.overlay,
+        2 => !t.name.is_empty() && f.overlay == "@${t.name}",
+        _ => t.user,
+    }
+}
+
+pub fn classify(dir: str, filename: str) -> Option<File> {
+    let pair = std.text.rsplit_once(filename, ".") ?? return .None
+    if !pair.before.ends_with(".config") { return .None }
+    let ext = pair.after
+    if ext != "toml" && ext != "json" && ext != "yaml" && ext != "yml" { return .None }
+    let stem = pair.before[0..pair.before.len() - 7].clone()
+    let name = stem.clone()
+    let overlay = ""
+    if (try std.text.split_once(stem, ".")) is .Ok(p) {
+        name = p.before.clone()
+        overlay = p.after.clone()
+        if overlay.is_empty() { overlay = "." }
+    }
+    if !valid_name(name) { return .None }
+    .Some(File { path: std.path.join(dir, filename), dir: dir.clone(), name, overlay, ext: ext.clone() })
+}
+
+pub fn read_regular(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216) ?? return .None
+    .Some(bytes.to_str() ?? return .None)
+}
+
+priv fn ignored(filename: str, patterns: [str]) -> bool {
+    let ignored = false
+    for pattern in patterns {
+        let rule = pattern.trim()
+        if rule.is_empty() || rule.starts_with("#") { continue }
+        let allow = rule.starts_with("!")
+        if allow { rule = rule[1..].clone() }
+        let directory = rule.ends_with("/")
+        if directory { rule = rule[..rule.len() - 1].clone() }
+        let anchored = rule.contains("/")
+        if rule.starts_with("/") { rule = rule[1..].clone() }
+        if rule.is_empty() { continue }
+        let re = if anchored { "^" } else { "^(?:.*/)?" }
+        let i: u64 = 0
+        while i < rule.len() {
+            let len = std.text.scalar_len(rule.byte(i))
+            let c = rule[i..i + len]
+            i += len
+            if c == "*" && i < rule.len() && rule.byte(i) == '*' {
+                i += 1
+                if i < rule.len() && rule.byte(i) == '/' { i += 1; re.push("(?:.*/)?") } else { re.push(".*") }
+            } else if c == "*" { re.push("[^/]*") }
+            else if c == "?" { re.push("[^/]") }
+            else {
+                if r".+{}()^$|".contains(c) { re.push("\\") }
+                re.push(c)
+            }
+        }
+        re.push(if directory { r"/.*$" } else { r"(?:/.*)?$" })
+        if (try regex.Matcher.compile(re, budget: .Runtime)) is .Ok(matcher) && regex.is_match(matcher, filename) {
+            ignored = !allow
+        }
+    }
+    ignored
+}
+
+pub fn listing(root: str, decls: [Decl]) -> Vec<File> needs { std.sys.Fs } fails { Error } {
+    let dirs: Vec<str> = [""]
+    for d in decls { if d.kind == "config" && !dirs.contains(d.dir) { dirs.push(d.dir.clone()) } }
+    let files: Vec<File> = []
+    for dir in dirs {
+        let path = std.path.join(root, dir)
+        if (std.sys.Fs.resolve(path) ?? "") != std.path.normalize(path) { fail error("invalid config directory") }
+        let patterns: Vec<str> = []
+        let current = path.clone()
+        while true {
+            let prefix = std.path.relative(root, current)
+            let local = ""
+            for name in [".gitignore", ".encoreignore", ".senketsuignore"] {
+                if read_regular("$current/$name") is .Some(text) { local.push(text); local.push("\n") }
+            }
+            let rows: Vec<str> = []
+            for line in local.lines() {
+                if line.starts_with("#") || line.trim().is_empty() { continue }
+                let rule = line.trim()
+                if prefix != "." && !prefix.is_empty() {
+                    let flag = if rule.starts_with("!") { "!" } else { "" }
+                    let name = rule[flag.len()..].clone()
+                    let relative = if name.starts_with("/") { name[1..].clone() }
+                        else if name.contains("/") { name.clone() } else { "**/$name" }
+                    rule = "$flag$prefix/$relative"
+                }
+                rows.push(rule.clone())
+            }
+            for rule in move patterns { rows.push(move rule) }
+            patterns = move rows
+            if current == root || !current.starts_with("$root/") { break }
+            current = std.path.parent(current) ?? break
+        }
+        for entry in std.sys.Fs.list(path) ?? fail error("cannot list config directory") {
+            if !(entry.kind is .File) { continue }
+            let .Some(f) = classify(dir, entry.name) else { continue }
+            if f.overlay != "user" && ignored(f.path, patterns) { continue }
+            f.text = read_regular(std.path.join(root, f.path))
+            files.push(move f)
+        }
+    }
+    files.sort_by_key({ f => "${f.rank()}:${f.overlay}:${if f.ext == "toml" { "0" } else { "1" }}:${f.path}" })
+    files
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Diagnostic {
+    pub message: str,
+    @std.Json(omit_empty)
+    pub file: str = "",
+    pub line: u64 = 0,
+    pub column: u64 = 0,
+    @std.Json(omit_empty)
+    pub config: str = "",
+    pub warning: bool = false,
+}
+
+pub fn Diagnostic.text(d: Diagnostic) -> str {
+    let prefix = if d.warning { "warning" } else { "error" }
+    let loc = if d.file.is_empty() { "" } else if d.line == 0 { "${d.file}: " } else { "${d.file}:${d.line}:${d.column}: " }
+    "$prefix: $loc${d.message}"
+}
+
+@derive(std.Json)
+pub struct Origin {
+    pub pointer: str,
+    pub layer: u64 = 0,
+    pub line: u64 = 0,
+    pub column: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Layer {
+    pub file: str,
+    pub kind: str,
+    @std.Json(omit_empty)
+    pub environment: str = "",
+    @std.Json(rename: "valueJson")
+    pub json: str,
+    pub origins: Vec<Origin> = [],
+}
+
+pub struct Resolved {
+    pub key: str,
+    pub value: std.json.Value = empty(),
+    pub valid: bool = true,
+    pub layers: Vec<Layer> = [],
+    pub origins: Vec<Origin> = [],
+    pub diagnostics: Vec<Diagnostic> = [],
+}
+
+pub struct Resolution {
+    pub configs: Vec<Resolved> = [],
+    pub diagnostics: Vec<Diagnostic> = [],
+}
+
+pub fn Resolution.valid(r: Resolution) -> bool {
+    !r.diagnostics.any({ d => !d.warning }) && !r.configs.any({ c => !c.valid })
+}
+
+priv fn forget(mut origins: Map<str, Origin>, path: str) {
+    for key in origins.keys() {
+        if key == path || key.starts_with("$path/") { let _ = origins.remove(key) }
+    }
+}
+
+priv fn merge(before: std.json.Value, patch: std.json.Value, path: str, index: u64, positions: Map<str, Position>,
+    mut origins: Map<str, Origin>, mut leaves: Vec<Origin>) -> std.json.Value {
+    let mark = positions.get(path) ?? Position {}
+    let origin = Origin { pointer: path.clone(), layer: index, line: mark.line, column: mark.column }
+    if !patch.is_object() || patch.len() == 0 && !path.is_empty() { leaves.push(origin.clone()) }
+    if patch is .Object { keys, values } {
+        if keys.len() == 0 && before.is_object() { return before.clone() }
+        if !before.is_object() { forget(mut origins, path) }
+        if keys.len() > 0 {
+            let out = std.json.object()
+            if before is .Object { keys: prior, values: old } {
+                for i in 0..prior.len() {
+                    if patch.get_view(prior[i]).is_none() { out.push(prior[i], old[i]) }
+                }
+            }
+            for i in 0..keys.len() {
+                let here = pointer(path, keys[i])
+                let old = before.get(keys[i]) ?? std.json.Value.Null
+                let next = merge(old, values[i], here, index, positions, mut origins, mut leaves)
+                if values[i].is_null() { forget(mut origins, here) }
+                else { out.push(keys[i], next) }
+            }
+            return out.finish()
+        }
+    }
+    forget(mut origins, path)
+    origins.insert(path.clone(), origin)
+    patch.clone()
+}
+
+fn sort_issues(mut issues: Vec<Diagnostic>) {
+    issues.sort_by_key({ d => (d.file.clone(), d.line, d.column, d.message.clone()) })
+}
+
+priv fn Resolved.issue(mut r: Resolved, file: str, message: str, pos: Position = Position {}, broken: bool = true) {
+    if broken { r.valid = false }
+    r.diagnostics.push(Diagnostic { file: file.clone(), message: message.clone(), config: r.key.clone(),
+        line: pos.line, column: pos.column })
+}
+
+pub fn resolve_one(decl: Decl, files: [File], t: Target) -> Resolved {
+    let r = Resolved { key: decl.key() }
+    let layers = Map.new<str, str>()
+    let marks: Vec<Map<str, Position>> = []
+    let origins = Map.new<str, Origin>()
+    let fields = secret_fields(decl.schema)
+    for f in files {
+        if f.dir != decl.dir || f.name != decl.name { continue }
+        if f.ext == "yaml" || f.ext == "yml" { r.issue(f.path, "config files must be TOML or JSON, not YAML"); continue }
+        if f.rank() == 1 && !types().contains(f.overlay) {
+            r.issue(f.path, "unknown environment type `${f.overlay}`; use local, test, development, preview, production, @<name> or user", Position {}, false)
+            continue
+        }
+        if !f.applies(t) { continue }
+        if layers.lookup(f.overlay) is .Some(first) {
+            r.issue(f.path, "duplicate layer for config `${decl.name}` (already defined in $first); keep only one")
+            continue
+        }
+        layers.insert(f.overlay.clone(), f.path.clone())
+        let .Some(text) = f.text else { r.issue(f.path, "failed to read file"); continue }
+        let parsed = parse(text, f.ext == "json") catch { e => { r.issue(f.path, e.message, e.position); continue } }
+        for violation in validate(decl.schema, parsed.value, .Layer) {
+            let path = violation.path.clone()
+            while !path.is_empty() && !parsed.positions.contains(path) { path = parent(path) }
+            r.issue(f.path, violation.text(), parsed.positions.get(path) ?? Position {})
+        }
+        let kind = match f.rank() { 0 => "BASE", 1 => "ENV_TYPE", 2 => "ENV_NAME", _ => "USER" }
+        let env = match f.rank() { 1 => f.overlay.clone(), 2 => f.overlay[1..].clone(), _ => "" }
+        let safe = redacted(parsed.value, fields)
+        let layer = Layer { file: f.path.clone(), kind: "CONFIG_LAYER_KIND_$kind", environment: env, json: safe.encode() }
+        r.value = merge(r.value, safe, "", r.layers.len(), parsed.positions, mut origins, mut layer.origins)
+        layer.origins.sort_by_key({ o => o.pointer.clone() })
+        r.layers.push(move layer)
+        marks.push(move parsed.positions)
+    }
+    if r.valid {
+        for violation in validate(decl.schema, r.value, .Full) {
+            let i = marks.len()
+            let located = false
+            while i > 0 {
+                i -= 1
+                let pos = marks[i].get(violation.path) ?? (marks[i].get(parent(violation.path)) ?? continue)
+                let file = r.layers[i].file.clone()
+                r.issue(file, violation.text(), pos)
+                located = true
+                break
+            }
+            if !located { r.issue("", "config `${decl.key()}`: ${violation.text()}; set it in ${decl.file("", "toml")}") }
+        }
+    }
+    for (_, origin) in origins.entries() { r.origins.push(origin.clone()) }
+    r.origins.sort_by_key({ o => o.pointer.clone() })
+    sort_issues(mut r.diagnostics)
+    r
+}
+
+pub fn resolve(decls: [Decl], files: [File], t: Target) -> Resolution {
+    let result = Resolution {}
+    for f in files {
+        if f.ext != "toml" && f.ext != "json" { continue }
+        let known: Vec<str> = []
+        for d in decls { if d.kind == "config" && d.dir == f.dir { known.push(d.name.clone()) } }
+        if !known.contains(f.name) && closest(f.name, known, true) is .Some(name) {
+            result.diagnostics.push(Diagnostic { file: f.path.clone(), warning: true,
+                message: "no config named `${f.name}` is declared here; did you mean `$name`?" })
+        }
+    }
+    for d in decls {
+        if d.kind != "config" { continue }
+        let r = resolve_one(d, files, t)
+        for issue in r.diagnostics { result.diagnostics.push(issue.clone()) }
+        result.configs.push(move r)
+    }
+    sort_issues(mut result.diagnostics)
+    result
+}

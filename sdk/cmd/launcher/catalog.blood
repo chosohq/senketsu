@@ -69,6 +69,7 @@ priv struct Site {
 @derive(std.Json)
 priv struct Catalog {
     app: str,
+    settings: Vec<appconfig.Decl> = [],
     services: Vec<Service>,
     resources: Vec<Resource>,
     uses: Vec<Access>,
@@ -195,15 +196,25 @@ pub fn processes(text: str, root: str, requested: str) -> Vec<Main> fails { Erro
     let topics: Set<str> = Set.new()
     let services: Set<str> = Set.new()
     let jobs: Set<str> = Set.new()
+    let scoped = Set.new<str>()
     for service in catalog.services {
         if service.name.is_empty() || !services.insert(service.name.clone()) { fail problem("invalid service owner") }
     }
     for resource in catalog.resources {
-        if !services.contains(resource.service) && !(resource.kind == "topic" && resource.service == "shared") {
+        let setting = resource.kind == "config" || resource.kind == "secret"
+        if !services.contains(resource.service) && !(setting && resource.service.is_empty()) &&
+            !(resource.kind == "topic" && resource.service == "shared") {
             fail problem("unknown resource owner")
         }
         if resource.kind != "cron" && resource.cron.is_some() { fail problem("unexpected cron definition") }
         match resource.kind {
+            "config" | "secret" => {
+                let key = "${resource.kind}:${resource.service}:${resource.name}"
+                if !scoped.insert(key) || !catalog.settings.any({ d => d.kind == resource.kind &&
+                    d.name == resource.name && d.scope == resource.detail && d.service == resource.service }) {
+                    fail problem("missing or duplicate setting declaration")
+                }
+            },
             "topic" => if !topics.insert(resource.name.replace("_", "-")) { fail problem("duplicate topic") },
             "subscription" => if resource.detail.is_empty() ||
                 !subscriptions.insert("${resource.detail}/${resource.name.replace("_", "-")}") { fail problem("invalid or duplicate subscription") },
@@ -220,10 +231,46 @@ pub fn processes(text: str, root: str, requested: str) -> Vec<Main> fails { Erro
             _ => fail problem("unrecognized native resource"),
         }
     }
+    if scoped.len() != catalog.settings.len() { fail problem("undeclared setting") }
+    for d in catalog.settings {
+        if !appconfig.valid_name(d.name, true) || (d.kind == "config") != d.schema.is_object() ||
+            catalog.settings.any({ other => other.kind == d.kind && other.name == d.name && other.scope != d.scope }) {
+            fail problem("invalid setting scope, name or schema")
+        }
+        let expected: Vec<str> = []
+        match d.scope {
+            "service" if services.contains(d.service) => {
+                let .Some(m) = units.find({ u => u.name == d.service }) else { fail problem("unknown settings owner") }
+                let dir = if m.root == root { "" } else { std.path.relative(root, m.root) }
+                if dir != d.dir { fail problem("wrong configuration directory") }
+                expected.push(d.service.clone())
+            },
+            "global" if d.service.is_empty() && d.dir.is_empty() => expected.push("*"),
+            "shared" if d.service.is_empty() && d.dir.is_empty() => {
+                for site in catalog.sites {
+                    if site.kind == d.kind && site.name == d.name && !expected.contains(site.service) {
+                        expected.push(site.service.clone())
+                    }
+                }
+                expected.sort()
+            },
+            _ => fail problem("invalid setting scope"),
+        }
+        if d.services != expected { fail problem("invalid setting grants") }
+        if d.kind == "config" {
+            for f in appconfig.secret_fields(d.schema) {
+                if !catalog.settings.any({ s => s.kind == "secret" && s.name == f.name && s.scope == d.scope &&
+                    s.service == d.service && expected.all({ reader => s.services.contains(reader) }) }) {
+                    fail problem("invalid secret dependency")
+                }
+            }
+        }
+    }
     let symbols = Set.new<str>()
     let declared = Set.new<str>()
     for b in catalog.bindings {
-        let shared = b.resource.kind == "topic" && b.service == "shared"
+        let shared = b.resource.kind == "topic" && b.service == "shared" ||
+            (b.resource.kind == "secret" || b.resource.kind == "config") && b.service.is_empty()
         if !shared && !services.contains(b.service) || !symbol(b.symbol) || !symbols.insert(b.symbol.clone()) ||
             !catalog.resources.any({ r => std.json.encode(r) == std.json.encode(b.resource) }) {
             fail problem("inconsistent resource binding")
@@ -245,7 +292,16 @@ pub fn processes(text: str, root: str, requested: str) -> Vec<Main> fails { Erro
     let grants: Set<str> = Set.new()
     for site in catalog.sites {
         if !services.contains(site.service) { fail problem("unknown site owner") }
-        if site.kind == "topic" && site.action == "publish" &&
+        if site.kind == "config" || site.kind == "secret" {
+            let valid = if site.kind == "config" {
+                site.operation == "get" || site.operation == "on_change" || site.operation == "bind" || site.operation == "subscribe"
+            } else {
+                site.operation == "value" || site.operation == "try_value" || site.operation == "secret_field" || site.operation == "dotenv"
+            }
+            if !valid || site.action != "read" || !catalog.bindings.any({ b => b.symbol == site.binding &&
+                b.resource.kind == site.kind && b.resource.name == site.name &&
+                (b.service == site.service || b.resource.detail == "shared") }) { fail problem("unverified setting read") }
+        } else if site.kind == "topic" && site.action == "publish" &&
             (site.operation == "publish" || site.operation == "publish_with" ||
                 site.operation == "publish_batch" || site.operation == "reference") {
             if !site.topic.is_empty() || !site.subscription.is_empty() || !topics.contains(site.name.replace("_", "-")) ||

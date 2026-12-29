@@ -1,0 +1,81 @@
+namespace appconfig
+
+test "listing honors local ignore priority, always reads user layers and refuses links during edits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("settings")?
+        defer t.close_quiet()
+        let root = std.sys.Fs.resolve(t.path())?
+        let service = "$root/orders"
+        std.sys.Fs.make_dir_all(service)?
+        let base = "checkout.config.toml"
+        let original = "max_items = 3\n"
+        atomic("$service/$base", original, 0o600)?
+        atomic("$service/checkout.user.config.toml", "max_items=4", 0o600)?
+        atomic("$service/checkout.@scratch.config.toml", "max_items=0", 0o600)?
+        atomic("$root/.gitignore", "*.user.config.*\norders/\n", 0o600)?
+        atomic("$service/.gitignore", "*.config.toml\n", 0o600)?
+        atomic("$service/.encoreignore", "!checkout.config.toml\n", 0o600)?
+        std.sys.Fs.symlink("$service/$base", "$service/checkout.production.config.toml")?
+        let d = sample()
+        let files = listing(root, [d.clone()])?
+        assert files.len() == 2 && files[0].overlay == "" && files[1].overlay == "user"
+        let five = std.json.Value.from_u64(5)
+        assert (try checked_edit(root, d, files, "production", "max_items", .Some(five.clone()), "")).is_err()
+        assert (try checked_edit(root, d, files, "@../outside", "max_items", .Some(five.clone()), "")).is_err()
+        assert read_regular("$service/$base") == .Some(original.clone())
+        let inode = std.sys.Fs.lstat("$service/$base")?.inode
+        let (_, created, changed) = checked_edit(root, d, files, "", "max_items", .Some(five), "")?
+        let current = std.sys.Fs.lstat("$service/$base")?
+        assert !created && changed && current.inode != inode && current.mode & 0o777 == 0o600
+        assert (try write(root, "orders/$base", original, false, .Some(original.clone()))).is_err()
+        assert read_regular("$service/$base") == .Some("max_items = 5\n")
+        std.sys.Fs.symlink(service, "$root/linked")?
+        assert (try write(root, "linked/new", "x", false, .None)).is_err()
+    }
+}
+
+test "temporary live write failure retains in-memory state and retries the vector independently of diagnostics" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("live")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let state = Run { path: live_path(root, root) }
+        let empty = Resolution {}
+        assert !state.refresh(empty).write_error && !(std.sys.Fs.exists(state.path) ?? true)
+        let good = resolve([sample()], [file("checkout.config.toml", "max_items=50")], Target {})
+        atomic("$root/config", "blocked", 0o600)?
+        assert state.refresh(good).write_error && state.pending().is_some()
+        assert state.value("orders.checkout")?.encode() == "{\"max_items\":50}"
+        std.sys.Fs.remove("$root/config")?
+        let repaired = state.refresh(good)
+        assert !repaired.write_error && repaired.updated.is_empty() && state.pending().is_none()
+        let initial = read_regular(state.path) ?? ""
+        assert std.json.decode<LiveFile>(initial)?.revision == "2"
+        let invalid = resolve([sample()], [file("checkout.config.toml", "max_items=0")], Target {})
+        assert state.refresh(invalid).diagnostics_changed && !state.refresh(invalid).diagnostics_changed
+        assert read_regular(state.path) == .Some(initial)
+        assert state.refresh(empty).diagnostics_changed && state.good.is_empty() && state.latest.is_empty()
+        assert std.json.decode<LiveFile>(read_regular(state.path) ?? "")?.configs.is_empty()
+    }
+}
+
+test "invalid dotenv is atomic, templates expand only inside their directory and local secrets are table scoped" {
+    let env = Environment {}
+    env.parse("\u{feff}export START='one'\nA=\u{24}{secret:Key}\n", ".env")?
+    env.parse(r#"B="$START: $A"
+RAW='${secret:Key}'
+LITERAL=\${secret:Key}
+BLOCK="line
+two"
+"#, ".env.local")?
+    let broken = try env.parse("PARTIAL=yes\nUNFINISHED='", "broken")
+    assert broken.is_err() && !env.entries.contains("PARTIAL")
+    let declared = [Decl { name: "Key", kind: "secret", service: "orders", services: ["orders"] }]
+    let inputs = read_secrets("[shared]\nKey='shared'\n[orders]\nKey='own'\n", "test")?
+    let (values, warnings) = env.resolve(scoped_secrets(declared, inputs, "orders"))
+    assert warnings.is_empty() && values.lookup("B") == .Some("one: own")
+    assert values.lookup("BLOCK") == .Some("line\ntwo")
+    assert values.lookup("RAW") == values.lookup("LITERAL") && values.lookup("LITERAL") == .Some(r"${secret:Key}")
+    let (ungranted, missing) = env.resolve(scoped_secrets(declared, inputs, "users"))
+    assert missing.len() == 2 && !ungranted.contains("A") && !ungranted.contains("B")
+}

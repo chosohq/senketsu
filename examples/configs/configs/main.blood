@@ -1,0 +1,80 @@
+namespace configdemo
+
+@derive(std.Json)
+priv struct View {
+    greeting: str,
+    max_items: u32,
+    tags: Vec<str>,
+    feature: Feature,
+    motto: Option<str>,
+    timeout_seconds: u64,
+}
+
+@derive(std.Json)
+priv struct Changed { greeting: Option<str> }
+
+priv layer Shop(last: std.sync.Mutex<Option<str>>): http.App
+    needs { senketsu.config.Runtime, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/settings", 1)?
+        b.add(.Get, "/settings/changed", 2)?
+        b.add(.Get, "/flags", 3)?
+        b.add(.Post, "/orders/{items}", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id == 1 {
+            let s = settings().get()
+            return http.Response.json(200, View { greeting: s.greeting, max_items: s.max_items, tags: s.tags,
+                feature: s.feature, motto: s.motto, timeout_seconds: s.timeout.as_secs() })
+        }
+        if req.route_id == 2 { return http.Response.json(200, Changed { greeting: last.with { value => value.clone() } }) }
+        if req.route_id == 3 { return http.Response.json(200, flags().get()) }
+        if req.route_id == 4 {
+            let count = std.num.parse_u32(req.param(0) ?? "") ?? return http.Response.status(400)
+            let binding = senketsu.pubsub.Binding.load() ?? return http.Response.status(503)
+            let .Ok(id) = provide { senketsu.pubsub.Runtime.Local(binding) } { try order(count) } else {
+                return http.Response.status(503)
+            }
+            return http.Response.ok(id)
+        }
+        http.Response.status(404)
+    }
+}
+
+priv fn serve(process: senketsu.config.Process, last: std.sync.Mutex<Option<str>>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process,
+        std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let stop = std.sync.Atomic.new(false)
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    provide { senketsu.config.Runtime.Local(process), Shop(last) } {
+        let changes = settings().subscribe()
+        let configured = !api_key().value().is_empty()
+        std.sys.Stdio.eprintln("settings configured=$configured")
+        std.sys.Stdio.write_out("listening ${std.sys.Process.pid()} $port\n")?
+        scope {
+            let watch = fork { senketsu.config.Runtime.watch(stop) }
+            let listen = fork {
+                changes.on_change(stop) { value => last.with { mut before => before = .Some(value.greeting.clone()) } }
+            }
+            let result: Option<()> = try http.serve_on_signals(listener, signals, .{ drain_ms: 5000 }) { _ => .Continue }
+            stop.store(true, .Release)
+            watch.join_ok()
+            listen.join_ok()
+            if result.is_none() { fail std.sys.io(.Invalid, "cannot serve configs") }
+        }
+    }
+}
+
+pub fn main() fails { senketsu.config.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let process = senketsu.initialize()?
+        let last = std.sync.Mutex.new<Option<str>>(.None)
+        defer { let _ = std.sync.Mutex.into_inner(move last) }
+        serve(process, last)?
+    }
+}

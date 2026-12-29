@@ -1,0 +1,105 @@
+namespace senketsu.config
+
+pub struct Process {
+    priv initial: appconfig.Manager,
+}
+
+pub fn Process.open(input: appconfig.Launch) -> Process needs { std.sys.Stdio } fails { Error } {
+    let state = appconfig.Manager.new(input) catch { e => fail Error.Invalid(e.message) }
+    for name in state.conflicts { std.sys.Stdio.eprintln("multiple values for secret $name; ignoring both") }
+    Process { initial: move state }
+}
+
+priv fn poll(path: str, state: std.sync.Mutex<appconfig.Manager>, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let stamp: Option<(i64, u64)> = .None
+    let next: u64 = 0
+    while !stop.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        if now < next { std.sys.Clock.sleep(std.time.millis(20)); continue }
+        next = now + 500000000
+        let meta = std.sys.Fs.lstat(path) ?? continue
+        let current = (meta.modified.ns, meta.len)
+        if stamp == .Some(current) || !(meta.kind is .File) { continue }
+        let .Some(text) = appconfig.read_regular(path) else { continue }
+        let file = std.json.decode<appconfig.LiveFile>(text) ?? continue
+        stamp = .Some(current)
+        let errors = state.with { mut manager => manager.apply(file) }
+        for message in errors { std.sys.Stdio.eprintln("$message; keeping the last valid value") }
+    }
+}
+
+priv fn manager_for(process: Process) -> std.sync.Mutex<appconfig.Manager> {
+    std.sync.Mutex.new(process.initial.clone())
+}
+
+pub layer Runtime.Local(process: Process): Runtime needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let manager: std.sync.Mutex<appconfig.Manager> = manager_for(process)
+    let watching: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn watch(stop: std.sync.Atomic<bool>) {
+        if process.initial.file.is_empty() || watching.swap(true, .AcqRel) { return }
+        defer watching.store(false, .Release)
+        poll(process.initial.file, manager, stop)
+    }
+    fn current(name: str) -> Option<Revision> {
+        manager.with { state =>
+            let result: Option<Revision> = if state.configs.lookup(name) is .Some(c) {
+                .Some(Revision { number: c.number, json: c.decoded.clone() })
+            } else { .None }
+            result
+        }
+    }
+    fn secret(name: str) -> str fails { Error } {
+        manager.with { state =>
+            if state.unavailable.contains(name) { fail Error.Invalid("secret $name could not be read") }
+            if state.secrets.lookup(name) is .Some(bytes) {
+                return std.text.from_utf8_slice(bytes) ?? fail Error.Invalid("secret $name is not valid UTF-8")
+            }
+            if state.local { return "" }
+            fail Error.FailedPrecondition("secret $name is not set")
+        }
+    }
+    fn prepare(name: str, value: std.json.Value) -> str fails { Error } {
+        manager.with { state =>
+            if state.configs.lookup(name) is .Some(c) {
+                return c.prepare(value, state.secrets.keys()) catch { e => fail Error.Invalid(e.message) }
+            }
+            value.encode()
+        }
+    }
+    fn service_test() -> bool { false }
+    fn override_config(_name: str, _json: str) fails { Error } { fail .FailedPrecondition("no active service test") }
+    fn override_secret(_name: str, _data: Vec<u8>) fails { Error } { fail .FailedPrecondition("no active service test") }
+}
+
+priv struct Changes {
+    configs: Map<str, Revision> = Map.new(),
+    secrets: Map<str, Vec<u8>> = Map.new(),
+}
+
+pub layer Runtime.ServiceTest: Runtime needs { Runtime } {
+    let changes: std.sync.Mutex<Changes> = std.sync.Mutex.new(Changes {})
+
+    fn watch(stop: std.sync.Atomic<bool>) { Runtime.watch(stop) }
+    fn current(name: str) -> Option<Revision> {
+        let override = changes.with { state => state.configs.get(name) ?? Revision { json: "" } }
+        if override.json.is_empty() { Runtime.current(name) } else { .Some(override) }
+    }
+    fn secret(name: str) -> str fails { Error } {
+        let result = changes.with { state => try state.secrets.get(name) }
+        if result is .Ok(data) { return std.text.from_utf8_slice(data) ?? fail Error.Invalid("secret $name is not valid UTF-8") }
+        Runtime.secret(name)?
+    }
+    fn prepare(name: str, value: std.json.Value) -> str fails { Error } { Runtime.prepare(name, value)? }
+    fn service_test() -> bool { true }
+    fn override_config(name: str, json: str) {
+        changes.with { mut state =>
+            let n = if state.configs.lookup(name) is .Some(existing) { existing.number + 1 } else { 1 }
+            state.configs.insert(name.clone(), Revision { number: n, json: json.clone(), replacement: true })
+        }
+    }
+    fn override_secret(name: str, data: Vec<u8>) {
+        changes.with { mut state => state.secrets.insert(name.clone(), data.clone()) }
+    }
+}

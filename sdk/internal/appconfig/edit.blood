@@ -1,0 +1,209 @@
+namespace appconfig
+
+pub fn edit_path(text: str) -> Vec<str> fails { Error } {
+    if text.starts_with("/") { return tokens(text) }
+    let segments: Vec<str> = []
+    let bad = error("expected a dotted field path with indexes or a JSON pointer")
+    for part in text.split(".") {
+        if part.is_empty() { fail bad }
+        let i = part.find("[") ?? part.len()
+        if i > 0 { segments.push(part[..i].clone()) }
+        while i < part.len() {
+            if part.byte(i) != '[' { fail bad }
+            i += 1
+            let start = i
+            while i < part.len() && std.text.is_ascii_digit(part.byte(i)) { i += 1 }
+            if i >= part.len() || i == start || part.byte(i) != ']' { fail bad }
+            let _ = std.num.parse_u64(part[start..i]) ?? fail bad
+            segments.push(part[start..i].clone())
+            i += 1
+        }
+    }
+    if segments.is_empty() { fail bad }
+    segments
+}
+
+priv fn splice(text: str, start: u64, end: u64, next: str) -> str {
+    "${text[..start]}$next${text[end..]}"
+}
+
+priv fn unspace(text: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 && std.text.is_ascii_space(text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn edit_json(text: str, parts: [str], value: Option<std.json.Value>) -> str fails { Error } {
+    if text.trim().is_empty() { return edit_json("{}\n", parts, value)? }
+    let doc = parse_doc(text, true) ?? fail error("invalid JSON")
+    let path = ""
+    let node = doc.value.clone()
+    let bad = error("invalid field or array index")
+    for i in 0..parts.len() {
+        let last = i + 1 == parts.len()
+        let name = parts[i]
+        let here = pointer(path, name)
+        if node.is_array() {
+            let index = std.num.parse_u64(name) ?? fail bad
+            if index > node.len() || index == node.len() && !last {
+                if value.is_none() { return text.clone() }
+                fail bad
+            }
+            here = "$path/$index"
+        } else if !node.is_object() { fail bad }
+        if doc.spans.lookup(here) is .Some(span) {
+            if last {
+                if value is .Some(v) { return splice(text, span.start, span.end, v.encode()) }
+                let after = skip(text, span.end)
+                if after < text.len() && text.byte(after) == ',' {
+                    return splice(text, span.key, skip(text, after + 1), "")
+                }
+                let before = unspace(text, span.key)
+                let from = if before > 0 && text.byte(before - 1) == ',' { before - 1 } else { span.key }
+                return splice(text, from, span.end, "")
+            }
+            if node.is_array() { node = node.at(std.num.parse_u64(name) ?? fail bad) ?? fail bad }
+            else { node = node.get(name) ?? fail bad }
+            path = here
+            continue
+        }
+        let .Some(v) = value else { return text.clone() }
+        let p = doc.spans.get(path) ?? fail bad
+        let item = v.clone()
+        let j = parts.len()
+        while j > i + 1 { j -= 1; item = replace(empty(), parts[j], .Some(item)) }
+        let prefix = if node.is_object() { "${std.json.encode(name)}: " } else { "" }
+        let insert = unspace(text, p.end - 1)
+        let first = skip(text, p.start + 1)
+        let spacing = text[p.start + 1..first]
+        let sep = if node.len() == 0 { "" } else if spacing.contains("\n") { ",$spacing" } else { ", " }
+        return splice(text, insert, insert, "$sep$prefix${item.encode()}")
+    }
+    fail bad
+}
+
+fn key_text(key: str) -> str {
+    if toml.is_valid_bare_key(key) { key.clone() } else { toml.format_toml_string(key) }
+}
+
+priv fn as_toml(value: std.json.Value) -> str fails { Error } {
+    match value {
+        .Null => fail error("TOML does not support null; remove the key instead"),
+        .Str { value: s } => toml.format_toml_string(s),
+        .Object { keys, values } => {
+            let entries: Vec<str> = []
+            for i in 0..keys.len() { entries.push("${key_text(keys[i])} = ${as_toml(values[i])?}") }
+            "{ ${std.text.join(entries, ", ")} }"
+        },
+        .List { items } => {
+            let entries: Vec<str> = []
+            for i in 0..items.len() { entries.push(as_toml(items[i])?) }
+            "[${std.text.join(entries, ", ")}]"
+        },
+        .Number { .. } if value.as_u64().is_some() && value.as_i64().is_none() => fail error("exceeds maximum TOML integer"),
+        _ => value.encode(),
+    }
+}
+
+priv fn edit_toml(text: str, parts: [str], value: Option<std.json.Value>) -> str fails { Error } {
+    let doc = parse_doc(text, false) ?? fail error("invalid TOML")
+    let node = doc.value.clone()
+    let path = ""
+    let at = ""
+    for i in 0..parts.len() {
+        let key = parts[i]
+        if node.is_array() {
+            let index = std.num.parse_u64(key) ?? fail error("invalid array index")
+            if index >= node.len() {
+                if value.is_none() { return text.clone() }
+                if index > node.len() || i + 1 != parts.len() { fail error("array index out of bounds") }
+                let .Some(v) = value else { return text.clone() }
+                if doc.spans.lookup(at) is .Some(span) {
+                    let end = unspace(text, span.end - 1)
+                    let sep = if index == 0 || text.byte(end - 1) == ',' { "" } else { ", " }
+                    return splice(text, end, end, "$sep${as_toml(v)?}")
+                }
+                let .Object { keys, values } = v else { fail error("array of tables requires an object") }
+                let added = "$text\n[[$path]]\n"
+                for j in 0..keys.len() { added.push("${key_text(keys[j])} = ${as_toml(values[j])?}\n") }
+                return added
+            }
+            path.push("[$index]")
+            node = node.at(index) ?? fail error("missing array item")
+        } else {
+            if !node.is_object() { fail error("parent is not a table") }
+            if i > 0 { path.push(".") }
+            path.push(key_text(key))
+            node = node.get(key) ?? empty()
+        }
+        at = pointer(at, key)
+    }
+    if value is .Some(v) { return toml.set_value(text, path, as_toml(v)?) ?? fail error("cannot set TOML value") }
+    toml.delete_path_with(text, path, true, .V1_1) ?? fail error("cannot unset TOML value")
+}
+
+pub fn edit(text: str, json: bool, path: str, value: Option<std.json.Value>) -> str fails { Error } {
+    let parts = edit_path(path)?
+    if parts.is_empty() || parts.len() > 128 { fail error("invalid config path") }
+    if json { edit_json(text, parts, value)? } else { edit_toml(text, parts, value)? }
+}
+
+pub fn link(text: str, is_json: bool, url: str) -> Option<str> {
+    if !is_json {
+        let offset: u64 = 0
+        for line in text.split("\n") {
+            let trimmed = line.trim()
+            if trimmed.starts_with("#:schema ") { return .Some(splice(text, offset, offset + line.len(), "#:schema $url")) }
+            if !trimmed.is_empty() && !trimmed.starts_with("#") { break }
+            offset += line.len() + 1
+        }
+        return .Some("#:schema $url\n$text")
+    }
+    let doc = parse_doc(text, true) ?? return .None
+    if !doc.value.is_object() { return .None }
+    let json = std.json.encode(url)
+    if doc.spans.lookup(r"/$schema") is .Some(span) { return .Some(splice(text, span.start, span.end, json)) }
+    let field = r#""$schema": "#
+    if text.trim().is_empty() { return .Some("{$field$json}\n") }
+    let start = skip(text, 0) + 1
+    let end = skip(text, start)
+    let space = text[start..end]
+    if doc.value.len() == 0 { return .Some(splice(text, start, end, "$field$json")) }
+    if space.contains("\n") { return .Some(splice(text, start, start, "$space$field$json,")) }
+    .Some(splice(text, start, end, "$field$json, "))
+}
+
+pub fn checked_edit(root: str, d: Decl, files: [File], layer: str, path: str, value: Option<std.json.Value>,
+    url: str) -> (str, bool, bool) needs { std.sys.Fs } fails { Error } {
+    if layer.starts_with("@") {
+        if layer.len() == 1 { fail error("missing environment name") }
+        for i in 1..layer.len() {
+            let c = layer.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { fail error("invalid environment name") }
+        }
+    } else if !layer.is_empty() && layer != "user" && !types().contains(layer) { fail error("invalid config layer") }
+    let original: Option<str> = .None
+    let ext = "toml"
+    for f in files {
+        if f.name != d.name || f.dir != d.dir || f.ext != "toml" && f.ext != "json" { continue }
+        if f.overlay.is_empty() && original.is_none() { ext = f.ext.clone() }
+        if f.overlay != layer { continue }
+        if original.is_some() { fail error("config layer defined in multiple files") }
+        ext = f.ext.clone()
+        original = .Some(f.text.clone() ?? fail error("cannot read config layer"))
+    }
+    let created = original.is_none()
+    if created && value.is_none() { return ("", false, false) }
+    let json = ext == "json"
+    let file = d.file(layer, ext)
+    let text = original.clone() ?? (if json { "{}\n" } else { "" })
+    let result = edit(text, json, path, value) catch { e => fail error("$file: ${e.message}") }
+    if created && !url.is_empty() && link(result, json, url) is .Some(linked) { result = linked.clone() }
+    let parsed = parse(result, json) ?? fail error("$file: invalid edited file")
+    let reasons: Vec<str> = []
+    for v in validate(d.schema, parsed.value, .Layer) { reasons.push(v.text()) }
+    if !reasons.is_empty() { fail error("invalid value for $file: ${std.text.join(reasons, "; ")}") }
+    let changed = created || result != text
+    if changed { write(root, file, result, false, original)? }
+    (file, created, changed)
+}

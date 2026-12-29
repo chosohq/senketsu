@@ -1,0 +1,217 @@
+namespace pubsubd
+
+struct Configuration {
+    values: appconfig.Run = appconfig.Run {},
+    secrets: Map<str, str> = Map.new(),
+    stamp: str = "",
+    secret_stamp: str = "",
+    secret_warning: str = "",
+}
+
+fn Plan.app_root(plan: Plan) -> str { "${plan.root}/${plan.source}" }
+
+fn Plan.resolve_configs(plan: Plan, testing: bool) -> appconfig.Resolution needs { std.sys.Fs } fails { Error } {
+    let files = appconfig.listing(plan.app_root(), plan.settings) catch { e => fail problem(e.message) }
+    let target = if testing { appconfig.Target { kind: "test", name: "test", user: false } } else { appconfig.Target {} }
+    appconfig.resolve(plan.settings, files, target)
+}
+
+fn Plan.one_off(plan: Plan, testing: bool) -> Configuration needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let resolution = plan.resolve_configs(testing)?
+    if !resolution.valid() {
+        let messages: Vec<str> = []
+        for d in resolution.diagnostics { if !d.warning { messages.push(d.text()) } }
+        fail problem(std.text.join(messages, "\n"))
+    }
+    for d in resolution.diagnostics { if d.warning { std.sys.Stdio.eprintln(d.text()) } }
+    let (secrets, warnings) = appconfig.load_secrets(plan.app_root(), testing) catch { e => fail problem(e.message) }
+    for warning in warnings { std.sys.Stdio.eprintln(warning) }
+    let out = Configuration { secrets }
+    let _ = out.values.update(resolution)
+    out
+}
+
+fn Configuration.runtime(c: Configuration, plan: Plan, hosted: Vec<str>, worker: str, testing: bool)
+    -> str fails { Error } {
+    if plan.settings.is_empty() { return "" }
+    let launch = appconfig.launch(plan.settings, c.values, c.secrets, hosted) catch { e => fail problem(e.message) }
+    let encoded = launch.encode(plan.app, worker, testing)
+    if encoded.len() > 131040 { fail problem("runtime config exceeds the local process environment limit") }
+    encoded
+}
+
+fn Plan.once_environment(plan: Plan, config: Configuration, testing: bool, selected: Option<str>)
+    -> (str, Vec<str>) needs { Host } fails { Error } {
+    let cwd = std.sys.Fs.resolve(".") ?? fail problem("missing current directory")
+    let first = selected.clone() ?? ""
+    if first.is_empty() {
+        for unit in plan.mains {
+            let path = "${plan.root}/${unit.root}"
+            if path == cwd || cwd.starts_with("$path/") { first = unit.name.clone(); break }
+        }
+    }
+    let root = plan.app_root()
+    let env = app_environment(root)
+    let hosted: Vec<str> = []
+    let base = appconfig.directory(root, "") catch { e => fail problem(e.message) }
+    if !first.is_empty() {
+        let unit = plan.main_service(first)?
+        hosted.push(first.clone())
+        if unit.root != plan.source {
+            let local = appconfig.directory(root, std.path.relative(plan.source, unit.root)) catch { e => fail problem(e.message) }
+            base = local.over(base)
+        }
+    }
+    if !testing || first.is_empty() {
+        for m in plan.mains { if m.name != first { hosted.push(m.name.clone()) } }
+    }
+    let secrets = if testing && selected.is_some() { appconfig.scoped_secrets(plan.settings, config.secrets, first) }
+        else { Map.new<str, str>() }
+    let (vars, warnings) = base.resolve(secrets, !testing)
+    for warning in warnings { std.sys.Stdio.eprintln(warning) }
+    for entry in env { if (try std.text.split_once(entry, "=")) is .Ok(pair) { let _ = vars.remove(pair.before) } }
+    for (key, value) in vars.entries() { env.push("$key=$value") }
+    let encoded = config.runtime(plan, hosted, "", testing)?
+    if !encoded.is_empty() { env.push("ENCORE_RUNTIME_CONFIG=$encoded") }
+    env.push("SENKETSU_APP=${plan.app}")
+    if testing { env.push("SENKETSU_TEST_SESSION=1") }
+    else { env.push("SENKETSU_EXEC=1") }
+    if hosted.len() == 1 {
+        env.push("SENKETSU_SERVICE=${hosted[0]}")
+        env.push("SENKETSU_SERVICE_INSTANCE_ID=${identifier(16)?}")
+    }
+    (hosted[0].clone(), env)
+}
+
+fn Plan.raw(plan: Plan, cmd: Invocation) -> u8 needs { Host } fails { Error } {
+    let testing = cmd.command == "test"
+    let config = plan.one_off(testing)?
+    let (service, env) = plan.once_environment(config, testing, cmd.services)?
+    let path = cmd.tail[1]
+    let dir = if testing && cmd.services.is_some() { "${plan.root}/${plan.main_service(service)?.root}" } else {
+        std.sys.Fs.resolve(".") ?? fail problem("missing working directory")
+    }
+    let exe = if path.contains("/") {
+        std.sys.Fs.resolve(if path.starts_with("/") { path.clone() } else { std.path.join(dir, path) }) ??
+            fail problem("cannot locate one-off program")
+    }
+        else { std.sys.which(path, .BinaryOnly) ?? fail problem("cannot locate one-off program") }
+    let proc = std.sys.command(exe)
+    proc.cwd = dir
+    proc.args = cmd.tail.slice(2, cmd.tail.len())
+    proc.stdout = .Inherit
+    proc.stderr = .Inherit
+    let lease: Option<RunLease> = if testing { .None } else {
+        .Some(attach_caller(plan, "senketsu exec", app_environment(plan.app_root()),
+            std.sys.Clock.now() + 660000000000, false, service, if cmd.explicit { cmd.namespace_name.clone() } else { "" })?)
+    }
+    defer { if move lease is .Some(joined) { joined.release() } }
+    if lease is .Some(joined) {
+        let urls = Map.new<str, str>()
+        for unit in plan.mains { urls.insert(unit.name.clone(), "http://127.0.0.1:${joined.address.port}/${unit.name}") }
+        env.push("SENKETSU_DISCOVERY=${std.json.encode(urls)}")
+    }
+    proc.env = .Some(env)
+    let result = std.sys.Process.run_status(proc) ?? fail problem("could not invoke one-off program")
+    match result.status {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        _ => fail problem("one-off program interrupted"),
+    }
+}
+
+priv fn Plan.setting_stamp(plan: Plan) -> str needs { std.sys.Fs } fails { Error } {
+    let dirs: Vec<str> = [plan.app_root()]
+    for d in plan.settings {
+        let path = std.path.join(plan.app_root(), d.dir)
+        while path.starts_with("${plan.app_root()}/") && !dirs.contains(path) {
+            dirs.push(path.clone())
+            path = std.path.parent(path) ?? break
+        }
+    }
+    let lines: Vec<str> = []
+    for dir in dirs {
+        for e in std.sys.Fs.list(dir) ?? fail problem("cannot list configuration directory") {
+            if !(e.kind is .File) || e.name != ".gitignore" &&
+                e.name != ".encoreignore" && e.name != ".senketsuignore" && appconfig.classify("", e.name).is_none() { continue }
+            let path = "$dir/${e.name}"
+            let meta = std.sys.Fs.lstat(path) ?? continue
+            lines.push("$path:${meta.len}:${meta.inode}:${meta.modified.ns}:${meta.changed.ns}")
+        }
+    }
+    lines.sort()
+    std.enc.hex_str(std.crypto.sha256(std.json.encode(lines)))
+}
+
+fn Session.changed_secrets(s: Session, child: Service) -> Vec<str> {
+    let current = appconfig.scoped_secrets(s.plan.settings, s.configuration.secrets, child.launch.service)
+    let result: Vec<str> = []
+    for name in child.started_secrets.keys_view() {
+        if child.started_secrets.lookup(name) != current.lookup(name) { result.push(name.clone()) }
+    }
+    for name in current.keys_view() {
+        if !child.started_secrets.contains(name) { result.push(name.clone()) }
+    }
+    result.sort()
+    result
+}
+
+priv fn secret_stamp(root: str) -> str needs { std.sys.Fs } {
+    let meta = std.sys.Fs.lstat("$root/secrets.user.toml") ?? return "absent"
+    "${meta.len}:${meta.inode}:${meta.modified.ns}:${meta.changed.ns}"
+}
+
+priv fn Session.refresh_secrets(mut s: Session, force: bool) needs { Host } fails { Error } {
+    let stamp = secret_stamp(s.app_root)
+    if !force && stamp == s.configuration.secret_stamp { return }
+    let (secrets, warnings) = appconfig.load_secrets(s.app_root, false) catch { e => fail problem(e.message) }
+    if secret_stamp(s.app_root) != stamp { return }
+    s.configuration.secret_stamp = stamp
+    let warning = std.text.join(warnings, "\n")
+    if !warning.is_empty() && warning != s.configuration.secret_warning { s.log("$warning\n") }
+    s.configuration.secret_warning = warning
+    if s.configuration.secrets == secrets { return }
+    s.configuration.secrets = secrets
+    let messages = Set.new<str>()
+    for w in s.workers {
+        if w.stopping || !w.active { continue }
+        for key in s.changed_secrets(w) { let _ = messages.insert("${w.launch.service}: secret $key changed; restart to apply\n") }
+    }
+    for message in messages.items_view() { s.log(message) }
+}
+
+fn Session.refresh_settings(mut s: Session, force: bool) needs { Host } fails { Error } {
+    if s.testing {
+        if force { s.configuration = s.plan.one_off(true)? }
+        return
+    }
+    if s.plan.settings.is_empty() && s.configuration.values.latest.is_empty() { return }
+    s.refresh_secrets(force)?
+    if !s.structural_error.is_empty() { return }
+    let stamp = s.plan.setting_stamp()?
+    if !force && stamp == s.configuration.stamp { return }
+    if s.plan.revision()? != s.plan.checked_revision { return }
+    let resolution = s.plan.resolve_configs(false)?
+    if s.plan.setting_stamp()? != stamp || s.plan.revision()? != s.plan.checked_revision { return }
+    if s.configuration.values.path.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? fail problem("missing HOME")
+        let base = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
+        if !base.starts_with("/") || base != std.path.normalize(base) { fail problem("invalid config cache directory") }
+        s.configuration.values.path = appconfig.live_path(s.app_root, "$base/senketsu")
+    }
+    let result = s.configuration.values.refresh(resolution)
+    if !result.write_error { s.configuration.stamp = stamp }
+    else { s.log("could not write the live config file\n") }
+    if result.diagnostics_changed {
+        if resolution.diagnostics.is_empty() { s.log("configuration valid\n") }
+        for d in resolution.diagnostics { s.log("${d.text()}\n") }
+    }
+    for key in result.updated { s.log("config $key updated\n") }
+    if !result.updated.is_empty() || result.diagnostics_changed {
+        for i in 0..s.units.len() {
+            if s.units[i].state.failed && s.units[i].state.serving == 0 {
+                s.units[i].retry_after = 0
+            }
+        }
+    }
+}

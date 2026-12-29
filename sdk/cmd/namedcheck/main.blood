@@ -2,7 +2,7 @@ namespace namedcheck
 
 bundle Host = { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client }
 
-struct Check { root: str, data: str }
+struct Check { root: str, data: str, application: str = "onboarding" }
 
 @derive(std.Json)
 struct Unit {
@@ -15,6 +15,10 @@ struct Unit {
 struct Status {
     owner: u32, session: Option<str>, app_port: Option<str>, nsq: Option<str>, services: Vec<Unit>, mcp: str = "",
     structural_error: str = "",
+    config_revision: str = "",
+    config_problems: Vec<std.json.Value> = [],
+    stale_secrets: Vec<str> = [],
+    clients: Vec<std.json.Value> = [],
 }
 
 @derive(std.Json)
@@ -39,7 +43,7 @@ fn require(ok: bool, reason: str) fails { std.sys.IoError } {
     if !ok { fail std.sys.io(.Invalid, reason) }
 }
 
-fn Check.app(c: Check) -> str { "${c.root}/examples/onboarding" }
+fn Check.app(c: Check) -> str { "${c.root}/examples/${c.application}" }
 
 fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(path, std.bytes.of_str(text))?
@@ -61,12 +65,13 @@ priv fn Check.checkout(c: Check, source: str) needs { std.sys.Fs } fails { std.s
     std.sys.Fs.make_dir_all("${c.root}/.senketsu/bin")?
     for item in ["workspace.blood", "package.lock"] { copy(source, c.root, item)? }
     for name in ["discovery", "senketsu", "pubsubd"] { copy(source, c.root, ".senketsu/bin/$name", 0o700)? }
-    let dirs: Vec<str> = ["examples/onboarding", "sdk", "bin/discovery", "cli/pubsub/daemon"]
+    let dirs: Vec<str> = ["examples/${c.application}", "sdk", "bin/discovery", "cli/pubsub/daemon"]
     while !dirs.is_empty() {
         let dir = dirs.pop() ?? break
         std.sys.Fs.make_dir_all("${c.root}/$dir")?
         for entry in std.sys.Fs.list("$source/$dir")? {
-            if entry.name.starts_with(".") { continue }
+            if entry.name.starts_with(".") && entry.name != ".gitignore" || entry.name.starts_with("secrets.") && entry.name.ends_with(".toml") ||
+                entry.name.contains(".user.config.") { continue }
             let path = "$dir/${entry.name}"
             if entry.kind is .Dir { dirs.push(path) }
             else if entry.kind is .File { copy(source, c.root, path)? }
@@ -92,6 +97,10 @@ fn Check.cmd(c: Check, args: Vec<str>, service: str = "", grant: bool = true) ->
 fn Check.call(c: Check, args: Vec<str>, refusal: str = "", service: str = "") -> std.sys.Output
     needs { Host } fails { std.sys.IoError } {
     let output = std.sys.Process.run_status(c.cmd(args, service))?
+    if c.application == "configs" {
+        safe(output.stdout)?
+        safe(output.stderr)?
+    }
     let ok = if refusal.is_empty() { output.status is .Code { code: 0 } }
         else { output.status is .Code { code: 1 } && output.stderr.contains(refusal) }
     if args[0] != "discover" || !ok || !refusal.is_empty() {
@@ -118,7 +127,7 @@ fn Status.unit(s: Status, name: str) -> Unit fails { std.sys.IoError } {
 enum Watch { On, Off }
 
 fn Check.start(c: Check, pin: str, grant: bool = true, ns: str = "default", watch: Watch = .On, marker: str = "",
-    idle: u64 = 0) -> std.sys.IoChild
+    idle: u64 = 0, startup: str = "") -> std.sys.IoChild
     needs { Host } fails { std.sys.IoError } {
     let cmd = c.cmd(["run", "-p", "0", "-n", ns.clone(), "--observe", "-s", pin.clone()], "", grant)
     if watch is .Off { cmd.args.push("--watch=false") }
@@ -135,7 +144,9 @@ fn Check.start(c: Check, pin: str, grant: bool = true, ns: str = "default", watc
     while data.len() < 65536 {
         if child.read_stdout_within(mut data, 450_000_000_000)? == 0 { break }
         let text = data.to_str() ?? continue
+        if c.application == "configs" { safe(text)? }
         if text.contains("Pub/Sub ready:") {
+            if !startup.is_empty() { require(text.contains(startup), "missing startup observation: $startup")? }
             std.sys.Stdio.eprintln(text)
             return move child
         }
@@ -150,6 +161,7 @@ fn Check.stop(c: Check, move child: std.sys.IoChild, lost: bool = false) -> str 
         require(child.wait_within(30_000_000_000)?.is_some(), "run did not exit")?
     }
     let out = child.close()?
+    if c.application == "configs" { safe(out.stdout)? }
     require(out.status is .Code { code } && code == (if lost { 1 } else { 0 }), "run exit status")?
     std.sys.Stdio.eprintln(out.stdout)
     out.stdout.clone()
@@ -212,11 +224,13 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if std.sys.Env.arg(0) == .Some("--dev-worker") { return dev_command()? }
         let temp = std.r#test.TempDir.with_prefix("senketsu-named")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let c = Check { root: "${temp.path()}/checkout", data: "${temp.path()}/data" }
+        let mode = std.sys.Env.arg(0) ?? "all"
+        let c = Check { root: "${temp.path()}/checkout", data: "${temp.path()}/data",
+            application: if mode.starts_with("config") && mode != "config-graph" { "configs" } else { "onboarding" } }
         c.checkout(std.sys.Fs.resolve(".")?)?
         defer { let _ = try c.call(["daemon", "stop"]) }
-        let mode = std.sys.Env.arg(0) ?? "all"
         try {
+            if mode.starts_with("config") { c.config(mode)?; return 0 }
             if mode == "all" || mode == "core" { c.core()? }
             if mode == "all" || mode == "recovery" { c.recover()? }
             if mode == "all" || mode == "pairs" { c.pairs()? }

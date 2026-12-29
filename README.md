@@ -8,6 +8,8 @@ For a [database-free Pub/Sub application](examples/signups/README.md), run the n
 
 For [two services in the same Run](examples/onboarding/README.md), start users and leave mailer cold. A typed HTTP or CLI caller publishes to `signups`. The service that subscribes by name wakes when there is eligible work. The app also includes an opt-in cron job on users and a [checked policy](examples/onboarding/README.md#follow-personal-data) about where personal data can flow.
 
+For [live application settings](examples/configs/README.md), edit a typed value without restarting the HTTP service or its order worker. The [configuration SDK](sdk/config/README.md) uses the native application CLI, not the storefront’s storage adapter.
+
 For [native local cron](examples/cron/README.md), declare `senketsu.cron.Job` constants and serve ordinary HTTP endpoints. The same CLI's Run session schedules opt-in jobs and sends real requests. It needs no application database. The storefront's `bin/senketsu cron` callback below is a separate, older example.
 
 ## Run a service
