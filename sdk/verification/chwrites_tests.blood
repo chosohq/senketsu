@@ -1,0 +1,448 @@
+namespace senketsu
+
+priv fn chw_scalar(i: u64) -> Observation {
+    let values: Vec<ClickHouseValue> = [
+        .Int(std.i64.MIN), .UInt(std.u64.MAX), .Bool(false), .Bool(true), .Float32(0.5), .Float64(-1.25),
+        .Decimal("1.250"), .Int128("-170141183460469231731687303715884105728"),
+        .UInt128("340282366920938463463374607431768211455"), .BigInt("-9"), .Enum("red"), .Json("{}"),
+        .Int128("-170141183460469231731687303715884105729"), .UInt128("340282366920938463463374607431768211456"),
+        .BigInt("1e3"), .UInt128("-1"), .Decimal("1.0.0"), .Decimal("0,1"), .Int128(""), .Int128("01"),
+    ]
+    let expected = ["-9223372036854775808", "18446744073709551615", "false", "true", "0.5", "-1.25", "1.250",
+        "-170141183460469231731687303715884105728", "340282366920938463463374607431768211455", "-9", "red", "{}"]
+    let p = senketsu.storage.clickhouse.Param.new(values[i]) ?? return .Violation
+    let result = try p.value().to_param_text()
+    if i >= expected.len() { return observe(result is .Err(.InvalidArgument(_)), true) }
+    observe(p == p.clone() && p.value() == values[i] && result == .Ok(std.bytes.of_str(expected[i])), false)
+}
+
+priv fn chw_octet(i: u64) -> Observation {
+    let byte = (i % 256).to_u8()
+    let top = i < 256
+    let escaped: Option<str> = match byte {
+        0 => .Some("\\0"), 9 => .Some("\\t"), 10 => .Some("\\n"), 13 => .Some("\\r"), 92 => .Some("\\\\"),
+        39 if !top => .Some("\\'"), 8 if top => .Some("\\b"), 12 if top => .Some("\\f"), _ => .None,
+    }
+    let expected: Vec<u8> = []
+    if !top { expected = [91, 39] }
+    if escaped is .Some(text) { expected.append_cloned(std.bytes.of_str(text)) } else { expected.push(byte) }
+    if !top { expected.push(39); expected.push(93) }
+    let v = ClickHouseValue.String([byte])
+    let wire = if top { v } else { ClickHouseValue.Array([v]) }
+    observe((try wire.to_param_text()) == .Ok(expected), escaped.is_some())
+}
+
+priv fn chw_time(i: u64) -> Observation {
+    let ticks: Vec<i64> = [-1, 0, 1, -1500000, std.i64.MIN, std.i64.MAX]
+    let expected = ["-0.000001", "0.000000", "0.000001", "-1.500000", "-9223372036854.775808", "9223372036854.775807"]
+    if i < 6 {
+        let v = ClickHouseValue.timestamp_micros(ticks[i])
+        return observe((try v.to_param_text()) == .Ok(std.bytes.of_str(expected[i])), ticks[i] < 0)
+    }
+    if i < 12 {
+        let ts = std.time.Timestamp { ns: ticks[i - 6] }
+        let v = senketsu.storage.clickhouse.Param.new(ts) ?? return .Violation
+        let naive = senketsu.storage.clickhouse.Param.new(std.time.utc(ts)) ?? return .Violation
+        let expected_us: Vec<i64> = [-1, 0, 0, -1500, -9223372036854776, 9223372036854775]
+        return observe(v == naive && v.value() == ClickHouseValue.timestamp_micros(expected_us[i - 6]), ts.ns < 0)
+    }
+    let value = ClickHouseValue.Time64 { ticks: -3601500, precision: if i == 12 { 3 } else { 10 } }
+    let response = try value.to_param_text()
+    observe(if i == 12 { response == .Ok(std.bytes.of_str("-01:00:01.500")) } else { response.is_err() }, i == 13)
+}
+
+priv fn chw_composite(i: u64) -> Observation {
+    let bytes: Vec<u8> = [0, 1, 255]
+    let numbers: Vec<u16> = [0, 1, 255]
+    let null = senketsu.storage.clickhouse.Param.null()
+    let optional: Option<str> = .None
+    let elements: Vec<Option<str>> = [.Some("a'b"), .None, .Some("\\N")]
+    let map: std.OrderedMap<str, Option<i32>> = std.OrderedMap.new()
+    map.insert("k\\'", .Some(-5))
+    map.insert("n", .None)
+    let .Ok(value) = match i {
+        0 => try senketsu.storage.clickhouse.Param.new(bytes),
+        1 => try senketsu.storage.clickhouse.Param.new(numbers),
+        2 => try senketsu.storage.clickhouse.Param.array(numbers),
+        3 => try senketsu.storage.clickhouse.Param.new(optional),
+        4 => try senketsu.storage.clickhouse.Param.new(null),
+        5 => try senketsu.storage.clickhouse.Param.new("\\N"),
+        6 => try senketsu.storage.clickhouse.Param.new(elements),
+        7 => try senketsu.storage.clickhouse.Param.new(map),
+        _ => try senketsu.storage.clickhouse.Param.new(ClickHouseValue.Tuple([.Date(0), .Bool(true), .Null])),
+    } else { return .Violation }
+    if i == 0 { return observe(value.value() == .String(bytes), false) }
+    let expected = ["", "[0,1,255]", "[0,1,255]", "\\N", "\\N", "\\\\N", "['a\\'b',NULL,'\\\\N']",
+        "{'k\\\\\\'':-5,'n':NULL}", "('1970-01-01',true,NULL)"]
+    observe((try value.value().to_param_text()) == .Ok(std.bytes.of_str(expected[i])), i >= 3)
+}
+
+priv fn chw_depth(i: u64) -> Observation {
+    let depth = 126 + i
+    let v = ClickHouseValue.Null
+    for _ in 0..depth { v = .Array([v]) }
+    let out = "prefix"
+    let json = try v.write_json(mut out)
+    let param = try v.to_param_text()
+    observe(if depth < 128 { json.is_ok() && param.is_ok() } else {
+        json is .Err(.TooLarge) && param is .Err(.TooLarge) && out == "prefix"
+    }, depth >= 128)
+}
+
+priv fn chw_json(i: u64) -> Observation {
+    if i >= 17 {
+        let timeline: Vec<Option<std.time.Timestamp>> = [if i == 17 { .Some(.{ ns: 123456789 }) } else { .None }]
+        let map: Map<str, Vec<Option<std.time.Timestamp>>> = Map.new()
+        map.insert("times", timeline)
+        let field = senketsu.storage.clickhouse.Field.new(map) ?? return .Violation
+        let expected = if i == 17 { "{\"times\":[\"1970-01-01T00:00:00.123456789Z\"]}" } else { "{\"times\":[null]}" }
+        return observe(std.json.encode(field) == expected, i != 17)
+    }
+    let cases: Vec<ClickHouseValue> = [
+        .Null, .Bool(true), .UInt(std.u64.MAX), .String([255]), .Decimal("-1.50"), .Json("{\"a\":1}"),
+        .DateTime64 { ticks: -1, precision: 3, tz: .Some("Asia/Tokyo") }, .Time(-3601), .Tuple([.UInt(1), .Null]),
+        .Map([(.Int(1), .String([97]))]), .Float64(std.f64.NAN), .Float64(std.f64.INFINITY), .Float64(-std.f64.INFINITY),
+        .Json("{"), .Json("1,2"), .BigInt("1,2"), .DateTime64 { ticks: 1, precision: 10, tz: .None },
+    ]
+    let expected = ["null", "true", "18446744073709551615", "\"�\"", "\"-1.50\"", "{\"a\":1}",
+        "\"1969-12-31T23:59:59.999Z\"", "\"-01:00:01\"", "[1,null]", "{\"1\":\"a\"}", "\"nan\"", "\"inf\"", "\"-inf\""]
+    let result = try senketsu.storage.clickhouse.Field.new(cases[i])
+    if i >= expected.len() { return observe(result.is_err(), true) }
+    let .Ok(field) = result else { return .Violation }
+    observe(std.json.encode(field) == expected[i], false)
+}
+
+test "proof chwrites-scalar" {
+    provide { std.sys.Host } {
+        assert_inputs("chwrites-scalar", 20, chw_scalar)
+        assert_inputs("chwrites-octets", 512, chw_octet)
+        assert_inputs("chwrites-time", 14, chw_time)
+        assert_inputs("chwrites-composite", 9, chw_composite)
+        assert_inputs("chwrites-depth", 3, chw_depth)
+        assert_inputs("chwrites-field", 19, chw_json)
+    }
+}
+
+priv fn chw_identifier(i: u64) -> Observation {
+    let samples = ["a", "schema.a", "schema.a.b", "a`b", "back\\slash", "we.ird`name", "", ".t", "db.", "a\0b"]
+    let expected = ["`a`", "`schema`.`a`", "`schema`.`a.b`", "`a\\`b`", "`back\\\\slash`", "`we`.`ird\\`name`"]
+    let quoted = try ch_table(samples[i])
+    observe(if i < 6 { quoted == .Ok(expected[i].clone()) } else { quoted is .Err(.InvalidArgument(_)) }, i >= 6)
+}
+
+priv fn chw_shape(i: u64) -> Observation {
+    let rows = ["{}", "{\"a\":1}", "{\"a\":1,\"b\":null}", "{\"\\u0061\":true}", "[]", "null", "42", "\"x\"",
+        "{\"a\":1,\"\\u0061\":2}", "{\"\":0}", "{\"x\\u0000\":0}", "{}{}", "{\"a\":}", "{\"a\":1,}"]
+    let sql = ""
+    let columns: Set<str> = Set.new()
+    let result: Option<()> = try ch_columns(rows[i], mut columns, mut sql)
+    observe(if i < 4 { result.is_some() && sql == ["", "`a`", "`a`, `b`", "`a`"][i] } else { result.is_none() }, i >= 4)
+}
+
+priv fn chw_union(i: u64) -> Observation {
+    let rows: Vec<Map<str, Option<str>>> = []
+    let expected: Vec<str> = []
+    let any = false
+    for j in 0..3 {
+        let row: Map<str, Option<str>> = Map.new()
+        let mode = (i / [1u64, 3, 9][j]) % 3
+        if mode == 0 { expected.push("{}") } else {
+            any = true
+            row.insert("odd`name", if mode == 1 { .None } else { .Some("x") })
+            expected.push(if mode == 1 { "{\"odd`name\":null}" } else { "{\"odd`name\":\"x\"}" })
+        }
+        rows.push(move row)
+    }
+    let result = try ch_batch("db.t", rows)
+    if !any { return observe(result is .Err(.InvalidArgument(_)), true) }
+    observe(result == .Ok(("INSERT INTO `db`.`t` (`odd\\`name`) FORMAT JSONEachRow", "${std.text.join(expected, "\n")}\n")), false)
+}
+
+@derive(std.Json, Copy)
+priv struct ChwMarker { x: u8 }
+
+@derive(std.Json)
+priv struct ChwWide { x: str }
+
+priv fn chw_row_limit(i: u64) -> Observation {
+    let rows = Vec.filled(65535 + i, ChwMarker { x: 1 })
+    let result = try ch_batch("t", rows)
+    if i == 2 { return observe(result is .Err(.TooLarge), true) }
+    let .Ok((_, body)) = result else { return .Violation }
+    observe(body.len() == (65535 + i) * 8, false)
+}
+
+priv fn chw_byte_limit(i: u64) -> Observation {
+    let n = 16777215 + i
+    let rows = [ChwWide { x: "x".repeat(n - 9) }]
+    let result = try ch_batch("t", rows)
+    if i == 2 { return observe(result is .Err(.TooLarge), true) }
+    let .Ok((_, body)) = result else { return .Violation }
+    observe(body.len() == n && body.ends_with("\"}\n"), false)
+}
+
+test "proof chwrites-identifier" {
+    provide { std.sys.Host } {
+        assert_inputs("chwrites-identifier", 10, chw_identifier)
+        assert_inputs("chwrites-shape", 14, chw_shape)
+        assert_inputs("chwrites-union", 27, chw_union)
+        assert_inputs("chwrites-row-limit", 3, chw_row_limit)
+        assert_inputs("chwrites-byte-limit", 3, chw_byte_limit)
+    }
+}
+
+priv fn chw_identity(i: u64) -> Observation {
+    let mode = i % 3
+    let readers = i / 3
+    let db = senketsu.storage.clickhouse.Database { endpoint: .{ name: "events" } }
+    if readers % 2 == 1 { db.reader = .Some(.{ name: "reader", password: "r" }) }
+    if readers / 2 % 2 == 1 { db.writer = .Some(.{ name: "writer", password: "w" }) }
+    if readers >= 4 { db.administrator = .Some(.{ name: "admin", password: "a" }) }
+    let ref = match mode { 0 => db.read(), 1 => db.write(), _ => db.admin() }
+    let q = ref.query("SELECT 1")
+    let answer = try ch_request(q, .Statement, "SELECT 1")
+    let expected = if mode == 0 && readers % 2 == 1 { "reader" }
+        else if mode < 2 && readers / 2 % 2 == 1 { "writer" }
+        else if readers >= 4 { "admin" } else { "" }
+    if expected.is_empty() { return observe(answer is .Err(.Unavailable(_)), true) }
+    let .Ok(req) = answer else { return .Violation }
+    observe(req.headers.get("x-clickhouse-user") == .Some(expected.clone())
+        && req.headers.get("x-clickhouse-key") == .Some(expected[0..1].clone())
+        && req.url.contains("&readonly=2") == (mode == 0) && !req.url.contains("password=") && !req.url.contains("user="), false)
+}
+
+priv fn chw_role(i: u64) -> Observation {
+    let db = senketsu.storage.clickhouse.Database { endpoint: .{ name: "events" }, role: .Some("svc&role=other"),
+        writer: .Some(.{ name: "writer" }) }
+    let scenario = i / 3
+    if scenario == 1 { db.role = .Some("") }
+    if scenario == 2 { db.writer = .Some(.{ name: "bad\r\nx: raw" }) }
+    if scenario == 3 { db.writer = .Some(.{ name: " " }) }
+    if scenario == 4 { db.writer = .Some(.{ name: "x", password: "\0" }) }
+    let q = db.read().query("SELECT 1").setting("role", "owner").setting("readonly", "0")
+    let request = try ch_request(q, [ChCall.Stream, .Statement, .Batch][i % 3], "data")
+    if scenario > 0 { return observe(request is .Err(.InvalidArgument(_)), true) }
+    let .Ok(req) = request else { return .Violation }
+    observe(req.url.contains("&role=svc%26role%3Dother") && !req.url.contains("owner") && !req.url.contains("readonly=0")
+        && req.url.ends_with("&readonly=2"), false)
+}
+
+priv fn chw_options(i: u64) -> Observation {
+    let names = ["async_insert", "mutations_sync", "no_such_setting", "max_execution_time", "param_id", "role", "user",
+        "wait_for_async_insert", "wait_end_of_query", "query", "query_id", "readonly", "session_id", "http_response_buffer_size",
+        "max_result_rows", "default_format", "output_format_binary_write_json_as_string", "Bad", "a&b"]
+    let index = i / 2
+    let q = ClickHouse { name: "events" }.prepare("SELECT 1").setting(names[index], "1")
+    let result = try ch_request(q, if i % 2 == 1 { .Batch } else { .Statement }, "data")
+    if index >= 4 { return observe(result is .Err(.InvalidArgument(_)), true) }
+    let .Ok(req) = result else { return .Violation }
+    observe(req.url.contains("&${names[index]}=1") && req.url.contains("&wait_end_of_query=1&wait_for_async_insert=1")
+        && !req.url.contains("&session_id=") && !req.url.contains("&readonly="), false)
+}
+
+priv fn chw_defaults(i: u64) -> Observation {
+    let options = ["date_time_input_format", "input_format_json_named_tuples_as_objects", "input_format_defaults_for_omitted_fields"]
+    let defaults = ["best_effort", "0", "1"]
+    let q = ClickHouse { name: "events" }.prepare("INSERT")
+    for j in 0..3 {
+        if i / [1u64, 2, 4][j] % 2 == 1 { q = q.setting(options[j], "override") }
+    }
+    if i >= 8 { q = q.setting("max_threads", "1").setting("max_threads", "2") }
+    let result = try ch_request(q, .Batch, "data")
+    if i >= 8 { return observe(result is .Err(.InvalidArgument(_)), true) }
+    let .Ok(req) = result else { return .Violation }
+    for j in 0..3 {
+        let value = if i / [1u64, 2, 4][j] % 2 == 1 { "override" } else { defaults[j].clone() }
+        if !req.url.contains("&${options[j]}=$value&") || req.url.split("&${options[j]}=").len() != 2 { return .Violation }
+    }
+    .Normal
+}
+
+priv fn chw_url(i: u64) -> Observation {
+    let db = ClickHouse { name: "events" }
+    let q = db.prepare("SELECT {x:String}")
+    let mode = if i % 2 == 0 { ChCall.Statement } else { ChCall.Stream }
+    let req = ch_request(q, mode, "sql") ?? return .Violation
+    let room = 8192 - req.url.len() - "&param_x=".len()
+    let n = room - 1 + i / 2
+    q = q.param("x", "x".repeat(n))
+    let result = try ch_request(q, mode, "sql")
+    if n > room { return observe(result is .Err(.TooLarge), true) }
+    let .Ok(request) = result else { return .Violation }
+    observe(request.url.len() == 8191 + i / 2, false)
+}
+
+priv fn chw_counts(i: u64) -> Observation {
+    let q = ClickHouse { name: "events" }.prepare("SELECT 1")
+    for j in 0..(31 + i / 2) {
+        if i % 2 == 0 { q = q.param("arg$j", j) } else { q = q.setting("test$j", "$j") }
+    }
+    let answer = try ch_request(q, .Statement, "SELECT 1")
+    observe(if i >= 4 { answer is .Err(.TooLarge) } else { answer.is_ok() }, i >= 4)
+}
+
+test "proof chwrites-identity" {
+    provide { std.sys.Host } {
+        assert_inputs("chwrites-identity", 24, chw_identity)
+        assert_inputs("chwrites-role", 15, chw_role)
+        assert_inputs("chwrites-options", 38, chw_options)
+        assert_inputs("chwrites-defaults", 16, chw_defaults)
+        assert_inputs("chwrites-url", 6, chw_url)
+        assert_inputs("chwrites-counts", 6, chw_counts)
+    }
+}
+
+priv const CHW_SUMMARY: str = "{\"read_rows\":2,\"written_rows\":\"1\",\"written_bytes\":\"18446744073709551615\",\"elapsed_ns\":\"45\"}"
+priv const CHW_ID: str = "X-ClickHouse-Query-Id: ch\r\n"
+
+priv fn chw_counters(i: u64) -> Observation {
+    let fields = ["\"0\"", "0", "\"18446744073709551615\"", "18446744073709551615",
+        "18446744073709551616", "\"18446744073709551616\"", "-1", "\"-1\"", "\"+1\"", "\"1e2\"", "1.5", "null", "[]", "true", "\"\""]
+    let entry = i / 3
+    let key = ["read_rows", "written_rows", "written_bytes"][i % 3]
+    let json = "{\"read_rows\":1,\"written_rows\":1,\"written_bytes\":1}".replace("\"$key\":1", "\"$key\":${fields[entry]}")
+    let headers = http.ClientHeaders.new()
+    headers.set("x-clickhouse-query-id", "ch") ?? return .Violation
+    headers.set("x-clickhouse-summary", json) ?? return .Violation
+    let result: Option<senketsu.storage.clickhouse.ExecResult> = try ch_receipt(headers, .None)
+    if entry >= 4 { return observe(result.is_none(), true) }
+    let .Some(value) = result else { return .Violation }
+    let n = if entry >= 2 { std.u64.MAX } else { 0u64 }
+    observe(value.query_id == "ch" && value.rows_read == (if i % 3 == 0 { n } else { 1 })
+        && value.rows_written == (if i % 3 == 1 { n } else { 1 })
+        && value.bytes_written == (if i % 3 == 2 { n } else { 1 }), false)
+}
+
+priv fn chw_headers(i: u64) -> Observation {
+    let headers = http.ClientHeaders.new()
+    if i != 1 { headers.append("x-clickhouse-query-id", if i == 2 { " " } else { "ch" }) ?? return .Violation }
+    if i == 3 { headers.append("X-CLICKHOUSE-QUERY-ID", "ch") ?? return .Violation }
+    if i == 4 { headers.append_bytes("x-clickhouse-query-id", [255]) ?? return .Violation }
+    let summary = match i {
+        7 => "{}", 8 => "null", 9 => "{", 10 => "$CHW_SUMMARY{}",
+        11 => "{\"read_rows\":2,\"written_rows\":1,\"written_bytes\":3,\"\\u0072ead_rows\":4}",
+        12 => "{\"written_rows\":1,\"written_bytes\":3}",
+        13 => "{\"read_rows\":2,\"written_bytes\":3}",
+        14 => "{\"read_rows\":2,\"written_rows\":1}",
+        _ => CHW_SUMMARY,
+    }
+    if i != 5 { headers.append("X-ClickHouse-Summary", summary) ?? return .Violation }
+    if i == 6 { headers.append("x-clickhouse-summary", summary) ?? return .Violation }
+    let result: Option<senketsu.storage.clickhouse.ExecResult> = try ch_receipt(headers, .Some(if i == 15 { "other" } else { "ch" }))
+    if i != 0 { return observe(result.is_none(), true) }
+    observe(result == .Some(.{ query_id: "ch", rows_read: 2, rows_written: 1, bytes_written: std.u64.MAX }), false)
+}
+
+priv fn chw_no_send(i: u64) -> Observation {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, ChLog } {
+        let result = chw_admission(i)
+        if std.sim.NetCtrl.open_socket_count() != 0 { return .Violation }
+        result
+    }
+}
+
+priv fn chw_admission(i: u64) -> Observation needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ChProbe } {
+    provide { ChPeer([], 1) } {
+        let db = ClickHouse { name: "events" }
+        let rows = [ChwMarker { x: 1 }]
+        let _ = db.insert("t", rows)
+        let _ = db.prepare_exec("INSERT")
+        let empty: Vec<ChwMarker> = []
+        let answer = match i {
+            0 => try db.insert("", empty).query_id("\r").execute(),
+            1 => try db.insert(".t", rows).execute(),
+            2 => try db.insert("t", [1u8]).execute(),
+            3 => try db.insert("t", rows).query_id("\n").execute(),
+            4 => try db.prepare_exec(" ").execute(),
+            5 => try db.prepare_exec("sql").param("a", 1i64).param("a", 2i64).execute(),
+            6 => try db.prepare_exec("sql").param("x", ClickHouseValue.Decimal("x")).execute(),
+            7 => try db.prepare_exec("sql").param("name&role", "v").execute(),
+            8 => try db.prepare_exec("sql").query_id(" ").execute(),
+            9 => try db.prepare_exec("sql").setting("session_id", "id").execute(),
+            10 => try db.prepare_exec("sql").setting("max_execution_time", "11").execute(),
+            11 => try db.insert("t", rows).setting("wait_for_async_insert", "0").execute(),
+            12 => try db.prepare_exec("sql").param("x", "\n".repeat(4097)).execute(),
+            _ => try db.insert("x".repeat(8192), rows).execute(),
+        }
+        let log = ChProbe.exchange()
+        observe(log.opened == 0 && log.sent.is_empty()
+            && (if i == 0 { answer == .Ok(senketsu.storage.clickhouse.ExecResult {}) }
+                else if i >= 12 { answer is .Err(.TooLarge) } else { answer is .Err(.InvalidArgument(_)) }), i > 0)
+    }
+}
+
+priv fn chw_wire(batch: bool, i: u64) -> Observation {
+    let n = i / 2
+    let headers = "${CHW_ID}X-ClickHouse-Summary: $CHW_SUMMARY\r\n"
+    let status: u16 = 200
+    let extra = 0u64
+    let data = ""
+    match n {
+        0 => {},
+        1 => data = "1\n",
+        2 => headers = CHW_ID,
+        3 => status = 307,
+        4 => { status = 400; data = "Code: 60. DB::Exception: missing (UNKNOWN_TABLE)" },
+        5 => headers.push("X-ClickHouse-Exception-Code: 497\r\n"),
+        6 => extra = 1,
+        7 => {
+            headers.push("X-ClickHouse-Exception-Tag: marker\r\n")
+            data = "row\r\n__exception__\r\nmarker\r\nCode: 395. DB::Exception: fail (THROWN)"
+        },
+        8 => { data = "row\n__exception__\r\nCode: 395. DB::Exception: fail (THROWN)"; extra = 1 },
+        9 => headers.push("X-ClickHouse-Exception-Tag: a\r\nX-ClickHouse-Exception-Tag: b\r\n"),
+        10 => headers.push("X-ClickHouse-Exception-Tag: \r\n"),
+        11 => data = "row Code: 395. DB::Exception: fail (THROWN)",
+        13 => { headers.push("X-ClickHouse-Exception-Code: 497\r\n"); status = 403; extra = 1 },
+        _ => {},
+    }
+    let response = if n == 12 { Vec.new<u8>() } else { ch_reply(data, headers, status, extra) }
+    let step = if i % 2 == 0 { 1u64 } else { 8192u64 }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, ChLog } {
+        let result = chw_exchange(batch, n, response, step)
+        if std.sim.NetCtrl.open_socket_count() != 0 { return .Violation }
+        result
+    }
+}
+
+priv fn chw_exchange(batch: bool, n: u64, response: Vec<u8>, step: u64) -> Observation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, ChProbe } {
+    provide { ChPeer(response, step) } {
+        let db = ClickHouse { name: "events" }
+        let rows = [ChwMarker { x: 1 }]
+        let sql = "INSERT INTO t VALUES ({x:String})"
+        let answer = if batch {
+            try db.insert("t", rows).setting("max_threads", "1").query_id("ch").execute()
+        } else {
+            try db.prepare_exec(sql).param("x", "a&\t").setting("max_threads", "1").query_id("ch").execute()
+        }
+        let log = ChProbe.exchange()
+        if log.opened != 1 || !log.sent.starts_with("POST /?database=events&")
+            || !log.sent.contains("&query_id=ch&max_threads=1") || !log.sent.contains("&wait_end_of_query=1") { return .Violation }
+        if batch {
+            if !log.sent.contains("&query=INSERT%20INTO%20%60t%60%20%28%60x%60%29%20FORMAT%20JSONEachRow")
+                || !log.sent.ends_with("{\"x\":1}\n") { return .Violation }
+        } else if !log.sent.ends_with(sql) || !log.sent.contains("&param_x=a%26%5Ct") { return .Violation }
+        let valid = match n {
+            0 => answer == .Ok(.{ query_id: "ch", rows_read: 2, rows_written: 1, bytes_written: std.u64.MAX }),
+            1 => if batch { answer is .Err(.Decode(_)) } else { answer.is_ok() },
+            3 => answer is .Err(.Server { .. }),
+            4 => answer is .Err(.Server { code: 60, name: "UNKNOWN_TABLE", .. }),
+            5 | 13 => answer is .Err(.Server { code: 497, .. }),
+            7 | 8 | 11 => answer is .Err(.Server { code: 395, name: "THROWN", .. }),
+            6 | 12 => answer.is_err(),
+            _ => answer is .Err(.Decode(_)),
+        }
+        observe(valid, n > 0)
+    }
+}
+
+test "proof chwrites-counters" {
+    provide { std.sys.Host } {
+        assert_inputs("chwrites-counters", 45, chw_counters)
+        assert_inputs("chwrites-headers", 16, chw_headers)
+        assert_inputs("chwrites-lazy", 14, chw_no_send)
+        assert_inputs("chwrites-statement", 28, { i => chw_wire(false, i) })
+        assert_inputs("chwrites-batch", 28, { i => chw_wire(true, i) })
+    }
+}

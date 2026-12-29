@@ -1,0 +1,128 @@
+namespace senketsu
+
+pub struct ClickHouseExec { priv query: ClickHouseQuery }
+
+pub fn ClickHouse.prepare_exec(db: ClickHouse, sql: str) -> ClickHouseExec from {} {
+    ClickHouseExec { query: db.prepare(sql) }
+}
+
+pub fn ClickHouseExec.scoped(ref: senketsu.storage.clickhouse.DatabaseRef, sql: str) -> ClickHouseExec from {} {
+    ClickHouseExec { query: ClickHouseQuery.scoped(ref, sql) }
+}
+
+pub fn ClickHouseExec.param<T: senketsu.storage.clickhouse.Bind>(move e: ClickHouseExec, name: str, value: T)
+    -> ClickHouseExec from { e } {
+    ClickHouseExec { query: e.query.param(name, value) }
+}
+
+pub fn ClickHouseExec.setting(move e: ClickHouseExec, name: str, value: str) -> ClickHouseExec from { e } {
+    ClickHouseExec { query: e.query.setting(name, value) }
+}
+
+pub fn ClickHouseExec.query_id(move e: ClickHouseExec, id: str) -> ClickHouseExec from { e } {
+    ClickHouseExec { query: e.query.query_id(id) }
+}
+
+pub fn ClickHouseExec.execute(move e: ClickHouseExec) -> senketsu.storage.clickhouse.ExecResult from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    let request = ch_request(e.query, .Statement, e.query.sql.clone())?
+    ch_send_write(move request, e.query.id, false)?
+}
+
+priv fn ch_counter(mut p: std.json.Pull) -> u64 fails { std.json.Bad, ClickHouseFetchError } {
+    if p.peek_kind()? is .Number { return p.read_u64()? }
+    let s = p.read_str()?
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { fail .Decode("invalid summary counter") }
+    }
+    std.num.parse_u64(s) ?? fail .Decode("invalid summary counter")
+}
+
+priv fn ch_single_header(headers: http.ClientHeaders, name: str) -> Option<str> fails { ClickHouseFetchError } {
+    let found: Option<str> = .None
+    for entry in headers.entries() {
+        if !std.text.eq_ignore_ascii_case(entry.name, name) { continue }
+        if found.is_some() { fail .Decode("duplicate $name") }
+        let value = std.bytes.to_str(entry.value) ?? fail .Decode("invalid $name")
+        if value.trim().is_empty() { fail .Decode("empty $name") }
+        found = .Some(move value)
+    }
+    found
+}
+
+priv fn ch_receipt(headers: http.ClientHeaders, expected: Option<str>) -> senketsu.storage.clickhouse.ExecResult
+    fails { std.json.Bad, ClickHouseFetchError } {
+    let id = ch_single_header(headers, "x-clickhouse-query-id")? ?? fail .Decode("missing query ID")
+    if expected.is_some() && expected != .Some(id.clone()) { fail .Decode("invalid query ID") }
+    let json = ch_single_header(headers, "x-clickhouse-summary")? ?? fail .Decode("missing summary")
+    let p = std.json.Pull.new(json)
+    p.enter_object()?
+    let result = senketsu.storage.clickhouse.ExecResult { query_id: id.clone() }
+    let seen: Set<str> = Set.new()
+    while p.next_field_key()? is .Some(key) {
+        let name = std.json.key_str(key)?
+        if !seen.insert(name.clone()) { fail .Decode("duplicate summary field") }
+        match name {
+            "read_rows" => result.rows_read = ch_counter(mut p)?,
+            "written_rows" => result.rows_written = ch_counter(mut p)?,
+            "written_bytes" => result.bytes_written = ch_counter(mut p)?,
+            _ => p.skip_value()?,
+        }
+    }
+    if !p.at_end() || !seen.contains("read_rows") || !seen.contains("written_rows") || !seen.contains("written_bytes") {
+        fail .Decode("invalid or incomplete summary")
+    }
+    result
+}
+
+priv fn ch_late_error(data: [u8], tag: Option<str>) -> Option<ClickHouseFetchError> {
+    if data.is_empty() { return .None }
+    let text = std.text.from_utf8_lossy(data)
+    if tag is .Some(token) {
+        let at = text.find("__exception__\r\n$token") ?? text.len()
+        if at < text.len() {
+            return .Some(clickhouse_server_error(200, .None, text[at..text.len()]))
+        }
+        return .None
+    }
+    let at = text.rfind("Code: ") ?? return .None
+    let end = at + 6
+    while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 { end += 1 }
+    if end == at + 6 || !text[end..text.len()].starts_with(". DB::") { return .None }
+    .Some(clickhouse_server_error(200, .None, text[at..text.len()]))
+}
+
+priv fn ch_send_write(move request: http.ClientRequest, expected: Option<str>, batch: bool)
+    -> senketsu.storage.clickhouse.ExecResult from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    provide { http.TlsNone, http.LiteralLookup } {
+        let body = http.HttpStream.open(request, http.StreamConfig {
+            allow_http: true, allow_private_ips: true, max_body_bytes: .Some(CLICKHOUSE_RESPONSE_LIMIT),
+        }) catch { error => fail clickhouse_transport_error(error) }
+        defer body.close()
+        let status = body.status()
+        let headers = body.headers()
+        let code = body.header("x-clickhouse-exception-code")
+        let refused = status != 200 || headers.contains("x-clickhouse-exception-code")
+        let tag = ch_single_header(headers, "x-clickhouse-exception-tag")?
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            let chunk = body.next_chunk() catch {
+                error => {
+                    if refused { fail clickhouse_server_error(status, code, bytes.view_of()) }
+                    if ch_late_error(bytes.view_of(), tag) is .Some(late) { fail late }
+                    fail clickhouse_transport_error(error)
+                },
+            }
+            let .Some(data) = chunk else { break }
+            bytes.push_bytes(data)
+        }
+        if refused { fail clickhouse_server_error(status, code, bytes.view_of()) }
+        if ch_late_error(bytes.view_of(), tag) is .Some(late) { fail late }
+        if batch && bytes.len() != 0 { fail .Decode("unexpected insert response") }
+        ch_receipt(headers, expected) catch {
+            std.json.Bad { .. } => fail .Decode("malformed summary"),
+            _ => ?,
+        }
+    }
+}

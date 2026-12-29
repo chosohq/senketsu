@@ -1,0 +1,94 @@
+namespace senketsu
+
+pub struct ClickHouseInsert<T: std.Json> {
+    priv query: ClickHouseQuery,
+    priv rows: [T],
+}
+
+pub fn ClickHouse.insert<T: std.Json>(db: ClickHouse, table: str, rows: [T]) -> ClickHouseInsert<T> from { rows } {
+    ClickHouseInsert { query: db.prepare(table), rows }
+}
+
+pub fn ClickHouseInsert.scoped<T: std.Json>(ref: senketsu.storage.clickhouse.DatabaseRef, table: str, rows: [T])
+    -> ClickHouseInsert<T> from { rows } {
+    ClickHouseInsert { query: ClickHouseQuery.scoped(ref, table), rows }
+}
+
+pub fn ClickHouseInsert.setting<T: std.Json>(move b: ClickHouseInsert<T>, name: str, value: str) -> ClickHouseInsert<T> from { b } {
+    ClickHouseInsert { query: b.query.setting(name, value), rows: b.rows }
+}
+
+pub fn ClickHouseInsert.query_id<T: std.Json>(move b: ClickHouseInsert<T>, id: str) -> ClickHouseInsert<T> from { b } {
+    ClickHouseInsert { query: b.query.query_id(id), rows: b.rows }
+}
+
+priv fn ch_identifier(s: str) -> str fails { ClickHouseFetchError } {
+    if s.len() > CH_URL_LIMIT { fail .TooLarge }
+    if s.is_empty() || s.contains("\0") { fail .InvalidArgument("empty or NUL-containing identifier") }
+    "`${s.replace("\\", "\\\\").replace("`", "\\`")}`"
+}
+
+priv fn ch_table(s: str) -> str fails { ClickHouseFetchError } {
+    let dot = s.find(".") ?? s.len()
+    if dot < s.len() {
+        return "${ch_identifier(s[0..dot])?}.${ch_identifier(s[dot + 1..s.len()])?}"
+    }
+    ch_identifier(s)?
+}
+
+priv fn ch_columns(row: [u8], mut columns: Set<str>, mut sql: str) fails { ClickHouseFetchError, std.json.Bad } {
+    let p = std.json.Pull.new(row)
+    p.enter_object()?
+    let seen: Set<str> = Set.new()
+    while p.next_field_key()? is .Some(key) {
+        let name = std.json.key_str(key)?
+        if !seen.insert(name.clone()) { fail .InvalidArgument("duplicate column") }
+        if columns.insert(name.clone()) {
+            if columns.len() > 1 { sql.push(", ") }
+            sql.push(ch_identifier(name)?)
+            if sql.len() > CH_URL_LIMIT { fail .TooLarge }
+        }
+        p.skip_value()?
+    }
+    if !p.at_end() { fail .InvalidArgument("trailing data after row") }
+}
+
+priv fn ch_batch<T: std.Json>(table: str, rows: [T]) -> (str, str) from {} fails { ClickHouseFetchError } {
+    if rows.len() > 65536 { fail .TooLarge }
+    let sql = "INSERT INTO ${ch_table(table)?} ("
+    let columns: Set<str> = Set.new()
+    let body = std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        let scratch = Vec.zeroed_u8(256)
+        let size: u64 = 0
+        std.Json.to_json(rows[i], mut scratch, mut size)
+        if size >= CH_BATCH_LIMIT - body.len() { fail .TooLarge }
+        if size > scratch.len() {
+            scratch = Vec.zeroed_u8(size)
+            let written: u64 = 0
+            std.Json.to_json(rows[i], mut scratch, mut written)
+            if written != size { fail .InvalidArgument("row $i: inconsistent JSON length") }
+        }
+        let row = scratch.view_range(0, size)
+        if !std.bytes.is_valid_utf8(row) { fail .InvalidArgument("row $i: invalid UTF-8") }
+        ch_columns(row, mut columns, mut sql) catch {
+            std.json.Bad { .. } => fail .InvalidArgument("row $i: expected a JSON object"),
+            ClickHouseFetchError.InvalidArgument(reason) => fail .InvalidArgument("row $i: $reason"),
+            _ => ?,
+        }
+        body.push_bytes(row)
+        body.push_byte(10)
+    }
+    if columns.is_empty() { fail .InvalidArgument("an insert needs at least one column") }
+    sql.push(") FORMAT JSONEachRow")
+    (sql, body.into_str() ?? fail .InvalidArgument("invalid JSONEachRow data"))
+}
+
+pub fn ClickHouseInsert.execute<T: std.Json>(move b: ClickHouseInsert<T>) -> senketsu.storage.clickhouse.ExecResult from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClickHouseFetchError } {
+    if b.rows.is_empty() { return senketsu.storage.clickhouse.ExecResult {} }
+    let (sql, body) = ch_batch(b.query.sql, b.rows)?
+    b.query.sql = move sql
+    let request = ch_request(b.query, .Batch, move body)?
+    ch_send_write(move request, b.query.id, true)?
+}

@@ -25,6 +25,7 @@ they do not share a verdict.
 | [OpenSSL bindings](../sdk/verification/digest.md) | [Blood](../sdk/verification/digest_tests.blood) | Digest context ownership, provider status and size checks, byte lengths and comparison cleanup |
 | [SQL](../sdk/verification/sql.md) | [Blood](../sdk/verification/sql_tests.blood) | PostgreSQL, reader roles, explorer, ClickHouse, migration and recovery |
 | [ClickHouse reads](../sdk/verification/clickhouse.md) | [Blood](../sdk/verification/clickhouse_tests.blood) | Read-only streaming transport, RowBinary, typed and dynamic projections, cardinality and cancellation |
+| [ClickHouse binding and writes](../sdk/verification/chwrites.md) | [Blood](../sdk/verification/chwrites_tests.blood) | Typed parameters, access-specific handles, JSONEachRow batches, execution receipts and no replay |
 | [Replicas](../sdk/verification/replicas.md) | [Blood](../sdk/verification/replicas_tests.blood) | Read-only routing, recovery state, eligibility, pool lifecycle and no statement replay |
 | [Storage](../sdk/verification/storage.md) | [Blood](../sdk/verification/storage_tests.blood) | Conditional writes, versioned reads, publication, retention and lifecycle |
 | [Object metadata](../sdk/verification/objectmeta.md) | [Blood](../sdk/verification/objectmeta_tests.blood) | Final map validation, preflight and preservation, provider limits, native mutation decoding and conditional streams |

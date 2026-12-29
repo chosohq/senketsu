@@ -39,9 +39,9 @@ assertion is checked separately with native trap-child tests; lookup proofs use
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| clickhouse-request | sdk/clickhouse/prepare.blood:61 | Construction is lazy. One fetch sends one independent loopback POST with bound values outside the unchanged SQL; invalid targets, IDs or parameters never reach transport. |
-| clickhouse-settings | sdk/clickhouse/prepare.blood:49 | Reject ambiguous or reserved settings; caller settings cannot replace the database, readonly mode, bounded execution, response format, identity or cancellation policy. |
-| clickhouse-bounds | sdk/clickhouse/prepare.blood:64 | Enforce request and response limits including 1 MiB, 4096 rows, throwing overflow, at most ten server seconds and fifteen total client seconds. |
+| clickhouse-request | sdk/clickhouse/prepare.blood:167 | Construction is lazy. One fetch sends one independent loopback POST with bound values outside the unchanged SQL; invalid targets, IDs or parameters never reach transport. |
+| clickhouse-settings | sdk/clickhouse/prepare.blood:67 | Reject ambiguous or reserved settings; caller settings cannot replace the database, readonly mode, bounded execution, response format, identity or cancellation policy. |
+| clickhouse-bounds | sdk/clickhouse/prepare.blood:115 | Enforce request and response limits including 1 MiB, 4096 rows, throwing overflow, at most ten server seconds and fifteen total client seconds. |
 | clickhouse-head | sdk/clickhouse/stream.blood:53 | Only status 200, no exception code, matching nonblank query ID and compatible output format permit opening the stream. |
 | clickhouse-header | sdk/clickhouse/response.blood:51 | Consume only a complete, valid header with 1–4096 UTF-8 names and parsed types, retaining metadata in wire order. |
 | clickhouse-incremental | sdk/clickhouse/response.blood:150 | Yield complete rows before EOF, retaining a split row until complete; no duplicates, skipped rows or partial successes. |
@@ -57,8 +57,8 @@ assertion is checked separately with native trap-child tests; lookup proofs use
 | clickhouse-all | sdk/clickhouse/stream.blood:139 | Collection returns every row in order or an error, never a successful prefix. |
 | clickhouse-collection | sdk/clickhouse/stream.blood:151 | Each row charges its wire header size plus copied enum and time zone labels against a 16 MiB collection limit. |
 | clickhouse-split | sdk/clickhouse/response.blood:150 | A partial second column cannot yield a row. Legacy exception-like bytes inside a string do not defer delivery until EOF. |
-| clickhouse-transport | sdk/clickhouse/prepare.blood:39 | Map cancellation, over-limit, malformed and unreachable failures to distinct typed errors without echoing the transport URL. |
-| clickhouse-isolation | sdk/clickhouse/prepare.blood:11 | Settings, parameters and query IDs belong only to the prepared call, including when a different preparation is rejected. |
+| clickhouse-transport | sdk/clickhouse/prepare.blood:57 | Map cancellation, over-limit, malformed and unreachable failures to distinct typed errors without echoing the transport URL. |
+| clickhouse-isolation | sdk/clickhouse/prepare.blood:13 | Settings, parameters and query IDs belong only to the prepared call, including when a different preparation is rejected. |
 | clickhouse-types-name | sdk/clickhouse/types.blood:11 | A type name is at most 1 MiB and consumes exactly one type apart from ASCII whitespace; bad or trailing input returns Decode. |
 | clickhouse-types-scalar | sdk/clickhouse/types.blood:149 | Canonical scalar names select their exact wire variants; a lowercase misspelling is unknown or opaque, never equivalent. |
 | clickhouse-types-depth | sdk/clickhouse/types.blood:145 | Count all enclosing typed wrappers, including erased ones, refusing a 129th type before descending. |
