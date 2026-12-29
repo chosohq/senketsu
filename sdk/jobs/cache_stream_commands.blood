@@ -1,0 +1,139 @@
+namespace senketsu
+
+priv fn stream_read_command(args: [str]) -> bool {
+    args[0].eq_ignore_ascii_case("XREAD") || args[0].eq_ignore_ascii_case("XREADGROUP")
+}
+
+priv fn stream_subcommand(args: [str]) -> CacheKeys fails { CacheError } {
+    if args.len() < 3 { fail .InvalidCommand }
+    let valid = if args[0].eq_ignore_ascii_case("XGROUP") {
+        match std.text.ascii_upper_str(args[1]) {
+            "CREATE" => args.len() == 5 || (args.len() == 6 && args[5].eq_ignore_ascii_case("MKSTREAM")),
+            "SETID" | "CREATECONSUMER" | "DELCONSUMER" => args.len() == 5,
+            "DESTROY" => args.len() == 4,
+            _ => false,
+        }
+    } else {
+        match std.text.ascii_upper_str(args[1]) {
+            "STREAM" | "GROUPS" => args.len() == 3,
+            "CONSUMERS" => args.len() == 4,
+            _ => false,
+        }
+    }
+    if !valid { fail .InvalidCommand }
+    .Second
+}
+
+priv fn stream_key_layout(args: [str]) -> CacheKeys fails { CacheError } {
+    let grouped = args[0].eq_ignore_ascii_case("XREADGROUP")
+    let pos: u64 = 1
+    if grouped {
+        if args.len() < 7 || !args[1].eq_ignore_ascii_case("GROUP") { fail .InvalidCommand }
+        pos = 4
+    }
+    if pos < args.len() && args[pos].eq_ignore_ascii_case("COUNT") {
+        if pos + 1 >= args.len() || (std.num.parse_u64(args[pos + 1]) ?? 0) == 0 { fail .InvalidCommand }
+        pos += 2
+    }
+    if grouped && pos < args.len() && args[pos].eq_ignore_ascii_case("NOACK") { pos += 1 }
+    if pos >= args.len() || !args[pos].eq_ignore_ascii_case("STREAMS") { fail .InvalidCommand }
+    let first = pos + 1
+    let tail = args.len() - first
+    if tail == 0 || tail % 2 != 0 { fail .InvalidCommand }
+    .Streams(first, first + tail / 2)
+}
+
+priv fn stream_logical_key(prefix: str, key: redis.Value) -> redis.Value fails { CacheError } {
+    let .Bulk(bytes) = key else { fail .WrongType }
+    if !std.bytes.starts_with(bytes, prefix) { fail .WrongType }
+    .Bulk(bytes.slice(prefix.len(), bytes.len()))
+}
+
+priv fn stream_unprefix(prefix: str, move reply: redis.Value) -> redis.Value fails { CacheError } {
+    match move reply {
+        .Null => .Null,
+        .Map(streams) => {
+            for item in mut streams { item.key = stream_logical_key(prefix, item.key)? }
+            .Map(move streams)
+        }
+        .Array(streams) => {
+            let out: Vec<redis.Value> = Vec.with_capacity(streams.len())
+            for item in move streams {
+                let (key, entries) = cache_pair(move item)?
+                out.push(.Array([stream_logical_key(prefix, key)?, move entries]))
+            }
+            .Array(move out)
+        }
+        _ => fail .WrongType,
+    }
+}
+
+priv fn stream_batch_keys(prefix: str, slots: [u64], mut values: Vec<redis.Value>) fails { CacheError } {
+    for index in slots {
+        if index >= values.len() { fail .WrongType }
+        if values[index].is_error() { continue }
+        let reply = std.mem.replace(mut values[index], .Null)
+        values[index] = stream_unprefix(prefix, move reply)?
+    }
+}
+
+priv fn stream_read_args(
+    move args: Vec<str>, keys: [str], ids: [str], count: Option<u64>, block: Option<std.time.Duration> = .None
+) -> Vec<str> fails { CacheError } {
+    if keys.len() == 0 || keys.len() != ids.len() { fail .InvalidCommand }
+    if count is .Some(n) {
+        if n == 0 { fail .InvalidCommand }
+        args.push("COUNT")
+        args.push("$n")
+    }
+    if block is .Some(d) {
+        if d.ns < 0 { fail .InvalidCommand }
+        let ms = if d.ns == 0 { 0 } else { std.num.max<i64>(1, d.ns / 1_000_000) }
+        args.push("BLOCK")
+        args.push("$ms")
+    }
+    args.push("STREAMS")
+    cache_args(cache_args(move args, keys)?, ids)?
+}
+
+priv fn stream_group(group: str, consumer: str) -> Vec<str> {
+    ["XREADGROUP", "GROUP", group.clone(), consumer.clone()]
+}
+
+priv fn stream_claim_args(key: str, group: str, consumer: str, min_idle_ms: u64, ids: [str])
+    -> Vec<str> fails { CacheError } {
+    for id in ids {
+        if id.is_empty() { fail .InvalidCommand }
+        for i in 0..id.len() {
+            if !std.text.is_ascii_digit(id.byte(i)) && id.byte(i) != '-' { fail .InvalidCommand }
+        }
+    }
+    cache_args(["XCLAIM", key.clone(), group.clone(), consumer.clone(), "$min_idle_ms"], ids)?
+}
+
+priv fn stream_auto_args(key: str, group: str, consumer: str, min_idle_ms: u64, start: str, count: Option<u64>)
+    -> Vec<str> fails { CacheError } {
+    let args = ["XAUTOCLAIM", key.clone(), group.clone(), consumer.clone(), "$min_idle_ms", start.clone()]
+    if count is .Some(n) {
+        if n == 0 { fail .InvalidCommand }
+        args.push("COUNT")
+        args.push("$n")
+    }
+    args
+}
+
+priv fn stream_pending_args(
+    key: str, group: str, start: str, end: str, count: u64, consumer: Option<str>, min_idle_ms: Option<u64>
+) -> Vec<str> fails { CacheError } {
+    if count == 0 { fail .InvalidCommand }
+    let args = ["XPENDING", key.clone(), group.clone()]
+    if min_idle_ms is .Some(idle) {
+        args.push("IDLE")
+        args.push("$idle")
+    }
+    args.push(start.clone())
+    args.push(end.clone())
+    args.push("$count")
+    if consumer is .Some(name) { args.push(name.clone()) }
+    args
+}

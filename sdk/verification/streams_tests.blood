@@ -1,0 +1,521 @@
+namespace senketsu
+
+priv fn stream_layout_proof(i: u64) -> Observation {
+    let group = i % 2 == 1
+    let mode = i / 2
+    let args: Vec<str> = if group { ["xReadGroup", "group", "STREAMS", "block"] } else { ["xread"] }
+    let tail: Vec<str> = match mode {
+        0 => ["streams", "block", "0"],
+        1 => ["count", "1", "STREAMS", "p:a", "STREAMS", "1-0", "0"],
+        2 => ["STREAMS", "", "$$"],
+        3 => ["STREAMS"],
+        4 => ["STREAMS", "x", "y", "0"],
+        5 => ["BLOCK", "0", "STREAMS", "x", "0"],
+        6 => ["COUNT", "1", "bLoCk", "10", "STREAMS", "x", "0"],
+        7 => ["count", "0", "STREAMS", "x", "0"],
+        8 => ["count", "STREAMS", "x", "0"],
+        9 => ["COUNT"],
+        10 => ["STREAMS", "x"],
+        _ => ["GROUP", "g", "c", "STREAMS", "x", "0"],
+    }
+    let expected = args.clone()
+    let scoped: Vec<str> = match mode {
+        0 => ["streams", "p:block", "0"],
+        1 => ["count", "1", "STREAMS", "p:p:a", "p:STREAMS", "1-0", "0"],
+        _ => ["STREAMS", "p:", "$$"],
+    }
+    for arg in move tail { args.push(move arg) }
+    for arg in move scoped { expected.push(move arg) }
+    let tx = CacheTransaction { prefix: "p:", pipe: redis.Pipeline.new() }
+    defer discard_cache_queue(move tx)
+    let sent = try cache_command("p:", args)
+    let queued = try tx.command(args)
+    if mode < 3 { return observe(sent == .Ok(expected) && queued.is_ok() && tx.pipe.len() == 1, false) }
+    observe(sent == .Err(.InvalidCommand) && queued == .Err(.InvalidCommand) && tx.pipe.is_empty(), true)
+}
+
+priv fn stream_preflight_proof(i: u64) -> Observation {
+    let batch = CacheBatch.new()
+    let malformed = i % 2 == 1
+    let ids: Vec<str> = if malformed { [] } else { ["1-0"] }
+    let keys: Vec<str> = ["x"]
+    let result = match i / 2 {
+        0 => try batch.xread(keys, ids),
+        1 => try batch.xread_group("g", "a", keys, ids, .None),
+        2 => try batch.xread_group("g", "a", keys, ["0"], .Some(if malformed { 0 } else { 2 })),
+        3 => try batch.xack("x", "g", ids),
+        4 => try batch.xclaim("x", "g", "b", 125, ids),
+        5 => try batch.xclaim("x", "g", "b", 0, ["1-0", if malformed { "FORCE" } else { "2-0" }]),
+        6 => try batch.xdel("x", ids),
+        7 => try batch.xrange("x", "-", "+", .Some(if malformed { 0 } else { 1 })),
+        _ => try batch.xrevrange("x", "+", "-", .Some(if malformed { 0 } else { 1 })),
+    }
+    if malformed { return observe(result == .Err(.InvalidCommand) && batch.is_empty(), true) }
+    observe(result.is_ok() && batch.len() == 1, false)
+}
+
+priv fn stream_reader_proof(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let cache = Cache { name: "a" }
+        std.sys.Env.Test.set(cache.env_key(), "redis://127.0.0.1:6380/0?read_timeout_ms=45")
+        if i >= 1 {
+            std.sys.Env.Test.set("SENKETSU_CACHE__READ_A", if i == 1 { "redis://127.0.0.1:6381/0" }
+                else if i == 2 { "redis://127.0.0.1:6381/2" } else { "invalid" })
+        }
+        let primary = cache.read_primary() ?? return .Violation
+        defer primary.close()
+        let always = primary.blocking()
+        if always.config.port != 6380 || always.config.read_timeout_ms != 45 || always.prefix != "senketsu:a:" {
+            return .Violation
+        }
+        match move (try cache.read()) {
+            .Err(e) => observe(i >= 2 && e == .InvalidConfig, true),
+            .Ok(reader) => {
+                defer reader.close()
+                let source = reader.blocking()
+                observe(i < 2 && source.config.port == (if i == 1 { 6381 } else { 6380 }) &&
+                    source.prefix == always.prefix && std.sim.NetCtrl.open_socket_count() == 0, false)
+            }
+        }
+    }
+}
+
+test "proof streams-layout" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("streams-layout", 24, stream_layout_proof)
+        assert_inputs("streams-preflight", 18, stream_preflight_proof)
+        assert_inputs("streams-reader", 4, stream_reader_proof)
+    }
+}
+
+@derive(Copy)
+priv enum StreamRule { Admin, Consumer, Info, Read, Delivery, Pending, Detail, Ack, Claim, Auto, Batch, Cut }
+
+priv fn proof_stream_item(id: str) -> str {
+    "*2\r\n${redis_blob(id)}\r\n${redis_frame(["x", "a", "x", "b"])}"
+}
+
+priv fn proof_stream_read(key: str, map: bool, deleted: bool = false) -> str {
+    let header = if map { "%1\r\n" } else { "*1\r\n*2\r\n" }
+    let item = if deleted { "*2\r\n${redis_blob("1-0")}\r\n$$-1\r\n" } else { proof_stream_item("1-0") }
+    "$header${redis_blob(key)}\r\n*1\r\n$item"
+}
+
+priv fn proof_stream_admin(kind: StreamRule, i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
+    let mode = i % 4
+    let op = i / 4
+    let key = "senketsu:a:x"
+    if kind is .Consumer {
+        let verb = if op == 0 { "CREATECONSUMER" } else { "DELCONSUMER" }
+        redis_reply(peer, [":1", ":0", ":-1", "-NOPERM denied"][mode])?
+        let valid = if op == 0 {
+            let answer = try conn.xgroup_createconsumer("x", "g", "c")
+            match mode {
+                0 | 1 => answer == .Ok(mode == 0),
+                2 => answer == .Err(.WrongType),
+                _ => answer == .Err(.Unauthorized),
+            }
+        } else {
+            let answer = try conn.xgroup_delconsumer("x", "g", "c")
+            match mode {
+                0 | 1 => answer == .Ok(1 - mode),
+                2 => answer == .Err(.WrongType),
+                _ => answer == .Err(.Unauthorized),
+            }
+        }
+        return redis_check(peer, ["XGROUP", verb, key, "g", "c"], valid)?
+    }
+    if op == 3 {
+        redis_reply(peer, [":1", ":0", ":2", "-WRONGTYPE denied"][mode])?
+        let answer = try conn.xgroup_destroy("x", "g")
+        let valid = if mode < 2 { answer == .Ok(mode == 0) } else { answer == .Err(.WrongType) }
+        return redis_check(peer, ["XGROUP", "DESTROY", key, "g"], valid)?
+    }
+    let id = ["0", "$$", "4-7"][op]
+    let args: Vec<str> = ["XGROUP", if op == 2 { "SETID" } else { "CREATE" }, key, "g", id.clone()]
+    if op == 1 { args.push("MKSTREAM") }
+    redis_reply(peer, ["+OK", "-BUSYGROUP conflict", "-NOPERM denied", ":1"][mode])?
+    let answer = match op {
+        0 => try conn.xgroup_create("x", "g", id),
+        1 => try conn.xgroup_create_mkstream("x", "g", id),
+        _ => try conn.xgroup_setid("x", "g", id),
+    }
+    let valid = match mode {
+        0 => answer.is_ok(), 1 => answer == .Err(.Server), 2 => answer == .Err(.Unauthorized), _ => answer == .Err(.WrongType),
+    }
+    redis_check(peer, args, valid)?
+}
+
+priv fn proof_stream_info(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
+    let mode = i / 2
+    let size: u64 = if mode == 1 { 0 } else { 1 }
+    let item = if mode == 1 || mode == 3 { "$$-1\r\n" } else { proof_stream_item("1-0") }
+    let frame = if i % 2 == 1 { "%6\r\n" } else { "*12\r\n" }
+    frame.push("${redis_blob("length")}\r\n:$size\r\n${redis_blob("groups")}\r\n:2\r\n")
+    frame.push("${redis_blob("radix-tree-keys")}\r\n:1\r\n${redis_blob("last-generated-id")}\r\n${redis_blob("2-0")}\r\n")
+    frame.push("${redis_blob("first-entry")}\r\n$item${redis_blob(if mode == 2 { "other" } else { "last-entry" })}\r\n$item")
+    std.sys.Net.send(peer, frame)?
+    let result = try conn.xinfo_stream("x")
+    let valid = match result {
+        .Ok(info) => mode < 2 && info.groups == 2 && info.length == size && info.last_generated_id == "2-0" &&
+            info.radix_tree_keys == 1 && info.first_entry.is_none() == (size == 0) && info.first_entry == info.last_entry,
+        .Err(e) => mode >= 2 && e == .WrongType,
+    }
+    redis_check(peer, ["XINFO", "STREAM", "senketsu:a:x"], valid)?
+}
+
+priv fn proof_stream_pending(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
+    let first = redis_blob("1-0")
+    let last = redis_blob("3-0")
+    let owners = "*2\r\n${redis_frame(["a", "2"])}${redis_frame(["b", "1"])}"
+    let reply = match i {
+        0 => "*4\r\n:0\r\n$$-1\r\n$$-1\r\n*-1\r\n",
+        1 => "*4\r\n:3\r\n$first\r\n$last\r\n$owners",
+        2 => "*4\r\n:2\r\n$first\r\n$last\r\n$owners",
+        3 => "*4\r\n:4\r\n$first\r\n$last\r\n$owners",
+        4 => "*4\r\n:0\r\n$first\r\n$$-1\r\n*-1\r\n",
+        5 => "*4\r\n:-1\r\n$$-1\r\n$$-1\r\n*-1\r\n",
+        6 => "*4\r\n:1\r\n$first\r\n$last\r\n*1\r\n${redis_frame(["c", "x"])}",
+        7 => "*4\r\n:1\r\n$first\r\n$last\r\n*1\r\n${redis_frame(["c"])}",
+        _ => "-NOPERM secret\r\n",
+    }
+    std.sys.Net.send(peer, reply)?
+    let actual = try conn.xpending("x", "g")
+    let valid = match i {
+        0 => actual == .Ok(CacheStreamPending { count: 0, start_id: .None, end_id: .None, consumers: [] }),
+        1 => actual == .Ok(CacheStreamPending { count: 3, start_id: .Some("1-0"), end_id: .Some("3-0"),
+            consumers: [("a", 2), ("b", 1)] }),
+        8 => actual == .Err(.Unauthorized),
+        _ => actual == .Err(.WrongType),
+    }
+    redis_check(peer, ["XPENDING", "senketsu:a:x", "g"], valid)?
+}
+
+priv fn proof_stream_detail(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
+    let mode = i / 4
+    let consumer: Option<str> = if i % 2 == 1 { .Some("c") } else { .None }
+    let idle: Option<u64> = if i % 4 >= 2 { .Some(500) } else { .None }
+    let pair = "${redis_blob("2-0")}\r\n${redis_blob("c")}"
+    let reply = match mode {
+        0 => "*1\r\n*4\r\n$pair\r\n:501\r\n:2",
+        1 => "*0",
+        2 => "*1\r\n*4\r\n$pair\r\n:-1\r\n:2",
+        3 => "*1\r\n*4\r\n$pair\r\n:1\r\n:-1",
+        _ => "*1\r\n*3\r\n$pair\r\n:2",
+    }
+    redis_reply(peer, reply)?
+    let actual = try conn.xpending_range("x", "g", "(1-0", "+", 3, consumer, idle)
+    let valid = match mode {
+        0 => actual == .Ok([CachePendingEntry { id: "2-0", consumer: "c", idle_ms: 501, deliveries: 2 }]),
+        1 => actual == .Ok([]),
+        _ => actual == .Err(.WrongType),
+    }
+    let args: Vec<str> = ["XPENDING", "senketsu:a:x", "g"]
+    if idle.is_some() { args.push("IDLE"); args.push("500") }
+    args.push("(1-0"); args.push("+"); args.push("3")
+    if consumer.is_some() { args.push("c") }
+    redis_check(peer, args, valid)?
+}
+
+priv fn proof_stream_ack(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
+    let first = [":0", ":1", ":2", ":-1", "+OK", "-NOPERM denied"][i]
+    redis_reply(peer, "$first\r\n:0")?
+    let ids = ["1-0", "2-0", "1-0"]
+    let result = try conn.xack("x", "g", ids)
+    let ok = match i {
+        0 | 1 | 2 => result == .Ok(i),
+        5 => result == .Err(.Unauthorized),
+        _ => result == .Err(.WrongType),
+    }
+    let wire = redis_frame(["XACK", "senketsu:a:x", "g", "1-0", "2-0", "1-0"])
+    ok && conn.xack("x", "g", ids)? == 0 && redis_received(peer)? == "$wire$wire"
+}
+
+priv fn proof_stream_claim(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
+    let threshold = [0u64, 10, 11][i % 3]
+    let a = i / 3 % 3
+    let b = i / 9 % 3
+    let eligible_a = a != 0 && (if a == 1 { 9 } else { 10 }) >= threshold
+    let eligible_b = b != 0 && (if b == 1 { 9 } else { 10 }) >= threshold
+    let expected: Vec<CacheStreamEntry> = []
+    let items = ""
+    for j in 0..2 {
+        if (j == 0 && eligible_b) || (j == 1 && eligible_a) {
+            let id = if j == 0 { "2-0" } else { "1-0" }
+            items.push(proof_stream_item(id))
+            expected.push(CacheStreamEntry { id, fields: [("x", "a"), ("x", "b")] })
+        }
+    }
+    std.sys.Net.send(peer, "*${expected.len()}\r\n$items")?
+    let result = conn.xclaim("x", "g", "next", threshold, ["2-0", "1-0"])?
+    redis_check(peer, ["XCLAIM", "senketsu:a:x", "g", "next", "$threshold", "2-0", "1-0"], result == expected)?
+}
+
+priv fn proof_stream_auto(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
+    let mode = i / 2
+    let count: Option<u64> = if i % 2 == 1 { .Some(2) } else { .None }
+    let next = redis_blob("7-0")
+    let item = proof_stream_item("3-0")
+    let deleted = redis_frame(["5-0"])
+    let raw = match mode {
+        0 => "*3\r\n$next\r\n*1\r\n$item$deleted",
+        1 => "*3\r\n${redis_blob("0-0")}\r\n*0\r\n*0\r\n",
+        2 => "*2\r\n$next\r\n*1\r\n$item",
+        3 => "*2\r\n$next\r\n*2\r\n$$-1\r\n$item",
+        4 => "*3\r\n$next\r\n*1\r\n$$-1\r\n$deleted",
+        5 => "*3\r\n$next\r\n*1\r\n$item:0\r\n",
+        6 => "*3\r\n:2\r\n*0\r\n*0\r\n",
+        _ => "*1\r\n$next\r\n",
+    }
+    std.sys.Net.send(peer, raw)?
+    let result = try conn.xautoclaim("x", "g", "next", 50, "2-0", count)
+    let expected: Vec<CacheStreamEntry> = if mode == 1 { [] } else {
+        [CacheStreamEntry { id: "3-0", fields: [("x", "a"), ("x", "b")] }]
+    }
+    let valid = if mode < 4 {
+        result == .Ok(CacheStreamAutoClaim { next_stream_id: if mode == 1 { "0-0" } else { "7-0" },
+            claimed: expected, deleted_ids: if mode == 0 { ["5-0"] } else { [] }, invalid_entries: mode == 3 })
+    } else { result == .Err(.WrongType) }
+    let args: Vec<str> = ["XAUTOCLAIM", "senketsu:a:x", "g", "next", "50", "2-0"]
+    if count.is_some() { args.push("COUNT"); args.push("2") }
+    redis_check(peer, args, valid)?
+}
+
+priv fn proof_stream_reads(grouped: bool, i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, CacheError } {
+    let mode = i / 4
+    let map = i % 2 == 1
+    let count: Option<u64> = if i % 4 < 2 { .None } else { .Some(1) }
+    let keys = ["x", "senketsu:a:y"]
+    let ids = [if grouped { ">" } else { "2-0" }, if grouped && mode == 7 { ">" } else { "0" }]
+    let raw = match mode {
+        1 => "*-1\r\n",
+        2 => proof_stream_read("foreign:y", map),
+        3 => proof_stream_read("senketsu:a:z", map),
+        4 => "-NOGROUP absent\r\n",
+        5 => "*1\r\n*1\r\n+bad\r\n",
+        _ => proof_stream_read("senketsu:a:senketsu:a:y", map, mode >= 6),
+    }
+    std.sys.Net.send(peer, raw)?
+    let answer = if grouped { try conn.xread_group("g", "c", keys, ids, count) } else { try conn.xread(keys, ids, count) }
+    let valid = match mode {
+        0 | 6 if mode == 0 || grouped => {
+            let fields: Vec<(str, str)> = if mode == 0 { [("x", "a"), ("x", "b")] } else { [] }
+            let entry = CacheStreamEntry { id: "1-0", fields, deleted: mode == 6 }
+            answer == .Ok([CacheStreamKey { key: "senketsu:a:y", ids: [entry] }])
+        }
+        1 => answer == .Ok([]),
+        4 => answer == .Err(.Server),
+        _ => answer == .Err(.WrongType),
+    }
+    let args: Vec<str> = if grouped { ["XREADGROUP", "GROUP", "g", "c"] } else { ["XREAD"] }
+    if count.is_some() { args.push("COUNT"); args.push("1") }
+    for arg in ["STREAMS", "senketsu:a:x", "senketsu:a:senketsu:a:y", ids[0].clone(), ids[1].clone()] {
+        args.push(arg.clone())
+    }
+    redis_check(peer, args, valid)?
+}
+
+priv fn proof_stream_batch(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError, std.sys.IoError, CachePipelineError } {
+    let mode = i / 2
+    let atomic = i % 2 == 1
+    let batch = CacheBatch.new()
+    let key = "senketsu:a:x"
+    batch.command(["ECHO", key.clone()])
+    batch.xread_group("g", "a", ["x"], [">"], .Some(1))?
+    batch.xack("x", "g", ["1-0"])?
+    if mode == 3 { batch.command(["XREAD", "BLOCK", "0", "STREAMS", "x", "0"]) }
+    if mode == 3 {
+        let rejected = if atomic { (try batch.transaction(mut conn)) == .Err(.InvalidCommand) }
+            else { (try batch.pipeline_exec(mut conn)) == .Err(.Rejected { index: 3, error: .InvalidCommand }) }
+        return rejected && redis_received(peer)?.is_empty()
+    }
+    let payload = if mode == 2 { "-NOPERM private\r\n" } else { proof_stream_read(key, mode == 1) }
+    let response = if atomic { "+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n" } else { "" }
+    std.sys.Net.send(peer, "$response${redis_blob(key)}\r\n$payload:1\r\n+PONG\r\n")?
+    let echo = redis.Value.Bulk(std.bytes.of_str(key))
+    let visible = redis.Value.Bulk(std.bytes.of_str("x"))
+    let entry = redis.Value.Array([.Bulk(std.bytes.of_str("1-0")), .Array([
+        .Bulk(std.bytes.of_str("x")), .Bulk(std.bytes.of_str("a")), .Bulk(std.bytes.of_str("x")), .Bulk(std.bytes.of_str("b"))
+    ])])
+    let result: redis.Value = if mode == 1 { .Map([redis.MapEntry { key: visible, value: .Array([entry]) }]) }
+        else { .Array([.Array([visible, .Array([entry])])]) }
+    let valid = if atomic {
+        let replies = batch.transaction(mut conn)?
+        let middle: Result<redis.Value, CacheError> = if mode == 2 { .Err(.Unauthorized) } else { .Ok(result) }
+        replies == [.Ok(echo), middle, .Ok(.Int(1))]
+    } else {
+        let replies = try batch.pipeline_exec(mut conn)
+        if mode == 2 { replies == .Err(.Server([(1, .Unauthorized)])) }
+        else { replies == .Ok([echo, result, .Int(1)]) }
+    }
+    let expected = if atomic { redis_frame(["MULTI"]) } else { "" }
+    expected.push(redis_frame(["ECHO", key.clone()]))
+    expected.push(redis_frame(["XREADGROUP", "GROUP", "g", "a", "COUNT", "1", "STREAMS", key.clone(), ">"]))
+    expected.push(redis_frame(["XACK", key, "g", "1-0"]))
+    if atomic { expected.push(redis_frame(["EXEC"])) }
+    expected.push(redis_frame(["PING"]))
+    valid && conn.command(["PING"])? == .SimpleString("PONG") && redis_received(peer)? == expected
+}
+
+priv fn proof_stream_cut(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError, std.sys.IoError } {
+    let frame = proof_stream_read("senketsu:a:x", false)
+    if i > 0 { std.sys.Net.send(peer, frame[0..i])? }
+    std.sys.Net.shutdown_write(peer)?
+    let result = try conn.xread_group("g", "a", ["x"], [">"])
+    let ok = if i == frame.len() { result.is_ok() && !conn.is_closed() }
+        else { result.is_err() && conn.is_closed() && (try conn.xack("x", "g", ["1-0"])) == .Err(.Closed) }
+    redis_check(peer, ["XREADGROUP", "GROUP", "g", "a", "STREAMS", "senketsu:a:x", ">"], ok)?
+}
+
+priv fn stream_exchange(kind: StreamRule, i: u64) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+    fails { CacheError, std.sys.IoError, CachePipelineError } {
+    let listener = redis_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let conn = (Cache { name: "a" }).connect()?
+    defer conn.close()
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    match kind {
+        .Admin | .Consumer => proof_stream_admin(kind, i, mut conn, peer)?,
+        .Info => proof_stream_info(i, mut conn, peer)?,
+        .Read | .Delivery => proof_stream_reads(kind is .Delivery, i, mut conn, peer)?,
+        .Pending => proof_stream_pending(i, mut conn, peer)?,
+        .Detail => proof_stream_detail(i, mut conn, peer)?,
+        .Ack => proof_stream_ack(i, mut conn, peer)?,
+        .Claim => proof_stream_claim(i, mut conn, peer)?,
+        .Auto => proof_stream_auto(i, mut conn, peer)?,
+        .Batch => proof_stream_batch(i, mut conn, peer)?,
+        .Cut => proof_stream_cut(i, mut conn, peer)?,
+    }
+}
+
+priv fn check_stream(kind: StreamRule, i: u64, adverse: bool) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2")
+        let ok = stream_exchange(kind, i) ?? false
+        observe(ok && std.sim.NetCtrl.open_socket_count() == 0, adverse)
+    }
+}
+
+priv fn stream_admin_proof(i: u64) -> Observation { check_stream(.Admin, i, i % 4 != 0) }
+priv fn stream_consumer_proof(i: u64) -> Observation { check_stream(.Consumer, i, i % 4 >= 2) }
+priv fn stream_info_proof(i: u64) -> Observation { check_stream(.Info, i, i >= 4) }
+priv fn stream_read_proof(i: u64) -> Observation { check_stream(.Read, i, i >= 8) }
+priv fn stream_delivery_proof(i: u64) -> Observation { check_stream(.Delivery, i, i >= 8) }
+priv fn stream_pending_proof(i: u64) -> Observation { check_stream(.Pending, i, i >= 2) }
+priv fn stream_detail_proof(i: u64) -> Observation { check_stream(.Detail, i, i >= 8) }
+priv fn stream_ack_proof(i: u64) -> Observation { check_stream(.Ack, i, i >= 3) }
+priv fn stream_claim_proof(i: u64) -> Observation { check_stream(.Claim, i, i % 3 == 2 || i / 3 % 3 == 0 || i / 9 == 0) }
+priv fn stream_auto_proof(i: u64) -> Observation { check_stream(.Auto, i, i >= 6) }
+priv fn stream_batch_proof(i: u64) -> Observation { check_stream(.Batch, i, i >= 4) }
+priv fn stream_cut_proof(i: u64) -> Observation { check_stream(.Cut, i, i != proof_stream_read("senketsu:a:x", false).len()) }
+
+test "proof streams-admin" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("streams-admin", 16, stream_admin_proof)
+        assert_inputs("streams-consumer", 8, stream_consumer_proof)
+        assert_inputs("streams-info", 8, stream_info_proof)
+        assert_inputs("streams-read", 28, stream_read_proof)
+        assert_inputs("streams-delivery", 32, stream_delivery_proof)
+        assert_inputs("streams-pending", 9, stream_pending_proof)
+        assert_inputs("streams-detail", 20, stream_detail_proof)
+        assert_inputs("streams-ack", 6, stream_ack_proof)
+        assert_inputs("streams-claim", 27, stream_claim_proof)
+        assert_inputs("streams-auto", 16, stream_auto_proof)
+        assert_inputs("streams-batch", 8, stream_batch_proof)
+        assert_inputs("streams-cut", proof_stream_read("senketsu:a:x", false).len() + 1, stream_cut_proof)
+    }
+}
+
+priv layer StreamResponse(frame: str, interrupt: bool): std.sys.Net needs { std.sys.Net } {
+    let consumed: Mutex<u64> = Mutex.new(0u64)
+    fn recv_upto(_fd: std.os.Fd, mut dst: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        let n = consumed.with { mut offset =>
+            let take = std.num.min(limit, frame.len() - offset)
+            dst.push_str(frame[offset..offset + take])
+            offset += take
+            take
+        }
+        if n == 0 && interrupt { fail std.sys.io(.WouldBlock, "pending") }
+        n
+    }
+    ..
+}
+
+priv fn stream_wait_exchange(i: u64) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sim.NetCtrl }
+    fails { CacheError, std.sys.IoError } {
+    let listener = redis_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let pool = (Cache { name: "a" }).pool(1)?
+    defer pool.close()
+    let lease = pool.acquire()?
+    defer lease.release()
+    let ordinary = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move ordinary)
+    let waits = pool.blocking()
+    let mode = i / 6
+    let grouped = i % 2 == 1
+    let duration = [std.time.millis(0), std.time.millis(21), std.time.nanos(1)][i / 2 % 3]
+    let ms = ["0", "21", "1"][i / 2 % 3]
+    let keys = ["x", "y"]
+    let ids = [if grouped { ">" } else { "$$" }, "0"]
+    let frame = match mode {
+        0 => proof_stream_read("senketsu:a:x", grouped),
+        1 => "*-1\r\n",
+        2 => "-NOPERM denied\r\n",
+        3 => proof_stream_read("alien:x", grouped),
+        4 => "*1\r\n*2\r\n",
+        _ => "",
+    }
+    let result = provide { StreamResponse(frame, mode > 3), InterruptedScan } {
+        if grouped { try waits.xread_group_block("g", "c", keys, ids, duration, .Some(2)) }
+        else { try waits.xread_block(keys, ids, duration, .Some(2)) }
+    }
+    let valid = match mode {
+        0 => result == .Ok(.Some([CacheStreamKey { key: "x", ids: [
+            CacheStreamEntry { id: "1-0", fields: [("x", "a"), ("x", "b")] }
+        ] }])),
+        1 => result == .Ok(.None),
+        2 => result == .Err(.Unauthorized),
+        3 => result == .Err(.WrongType),
+        _ => result == .Err(.Connection),
+    }
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let args: Vec<str> = if grouped { ["XREADGROUP", "GROUP", "g", "c"] } else { ["XREAD"] }
+    for arg in ["COUNT", "2", "BLOCK", ms.clone(), "STREAMS", "senketsu:a:x", "senketsu:a:y", ids[0].clone(), "0"] {
+        args.push(arg.clone())
+    }
+    if !valid || redis_received(peer)? != redis_frame(args) || std.sim.NetCtrl.open_socket_count() != 4 { return false }
+    redis_reply(ordinary, "+PONG")?
+    pool.stats().in_use == 1 && pool.stats().misses == 1 && pool.stats().rejected_full == 0 &&
+        lease.conn.command(["PING"])? == .SimpleString("PONG") && redis_received(ordinary)? == redis_frame(["PING"])
+}
+
+priv fn stream_wait_proof(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2")
+        let ok = stream_wait_exchange(i) ?? false
+        observe(ok && std.sim.NetCtrl.open_socket_count() == 0, i >= 12)
+    }
+}
+
+test "proof streams-block" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("streams-block", 36, stream_wait_proof)
+    }
+}

@@ -1,0 +1,128 @@
+namespace senketsu
+
+priv fn stream_blocked_client(mut admin: redis.Client, name: str, verb: str, held_ms: u64 = 0) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { redis.Error, CacheError } {
+    let started = std.sys.Clock.now()
+    for _ in 0..200 {
+        let list = admin.cmd_strs(["CLIENT", "LIST"])?.into_str()?
+        for line in list.lines() {
+            if line.contains(" name=$name ") && line.contains(" flags=b ") && line.contains(" cmd=$verb ")
+                && std.sys.Clock.now() - started >= held_ms * 1_000_000 {
+                for field in line.split(" ") {
+                    if field.starts_with("id=") { return field[3..field.len()].clone() }
+                }
+            }
+        }
+        std.tasks.sleep(std.time.millis(5)) ?? fail CacheError.Closed
+    }
+    fail CacheError.Timeout
+}
+
+test "Redis streams: live cancellation, EOF and recovery leave an occupied one-slot pool synchronized" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (cache, key) = test_cache()
+        let name = "block-${std.sys.Clock.wall().ns}"
+        let target = cache_target(cache)?
+        let admin = redis.Client.connect(target.config)?
+        defer admin.close()
+        let pool = cache_pool(cache, target.clone(), 1)?
+        defer pool.close()
+        let keys = [key.clone()]
+        let id = {
+            let lease = pool.acquire()?
+            defer lease.release()
+            let id = lease.conn.command(["CLIENT", "ID"])?
+            let waits = pool.blocking()
+            waits.reader.config.client_name = name.clone()
+            waits.reader.config.read_timeout_ms = 50
+            lease.conn.xgroup_create_mkstream(key, "g", "0")?
+            assert waits.xread_group_block("g", "c", keys, [">"], std.time.millis(140))?.is_none()
+            assert waits.xread_block(keys, ["0"], std.time.millis(140))?.is_none()
+            for grouped in [false, true] {
+                let verb = if grouped { "xreadgroup" } else { "xread" }
+                scope {
+                    let waiting = fork {
+                        if grouped { let _ = try waits.xread_group_block("g", "c", keys, [">"], std.time.millis(0)) }
+                        else { let _ = try waits.xread_block(keys, ["$$"], std.time.millis(0)) }
+                    }
+                    {
+                        errdefer waiting.cancel()
+                        let blocked = stream_blocked_client(mut admin, name, verb)?
+                        assert id != .Int(std.num.parse_i64(blocked) ?? fail CacheError.WrongType)
+                        assert lease.conn.command(["CLIENT", "ID"])? == id
+                        assert lease.conn.get("$key:missing")?.is_none()
+                        assert lease.conn.pipeline_exec([["PING"], ["ECHO", "live"]])?[1].clone().into_str()? == "live"
+                        assert pool.stats().in_use == 1 && pool.stats().misses == 1
+                    }
+                    waiting.cancel()
+                }
+                assert channel_drained(mut admin, name)?
+                assert lease.conn.xpending(key, "g")?.count == 0
+                assert lease.conn.command(["ECHO", "after cancel"])?.into_str()? == "after cancel"
+            }
+            scope {
+                let waiting = fork { try waits.xread_group_block("g", "gone", keys, [">"], std.time.millis(0)) }
+                {
+                    errdefer waiting.cancel()
+                    let blocked = stream_blocked_client(mut admin, name, "xreadgroup")?
+                    assert admin.cmd_strs(["CLIENT", "KILL", "ID", blocked])? == .Int(1)
+                }
+                assert waiting.join_ok() is .Err(.Connection) | .Err(.Closed)
+            }
+            assert channel_drained(mut admin, name)?
+            scope {
+                let waiting = fork { try waits.xread_group_block("g", "fresh", keys, [">"], std.time.millis(0)) }
+                {
+                    errdefer waiting.cancel()
+                    let _ = stream_blocked_client(mut admin, name, "xreadgroup", 125)?
+                    assert lease.conn.xadd(key, "1-0", [("v", "fresh")])? == "1-0"
+                }
+                let got = waiting.join_ok()? ?? fail CacheError.Timeout
+                assert got.len() == 1 && got[0].key == key && got[0].ids[0].fields == [("v", "fresh")]
+            }
+            assert channel_drained(mut admin, name)?
+            assert lease.conn.xpending(key, "g")?.consumers == [("fresh", 1)]
+            assert lease.conn.xack(key, "g", ["1-0"])? == 1
+            assert lease.conn.command(["PING"])? == .SimpleString("PONG")
+            id
+        }
+        let fresh = pool.acquire()?
+        defer fresh.release()
+        assert pool.stats().hits == 1 && pool.stats().misses == 1 && pool.stats().rejected_full == 0
+        assert fresh.conn.command(["CLIENT", "ID"])? == id && fresh.conn.del(key)?
+    }
+}
+
+test "Redis streams: read-only blocking waits use the reader, outlive ordinary timeouts and close on wake" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (cache, key) = test_cache()
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        let name = "stream-reader-${std.sys.Clock.wall().ns}"
+        let separator = if url.contains("?") { "&" } else { "?" }
+        let env = channel_env(cache, url, "app").set("SENKETSU_CACHE__READ_TEST_REDIS",
+            "$url${separator}client_name=$name&read_timeout_ms=50")?
+        let reader = provide { std.sys.Env.Fixed(env) } { cache.read()? }
+        defer reader.close()
+        let admin = redis.Client.connect(cache_config(cache)?)?
+        defer admin.close()
+        let writer = cache.connect()?
+        defer writer.close()
+        let keys = [key.clone()]
+        let waits = reader.blocking()
+        scope {
+            let waiting = fork { try waits.xread_block(keys, ["$$"], std.time.millis(0)) }
+            {
+                errdefer waiting.cancel()
+                let _ = stream_blocked_client(mut admin, name, "xread", 125)?
+                assert writer.xadd(key, "1-0", [("v", "live")])? == "1-0"
+            }
+            let got = waiting.join_ok()? ?? fail CacheError.Timeout
+            assert got[0].ids[0].id == "1-0" && got[0].key == key
+        }
+        assert channel_drained(mut admin, name)?
+        assert reader.pool.stats().misses == 0
+        assert reader.xread(keys, ["0"])?[0].ids[0].id == "1-0"
+        assert channel_clients(mut admin, name)?.len() == 1
+        assert writer.del(key)?
+    }
+}

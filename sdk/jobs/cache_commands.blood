@@ -1,13 +1,16 @@
 namespace senketsu
 
 @derive(Copy)
-priv enum CacheKeys { None, First, FirstTwo, All, Pairs, BitOp, SortedStore }
+priv enum CacheKeys { None, First, Second, FirstTwo, All, Pairs, BitOp, SortedStore, Streams(u64, u64) }
 
 priv fn check_cache_command(args: [str]) -> CacheKeys fails { CacheError } {
     if args.len() == 0 { fail .InvalidCommand }
     let keys: CacheKeys = match std.text.ascii_upper_str(args[0]) {
         "PING" | "ECHO" => .None,
         "CLIENT" if args.len() == 2 && args[1].eq_ignore_ascii_case("ID") => .None,
+        "XREAD" | "XREADGROUP" => stream_key_layout(args)?,
+        "XGROUP" | "XINFO" => stream_subcommand(args)?,
+        "XPENDING" | "XACK" | "XCLAIM" | "XAUTOCLAIM" => .First,
         "MGET" | "DEL" | "UNLINK" | "EXISTS" | "TOUCH" |
         "SDIFF" | "SINTER" | "SUNION" | "SDIFFSTORE" | "SINTERSTORE" | "SUNIONSTORE" |
         "PFCOUNT" | "PFMERGE" => .All,
@@ -48,6 +51,8 @@ priv fn cache_command(prefix: str, args: [str]) -> Vec<str> fails { CacheError }
         let is_key = match keys {
             .None => false,
             .First => i == 1,
+            .Second => i == 2,
+            .Streams(start, end) => i >= start && i < end,
             .FirstTwo => i <= 2,
             .All => true,
             .Pairs => i % 2 == 1,
@@ -63,8 +68,16 @@ pub fn CacheConnection.command(mut conn: CacheConnection, args: [str]) -> redis.
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
 {
     if conn.is_closed() { fail .Closed }
-    let command = cache_command(conn.reader.prefix, args)?
-    conn.reader.client.cmd_strs(command) catch { e => fail cache_error(e) }
+    cache_send(conn.reader, args)?
+}
+
+priv fn cache_send(reader: CacheRead, args: [str]) -> redis.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
+{
+    let command = cache_command(reader.prefix, args)?
+    let reply = reader.client.cmd_strs(command) catch { e => fail cache_error(e) }
+    if stream_read_command(args) { return stream_unprefix(reader.prefix, move reply)? }
+    reply
 }
 
 pub fn CacheConnection.pipeline(mut conn: CacheConnection, commands: Vec<Vec<str>>) -> Vec<Result<redis.Value, CacheError>>
@@ -89,7 +102,11 @@ pub fn CacheConnection.pipeline(mut conn: CacheConnection, commands: Vec<Vec<str
             skipped += 1
         }
         match move reply {
-            .Ok(value) => results.push(.Ok(move value)),
+            .Ok(value) => {
+                if stream_read_command(commands[results.len()]) {
+                    results.push(try stream_unprefix(conn.reader.prefix, move value))
+                } else { results.push(.Ok(move value)) }
+            },
             .Err(e) => results.push(.Err(cache_server_error(e))),
         }
     }
@@ -111,22 +128,22 @@ pub fn CacheConnection.pipeline_exec(mut conn: CacheConnection, commands: Vec<Ve
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CachePipelineError }
 {
     if conn.is_closed() { fail .Transport(.Closed) }
-    let pipe = redis.Pipeline.new()
+    let tx = cache_queue(conn)
     {
-        errdefer pipe.discard()
+        errdefer discard_cache_queue(move tx)
         for i in 0..commands.len() {
-            let command = cache_command(conn.reader.prefix, commands[i]) catch {
+            tx.command(commands[i]) catch {
                 e => fail .Rejected { index: i, error: e }
             }
-            pipe.cmd_strs(command)
         }
     }
-    run_cache_pipeline(mut conn, move pipe)?
+    run_cache_pipeline(mut conn, move tx)?
 }
 
-priv fn run_cache_pipeline(mut conn: CacheConnection, move pipe: redis.Pipeline) -> Vec<redis.Value>
+priv fn run_cache_pipeline(mut conn: CacheConnection, move tx: CacheTransaction) -> Vec<redis.Value>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CachePipelineError }
 {
+    let CacheTransaction { pipe, stream_reads, .. } = move tx
     let replies = conn.reader.client.pipeline(move pipe) catch { e => fail .Transport(e) }
     let values: Vec<redis.Value> = Vec.with_capacity(replies.len())
     let errors: Vec<(u64, CacheError)> = []
@@ -139,5 +156,6 @@ priv fn run_cache_pipeline(mut conn: CacheConnection, move pipe: redis.Pipeline)
         index += 1
     }
     if !errors.is_empty() { fail .Server(move errors) }
+    stream_batch_keys(conn.reader.prefix, stream_reads, mut values) catch { e => fail .Transport(e) }
     values
 }
