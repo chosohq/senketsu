@@ -1,0 +1,238 @@
+namespace senketsu.storage.redis
+
+pub struct Script {
+    priv source: str,
+    priv sha: str,
+    priv read_only: bool,
+}
+
+pub fn Script.new(source: str) -> Script {
+    Script { source: source.clone(), sha: std.enc.hex_str(std.crypto.sha1(source)), read_only: false }
+}
+
+pub fn Script.read_only(source: str) -> Script {
+    let script = Script.new(source)
+    script.read_only = true
+    move script
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    FailedPrecondition(str),
+    Internal(str),
+    Unavailable(str),
+    PermissionDenied(str),
+    Aborted(str),
+    InvalidArgument(str),
+}
+
+priv fn server_error(error: redis.ServerError) -> Error {
+    match error.code() {
+        "EXECABORT" | "BUSYKEY" => .Aborted(error.raw.clone()),
+        "LOADING" | "BUSY" | "TRYAGAIN" | "CLUSTERDOWN" | "MASTERDOWN" => .Unavailable(error.raw.clone()),
+        "NOPERM" => .PermissionDenied(error.raw.clone()),
+        _ => .Internal(error.raw.clone()),
+    }
+}
+
+priv fn command_error(error: redis.Error) -> Error {
+    match error {
+        .Server(e) => server_error(e),
+        .Config(_) | .Unsupported(_) => .InvalidArgument("invalid Redis command or configuration"),
+        .Protocol(.UnexpectedEof) => .Unavailable("Redis connection closed before the reply completed"),
+        .TypeMismatch { .. } | .Protocol(_) => .Internal("invalid Redis reply"),
+        _ => .Unavailable("Redis connection unavailable"),
+    }
+}
+
+priv fn connection_error(error: senketsu.CacheError) -> Error {
+    match error {
+        .Unauthorized => .PermissionDenied("Redis access denied"),
+        _ => .Unavailable("Redis connection unavailable: $error"),
+    }
+}
+
+pub struct QueuedInvocation {
+    priv script: Script,
+    priv keys: Vec<Vec<u8>> = [],
+    priv args: Vec<Vec<u8>> = [],
+}
+
+pub fn Script.prepare(script: Script) -> QueuedInvocation {
+    QueuedInvocation { script: script.clone() }
+}
+
+pub fn QueuedInvocation.key<T: ToRedisArgs>(move call: QueuedInvocation, key: T) -> QueuedInvocation {
+    key.write_redis_args(mut call.keys)
+    move call
+}
+
+pub fn QueuedInvocation.arg<T: ToRedisArgs>(move call: QueuedInvocation, arg: T) -> QueuedInvocation {
+    arg.write_redis_args(mut call.args)
+    move call
+}
+
+pub trait ScriptQueue {
+    fn script(mut queue: Self, move call: QueuedInvocation)
+}
+
+pub fn QueuedInvocation.queue<Q: ScriptQueue + ?Discard>(move call: QueuedInvocation, mut queue: Q) {
+    queue.script(move call)
+}
+
+priv fn senketsu.CacheTransaction.add_script(mut queue: senketsu.CacheTransaction, call: QueuedInvocation) {
+    queue.pipe.cmd(script_command(call, queue.prefix, false))
+}
+
+priv fn script_command(call: QueuedInvocation, prefix: str, by_hash: bool) -> Vec<redis.Arg> {
+    let verb = if by_hash {
+        if call.script.read_only { "EVALSHA_RO" } else { "EVALSHA" }
+    } else {
+        if call.script.read_only { "EVAL_RO" } else { "EVAL" }
+    }
+    let identity = if by_hash { call.script.sha.clone() } else { call.script.source.clone() }
+    let args: Vec<redis.Arg> = [.Str(verb), .Str(move identity), .Uint(call.keys.len())]
+    args.reserve(call.keys.len() + call.args.len())
+    for key in call.keys {
+        let bytes = std.bytes.Bytes.with_capacity(prefix.len() + key.len())
+        bytes.push_str(prefix)
+        bytes.push_bytes(key)
+        args.push(.Bytes(bytes.into_vec()))
+    }
+    for arg in call.args { args.push(.Bytes(arg.clone())) }
+    args
+}
+
+@derive(Copy)
+priv enum Target {
+    Pool(view senketsu.CachePool),
+    Connection(view senketsu.CacheConnection),
+    Read(view senketsu.CacheRead),
+}
+
+pub struct Invocation {
+    priv target: Target,
+    priv read_only: bool,
+    priv call: QueuedInvocation,
+}
+
+pub struct DatabaseInvocation {
+    priv db: senketsu.Cache,
+    priv call: QueuedInvocation,
+}
+
+priv fn on_database(db: senketsu.Cache, script: Script) -> DatabaseInvocation from {} {
+    DatabaseInvocation { db: db.clone(), call: script.prepare() }
+}
+
+priv fn on_pool(pool: view senketsu.CachePool, script: Script, read_only: bool) -> Invocation from { pool } {
+    Invocation { target: .Pool(pool), read_only, call: script.prepare() }
+}
+
+priv fn on_reader(reader: view senketsu.CacheRead, script: Script) -> Invocation from { reader } {
+    Invocation { target: .Read(reader), read_only: true, call: script.prepare() }
+}
+
+priv fn on_connection(conn: view senketsu.CacheConnection, script: Script) -> Invocation from { conn } {
+    Invocation { target: .Connection(conn), read_only: false, call: script.prepare() }
+}
+
+pub fn senketsu.Cache.script(db: senketsu.Cache, script: Script) -> DatabaseInvocation from {} {
+    on_database(db, script)
+}
+
+pub fn senketsu.CachePool.script(pool: view senketsu.CachePool, script: Script) -> Invocation from { pool } {
+    on_pool(pool, script, false)
+}
+
+pub fn senketsu.CacheScanReader.script(db: view senketsu.CacheScanReader, script: Script) -> Invocation from { db } {
+    on_pool(db.pool, script, true)
+}
+
+pub fn senketsu.CacheRead.script(reader: view senketsu.CacheRead, script: Script) -> Invocation from { reader } {
+    on_reader(reader, script)
+}
+
+pub fn senketsu.CacheConnection.script(conn: view senketsu.CacheConnection, script: Script) -> Invocation from { conn } {
+    on_connection(conn, script)
+}
+
+pub fn Invocation.key<T: ToRedisArgs>(mut invocation: Invocation, key: T) {
+    key.write_redis_args(mut invocation.call.keys)
+}
+
+pub fn Invocation.arg<T: ToRedisArgs>(mut invocation: Invocation, arg: T) {
+    arg.write_redis_args(mut invocation.call.args)
+}
+
+pub fn DatabaseInvocation.key<T: ToRedisArgs>(move invocation: DatabaseInvocation, key: T)
+    -> DatabaseInvocation from { invocation } {
+    key.write_redis_args(mut invocation.call.keys)
+    move invocation
+}
+
+pub fn DatabaseInvocation.arg<T: ToRedisArgs>(move invocation: DatabaseInvocation, arg: T)
+    -> DatabaseInvocation from { invocation } {
+    arg.write_redis_args(mut invocation.call.args)
+    move invocation
+}
+
+priv fn send_script(reader: senketsu.CacheRead, call: QueuedInvocation) -> redis.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    reader.client.socket.with() { mut client =>
+        let cmd = script_command(call, reader.prefix, true)
+        client.cmd(cmd) catch {
+            redis.Error.Server(e) if e.kind() is .NoScript => {
+                let source = script_command(call, reader.prefix, false)
+                client.cmd(source) catch { err => fail command_error(err) }
+            },
+            err => fail command_error(err),
+        }
+    }
+}
+
+priv fn send_on_connection(conn: senketsu.CacheConnection, call: QueuedInvocation) -> redis.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if conn.is_closed() { fail .Unavailable("Redis connection closed") }
+    send_script(conn.reader, call)?
+}
+
+pub fn DatabaseInvocation.invoke<T: FromRedisValue>(move invocation: DatabaseInvocation) -> T from {}
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let conn = invocation.db.connect() catch { e => fail connection_error(e) }
+    defer conn.close()
+    T.from_redis_value(send_on_connection(conn, invocation.call)?)?
+}
+
+pub fn Invocation.invoke<T: FromRedisValue>(invocation: Invocation) -> T from {}
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    if invocation.read_only && !invocation.call.script.read_only {
+        fail .FailedPrecondition("read-only handles can only run scripts declared with `Script.read_only`")
+    }
+    let reply = match invocation.target {
+        .Pool(pool) => {
+            let lease = pool.acquire() catch { e => fail connection_error(e) }
+            defer lease.release()
+            send_on_connection(lease.conn, invocation.call)?
+        },
+        .Connection(conn) => send_on_connection(conn, invocation.call)?,
+        .Read(reader) => send_script(reader, invocation.call)?,
+    }
+    T.from_redis_value(move reply)?
+}
+
+namespace senketsu
+
+impl senketsu.storage.redis.ScriptQueue for CacheBatch {
+    fn script(mut queue: Self, move call: senketsu.storage.redis.QueuedInvocation) {
+        queue.operations.push(.Script(move call))
+    }
+}
+
+impl senketsu.storage.redis.ScriptQueue for CacheTransaction {
+    fn script(mut queue: Self, move call: senketsu.storage.redis.QueuedInvocation) {
+        queue.add_script(call)
+    }
+}

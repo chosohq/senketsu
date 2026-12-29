@@ -35,6 +35,7 @@ they do not share a verdict.
 | [Local environment](../sdk/verification/environment.md) | [Blood](../sdk/verification/environment_tests.blood) | Local settings scope, file handling, stdin, secret replacement and watch sessions |
 | [Cache](../sdk/verification/cache.md) | [Blood](../sdk/verification/cache_tests.blood) | Redis protocol and transactions, test fixtures and isolation |
 | [Redis streams](../sdk/verification/streams.md) | [Blood](../sdk/verification/streams_tests.blood) | Stream reads, group administration, pending entries, ACK, claims and dedicated blocking sockets |
+| [Redis scripts](../sdk/verification/redisscript.md) | [Blood](../sdk/verification/redisscript_tests.blood) | Declared key positions, typed arguments and replies, hash fallback, reader authority and batch order |
 | [Named fixtures](../sdk/verification/fixtures.md) | [Blood](../sdk/verification/fixtures_tests.blood) | Module selection, named snapshots, concurrent reuse, invalidation, recovery and teardown |
 | [Delivery](../sdk/verification/delivery.md) | [Blood](../sdk/verification/delivery_tests.blood) | Publication, ordering, retry, fencing, acknowledgment, UTC jobs |
 | [Local broker](../sdk/verification/broker.md) | [Blood](../sdk/verification/broker_tests.blood) | Protobuf, attribute expressions, pause, structural journal and release |

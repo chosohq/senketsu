@@ -1,0 +1,197 @@
+namespace hello
+
+priv fn redis_source(root: str, path: str, sha: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/$path", 262144)?
+    if std.enc.hex_str(std.crypto.sha256(raw.view_of())) != sha { fail std.sys.io(.Invalid, "wrong Redis fixture revision") }
+    raw.to_str() ?? fail std.sys.io(.Invalid, path)
+}
+
+priv fn quoted_script(source: str, name: str) -> str fails { std.sys.IoError } {
+    let field = std.text.split_once(source, "static $name:") ?? fail std.sys.io(.Invalid, name)
+    let start = std.text.split_once(field.after, "r#\"") ?? fail std.sys.io(.Invalid, name)
+    let end = std.text.split_once(start.after, "\"#") ?? fail std.sys.io(.Invalid, name)
+    end.before.clone()
+}
+
+priv fn ledger_fixture() -> (str, std.sys.EnvMap)
+    needs { std.sys.Env, std.r#test.Asserts } fails { std.Malformed, std.sys.IoError } {
+    let root = std.sys.Env.var("SENKETSU_REDIS_REFERENCE") ?? ""
+    if root.is_empty() { std.r#test.skip("set SENKETSU_REDIS_REFERENCE to the pinned external Encore v2.0.6 tree") }
+    let port = std.num.parse_u16(std.sys.Env.var("SENKETSU_REDIS_TEST_PORT") ?? "") ?? fail std.sys.io(.Invalid, "test port")
+    if port < 1024 { fail std.sys.io(.Invalid, "expected a disposable loopback Redis") }
+    let url = "redis://127.0.0.1:$port/0"
+    (root, std.sys.EnvMap.from([("SENKETSU_CACHE_LEDGER", url)])?)
+}
+
+test "Redis Script consumer: a transfer applies once and a later funded transfer recovers" {
+    provide { std.sys.Host } {
+        let (root, env) = ledger_fixture()?
+        let fixture = redis_source(root, "tests/rs/axum-hello-world/src/main.rs",
+            "369d821e2ff496b609cb6d55c97a7c0849438b2b630c66833ec3b286a6095adc")?
+        let transfer = senketsu.storage.redis.Script.new(quoted_script(fixture, "TRANSFER")?)
+        let db = senketsu.Cache { name: "ledger" }
+        provide { std.sys.Env.Fixed(env) } {
+            let pool = db.pool(1)?
+            defer pool.close()
+            let conn = db.connect()?
+            defer conn.close()
+            let id = std.sys.Clock.wall().ns
+            let ada = "account:ada:$id"
+            let bob = "account:bob:$id"
+            conn.set(ada, "100", 0)?
+            assert db.script(transfer).key(ada).key(bob).arg(60i64).invoke<bool>()?
+            let second = pool.script(transfer)
+            second.arg(60i64)
+            second.key((ada.clone(), bob.clone()))
+            assert !second.invoke<bool>()?
+            assert conn.mget([ada.clone(), bob.clone()])? == [.Some("40"), .Some("60")]
+            assert conn.incr(ada, 20)? == 60
+            let lease = pool.acquire()?
+            defer lease.release()
+            let third = lease.conn.script(transfer)
+            third.key(ada)
+            third.arg(60i64)
+            third.key(bob)
+            assert third.invoke<i64>()? == 1
+            assert conn.mget([ada.clone(), bob.clone()])? == [.Some("0"), .Some("120")]
+            assert conn.del_many([ada, bob])? == 2
+        }
+    }
+}
+
+test "Redis Script consumer: readers, write denial, conditional release and recovery" {
+    provide { std.sys.Host } {
+        let (root, env) = ledger_fixture()?
+        let fixture = redis_source(root, "sdk/rs/encore/src/storage/redis/tests.rs",
+            "44a14266c175fac0719e6869343b7ca97c486ec50411d520156966cefd178ba7")?
+        let body = quoted_script(fixture, "RELEASE")?
+        let release = senketsu.storage.redis.Script.new(body)
+        let denied = senketsu.storage.redis.Script.read_only(body)
+        let peek = senketsu.storage.redis.Script.read_only(quoted_script(fixture, "PEEK")?)
+        let db = senketsu.Cache { name: "ledger" }
+        provide { std.sys.Env.Fixed(env) } {
+            let conn = db.connect()?
+            defer conn.close()
+            let reader = db.read()?
+            defer reader.close()
+            let primary = db.read_primary()?
+            defer primary.close()
+            let key = "job:${std.sys.Clock.wall().ns}"
+            conn.set(key, "first", 0)?
+            let read = reader.script(peek)
+            read.key(key)
+            assert read.invoke<str>()? == "first"
+            let direct = primary.script(peek)
+            direct.key(key)
+            assert direct.invoke<str>()? == "first"
+            let rejected = reader.script(release)
+            rejected.key(key)
+            rejected.arg("first")
+            assert (try rejected.invoke<bool>()) is .Err(.FailedPrecondition(_))
+            let invalid = primary.script(denied)
+            invalid.key(key)
+            invalid.arg("first")
+            let refusal = try invalid.invoke<bool>()
+            let .Err(.Internal(message)) = refusal else { assert false; return }
+            assert message.contains("Write commands are not allowed")
+            let wrong = conn.script(release)
+            wrong.key(key)
+            wrong.arg("wrong")
+            assert !wrong.invoke<bool>()?
+            assert conn.get(key)? == .Some("first")
+            let right = conn.script(release)
+            right.key(key)
+            right.arg("first")
+            assert right.invoke<bool>()?
+            let after = reader.script(peek)
+            after.key(key)
+            assert after.invoke<Option<str>>()? == .None
+            assert conn.get(key)? == .None
+        }
+    }
+}
+
+test "Redis Script consumer: mixed pipeline, transaction and WATCH retry" {
+    provide { std.sys.Host } {
+        let (root, env) = ledger_fixture()?
+        let fixture = redis_source(root, "sdk/rs/encore/src/storage/redis/tests.rs",
+            "44a14266c175fac0719e6869343b7ca97c486ec50411d520156966cefd178ba7")?
+        let release = senketsu.storage.redis.Script.new(quoted_script(fixture, "RELEASE")?)
+        let peek = senketsu.storage.redis.Script.read_only(quoted_script(fixture, "PEEK")?)
+        let db = senketsu.Cache { name: "ledger" }
+        provide { std.sys.Env.Fixed(env) } {
+            let conn = db.connect()?
+            defer conn.close()
+            let peer = db.connect()?
+            defer peer.close()
+            let key = "lock:${std.sys.Clock.wall().ns}"
+            let pipe = senketsu.CacheBatch.new()
+            pipe.command(["SET", key.clone(), "one"])
+            peek.prepare().key(key).queue(mut pipe)
+            release.prepare().key(key).arg("one").queue(mut pipe)
+            pipe.command(["EXISTS", key.clone()])
+            assert pipe.len() == 4 && conn.get(key)?.is_none()
+            let results = pipe.pipeline_exec(mut conn)?
+            assert results.len() == 4 && results[0] is .SimpleString("OK") && results[1].clone().into_str()? == "one"
+            assert results[2] is .Int(1) && results[3] is .Int(0)
+            conn.set(key, "two", 0)?
+            let tx = senketsu.CacheBatch.new()
+            release.prepare().arg("two").key(key).queue(mut tx)
+            tx.command(["EXISTS", key.clone()])
+            assert conn.get(key)? == .Some("two")
+            let replies = tx.transaction(mut conn)?
+            assert replies.len() == 2 && replies[0] is .Ok(.Int(1)) && replies[1] is .Ok(.Int(0))
+            conn.set(key, "three", 0)?
+            let attempts: u64 = 0
+            let prior = conn.watch([key.clone()]) { mut reader, mut queue =>
+                attempts += 1
+                let get = reader.script(peek)
+                get.key(key)
+                let token = get.invoke<str>()?
+                if attempts == 1 { peer.set(key, "four", 0)? }
+                release.prepare().key(key).arg(token).queue(mut queue)
+                token
+            }?
+            assert attempts == 2 && prior == "four"
+            assert conn.get(key)?.is_none()
+        }
+    }
+}
+
+priv fn move_sixty(conn: senketsu.CacheConnection, transfer: senketsu.storage.redis.Script, ada: str, bob: str)
+    -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { senketsu.storage.redis.Error } {
+    let call = conn.script(transfer)
+    call.key(ada)
+    call.key(bob)
+    call.arg(60i64)
+    call.invoke<bool>()?
+}
+
+test "Redis Script consumer: two independent clients compete for one funded transfer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (root, env) = ledger_fixture()?
+        let fixture = redis_source(root, "tests/rs/axum-hello-world/src/main.rs",
+            "369d821e2ff496b609cb6d55c97a7c0849438b2b630c66833ec3b286a6095adc")?
+        let transfer = senketsu.storage.redis.Script.new(quoted_script(fixture, "TRANSFER")?)
+        let db = senketsu.Cache { name: "ledger" }
+        let a = provide { std.sys.Env.Fixed(env.clone()) } { db.connect()? }
+        defer a.close()
+        let b = provide { std.sys.Env.Fixed(env) } { Mutex.new(db.connect()?) }
+        defer { b.into_inner().close() }
+        let id = std.sys.Clock.wall().ns
+        let ada = "from:$id"
+        let bob = "to:$id"
+        for _ in 0..16 {
+            a.mset([(ada.clone(), "100"), (bob.clone(), "0")])?
+            scope {
+                let payment = fork { b.with() { mut client => try move_sixty(client, transfer, ada, bob) } }
+                let first = try move_sixty(a, transfer, ada, bob)
+                let second = payment.join_ok()
+                assert first? != second?
+            }
+            assert a.mget([ada.clone(), bob.clone()])? == [.Some("40"), .Some("60")]
+        }
+        assert a.del_many([ada, bob])? == 2
+    }
+}

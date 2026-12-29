@@ -1,0 +1,267 @@
+namespace senketsu
+
+priv bundle ScriptIO = {
+    std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+}
+
+priv const EMPTY_SCRIPT_HASH: str = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+priv fn proof_script(ro: bool) -> senketsu.storage.redis.Script {
+    if ro { senketsu.storage.redis.Script.read_only("") } else { senketsu.storage.redis.Script.new("") }
+}
+
+priv fn proof_script_frame(ro: bool, source: bool) -> str {
+    let mode = if ro { "_RO" } else { "" }
+    let by = if source { "" } else { "SHA" }
+    let bytes = if source { "" } else { EMPTY_SCRIPT_HASH }
+    redis_frame(["EVAL$by$mode", bytes, "2", "senketsu:a:k", "senketsu:a:senketsu:a:k", "senketsu:a:k", "-12", "1"])
+}
+
+priv fn proof_script_send(conn: CacheConnection, ro: bool) -> i64
+    needs { ScriptIO } fails { senketsu.storage.redis.Error } {
+    let call = conn.script(proof_script(ro))
+    call.arg("senketsu:a:k")
+    call.key(("k", "senketsu:a:k"))
+    call.arg((-12i64, true))
+    call.invoke<i64>()?
+}
+
+priv fn script_reply_proof(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { ScriptIO } fails { std.sys.IoError, CacheError } {
+    let ro = i % 2 != 0
+    let mode = i / 2
+    let replies = [
+        ":7", "-NOSCRIPT missing\r\n:7", "-NOSCRIPT missing\r\n-NOSCRIPT missing",
+        "-ERR NOSCRIPT missing", "-NOSCRIPTING message", "-WRONGTYPE wrong", "-NOPERM denied",
+        "-BUSYKEY exists", "-TRYAGAIN unavailable", "$$3\r\nbad", "-NOSCRIPT missing\r\n-ERR bad script",
+    ]
+    let expected = proof_script_frame(ro, false)
+    if mode == 1 || mode == 2 || mode == 10 { expected.push(proof_script_frame(ro, true)) }
+    expected.push(redis_frame(["PING"]))
+    redis_reply(peer, "${replies[mode]}\r\n+PONG")?
+    let result = try proof_script_send(conn, ro)
+    let correct = match mode {
+        0 | 1 => result == .Ok(7),
+        2 => result == .Err(.Internal("NOSCRIPT missing")),
+        3 => result == .Err(.Internal("ERR NOSCRIPT missing")),
+        4 => result == .Err(.Internal("NOSCRIPTING message")),
+        5 => result == .Err(.Internal("WRONGTYPE wrong")),
+        6 => result == .Err(.PermissionDenied("NOPERM denied")),
+        7 => result == .Err(.Aborted("BUSYKEY exists")),
+        8 => result == .Err(.Unavailable("TRYAGAIN unavailable")),
+        9 => result is .Err(.Internal(_)),
+        _ => result == .Err(.Internal("ERR bad script")),
+    }
+    correct && conn.command(["PING"])? == .SimpleString("PONG") && redis_received(peer)? == expected
+}
+
+priv fn script_cut_proof(i: u64, conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { ScriptIO } fails { std.sys.IoError } {
+    let fallback = i % 2 == 1
+    let count = i / 2
+    let frame = ":7\r\n"
+    let expected = proof_script_frame(false, false)
+    if fallback {
+        redis_reply(peer, "-NOSCRIPT missing")?
+        expected.push(proof_script_frame(false, true))
+    }
+    if count > 0 { std.sys.Net.send(peer, frame[0..count])? }
+    std.sys.Net.shutdown_write(peer)?
+    let result = try proof_script_send(conn, false)
+    let ok = if count == frame.len() { result == .Ok(7) && !conn.is_closed() }
+        else { result is .Err(.Unavailable(_)) && conn.is_closed() && (try proof_script_send(conn, false)).is_err() }
+    ok && redis_received(peer)? == expected
+}
+
+priv fn script_batch_proof(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { ScriptIO } fails { std.sys.IoError, CacheError, CachePipelineError } {
+    let ro = i % 2 != 0
+    let atomic = i / 2 % 2 != 0
+    let mode = i / 4
+    let batch = CacheBatch.new()
+    batch.command(["PING"])
+    let script = proof_script(ro)
+    script.prepare().arg("senketsu:a:k").key(("k", "senketsu:a:k")).arg((-12i64, true)).queue(mut batch)
+    batch.command(["ECHO", "last"])
+    if !redis_received(peer)?.is_empty() || batch.len() != 3 { return false }
+    if mode == 2 {
+        batch.command(["EVAL", "", "0"])
+        let refused = if atomic { (try batch.transaction(mut conn)) == .Err(.InvalidCommand) }
+            else { (try batch.pipeline_exec(mut conn)) == .Err(.Rejected { index: 3, error: .InvalidCommand }) }
+        return refused && redis_received(peer)?.is_empty()
+    }
+    let prefix = if atomic { "+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n" } else { "" }
+    let reply = if mode == 0 { ":7" } else { "-NOSCRIPT missing" }
+    redis_reply(peer, "$prefix+PONG\r\n$reply\r\n${redis_blob("last")}")?
+    let expected = if atomic { redis_frame(["MULTI"]) } else { "" }
+    expected.push(redis_frame(["PING"]))
+    expected.push(proof_script_frame(ro, true))
+    expected.push(redis_frame(["ECHO", "last"]))
+    if atomic { expected.push(redis_frame(["EXEC"])) }
+    let last = redis.Value.Bulk(std.bytes.of_str("last"))
+    let ok = if atomic {
+        let result = batch.transaction(mut conn)?
+        let middle: Result<redis.Value, CacheError> = if mode == 0 { .Ok(.Int(7)) } else { .Err(.Server) }
+        result == [.Ok(.SimpleString("PONG")), middle, .Ok(last)]
+    } else {
+        let result = try batch.pipeline_exec(mut conn)
+        if mode == 0 { result == .Ok([.SimpleString("PONG"), .Int(7), last]) }
+        else { result == .Err(.Server([(1, .Server)])) }
+    }
+    ok && redis_received(peer)? == expected
+}
+
+priv fn script_watch_proof(i: u64, mut conn: CacheConnection, peer: std.os.Fd) -> bool
+    needs { ScriptIO } fails { std.sys.IoError, CacheError } {
+    let ro = i % 2 == 1
+    let mode = i / 2
+    let head = "+OK\r\n+OK\r\n+QUEUED\r\n"
+    let response = if mode == 1 { "$head*-1\r\n" } else { "" }
+    let last = if mode == 2 { "-WRONGTYPE bad" } else { ":7" }
+    redis_reply(peer, "$response$head*1\r\n$last")?
+    let attempts = 0u64
+    let result = try conn.watch(["k"]) { mut _, mut tx =>
+        attempts += 1
+        proof_script(ro).prepare().arg("senketsu:a:k").key(("k", "senketsu:a:k")).arg((-12i64, true)).queue(mut tx)
+        attempts
+    }
+    let expected = redis_frame(["WATCH", "senketsu:a:k"])
+    expected.push(redis_frame(["MULTI"]))
+    expected.push(proof_script_frame(ro, true))
+    expected.push(redis_frame(["EXEC"]))
+    let wire = if mode == 1 { "$expected$expected" } else { expected.clone() }
+    let ok = if mode == 2 { result == .Err(.WrongType) } else { result == .Ok(if mode == 1 { 2 } else { 1 }) }
+    ok && redis_received(peer)? == wire
+}
+
+@derive(Copy)
+priv enum ScriptCase { Reply, Cut, Batch, Watch }
+
+priv fn script_exchange(kind: ScriptCase, i: u64) -> bool
+    needs { ScriptIO } fails { std.sys.IoError, CacheError, CachePipelineError } {
+    let listener = redis_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let conn = (Cache { name: "a" }).connect()?
+    defer conn.close()
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    match kind {
+        .Reply => script_reply_proof(i, mut conn, peer)?,
+        .Cut => script_cut_proof(i, conn, peer)?,
+        .Batch => script_batch_proof(i, mut conn, peer)?,
+        .Watch => script_watch_proof(i, mut conn, peer)?,
+    }
+}
+
+priv fn script_case(kind: ScriptCase, i: u64, adverse: bool) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2")
+        let ok = script_exchange(kind, i) ?? false
+        observe(ok && std.sim.NetCtrl.open_socket_count() == 0, adverse)
+    }
+}
+
+priv fn script_replies(i: u64) -> Observation { script_case(.Reply, i, i >= 4) }
+priv fn script_cuts(i: u64) -> Observation { script_case(.Cut, i, i < 8) }
+priv fn script_batches(i: u64) -> Observation { script_case(.Batch, i, i >= 4) }
+priv fn script_watches(i: u64) -> Observation { script_case(.Watch, i, i >= 2) }
+
+priv fn script_reader_exchange(i: u64) -> bool needs { ScriptIO } fails { std.sys.IoError, CacheError } {
+    let db = Cache { name: "a" }
+    let primary = i % 2 == 1
+    let reader = if primary { db.read_primary()? } else { db.read()? }
+    defer reader.close()
+    let ro = i / 2 % 2 == 1
+    let mode = i / 4
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(if primary { 6380 } else { 6381 }),
+        std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    if !ro {
+        let call = reader.script(proof_script(false))
+        let result = try call.invoke<bool>()
+        return result is .Err(.FailedPrecondition(_)) && reader.pool.stats().misses == 0
+    }
+    let held = reader.pool.acquire()?
+    let peer = {
+        errdefer held.release()
+        std.sys.Net.accept(listener)?
+    }
+    defer std.sys.Net.close_quiet(move peer)
+    if mode == 2 {
+        defer held.release()
+        let call = reader.script(proof_script(true))
+        return (try call.invoke<i64>()) is .Err(.Unavailable(_)) && redis_received(peer)?.is_empty()
+    }
+    held.release()
+    let reply = if mode == 0 { ":7" } else { "-ERR Write commands are not allowed in read-only scripts" }
+    redis_reply(peer, "-NOSCRIPT missing\r\n$reply")?
+    let call = reader.script(proof_script(true))
+    let result = try call.invoke<i64>()
+    let ok = if mode == 0 { result == .Ok(7) } else { result is .Err(.Internal(_)) }
+    let expected = redis_frame(["EVALSHA_RO", EMPTY_SCRIPT_HASH, "0"])
+    expected.push(redis_frame(["EVAL_RO", "", "0"]))
+    ok && reader.pool.stats().idle == 1 && reader.pool.stats().in_use == 0 && redis_received(peer)? == expected
+}
+
+priv fn script_readers(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sys.Env.Test.set("SENKETSU_CACHE_A", "redis://127.0.0.1:6380/0?protocol=2")
+        std.sys.Env.Test.set("SENKETSU_CACHE__READ_A", "redis://127.0.0.1:6381/0?protocol=2")
+        let ok = script_reader_exchange(i) ?? false
+        observe(ok && std.sim.NetCtrl.open_socket_count() == 0, i < 2 || i >= 4)
+    }
+}
+
+priv fn script_typed<T: senketsu.storage.redis.FromRedisValue>(move value: redis.Value) -> T
+    fails { senketsu.storage.redis.Error } {
+    T.from_redis_value(move value)?
+}
+
+priv fn script_values(i: u64) -> Observation {
+    let raw: Vec<u8> = [255, 0, 1]
+    let ok = match i {
+        0 => (try script_typed<bool>(.Null)) == .Ok(false),
+        1 => (try script_typed<Option<i64>>(.Null)) == .Ok(.None),
+        2 => (try script_typed<i64>(.Bulk(std.bytes.of_str("-90")))) == .Ok(-90),
+        3 => (try script_typed<Vec<u8>>(.Bulk(raw.clone()))) == .Ok(raw.clone()),
+        4 => (try script_typed<Vec<str>>(.Array([.Int(1), .SimpleString("b")]))) == .Ok(["1", "b"]),
+        5 => (try script_typed<(bool, u64)>(.Array([.Int(0), .Int(7)]))) == .Ok((false, 7)),
+        6 => (try script_typed<u8>(.Int(-1))) == .Ok(255),
+        7 => (try script_typed<u8>(.Bulk(std.bytes.of_str("-1")))) is .Err(.Internal(_)),
+        8 => (try script_typed<str>(.Bulk(raw.clone()))) is .Err(.Internal(_)),
+        9 => (try script_typed<bool>(.SimpleString("maybe"))) is .Err(.Internal(_)),
+        10 => (try script_typed<Vec<u64>>(.Array([.Int(1), .Null]))) is .Err(.Internal(_)),
+        11 => (try script_typed<(u64, u64)>(.Array([.Int(1)]))) is .Err(.Internal(_)),
+        12 => (try script_typed<CacheJson<bool>>(.Bulk(raw.clone()))) is .Err(.Internal(_)),
+        _ => (try script_typed<i64>(.Null)) is .Err(.Internal(_)),
+    }
+    observe(ok, i >= 7)
+}
+
+priv fn script_arguments(i: u64) -> Observation {
+    let raw: Vec<u8> = [0, 255, 13, 10]
+    let names: Vec<str> = ["", "ns/k", "ns/k"]
+    let bytes: Vec<Vec<u8>> = [raw.clone(), []]
+    let more: Option<str> = if i % 2 == 0 { .None } else { .Some("x") }
+    let script = proof_script(i >= 2)
+    let builder = script.prepare().arg(bytes).key(names).arg(more).key(raw).arg(false)
+    let expected: Vec<Vec<u8>> = [raw.clone(), []]
+    if more.is_some() { expected.push([120]) }
+    expected.push([48])
+    observe(builder.args == expected && builder.keys == [[], [110, 115, 47, 107], [110, 115, 47, 107], raw] &&
+        builder.script.sha == EMPTY_SCRIPT_HASH && builder.script.read_only == (i >= 2), more.is_none())
+}
+
+test "proof redisscript-reply" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("redisscript-reply", 22, script_replies)
+        assert_inputs("redisscript-cut", 10, script_cuts)
+        assert_inputs("redisscript-batch", 12, script_batches)
+        assert_inputs("redisscript-watch", 6, script_watches)
+        assert_inputs("redisscript-reader", 12, script_readers)
+        assert_inputs("redisscript-values", 14, script_values)
+        assert_inputs("redisscript-args", 4, script_arguments)
+    }
+}

@@ -1,0 +1,106 @@
+namespace senketsu.storage.redis
+
+priv fn scripts_fixture() -> (Vec<str>, u16)
+    needs { std.sys.Fs, std.sys.Env, std.r#test.Asserts } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("SENKETSU_REDIS_REFERENCE") ?? ""
+    if root.is_empty() { std.r#test.skip("set SENKETSU_REDIS_REFERENCE and a private SENKETSU_REDIS_TEST_PORT") }
+    let port = std.num.parse_u16(std.sys.Env.var("SENKETSU_REDIS_TEST_PORT") ?? "") ?? fail std.sys.io(.Invalid, "test port")
+    if port < 1024 { fail std.sys.io(.Invalid, "expected a disposable loopback Redis") }
+    let file = "$root/crates/encore_miniredis/tests/cmd_scripting.rs"
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(file, 262144)?
+    if std.enc.hex_str(std.crypto.sha256(raw.view_of())) != "ab6701dd55679a3838141ca119bd847b7760a2660de1bc5697362f16e39be1ae" {
+        fail std.sys.io(.Invalid, "wrong Redis fixture revision")
+    }
+    let source = raw.to_str() ?? fail std.sys.io(.Invalid, file)
+    (source.split("\n"), port)
+}
+
+priv fn fixture_script(lines: [str], line: u64, field: u64 = 3) -> Script {
+    Script.new(lines[line - 1].split("\"")[field])
+}
+
+priv fn cached(mut admin: redis.Client, script: Script) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let reply = admin.cmd_strs(["SCRIPT", "EXISTS", script.sha.clone()])?
+    reply == .Array([.Int(1)])
+}
+
+test "Redis Script live: cache admission, cold queue, errors and script flush recovery" {
+    provide { std.sys.Host } {
+        let (lines, port) = scripts_fixture()?
+        let url = "redis://127.0.0.1:$port/0"
+        let env = std.sys.EnvMap.from([("SENKETSU_CACHE_LEDGER", url.clone())])?
+        let db = senketsu.Cache { name: "ledger" }
+        let admin = redis.Client.connect(redis.Config.from_url(url)?)?
+        defer admin.close()
+        let number = fixture_script(lines, 17)
+        let invalid = fixture_script(lines, 312)
+        let err = fixture_script(lines, 168)
+        let status = fixture_script(lines, 175)
+        let runtime = fixture_script(lines, 449, 3)
+        provide { std.sys.Env.Fixed(env) } {
+            let conn = db.connect()?
+            defer conn.close()
+            let _ = admin.cmd_strs(["SCRIPT", "FLUSH", "SYNC"])?
+            assert !cached(mut admin, number)?
+            let cold = senketsu.CacheBatch.new()
+            number.prepare().queue(mut cold)
+            assert cold.pipeline_exec(mut conn)? == [.Int(42)]
+            assert cached(mut admin, number)?
+            assert conn.script(number).invoke<i64>()? == 42
+            let _ = admin.cmd_strs(["SCRIPT", "FLUSH"])?
+            assert !cached(mut admin, number)?
+            assert conn.script(number).invoke<i64>()? == 42
+            assert cached(mut admin, number)?
+            assert (try conn.script(invalid).invoke<i64>()) is .Err(.Internal(_))
+            assert !cached(mut admin, invalid)?
+            assert (try conn.script(runtime).invoke<i64>()) is .Err(.Internal(_))
+            assert cached(mut admin, runtime)?
+            let .Err(.Internal(message)) = try conn.script(err).invoke<i64>() else { assert false; return }
+            assert message.contains("MY_ERR custom error")
+            assert conn.script(status).invoke<str>()? == "PONG"
+            assert (try conn.script(status).invoke<i64>()) is .Err(.Internal(_))
+            assert conn.script(number).invoke<u64>()? == 42
+            assert conn.command(["PING"])? == .SimpleString("PONG")
+        }
+    }
+}
+
+test "Redis Script live: KEYS and ARGV preserve binary values and the distinction between false and absent" {
+    provide { std.sys.Host } {
+        let (lines, port) = scripts_fixture()?
+        let env = std.sys.EnvMap.from([("SENKETSU_CACHE_LEDGER", "redis://127.0.0.1:$port/0?protocol=2")])?
+        let db = senketsu.Cache { name: "ledger" }
+        let first_key = fixture_script(lines, 61)
+        let second_key = fixture_script(lines, 69)
+        let first_arg = fixture_script(lines, 62)
+        let binary: Vec<u8> = [0, 255, 129, 13, 10]
+        provide { std.sys.Env.Fixed(env) } {
+            let conn = db.connect()?
+            defer conn.close()
+            let k = conn.script(first_key)
+            k.key(binary)
+            assert k.invoke<Vec<u8>>()? == senketsu_key_bytes(binary)
+            let multi = conn.script(second_key)
+            multi.key(("x", "senketsu:ledger:other"))
+            assert multi.invoke<str>()? == "senketsu:ledger:senketsu:ledger:other"
+            let a = conn.script(first_arg)
+            a.arg(binary)
+            a.key("x")
+            assert a.invoke<Vec<u8>>()? == binary
+            let b = conn.script(first_arg)
+            b.arg(false)
+            assert b.invoke<str>()? == "0"
+            assert conn.script(fixture_script(lines, 24)).invoke<bool>()?
+            assert !conn.script(fixture_script(lines, 31)).invoke<bool>()?
+            assert conn.script(fixture_script(lines, 38)).invoke<Option<i64>>()? == .None
+            assert conn.script(fixture_script(lines, 46, 1)).invoke<Vec<str>>()? == ["a", "b", "c"]
+        }
+    }
+}
+
+priv fn senketsu_key_bytes(key: [u8]) -> Vec<u8> {
+    let expected = std.bytes.of_str("senketsu:ledger:")
+    for byte in key { expected.push(byte) }
+    expected
+}
