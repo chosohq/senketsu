@@ -4,7 +4,10 @@ The SDK decisions call `CloudBucket` with a fresh HTTP stub per input.
 They check the recorded request as well as the result. Inputs partition
 identifiers, byte and count limits at their boundaries, request variants,
 producer traces and malformed or failed replies. `put_stream` is a buffered
-legacy put, not an optional grant or multipart transport.
+legacy put, not an optional grant or multipart transport. The [native
+metadata decisions](objectmeta.md) cover the attribute stream methods and
+provider-specific budgets. The legacy Go contract below is a different
+boundary: it can still refuse a valid native map.
 
 Bridge and adapter decisions model [the Go contract](../../providers/bridge/contract/objects.go)
 in Blood. They use decoded fields, bounded lengths, representative encoded
@@ -23,19 +26,19 @@ with in-memory transports.
 | Rule | Source | Safety contract |
 | --- | --- | --- |
 | objects-version-id | sdk/cloud/objects.blood:51 | Historical reads, attributes and permanent deletes require a valid key and a nonempty version of up to 1024 ASCII token bytes; send the exact version once, without live fallback. |
-| objects-selection | sdk/cloud/objects.blood:137 | Current and historical ranges carry offset and length, suffixes carry zero offset and the suffix flag; require 1–4194304 bytes and a signed 64-bit exclusive end before dispatch. |
-| objects-read-result | sdk/cloud/objects.blood:145 | Bound encoded and decoded replies by the selection or 4 MiB for a whole version. Only whole reads can return empty bytes. |
-| objects-attributes | sdk/cloud/objects.blood:103 | Return only complete attributes for the requested key and version, with representable size and time, consistent revision, safe headers and metadata. |
-| objects-exists | sdk/cloud/objects.blood:125 | Probe attributes only; return true for validated attributes, false only on NotFound and propagate every other failure. |
-| objects-history-request | sdk/cloud/objects.blood:178 | Request exactly one history page with a valid prefix, opaque cursor up to 16 KiB and 1–1000 entries, default 100. |
-| objects-history-result | sdk/cloud/objects.blood:185 | Require a bounded history page, advancing or empty cursor, valid in-prefix keys, versions and signed-range sizes; preserve delete markers only at size zero. |
+| objects-selection | sdk/cloud/objects.blood:133 | Current and historical ranges carry offset and length, suffixes carry zero offset and the suffix flag; require 1–4194304 bytes and a signed 64-bit exclusive end before dispatch. |
+| objects-read-result | sdk/cloud/objects.blood:141 | Bound encoded and decoded replies by the selection or 4 MiB for a whole version. Only whole reads can return empty bytes. |
+| objects-attributes | sdk/cloud/objects.blood:99 | Return only complete attributes for the requested key and version, with representable size and time, consistent revision, safe headers and metadata. |
+| objects-exists | sdk/cloud/objects.blood:121 | Probe attributes only; return true for validated attributes, false only on NotFound and propagate every other failure. |
+| objects-history-request | sdk/cloud/objects.blood:174 | Request exactly one history page with a valid prefix, opaque cursor up to 16 KiB and 1–1000 entries, default 100. |
+| objects-history-result | sdk/cloud/objects.blood:181 | Require a bounded history page, advancing or empty cursor, valid in-prefix keys, versions and signed-range sizes; preserve delete markers only at size zero. |
 | objects-revision | sdk/cloud/objects.blood:61 | Match operations send exactly one S3 token of at most 128 bytes or a canonical positive signed 64-bit GCS generation with its provider prefix. HTTP 412 returns PreconditionFailed. |
-| objects-headers | sdk/cloud/objects.blood:76 | Header and metadata values allow printable ASCII up to 512 bytes without outer spaces; uploads require a nonempty content type. |
-| objects-metadata | sdk/cloud/objects.blood:85 | Metadata requires lowercase field names, at most 32 pairs and at most 2048 combined key and value bytes, including on replacement. |
-| objects-upload | sdk/cloud/objects.blood:222 | Dispatch at most 4 MiB once with exact bytes and headers, distinguishing create-only, unconditional and content-matched writes; omitted match headers use defaults. |
-| objects-mutation-result | sdk/cloud/objects.blood:214 | Require a mutation receipt without a follow-up lookup. S3 versions may be empty; GCS version must equal the generation. Metadata edits must retain the matched content revision. |
-| objects-stream-admission | sdk/cloud/objects.blood:244 | Reject invalid bucket, key or declared size above 4 MiB before consuming a producer or dispatching a put. |
-| objects-stream-completion | sdk/cloud/objects.blood:250 | Publish exactly one ordinary put with ordered bytes and the requested create flag only after exact EOF; reject short, empty or excess chunks and propagate producer and transport failures without replay. |
+| objects-headers | sdk/cloud/objects.blood:76 | Content type and cache control allow printable ASCII up to 512 bytes without outer spaces; uploads require a nonempty content type. Custom values allow all printable ASCII within the aggregate budget. |
+| objects-metadata | sdk/cloud/objects.blood:85 | The unbound upload and S3 replacement budget is 2048 combined key and value bytes. Keys match `[a-z0-9][a-z0-9_-]*` without separate length or count caps. |
+| objects-upload | sdk/cloud/objects.blood:218 | Dispatch at most 4 MiB once with exact bytes and headers, distinguishing create-only, unconditional and content-matched writes; omitted match headers use defaults. |
+| objects-mutation-result | sdk/cloud/objects.blood:210 | Require a mutation receipt without a follow-up lookup. S3 versions may be empty; GCS version must equal the generation. Metadata edits must retain the matched content revision. |
+| objects-stream-admission | sdk/cloud/objects.blood:238 | Reject invalid bucket, key or declared size above 4 MiB before consuming a producer or dispatching a put. |
+| objects-stream-completion | sdk/cloud/objects.blood:251 | Publish exactly one ordinary put with ordered bytes and the requested create flag only after exact EOF; reject short, empty or excess chunks and propagate producer and transport failures without replay. |
 | objects-bindings | providers/bridge/proxy/proxy.go:78 | Each optional action binding must name the same logical and physical bucket at load; a selected grant without its matching binding fails startup. |
 | objects-grants | providers/bridge/proxy/scope.go:122 | Require each action’s own matching opt-in even in binding-only mode, plus its exact bucket grant when scoped. Legacy or neighboring actions confer no access. |
 | objects-document | providers/bridge/proxy/proxy.go:262 | Bucket JSON requires UTF-8, unique bounded field names, at most 32 fields per object and depth two below the root; reject null, arrays and duplicate decoded fields. |
