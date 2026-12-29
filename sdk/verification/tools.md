@@ -128,13 +128,13 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-graphql-errors | sdk/graphql/client.blood:72 | Preserve ordered error entries, joined messages and partial data; take only the first extension code and do not render private details. |
 | tools-graphql-status | sdk/graphql/client.blood:42 | Map the canonical GraphQL codes to HTTP status unless an actual HTTP error status takes precedence. |
 | tools-graphql-execute | sdk/graphql/client.blood:170 | A strict execution returns decoded non-null data or a structured failure, captures response metadata, and resets it on reuse. |
-| tools-graphql-redirect | sdk/graphql/client.blood:178 | Strict HTTP operations honor the peer redirect policy, preserve per-hop options, expose only final response metadata and report timeout or cancellation without retry. |
+| tools-graphql-redirect | sdk/graphql/client.blood:180 | Strict HTTP operations honor the peer redirect policy, preserve per-hop options, expose only final response metadata and report timeout or cancellation without retry. |
 | tools-graphql-dial | sdk/graphql/socket.blood:52 | Cleartext and non-global destinations require separate opt-ins; reject malformed addresses and enforce the handshake deadline. |
 | tools-graphql-control | sdk/graphql/subscription.blood:20 | Decode text controls, pong before and after acknowledgement, reject malformed frames and ignore unknown and unrelated operation IDs. |
 | tools-graphql-handshake | sdk/graphql/socket.blood:185 | Require a successful protocol upgrade, init and timely acknowledgement before subscribing once or publishing any items. |
 | tools-graphql-delivery | sdk/graphql/subscription.blood:94 | Only a matching next with usable data emits an ordered item; terminal failures cannot emit more items or duplicate the error. |
 | tools-graphql-cancel | sdk/graphql/socket.blood:121 | On cancellation, early exit or a local payload failure, send complete only for an active writable subscription; do not echo a server completion. |
-| tools-graphql-release | sdk/graphql/subscription.blood:186 | Close unblocks a full channel. Release only after the socket closes and worker joins, including handshake, transport and cleanup failures. |
+| tools-graphql-release | sdk/graphql/subscription.blood:224 | Close unblocks a full channel. Release only after the socket closes and worker joins, including handshake, transport and cleanup failures. |
 | tools-grpc-roots | bin/grpc:140 | Stage only distinct safe schema paths from declared roots without links or special files, bounded to 256 files and 4 MiB for user sources, the reachable closure and descriptors. |
 | tools-grpc-manifest | codegen/grpc/generator/spec.blood:112 | Resolve one uniquely named gRPC API, its relative directory and an omitted or nonempty list of fully qualified services; reject escapes and competing selections. |
 | tools-grpc-includes | bin/grpc:154 | Resolve shared roots from the selected app; only a manifest enables built-in well-known paths, shadowed by one user source but never resolving user ambiguity. |

@@ -92,9 +92,11 @@ priv fn graphql_deadline(active: bool, handshake: u64) -> u64 needs { std.sys.Cl
 }
 
 priv fn graphql_consume<T: std.Json + std.Portable>(
-    mut wire: GraphqlWire, stream: GraphqlSubscription<T>, deadline: u64, info: GraphqlInfo, subscribe: str,
+    mut wire: GraphqlWire, stream: GraphqlSubscription<T>, deadline: u64, info: GraphqlInfo, data: str,
+    schema: str, mut copies: Vec<str>,
 ) needs { ClientIO, std.sys.Clock, std.sys.Random } fails { GraphqlCallError } {
     let rx = std.bytes.Bytes.new()
+    let recording = GraphqlExchange { trace: "" }
     while !stream.inbox.is_closed() {
         let events = std.mem.replace(mut wire.events, [])
         for event in events {
@@ -109,7 +111,16 @@ priv fn graphql_consume<T: std.Json + std.Portable>(
                 fail graphql_failed(.Unavailable)
             }
             let .Message(.Text(text)) = event else { continue }
-            match graphql_step(wire.subscribed, text)? {
+            let step = graphql_step(wire.subscribed, text) catch {
+                err => {
+                    if recording.enabled && copies.len() < 128 { copies.push("[WITHHELD]") }
+                    fail move err
+                },
+            }
+            if recording.enabled && copies.len() < 128 && (step is .Next(_) | .Error(_)) {
+                copies.push(graphql_frame_copy(recording, text) ?? "[WITHHELD]")
+            }
+            match move step {
                 .Ignore => {},
                 .Pong => {
                     if wire.codec.phase() is .Open {
@@ -118,8 +129,14 @@ priv fn graphql_consume<T: std.Json + std.Portable>(
                     }
                 },
                 .Acknowledge => {
+                    let subscribe = "{\"type\":\"subscribe\",\"id\":\"1\",\"payload\":$data}"
                     graphql_send(mut wire, subscribe, deadline)?
                     wire.subscribed = true
+                    if !schema.is_empty() {
+                        let (exchange, request) = graphql_prepare(schema, data, "")
+                        recording = move exchange
+                        copies.push(move request)
+                    }
                     if stream.inbox.send(.Ready(info.clone())).is_err() { return }
                 },
                 .Next(envelope) => {
@@ -159,10 +176,10 @@ priv fn graphql_consume<T: std.Json + std.Portable>(
 
 priv fn graphql_session<T: std.Json + std.Portable>(
     request: http.ClientRequest, dial: GraphqlDial, stream: GraphqlSubscription<T>, mut info: GraphqlInfo,
+    schema: str, mut copies: Vec<str>,
 ) needs { ClientIO, std.sys.Clock, std.sys.Random }
     fails { GraphqlCallError } {
     let .Json { data } = request.body else { fail graphql_failed(.InvalidArgument) }
-    let subscribe = "{\"type\":\"subscribe\",\"id\":\"1\",\"payload\":$data}"
     let url = http.parse_url(request.url) ?? fail graphql_failed(.InvalidArgument)
     let codec = graphql_codec(url, request.headers)?
     let socket = ClientIO.open(url, dial)?
@@ -170,28 +187,33 @@ priv fn graphql_session<T: std.Json + std.Portable>(
     defer graphql_finish(move wire)
     graphql_upgrade(mut wire, mut info, dial.deadline)?
     graphql_send(mut wire, r#"{"type":"connection_init"}"#, dial.deadline)?
-    graphql_consume(mut wire, stream, dial.deadline, info, subscribe)?
+    graphql_consume(mut wire, stream, dial.deadline, info, data, schema, mut copies)?
 }
 
-priv fn graphql_worker<T: std.Json + std.Portable>(request: http.ClientRequest, dial: GraphqlDial, stream: GraphqlSubscription<T>)
+priv fn graphql_worker<T: std.Json + std.Portable>(
+    request: http.ClientRequest, dial: GraphqlDial, stream: GraphqlSubscription<T>, schema: str,
+) -> Vec<str>
     needs { ClientIO, std.sys.Clock, std.sys.Random } {
     defer stream.done.count_down()
     defer stream.inbox.close()
     let info = GraphqlInfo {}
-    graphql_session(request, dial, stream, mut info) catch {
+    let copies: Vec<str> = []
+    graphql_session(request, dial, stream, mut info, schema, mut copies) catch {
         err => { let _ = stream.inbox.send(.Failed(info, err)) }
     }
+    copies
 }
 
 priv fn graphql_subscribe<T: std.Json + std.Portable, R>(
     mut call: GraphqlCall, peer: Client, mut ctx: Context, path: str, move document: GraphqlDocument,
-    handle: GraphqlSubscription<T> -> R from { handle } fails E,
+    schema: str, handle: GraphqlSubscription<T> -> R from { handle } fails E,
 ) -> R needs { ClientIO, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { GraphqlCallError, E } {
     call.response = GraphqlInfo {}
     ctx.begin(Operation { service: peer.target.clone(), kind: "client", name: "GET ${peer.target}", resource: peer.target.clone() })
     let started = false
-    defer { if !started { ctx.end(false) } }
+    let recording = graphql_enabled(ctx) && !schema.is_empty()
+    defer { if !started || recording { ctx.end(started) } }
     let request = graphql_request(peer, ctx, call, path, move document)?
     let dial = GraphqlDial { deadline: http.read_deadline(std.sys.Clock.now(), call.timeout_ms),
         allow_http: call.allow_http, allow_private_ips: call.allow_private_ips }
@@ -199,8 +221,13 @@ priv fn graphql_subscribe<T: std.Json + std.Portable, R>(
         canceled: std.sync.Atomic.new(false), done: std.sync.Latch.new(1) }
     defer stream.release()
     scope {
-        let task = fork { graphql_worker(request, dial, stream) }
-        defer task.join_ok()
+        let task = fork { graphql_worker(request, dial, stream, if recording { schema.clone() } else { "" }) }
+        defer {
+            let copies = task.join_ok()
+            for i in 0..copies.len() {
+                record_log(mut ctx, "", if i == 0 { "request" } else { "response" }, copies[i].clone())
+            }
+        }
         defer stream.close()
         let first = stream.inbox.recv() ?? fail graphql_failed(.Canceled)
         match move first {
@@ -212,7 +239,7 @@ priv fn graphql_subscribe<T: std.Json + std.Portable, R>(
             .Value(_) => fail graphql_failed(.Internal),
         }
         started = true
-        ctx.end(true)
+        if !recording { ctx.end(true) }
         handle(stream)?
     }
 }
@@ -220,17 +247,19 @@ priv fn graphql_subscribe<T: std.Json + std.Portable, R>(
 pub fn GraphqlCall.subscribe<T: std.Json + std.Portable, R>(
     mut call: GraphqlCall, peer: Client, mut ctx: Context, path: str, move document: GraphqlDocument,
     handle: GraphqlSubscription<T> -> R from { handle } fails E,
+    recording_schema: str = "",
 ) -> R needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
     fails { GraphqlCallError, E } {
     provide { DevelopmentSockets } {
-        graphql_subscribe<T, R>(mut call, peer, mut ctx, path, move document, handle)?
+        graphql_subscribe<T, R>(mut call, peer, mut ctx, path, move document, recording_schema, handle)?
     }
 }
 
 pub fn GraphqlCall.subscribe_tls<T: std.Json + std.Portable, R>(
     mut call: GraphqlCall, peer: Client, mut ctx: Context, path: str, move document: GraphqlDocument,
     handle: GraphqlSubscription<T> -> R from { handle } fails E,
+    recording_schema: str = "",
 ) -> R needs { ClientStreams, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { GraphqlCallError, E } {
-    graphql_subscribe<T, R>(mut call, peer, mut ctx, path, move document, handle)?
+    graphql_subscribe<T, R>(mut call, peer, mut ctx, path, move document, recording_schema, handle)?
 }

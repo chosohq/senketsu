@@ -55,8 +55,9 @@ schema, transport and output restrictions still apply.
   defaults to `graphql`. Mounts default to `/graphql`, must be distinct, and
   use the CLI's fixed path grammar (slash-separated ASCII letters, digits,
   `_` and `-`, at most 512 characters, no empty segments). `/__encore` and
-  descendants are reserved. `sensitive` may be a boolean; generation does
-  not configure tracing or redaction.
+  descendants are reserved. `sensitive` defaults to `false`. An entry set to
+  `true` generates no payload recording schema, even when one of its siblings
+  uses the same SDL. See [recording](recording.md) for explicit activation.
 - Schema paths start at the target manifest directory. Operation paths start
   at the consumer manifest directory. Both slash styles separate segments;
   empty segments and `.` are normalized. Reject empty, rooted, drive, URI,

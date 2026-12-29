@@ -1,0 +1,131 @@
+namespace senketsu
+
+priv fn gql_read_text(mut socket: http.Socket, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let n = socket.read(mut bytes, 16384, deadline) ?? fail std.sys.io(.TimedOut, "read")
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "frame") }
+        match http.ws_decode_frame(bytes.view_of(), 16384) {
+            .Incomplete => continue,
+            .Frame { frame, consumed } => {
+                if !frame.masked || frame.opcode != 1 || !frame.fin || consumed != bytes.len() {
+                    fail std.sys.io(.Invalid, "expected one text frame")
+                }
+                return std.text.from_utf8(frame.payload) ?? fail std.sys.io(.Invalid, "payload")
+            },
+            _ => fail std.sys.io(.Invalid, "frame"),
+        }
+    }
+}
+
+priv fn gql_feed(listener: std.os.Fd, mode: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 1 }, .of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poll, mut events, .Some(5000000000))? == 0 { return false }
+    let socket = http.Socket.from_fd(std.sys.Net.accept(listener)?)?
+    defer socket.close()
+    let deadline = std.sys.Clock.now() + 5000000000
+    let key = ""
+    let protocol = false
+    loop {
+        let .Some(line) = socket.read_line_str(4096, deadline) ?? return false else { return false }
+        if line.trim().is_empty() { break }
+        if std.text.ascii_lower_str(line).starts_with("sec-websocket-key:") {
+            key = line["sec-websocket-key:".len()..].trim()
+        }
+        if line.contains("graphql-transport-ws") { protocol = true }
+    }
+    if key.is_empty() || !protocol { return false }
+    let accept = http.websocket_accept_key(key)
+    let upgrade = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: graphql-transport-ws\r\nX-Marker: canary-header\r\n\r\n"
+    socket.write_all(upgrade, deadline) ?? return false
+    if gql_read_text(mut socket, deadline)? != r#"{"type":"connection_init"}"# { return false }
+    let ack = http.ws_encode_frame(true, 1, r#"{"type":"connection_ack"}"#, .None)
+    socket.write_all(ack.view_of(), deadline) ?? return false
+    let subscribe = gql_read_text(mut socket, deadline)?
+    if !subscribe.contains("canary-$mode") || !subscribe.contains("\"type\":\"subscribe\"")
+        || !subscribe.contains("subscription Updates") || subscribe.contains("REDACTED") { return false }
+    let batch = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut batch, true, 1,
+        r#"{"type":"next","id":"other","payload":{"data":{"event":{"title":"canary-foreign","hidden":"zzz"}}}}"#, .None)
+    http.ws_encode_frame_into(mut batch, true, 1,
+        r#"{"type":"next","id":"1","payload":{"data":{"event":{"title":"visible-live","hidden":"canary-live"}}}}"#, .None)
+    let last = match mode {
+        "partial" => r#"{"type":"next","id":"1","payload":{"errors":[{"message":"canary-error"}],"data":{"event":{"title":"visible-partial","hidden":"canary-partial"}}}}"#,
+        "error" => r#"{"type":"error","id":"1","payload":[{"message":"canary-terminal","extensions":{"code":"UNAVAILABLE"}}]}"#,
+        "broken" => r#"{"type":"next","id":"1","payload":"canary-broken""#,
+        _ => r#"{"type":"complete","id":"1"}"#,
+    }
+    http.ws_encode_frame_into(mut batch, true, 1, last, .None)
+    socket.write_all(batch.view_of(), deadline) ?? return false
+    let reply = std.bytes.Bytes.new()
+    if (socket.read(mut reply, 4096, deadline) ?? 0) == 0 { return false }
+    let close = http.ws_encode_frame(true, 8, b"", .None)
+    socket.write_all(close.view_of(), deadline) ?? ()
+    true
+}
+
+priv fn gql_watch(peer: Client, mut ctx: Context, mut call: GraphqlCall, mode: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
+        std.tasks.Tasks } fails { GraphqlCallError } {
+    let vars = senketsu.graphql_probe.UpdatesVariables { token: "canary-$mode" }
+    senketsu.graphql_probe.call_updates(peer, mut ctx, mut call, move vars) { stream =>
+        let event = try stream.message()
+        let first = event is .Ok(.Some(item)) && item.event.hidden == "canary-live"
+        let result = try stream.message()
+        let valid = if mode == "partial" {
+            result is .Err(e) && e.partial_data.encode().contains("canary-partial") && e.message == "canary-error"
+        } else if mode == "error" {
+            result is .Err(e) && e.code == .Unavailable && e.message == "canary-terminal"
+        } else if mode == "broken" {
+            result is .Err(e) && e.code == .Internal
+        } else { result is .Ok(.None) }
+        first && valid && stream.next().is_none()
+    }?
+}
+
+test "GraphQL recordings across subscription terminal errors malformed frames and recovered live events" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, Telemetry.Local } {
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let peer = gql_catalog().client("portal", "catalog", "http://127.0.0.1:$port")?
+        let call = GraphqlCall { allow_http: true, allow_private_ips: true }
+        for mode in ["partial", "error", "broken", "recovered", "admin"] {
+            let ctx = Context.start(RequestInfo { service: "portal", method: "GET", pattern: "/" })?
+            scope {
+                let server = fork { gql_feed(listener, mode) ?? false }
+                defer { assert server.join_ok() }
+                let ok = ctx.record_graphql { mut active =>
+                    if mode == "admin" {
+                        let doc = GraphqlDocument { query: "subscription Updates { event: updates(key:\"canary-admin\") { title hidden: secret } }" }
+                        senketsu.graphql_admin.subscribe<std.json.Value, bool>(peer, mut active, mut call, move doc) { stream =>
+                            (try stream.message()) is .Ok(.Some(event)) && event.encode().contains("canary-live")
+                                && (try stream.message()) is .Ok(.None)
+                        }?
+                    } else { gql_watch(peer, mut active, mut call, mode)? }
+                }?
+                assert ok && call.response.status == 101 && call.response.headers.contains("x-marker")
+            }
+            ctx.log("portal", "restored")
+            let trace = ctx.finish(200)
+            let saved = std.json.encode(trace)
+            assert !saved.contains("canary") && saved.contains("restored")
+            if mode == "admin" { assert trace.spans.len() == 3 && !saved.contains("visible-live") }
+            else {
+                assert trace.spans[2].detail.contains("[REDACTED]") && trace.spans[3].detail.contains("visible-live")
+                    && trace.spans[3].detail.contains("[REDACTED]") && trace.spans[3].parent == trace.spans[1].id
+                if mode == "broken" { assert trace.spans[4].detail == "[WITHHELD]" }
+                if mode == "partial" { assert trace.spans[4].detail.contains("visible-partial") }
+                if mode == "error" { assert trace.spans[4].detail == "{\"errorCount\":1}" }
+                if mode == "recovered" { assert trace.spans.len() == 5 }
+            }
+            Telemetry.record(move trace)
+        }
+        assert !Telemetry.recent().contains("canary")
+    }
+}
