@@ -65,6 +65,17 @@ test scope and optional ordering, trace and byte metadata. Pass it at
 broker. For a direct call bind a typed local `fn` then pass `.Some(read)`.
 Without a decoder, arbitrary binary bodies are stored and delivered as-is.
 The private direct path returns a broker sequence and matching channels.
+`Broker.install` validates the entire registration set, then applies the
+topics and channels in one transaction. The private
+[subscription checker](../pubsubfilter/filter.blood) supplies the normalized
+tree, CEL identity and evaluator. The legacy local `Filter.parse` dialect
+remains distinct. Existing v1 text configurations are upgraded on exclusive
+open; an unreadable or inconsistent configuration fails closed. The store
+persists the checked expression and its canonical key in the channel config
+and caches routes by the exact stored value. This lets an owner see committed
+controller changes without parsing CEL for each delivery. Admission creates
+no queue row for a miss, even on a paused channel; history can still contain
+the publication. Recovery rechecks queued work after interrupted claims.
 The SDK path uses `Publisher.new([endpoint])`, `.publish(topic, encoded)`
 and `Publisher.close(move publisher)`. V2 `OK` follows commit, not handler
 execution. The caller owns its publisher ID. Losing `OK` can leave the

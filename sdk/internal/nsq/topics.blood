@@ -21,50 +21,51 @@ pub fn Broker.create_channel(b: Broker, topic: str, channel: str)
     transaction<()>(b) { mut db, _now => try channel_row(mut db, topic, channel) }?
 }
 
-priv fn expression(config: ChannelConfig) -> Filter fails { std.sys.IoError } {
-    if config.portable && !config.filter.is_empty() { return Filter.portable(config.filter)? }
-    Filter.parse(config.filter)?
+priv fn write_config(mut db: bsqlite.Database, topic: str, channel: str, cfg: ChannelConfig)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    exec(mut db, "UPDATE channels SET config=?, registered=1 WHERE topic=? AND channel=?",
+        [text(std.json.encode(cfg)), text(topic), text(channel)])?
 }
 
-priv fn matches(config: ChannelConfig, filter: Filter, attrs: Map<str, str>) -> bool {
+priv fn matches(config: ChannelConfig, attrs: Map<str, str>) -> bool {
     for (key, expected) in config.equals.entries() {
         let .Some(found) = attrs.get_view(key) else { return false }
         if found != expected { return false }
     }
-    filter.matches(attrs)
+    pubsubfilter.matches(config.checked, attrs)
 }
 
-priv fn included(mut db: bsqlite.Database, cfg: ChannelConfig, filter: Filter, id: i64)
+priv fn included(mut db: bsqlite.Database, cfg: ChannelConfig, id: i64)
     -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if cfg.filter.is_empty() && cfg.equals.is_empty() { return true }
+    if cfg.checked.is_none() && cfg.equals.is_empty() { return true }
     let rows = query(mut db, "SELECT attrs FROM messages WHERE id=?", [.Int(id)])?
     if rows.is_empty() { fail missing() }
     let attrs = std.json.decode<Map<str, str>>(str_at(rows.rows[0], 0)?) ?? fail invalid("Invalid stored attributes")
-    matches(cfg, filter, attrs)
+    matches(cfg, attrs)
 }
 
 priv fn register_channel(mut db: bsqlite.Database, topic: str, channel: str, cfg: ChannelConfig, now: i64)
     -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let filter = expression(cfg)?
-    if cfg.max_attempts == .Some(0) || cfg.retention_ms <= 0 { fail invalid("Invalid channel limits") }
     let _ = due(now, cfg.retention_ms)?
     channel_row(mut db, topic, channel)?
+    let previous = policy(mut db, topic, channel)?
     let registered = query(mut db, "SELECT config FROM channels WHERE topic=? AND registered=1", [text(topic)])?
     for row in registered.rows {
         let other = decode_config(str_at(row, 0)?)?
         if other.wire != cfg.wire || other.confirmed != cfg.confirmed { fail invalid("NSQ topic mismatch") }
     }
-    exec(mut db, "UPDATE channels SET config=?, registered=1 WHERE topic=? AND channel=?",
-        [text(std.json.encode(cfg)), text(topic), text(channel)])?
+    write_config(mut db, topic, channel, cfg)?
+    let changed = previous.filter_key != cfg.filter_key || std.json.encode(previous.equals) != std.json.encode(cfg.equals)
+    if !changed && previous.retention_ms == cfg.retention_ms { return 0 }
     let live = query(mut db, "${SLOTS}WHERE topic=? AND channel=? AND state<=3 ORDER BY message",
         [text(topic), text(channel)])?
     let removed: u64 = 0
     for r in live.rows {
         let item = slot(r)?
-        if (item.state == .Waiting || item.state == .Retrying) && !included(mut db, cfg, filter, item.id)? {
+        if changed && (item.state == .Waiting || item.state == .Retrying) && !included(mut db, cfg, item.id)? {
             transition(mut db, item, .Discarded, item.attempts, .None, now, "discarded")?
             removed += 1
-        } else {
+        } else if previous.retention_ms != cfg.retention_ms {
             let stamp = scalar(mut db, "SELECT published FROM messages WHERE id=?", [.Int(item.id)])?
             exec(mut db, "UPDATE deliveries SET expires=? WHERE message=? AND channel=?",
                 [.Int(due(stamp, cfg.retention_ms)?), .Int(item.id), text(channel)])?
@@ -75,7 +76,31 @@ priv fn register_channel(mut db: bsqlite.Database, topic: str, channel: str, cfg
 
 pub fn Broker.configure(b: Broker, topic: str, channel: str, config: ChannelConfig) -> u64
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    transaction<u64>(b) { mut db, now => try register_channel(mut db, topic, channel, config, now) }?
+    let cfg = prepare_config(config)?
+    transaction<u64>(b) { mut db, now => try register_channel(mut db, topic, channel, cfg, now) }?
+}
+
+priv fn apply_plan(mut db: bsqlite.Database, topics: [str], plans: [ChannelPlan], now: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for topic in topics { topic_row(mut db, topic)? }
+    for p in plans { let _ = register_channel(mut db, p.topic, p.channel, p.config, now)? }
+}
+
+pub fn Broker.install(b: Broker, topics: [str], move plans: Vec<ChannelPlan>)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let seen = Set.new<str>()
+    let declared = Set.new<str>()
+    for topic in topics {
+        if !valid_name(topic) { fail invalid("Invalid topic") }
+        let _ = declared.insert(topic.clone())
+    }
+    for p in mut plans {
+        if !declared.contains(p.topic) || !valid_name(p.channel) || !seen.insert("${p.topic}/${p.channel}") {
+            fail invalid("Invalid channel registration")
+        }
+        p.config = prepare_config(p.config)?
+    }
+    transaction<()>(b) { mut db, now => try apply_plan(mut db, topics, plans, now) }?
 }
 
 pub fn Broker.config(b: Broker, topic: str, channel: str) -> ChannelConfig
@@ -83,18 +108,18 @@ pub fn Broker.config(b: Broker, topic: str, channel: str) -> ChannelConfig
     transaction<ChannelConfig>(b) { mut db, _now => try policy(mut db, topic, channel) }?
 }
 
-priv struct Route { channel: str, config: ChannelConfig, filter: Filter }
+priv struct Route { channel: str, config: ChannelConfig }
 
-priv fn enqueue(mut db: bsqlite.Database, describe: Option<fn([u8]) -> Description>, topic: str, bodies: [Vec<u8>], delay_ms: i64, now: i64)
+priv fn enqueue(b: Broker, mut db: bsqlite.Database, describe: Option<fn([u8]) -> Description>, topic: str, bodies: [Vec<u8>], delay_ms: i64, now: i64)
     -> Vec<Published> needs { std.sys.Fs } fails { std.sys.IoError } {
     let delayed = due(now, delay_ms)?
     topic_row(mut db, topic)?
     let routes: Vec<Route> = []
     let channels = query(mut db, "SELECT channel,config FROM channels WHERE topic=? ORDER BY channel", [text(topic)])?
     for r in channels.rows {
-        let config = decode_config(str_at(r, 1)?)?
-        let filter = expression(config)?
-        routes.push(Route { channel: str_at(r, 0)?, config, filter })
+        let channel = str_at(r, 0)?
+        let config = cached_route(b, topic, channel, str_at(r, 1)?)?
+        routes.push(Route { channel, config })
     }
     let result: Vec<Published> = []
     for body in bodies {
@@ -111,7 +136,7 @@ priv fn enqueue(mut db: bsqlite.Database, describe: Option<fn([u8]) -> Descripti
         let lane = if d.ordering_key.is_some() { "${std.json.encode(d.scope)}:${std.json.encode(d.ordering_key)}" } else { "" }
         let sent = Published { id, channels: [] }
         for route in routes {
-            if !matches(route.config, route.filter, d.attrs) { continue }
+            if !matches(route.config, d.attrs) { continue }
             let position = ticket(mut db)?
             let deadline: Option<i64> = if delay_ms == 0 { .None } else { .Some(delayed) }
             exec(mut db, r"INSERT INTO deliveries(message,topic,channel,state,deadline,updated,lane,position,expires,size)
@@ -130,7 +155,7 @@ priv fn enqueue(mut db: bsqlite.Database, describe: Option<fn([u8]) -> Descripti
 pub fn Broker.publish_many(b: Broker, topic: str, bodies: [Vec<u8>], delay_ms: i64 = 0,
     describe: Option<fn([u8]) -> Description> = .None) -> Vec<Published>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    transaction<Vec<Published>>(b) { mut db, now => try enqueue(mut db, describe, topic, bodies, delay_ms, now) }?
+    transaction<Vec<Published>>(b) { mut db, now => try enqueue(b, mut db, describe, topic, bodies, delay_ms, now) }?
 }
 
 pub fn Broker.publish(b: Broker, topic: str, body: [u8], describe: Option<fn([u8]) -> Description> = .None) -> Published

@@ -1,0 +1,96 @@
+namespace pubsubfilter
+
+priv fn rejected(source: str, detail: str) {
+    let .Err(e) = try parse(source) else { assert false; return }
+    assert e.path.contains(detail)
+}
+
+test "portable diagnostics identify CEL characters, methods and reserved operands" {
+    for (source, detail) in [
+        (" \n\t", "the filter is empty"),
+        (r#"attrs.a = "x""#, "token recognition error at: '= ', at column 9"),
+        (r#"attrs.a == "x"#, "token recognition error at: '\"x', at column 12"),
+        ("has(attrs.a) &&\n  attrs.é == \"x\"", "token recognition error at: 'é', at column 25"),
+        ("attrs.a == 42", "write a number in quotes"), ("attrs.a == true", "write `true` or `false` in quotes"),
+        ("attrs.a == b'x'", "not bytes"), ("attrs.a > 'x'", "cannot order values"),
+        (r#"attrs.a == "x\"y""#, "cannot contain `\"`"), (r#"attrs.a == 'x"y'"#, "cannot contain `\"`"),
+        (r#"attrs.a == "x\\y""#, "cannot contain `\\`"), (r#"attrs.a == "x\ny""#, "cannot contain a control character"),
+        ("!attrs.a == 'x'", r#"write `!(attrs.a == "x")`, or `attrs.a != "x"`, at column 1"#),
+        ("attrs.a == attrs.b", "cannot compare two attributes"),
+        ("attrs.a.endsWith('x')", "`endsWith` is not supported"), ("attrs.a.matches('x')", "`matches` is not supported"),
+        ("size(attrs.a) == '1'", "cannot call `size`"), ("attrs.a.lowerAscii() == 'x'", "cannot call `lowerAscii`"),
+        ("attrs.a in []", "the list is empty"), ("attrs.a in 'x'", "expected a list of strings"),
+        ("attrs.a == ''", "cannot compare with an empty string"), ("attrs.a", "a string, not a condition"),
+        ("attrs.a.b == 'x'", "which has no fields"), ("attrs == 'x'", "or with `has(attrs.region)`, at column 1"),
+        ("region == 'x'", "unknown name `region`"), ("attrs && has(attrs.a)", "`attrs` is tested by one"),
+        ("msg.a == 'x'", "reads the message's attributes as `attrs`, at column 1"),
+        ("has(msg.a)", "unknown name `msg`"), ("true", "`true` and `false` are not"),
+        ("has(attrs.a) ? attrs.a == 'x' : true", "cannot choose with `?:`"),
+        ("attrs.exists(k, k == 'a')", "cannot use macros"), ("not(has(attrs.a))", "negate a condition with `!`"),
+        ("attrs[1] == 'x'", "an attribute's name in quotes"), ("1 in attrs", "names it in quotes"),
+        ("attrs['a b'] == 'x'", "has a ` `"), ("attrs['.a'] == 'x'", "do not start or end with `.`"),
+        ("attrs['AWS.x'] == 'x'", "Amazon SNS reserves"), ("attrs.google == 'x'", "GCP Pub/Sub reserves"),
+        ("has(attrs.encore_traceparent)", "Encore reserves"), ("attrs.prefix == 'x'", "filter policies have it as a keyword"),
+        ("attrs.region in ['eu','us'] and not (attrs.kind startsWith 'test-')",
+            r#"not in expr: write `attrs.region in ["eu", "us"] && !attrs.kind.startsWith("test-")`"#),
+        ("'k' not in attrs or attrs.j not in ['a','b']", r#"write `!has(attrs.k) || !(attrs.j in ["a", "b"])`"#),
+        ("attrs.k.startsWith('a') && attrs.k != 'ab'", "cannot test one attribute twice"),
+        ("(attrs.k == 'a' || attrs.j == 'b') && (attrs.k == 'c' || attrs.m == 'd')", r#"`attrs.k == "a"` and `attrs.k == "c"`"#),
+        ("has(attrs.k) && !has(attrs.k)", "never do"), ("!has(attrs.k) && attrs.k == 'v'", "never do"),
+        ("attrs.a == '${"é".repeat(513)}'", "at most 1024 bytes"), ("'${"a".repeat(257)}' in attrs", "at most 256 bytes"),
+    ] { rejected(source, detail) }
+}
+
+test "postorder normalized trees preserve grouping and reject structurally damaged metadata" {
+    let condition = "attrs.region in [${"'eu',".repeat(65)}'us']"
+    let grouped = "${"(".repeat(45)}$condition${")".repeat(45)}"
+    let f = parse("${" ".repeat(4100)}$grouped && !(attrs.kind.startsWith('test-') || 'x.y' in attrs) // after")?
+    assert f.canonical() == r#"attrs.region in ["eu", "us"] && !attrs.kind.startsWith("test-") && !("x.y" in attrs)"#
+    assert f.expr.len() == 4 && f.expr[3].children == [0, 1, 2]
+    let copy = std.json.decode<Filter>(std.json.encode(f))?
+    copy.check()?
+    assert copy == f
+    copy.expr[3].children = [0, 1, 3]
+    assert (try copy.check()).is_err()
+    copy.expr[3].children = [0, 1, 2]
+    copy.expr[1].values.clear()
+    assert (try copy.check()).is_err()
+    copy.expr.clear()
+    assert (try copy.check()).is_err()
+    assert (try std.json.decode<Filter>(r#"{"source":"has(attrs.a)","expr":[{}]}"#)).is_err()
+    assert parse("'as' in attrs")?.canonical() == r#""as" in attrs"#
+    assert parse("attrs['in'] != 'x'")?.canonical() == r#"attrs["in"] != "x""#
+    assert parse("!!(attrs.a == 'x') || !(!(!has(attrs.b)))")?.canonical() == r#"attrs.a == "x" || !has(attrs.b)"#
+}
+
+test "GCP renders before bounded SNS DNF and counts combinations of distinct matchers" {
+    for (source, expected) in [
+        ("!('a.b' in attrs)", r#"NOT attributes:"a.b""#),
+        ("!attrs.k.startsWith('p')", r#"NOT hasPrefix(attributes.k, "p")"#),
+        ("attrs.k in ['a','b'] && !(attrs.j in ['c','d'])",
+            r#"(attributes.k = "a" OR attributes.k = "b") AND attributes.j != "c" AND attributes.j != "d""#),
+        ("!(attrs.k in ['a','b']) || (attrs.j == 'c' && attrs.m == 'd')",
+            r#"(attributes.k != "a" AND attributes.k != "b") OR (attributes.j = "c" AND attributes.m = "d")"#),
+    ] { assert parse(source)?.gcp() == expected }
+    for (source, expected, combinations, keys) in [
+        ("attrs.region in ['eu','us'] && attrs.kind != 'test'",
+            r#"{"kind":[{"anything-but":["test"]},{"exists":false}],"region":["eu","us"]}"#, 4u64, 2u64),
+        ("has(attrs.kind) && !attrs.kind.startsWith('test-')",
+            r#"{"kind":[{"anything-but":{"prefix":"test-"}}]}"#, 1u64, 1u64),
+        ("(attrs.a == 'x' || attrs.b == 'y') && !has(attrs.c)",
+            r#"{"$or":[{"a":["x"],"c":[{"exists":false}]},{"b":["y"],"c":[{"exists":false}]}]}"#, 2u64, 3u64),
+        ("!has(attrs.k) && attrs.k != 'v'", r#"{"k":[{"exists":false}]}"#, 1u64, 1u64),
+    ] {
+        let sns = parse(source)?.sns()?
+        assert sns.policy == expected && sns.combinations == combinations && sns.keys == keys
+    }
+    let a = "attrs.a in ['0','1','2','3','4','5','6','7','8','9','10','11','12','13','14']"
+    let b = "attrs.b in ['0','1','2','3','4'] && attrs.c != 'x'"
+    assert compile_filter("$a && $b", .Portable)?.sns()?.combinations == 150
+    assert compile_filter("($a || attrs.d == 'x') && $b", .Portable)?.sns()?.combinations == 160
+    let term = "(has(attrs.x) || has(attrs.y))"
+    let huge = "${"$term && ".repeat(8)}$term"
+    rejected(huge, "too long for GCP")
+    let .Err(e) = try compile_filter(huge, .Portable)?.sns() else { assert false; return }
+    assert e.path.contains("more than 150 combinations")
+}

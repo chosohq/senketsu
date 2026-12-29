@@ -10,8 +10,8 @@ The installed `namedcheck` cases exercise those interactions separately.
 
 | Rule | Source | Contract |
 | --- | --- | --- |
-| appconfig-graph | sdk/cmd/launcher/catalog.blood:235 | A service declaration needs matching owner, directory, schema, binding and same-scope dependencies. |
-| appconfig-reader | sdk/cmd/launcher/catalog.blood:249 | Shared grants are exactly the services with admitted read sites and matching uses. |
+| appconfig-graph | sdk/cmd/launcher/catalog.blood:245 | A service declaration needs matching owner, directory, schema, binding and same-scope dependencies. |
+| appconfig-reader | sdk/cmd/launcher/catalog.blood:259 | Shared grants are exactly the services with admitted read sites and matching uses. |
 | appconfig-names | sdk/internal/appconfig/files.blood:27 | Config and secret identifiers accept letters and underscores but not path delimiters or leading digits. |
 | appconfig-lookup | sdk/internal/appconfig/check.blood:86 | Exact app or qualified matches beat bare service matches; ambiguous and missing names fail. |
 | appconfig-selectors | sdk/internal/appconfig/files.blood:52 | Type selects defaults independently of name and user flags. |

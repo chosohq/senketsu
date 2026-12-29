@@ -1,0 +1,132 @@
+namespace nsq
+
+priv fn filtered(channel: str, source: str) -> ChannelPlan fails { std.sys.IoError } {
+    ChannelPlan { topic: "signups", channel: channel.clone(),
+        config: ChannelConfig { wire: "json", checked: .Some(pubsubfilter.parse(source)?) } }
+}
+
+test "checked channels admit independent fanout and replace an entire plan or none" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let b = Broker.open()?
+        defer Broker.close(move b)
+        let read: fn([u8]) -> Description = describe_signup
+        let eu = filtered("mail", "attrs.region == 'eu'")?
+        let both = filtered("log", "attrs.region in ['us', 'eu']")?
+        b.install(["signups"], [eu.clone(), both.clone()])?
+        b.pause("signups", .Some("mail"))?
+        b.pause("signups", .Some("log"))?
+        let none = b.publish("signups", "{}", .Some(read))?
+        assert none.channels.is_empty()
+        assert b.publish("signups", ADA, .Some(read))?.channels == ["log", "mail"]
+        assert b.publish("signups", GRACE, .Some(read))?.channels == ["log"]
+        let miss = b.message(none.id)? ?? fail missing()
+        assert miss.summary.deliveries.is_empty()
+        let us = filtered("mail", "attrs.region == 'us'")?
+        let alternate = filtered("log", "attrs.region == 'us'")?
+        let broken = alternate.clone()
+        broken.config.filter = " "
+        assert (try b.install(["signups"], [us.clone(), broken])).is_err()
+        let incompatible = alternate.clone()
+        incompatible.config.wire = "other"
+        assert (try b.install(["signups"], [us.clone(), incompatible])).is_err()
+        assert (try b.install(["signups"], [us.clone(), us.clone()])).is_err()
+        assert b.config("signups", "mail")?.checked == eu.config.checked
+        assert b.queue("signups", "mail")?.total == 1 && b.queue("signups", "log")?.total == 2
+        let same = filtered("mail", "  'eu' == attrs.region  ")?
+        assert b.configure("signups", "mail", same.config)? == 0
+        assert b.config("signups", "mail")?.filter_key == "attrs.region == \"eu\""
+        let stale = b.config("signups", "mail")?
+        stale.filter = "attrs.region == 'us'"
+        if stale.checked is .Some(f) {
+            let tree = f.clone()
+            tree.source = stale.filter.clone()
+            stale.checked = .Some(move tree)
+        }
+        assert (try b.configure("signups", "mail", stale)).is_err()
+        assert b.config("signups", "mail")?.checked == same.config.checked
+        b.install(["signups"], [us.clone(), alternate.clone()])?
+        assert b.queue("signups", "mail")?.total == 0 && b.queue("signups", "log")?.total == 1
+        assert b.publish("signups", GRACE, .Some(read))?.channels == ["log", "mail"]
+        assert b.publish("signups", ADA, .Some(read))?.channels.is_empty()
+        let _ = b.configure("signups", "mail", .{ wire: "json" })?
+        assert b.queue("signups", "mail")?.total == 1
+        assert b.publish("signups", ADA, .Some(read))?.channels == ["mail"]
+        assert b.channels()?.all({ c => c.paused })
+    }
+}
+
+test "filter replacement permits an old ACK and drops excluded dead and recovered work without a charge" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("nsq-filter")?
+        defer std.r#test.TempDir.close(move dir)?
+        let opts = Options { dir: dir.path().clone() }
+        let read: fn([u8]) -> Description = describe_signup
+        let eu = filtered("mail", "attrs.region == 'eu'")?
+        let us = filtered("mail", "attrs.region == 'us'")?
+        {
+            let b = Broker.open(opts)?
+            defer Broker.close(move b)
+            let bounded = eu.config.clone()
+            bounded.max_attempts = .Some(1)
+            let _ = b.configure("signups", "mail", bounded)?
+            let session = subscribe_session(b, "signups", "mail", 60_000)?
+            ready_session(b, session, 3)?
+            for _ in 0..3 { let _ = b.publish("signups", ADA, .Some(read))? }
+            let dead = packet(b, session)?
+            assert requeue_packet(b, session, dead.id, 0)?
+            let done = packet(b, session)?
+            let _ = packet(b, session)?
+            b.pause("signups", .Some("mail"))?
+            assert b.configure("signups", "mail", us.config)? == 0
+            assert finish_packet(b, session, done.id)?
+            assert status(b, 1)?.state == .Dead && status(b, 2)?.state == .Acked && status(b, 3)?.state == .InFlight
+        }
+        let b = Broker.open(opts)?
+        defer Broker.close(move b)
+        let interrupted = status(b, 3)?
+        assert interrupted.state == .Discarded && interrupted.attempts == 0
+        assert interrupted.attempt_log.len() == 1 && interrupted.attempt_log[0].outcome == .Some(.Interrupted)
+        assert b.release("signups", .Some("mail"), .{ ids: [1] })?.discarded == 1
+        assert status(b, 1)?.state == .Discarded && status(b, 2)?.state == .Acked
+        assert b.publish("signups", ADA, .Some(read))?.channels.is_empty()
+        assert b.publish("signups", GRACE, .Some(read))?.channels == ["mail"]
+        assert b.queue("signups", "mail")?.total == 1
+        assert b.configure("signups", "mail", eu.config)? == 1
+        assert b.queue("signups", "mail")?.total == 0
+    }
+}
+
+test "text-only v1 channels upgrade under exclusive ownership and broken metadata fails closed" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("nsq-upgrade")?
+        defer std.r#test.TempDir.close(move dir)?
+        let opts = Options { dir: dir.path().clone() }
+        let read: fn([u8]) -> Description = describe_signup
+        {
+            let b = Broker.open(opts)?
+            defer Broker.close(move b)
+            b.create_channel("signups", "mail")?
+            let old = ChannelConfig { filter: "attrs.region == 'eu'", portable: true }
+            assert !std.json.encode(old).contains("checked") && !std.json.encode(old).contains("filter_key")
+            transaction<()>(b) { mut db, _now => try write_config(mut db, "signups", "mail", old) }?
+            assert (try b.publish("signups", GRACE, .Some(read))).is_err()
+            match move try Broker.manage(opts) {
+                .Ok(other) => { Broker.close(move other); assert false },
+                .Err(_) => {},
+            }
+        }
+        {
+            let b = Broker.open(opts)?
+            defer Broker.close(move b)
+            let cfg = b.config("signups", "mail")?
+            assert cfg.checked.is_some() && cfg.filter_key == "attrs.region == \"eu\""
+            assert b.publish("signups", GRACE, .Some(read))?.channels.is_empty()
+            assert b.publish("signups", ADA, .Some(read))?.channels == ["mail"]
+            cfg.checked = .None
+            transaction<()>(b) { mut db, _now => try write_config(mut db, "signups", "mail", cfg) }?
+            assert (try b.publish("signups", GRACE, .Some(read))).is_err()
+            assert (try b.channels()).is_err()
+        }
+        assert rejects_open(opts)
+    }
+}
