@@ -1,0 +1,641 @@
+namespace namedcheck
+
+priv const CONFIG_WORKER: str = "configs.fulfillment"
+
+priv fn synthetic(version: u64) -> str { std.enc.hex_str(std.crypto.sha256("disposable-config-check-$version")) }
+
+fn safe(text: str) fails { std.sys.IoError } {
+    for n in 1..5 {
+        if text.contains(synthetic(n)) { fail std.sys.io(.Invalid, "unsafe credential disclosure") }
+    }
+}
+
+priv fn Check.invoke(c: Check, args: Vec<str>, expected: u8 = 0) -> str needs { Host } fails { std.sys.IoError } {
+    let output = std.sys.Process.run_status(c.cmd(args))?
+    safe(output.stdout)?
+    safe(output.stderr)?
+    require(!output.timed_out && output.status is .Code { code } && code == expected,
+        "unexpected ${args[0]} ${args[1]} result ${output.status}: ${output.stderr}")?
+    if output.stdout.is_empty() { output.stderr.clone() } else { output.stdout.clone() }
+}
+
+priv fn Check.info(c: Check) -> Status needs { Host } fails { std.sys.IoError } {
+    let result = c.invoke(["status", "--json"])?
+    std.json.decode<Status>(result) ?? fail std.sys.io(.Invalid, "invalid config status")
+}
+
+priv fn Check.change_secret(c: Check, version: u64) needs { Host } fails { std.sys.IoError } {
+    let cmd = c.cmd(["secret", "set", "--user", "configs.ApiKey"])
+    let child = std.sys.spawn_io(cmd, .{ stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+    {
+        errdefer child.abort()
+        child.write_all("${synthetic(version)}\r\n")?
+        child.close_stdin()
+    }
+    let output = child.close()?
+    safe(output.stdout)?
+    require(output.status is .Code { code: 0 }, "secret set failed: ${output.stdout}")?
+    let path = "${c.app()}/secrets.user.toml"
+    require(std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600 && read(path)?.contains(synthetic(version)), "private local secret")?
+}
+
+priv fn Check.effective(c: Check, args: Vec<str>, count: u64, greeting: str) needs { Host } fails { std.sys.IoError } {
+    let cmd: Vec<str> = ["config", "show", "settings", "--json"]
+    for arg in args { cmd.push(arg.clone()) }
+    let text = c.invoke(cmd)?
+    let cursor = std.json.Cursor.new(text)
+    let value = cursor.field("value") ?? fail std.sys.io(.Invalid, "no resolved value")
+    require((value.opt_u64("max_items") ?? .None) == .Some(count) && (value.opt_str("greeting") ?? .None) == .Some(greeting.clone()),
+        "wrong selectors ${std.json.encode(args)}")?
+}
+
+priv fn Check.config_cli(c: Check) needs { Host } fails { std.sys.IoError } {
+    let root = c.app()
+    let meta = c.invoke(["discover", "examples/configs", "--locations"])?
+    for token in ["\"operation\":\"secret_field\"", "\"caller\":\"configdemo.fulfill\"", "\"services\":[\"configs\"]",
+        "\"x-encore-secret\":\"ApiKey\"", "\"binding\":\"configdemo.flags\"", "\"worker\":\"fulfillment\""] {
+        require(meta.contains(token), "missing config graph $token")?
+    }
+    let policy = c.invoke(["policy", "eval", "self.config.scope", "--subject", "resource:config:configs.settings"])?
+    require(policy.contains("SERVICE"), "missing policy scope")?
+    let list = c.invoke(["config", "list", "--json"])?
+    require(list.contains("CONFIG_SCOPE_SHARED") && list.contains("settings.@local.config.toml"), "configuration listing")?
+    let shown = c.invoke(["config", "show", "configs.settings", "--json"])?
+    require(shown.contains("motto") && shown.contains("defaulted") && shown.contains("valueJson") &&
+        shown.contains("/feature/level") && !shown.contains("api_key\":"), "origins or leakage")?
+    c.effective([], 30, "hello")?
+    c.effective(["--env", "production"], 20, "hello")?
+    c.effective(["--env-type", "production"], 99, "production")?
+    c.effective(["--env-type", "production", "--env", "local"], 30, "production")?
+    for kind in ["test", "development", "preview"] { c.effective(["--env-type", kind.clone()], 10, "hello")? }
+    let _ = c.invoke(["config", "show", "settings", "--env-type", "prod"], 1)?
+    let _ = c.invoke(["config", "check"], 2)?
+    let _ = c.invoke(["config", "validate"])?
+    let checked = c.invoke(["configs", "validate", "--json"])?
+    require(checked.contains("\"checked\"") && checked.contains("\"@local\"") && checked.contains("\"valid\": true"),
+        "all-target validation JSON")?
+    let human = c.invoke(["config", "show", "settings"])?
+    require(human.contains("← configs/settings.@local.config.toml:1") && human.contains("defaults from code") &&
+        human.contains("reads the secret ApiKey"), "missing human origins or defaults")?
+    let file = "configs/settings.local.config.toml"
+    let _ = c.invoke(["config", "validate", "settings", "--value-file", file.clone()], 1)?
+    let _ = c.invoke(["config", "validate", "settings", "--value-file", file.clone(), "--layer"])?
+    let _ = c.invoke(["config", "validate", "settings", "--value-file", file.clone(), "--env", "test"], 1)?
+    let _ = c.invoke(["config", "link", "--check"], 1)?
+    let _ = c.invoke(["config", "link"])?
+    let _ = c.invoke(["config", "link", "--check"])?
+    let url = c.invoke(["config", "schema", "settings", "--url"])?.trim()
+    let editor = http_call(http.ClientRequest.get(url))?
+    let whole = http_call(http.ClientRequest.get(url.replace(".json", ".value.json")))?
+    require(!editor.contains("\"required\"") && editor.contains("\"not\":{}") && whole.contains("\"required\""), "editor schema")?
+    let base = "$root/configs/settings.config.toml"
+    let old = read(base)?
+    let _ = c.invoke(["config", "set", "settings", "feature.level", "3", "--base"])?
+    require(read(base)? == old.replace("level = 1", "level = 3"), "TOML formatting or link")?
+    let _ = c.invoke(["config", "unset", "settings", "feature.level", "--base"])?
+    let _ = c.invoke(["config", "show", "settings"], 1)?
+    let _ = c.invoke(["config", "set", "settings", "feature.level", "1", "--base"])?
+    let _ = c.invoke(["config", "set", "settings", "max_items", "41"])?
+    let user = "$root/configs/settings.user.config.toml"
+    let before = read(user)?
+    let _ = c.invoke(["config", "set", "settings", "max_items", "501"], 1)?
+    require(read(user)? == before, "refused edit wrote a value")?
+    c.effective(["--no-user"], 30, "hello")?
+    c.effective(["--user", "--no-user"], 30, "hello")?
+    c.effective(["--env-type", "production", "--user"], 41, "production")?
+    let _ = c.invoke(["config", "unset", "settings", "/max_items"])?
+    c.effective([], 30, "hello")?
+    let typo = "$root/configs/settings.prodd.config.toml"
+    write(typo, "max_items=501")?
+    let warning = c.invoke(["config", "show", "settings", "--json"])?
+    require(warning.contains("unknown environment type") && warning.contains("\"valid\": true"), "per-key validity")?
+    let invalid = c.invoke(["config", "validate", "--json"], 1)?
+    require(!invalid.contains("\"valid\"") && invalid.contains("unknown environment type"), "invalid validation JSON")?
+    let _ = c.invoke(["config", "set", "settings", "greeting", "still"])?
+    std.sys.Fs.remove(typo)?
+    let overlay = "$root/configs/settings.user.config.json"
+    write(overlay, "{\"api_key\":\"${synthetic(4)}\"}")?
+    let _ = c.invoke(["config", "show", "settings", "--json"], 1)?
+    std.sys.Fs.remove(user)?
+    let masked = c.invoke(["config", "show", "settings", "--json"], 1)?
+    require(masked.contains("<redacted>"), "unmasked secret path")?
+    write(overlay, "{\"api_key\":{\"${synthetic(4)}\":true},\"feature\":{\"enabled\":false,\"level\":0}}")?
+    let nested = c.invoke(["config", "show", "settings", "--json"], 1)?
+    require(nested.contains("<redacted>") && nested.contains("\"enabled\": false") && nested.contains("\"level\": 0"),
+        "nested masking or scalar omission in application value")?
+    let _ = c.invoke(["config", "show", "settings"], 1)?
+    write(overlay, "{\"greeting\":null}")?
+    let _ = c.invoke(["config", "show", "settings", "--json"], 1)?
+    std.sys.Fs.remove(overlay)?
+    let _ = c.invoke(["secret", "list", "--user", "--missing"], 1)?
+    let hint = c.invoke(["secret", "unset", "ApiKey"], 1)?
+    require(hint.contains("--service configs"), "bare key not diagnosed as service-owned")?
+    c.change_secret(1)?
+    let _ = c.invoke(["secret", "list", "--user", "--missing"])?
+    let keys = c.invoke(["secrets", "list", "--user", "-s", "configs", "ApiKey", "--json"])?
+    require(keys.contains("\"user\": true") && keys.contains("\"cloud\": null") && keys.contains(".blood:"),
+        "secret presence or declaration site")?
+    let bare = c.invoke(["secret", "list", "ApiKey", "--json"])?
+    require(!bare.contains("\"ApiKey\""), "bare name unexpectedly selected a service credential")?
+    let _ = c.invoke(["secret", "unset", "--user", "configs.ApiKey"])?
+    let _ = c.invoke(["secret", "list", "--user", "--missing"], 1)?
+    let user_file = "$root/secrets.user.toml"
+    require(!read(user_file)?.contains("[configs]"), "empty service table left behind")?
+    write(user_file, "[shared]\n\"configs.ApiKey\"=\"${synthetic(4)}\"\n[gone]\nToken=\"${synthetic(2)}\"\n")?
+    let _ = c.invoke(["secret", "list", "--missing"], 1)?
+    let _ = c.invoke(["secret", "unset", "shared.ApiKey"], 1)?
+    let broken_env = "$root/configs/.env"
+    write(broken_env, "INCOMPLETE='")?
+    let incomplete = c.invoke(["secret", "list", "--user", "--json"])?
+    require(incomplete.contains("\"declarations_complete\": false") && incomplete.contains("Token"), "partial secret listing")?
+    let _ = c.invoke(["secret", "unset", "gone.Token"])?
+    require(!read(user_file)?.contains("[gone]") && read(user_file)?.contains(synthetic(4)), "orphan scope removal")?
+    std.sys.Fs.remove(broken_env)?
+    std.sys.Stdio.eprintln("configuration graph, selectors, redaction, checked edit, schema links, local secret scope passed")
+}
+
+fn Check.config(c: Check, mode: str) needs { Host } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? fail std.sys.io(.Invalid, "no HOME")
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
+    let hash = std.enc.hex_str(std.crypto.sha256(c.app()))
+    let path = "$cache/senketsu/config/${hash[..24]}.json"
+    defer std.sys.Fs.remove(path) ?? ()
+    match mode {
+        "config-cli" => c.config_cli()?,
+        "config-live" => c.config_live(path)?,
+        "config-cold" => c.config_cold(path)?,
+        "config-once" => c.config_once(path)?,
+        "config-graph" => c.config_graph()?,
+        _ => fail std.sys.io(.Invalid, "unknown config check"),
+    }
+}
+
+@derive(std.Json)
+priv struct ConfigView {
+    greeting: str, max_items: u32, tags: Vec<str>, timeout_seconds: u64, feature: Feature, motto: Option<str>,
+}
+
+@derive(Copy, std.Json)
+priv struct Feature { enabled: bool, level: i64 }
+
+priv fn settings(port: str, greeting: str, count: u32, changed: bool, flag: bool) -> ConfigView
+    needs { Host } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + 15000000000
+    loop {
+        let text = http_call(http.ClientRequest.get("$port/settings"))?
+        let callback = http_call(http.ClientRequest.get("$port/settings/changed"))?
+        let flags = http_call(http.ClientRequest.get("$port/flags"))?
+        safe(text)?
+        safe(callback)?
+        safe(flags)?
+        let view = std.json.decode<ConfigView>(text) ?? fail std.sys.io(.Invalid, "bad typed response")
+        let expected = if changed { std.json.encode(greeting) } else { "null" }
+        if view.greeting == greeting && view.max_items == count && callback == "{\"greeting\":$expected}" &&
+            flags == "{\"new_checkout\":$flag}" {
+            require(view.timeout_seconds == 90 && view.feature.level == 1 && !text.contains("api_key"), "typed response shape")?
+            std.sys.Stdio.eprintln("$port GET /settings $greeting/$count callback=$expected flag=$flag")
+            return view
+        }
+        require(std.sys.Clock.now() < end, "timed out waiting for $greeting/$count callback=$expected flag=$flag: $text $callback $flags")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn Check.until_config(c: Check, phase: str) -> Status needs { Host } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + 240000000000
+    loop {
+        let state = c.info()?
+        let main = state.unit("configs")?
+        let ok = match phase {
+            "issues" => state.config_problems.len() == 3,
+            "repaired" => state.config_problems.is_empty() && state.structural_error.is_empty(),
+            "rotated" => state.stale_secrets == ["ApiKey"] && main.stale && !state.unit(CONFIG_WORKER)?.stale,
+            "fallback" => main.state == "active" && main.previous_build && !main.problem.is_empty(),
+            "current" => main.state == "active" && !main.previous_build && !main.stale && state.stale_secrets.is_empty(),
+            "stale" => main.stale,
+            "broken" => state.structural_error.contains("ENC0048"),
+            "failed" => main.state == "failed" && !state.config_problems.is_empty(),
+            "leased" => state.clients.len() == 2,
+            "released" => state.clients.len() == 1,
+            _ => false,
+        }
+        if ok {
+            std.sys.Stdio.eprintln("$phase: revision=${state.config_revision} issues=${state.config_problems.len()} clients=${state.clients.len()} ${std.json.encode(main)}")
+            return state
+        }
+        require(std.sys.Clock.now() < end, "missing $phase: ${std.json.encode(state)}")?
+        std.sys.Clock.sleep(std.time.millis(150))
+    }
+}
+
+priv fn config_env(unit: Unit, marker: str, version: u64, local: str) needs { Host } fails { std.sys.IoError } {
+    let pid = unit.process()?
+    let env = (std.sys.Fs.read_text("/proc/$pid/environ") ?? fail std.sys.io(.Invalid, "cannot inspect app environment")).split("\0")
+    require(env.contains("SENKETSU_SERVICE_INSTANCE_ID=${unit.instance}") && env.contains("CLIENT_MARKER=$marker") &&
+        env.contains("S91_LAYER=$local") && env.contains("S91_EXPAND=one-plus") && env.contains("S91_PARENT=-suffix") &&
+        env.contains("S91_ROOT=root-v1") && env.any({ v => v.starts_with("ENCORE_RUNTIME_CONFIG=gzip:") }), "wrong launch environment")?
+    if version > 0 { require(env.contains("S91_TEMPLATE=${synthetic(version)}"), "startup credential generation")? }
+    else { require(!env.any({ v => v.starts_with("S91_TEMPLATE=") }), "missing template was not omitted")? }
+    if !unit.worker.is_empty() {
+        require(env.contains("SENKETSU_WORKER=fulfillment") && !env.any({ v => v.starts_with("PORT=") }), "worker process identity")?
+    }
+    std.sys.Stdio.eprintln("${unit.name} PID=$pid instance=${unit.instance} caller=$marker credential-generation=$version dotenv=$local")
+}
+
+priv fn Check.seed(c: Check) needs { Host } fails { std.sys.IoError } {
+    let root = c.app()
+    write("$root/.env", "S91_ROOT=root-v1\nS91_LAYER=base\nCLIENT_MARKER=not-shell\n")?
+    write("$root/.env.local", "S91_LAYER=root-local\n")?
+    write("$root/configs/.env", r#"S91_ONE=one
+S91_EXPAND=${S91_ONE}-plus
+S91_PARENT=${S91_ROOT}-suffix
+S91_TEMPLATE=${secret:ApiKey}
+S91_LAYER=service
+"#)?
+    write("$root/configs/.env.local", "S91_LAYER=service-local\n")?
+}
+
+priv fn config_live_file(path: str, revision: str, rows: u64) needs { Host } fails { std.sys.IoError } {
+    let live = read(path)?
+    safe(live)?
+    let cursor = std.json.Cursor.new(live)
+    let data = std.json.Value.parse(live) ?? fail std.sys.io(.Invalid, "live JSON")
+    require((cursor.opt_str("revision") ?? .None) == .Some(revision.clone()) &&
+        data.get_view("configs") is .Some(configs) && configs.len() == rows &&
+        std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600 && !live.contains("api_key"), "private live revision $revision")?
+}
+
+priv fn Check.config_live(c: Check, path: str) needs { Host } fails { std.sys.IoError } {
+    c.seed()?
+    c.change_secret(1)?
+    let dir = "${c.app()}/configs"
+    let user = "$dir/settings.user.config.json"
+    let client = c.start("all()", true, "default", .On, "first")?
+    let order_id = ""
+    let observed = std.bytes.Bytes.new()
+    {
+        errdefer client.abort()
+        let worker = c.await_unit(CONFIG_WORKER, "active")?
+        let initial = c.info()?
+        let base = initial.app_port ?? fail std.sys.io(.Invalid, "missing port")
+        let url = "$base/configs"
+        let main = initial.unit("configs")?
+        config_env(worker, "first", 1, "service-local")?
+        config_env(main, "first", 1, "service-local")?
+        config_live_file(path, "1", 2)?
+        let first = settings(url, "hello", 30, false, true)?
+        require(first.feature.enabled && first.tags == ["a", "b"] && first.motto.is_none(), "official example")?
+        let inode = std.sys.Fs.lstat(path)?.inode
+        let _ = c.invoke(["config", "set", "settings", "greeting", "hi", "--base"])?
+        let _ = settings(url, "hi", 30, true, true)?
+        config_live_file(path, "2", 2)?
+        require(std.sys.Fs.lstat(path)?.inode != inode, "live file not replaced")?
+        write(user, r#"{"max_items":999,"feature":{"level":"oops"},"extra":true}"#)?
+        let _ = c.invoke(["config", "show", "settings", "--json"], 1)?
+        let _ = c.invoke(["config", "set", "flags", "new_checkout", "false"])?
+        let _ = c.until_config("issues")?
+        let _ = settings(url, "hi", 30, true, false)?
+        config_live_file(path, "3", 2)?
+        let _ = c.invoke(["exec", "--", "/does-not-exist"], 1)?
+        write(user, r#"{"max_items":41,"tags":["c"],"motto":"here"}"#)?
+        let next = settings(url, "hi", 41, true, false)?
+        require(next.tags == ["c"] && next.motto == .Some("here"), "array replacement")?
+        config_live_file(path, "4", 2)?
+        let warm = c.until_config("repaired")?
+        require(warm.unit("configs")?.pid == main.pid && warm.unit(CONFIG_WORKER)?.pid == worker.pid, "live revision restarted a process")?
+        let deadline = std.sys.Clock.now() + 15_000_000_000
+        while !(observed.to_str() ?? "").contains("fulfillment limit=41\n") {
+            let now = std.sys.Clock.now()
+            require(now < deadline && observed.len() < 65536, "worker did not observe the repaired revision")?
+            require(client.read_stdout_within(mut observed, deadline - now)? != 0, "worker callback stream ended")?
+        }
+        let prefix = observed.to_str() ?? fail std.sys.io(.Invalid, "invalid client stream")
+        safe(prefix)?
+        std.sys.Stdio.eprintln(prefix)
+        order_id = http_call(http.ClientRequest.post("$url/orders/40"))?
+        require(order_id.len() == 20, "typed publish failed")?
+        let until = std.sys.Clock.now() + 30000000000
+        loop {
+            let record = c.invoke(["pubsub", "show", order_id.clone()])?
+            let msg = std.json.decode<Message>(record) ?? fail std.sys.io(.Invalid, "broker delivery")
+            if msg.state == "acked" { require(msg.attempts == 1 && msg.subscription == "fulfill", "worker ack")?; break }
+            require(std.sys.Clock.now() < until, "worker settlement")?
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        let join = c.start("none()", false, "default", .On, "second")?
+        {
+            errdefer join.abort()
+            let state = c.until_config("leased")?
+            require(state.clients[1].get_view("environment") is .Some(.Bool { value: false }), "caller environment replaced")?
+            std.sys.Process.kill(join.pid().to_u64(), 2) ?? fail std.sys.io(.Invalid, "interrupt attached client")
+            require(join.wait_within(10000000000)?.is_some(), "attachment did not detach")?
+        }
+        safe(join.close()?.stdout)?
+        let _ = c.until_config("released")?
+        write("$dir/.env.local", "S91_LAYER=restarted\n")?
+        let new_main = c.await_unit("configs", "active", main.process()?)?
+        let new_worker = c.await_unit(CONFIG_WORKER, "active", worker.process()?)?
+        config_env(new_main, "first", 1, "restarted")?
+        config_env(new_worker, "first", 1, "restarted")?
+        let _ = settings(url, "hi", 41, false, false)?
+        c.change_secret(2)?
+        let rotated = c.until_config("rotated")?
+        require(rotated.unit("configs")?.pid == new_main.pid && rotated.unit(CONFIG_WORKER)?.pid == new_worker.pid, "automatic secret restart")?
+        let manifest = "${c.app()}/senketsu.app.json"
+        let good = read(manifest)?
+        write(manifest, good.replace("\"workers\":", "\"dev\":{\"cmd\":[\"./absent\"]},\"workers\":"))?
+        let fallback = c.until_config("fallback")?
+        let survivor = fallback.unit("configs")?
+        require(survivor.pid == new_main.pid && survivor.instance == new_main.instance, "failed main lost predecessor")?
+        let replaced = c.await_unit(CONFIG_WORKER, "active", new_worker.process()?)?
+        config_env(survivor, "first", 1, "restarted")?
+        config_env(replaced, "first", 2, "restarted")?
+        let _ = c.invoke(["config", "set", "settings", "greeting", "recovery"])?
+        let _ = settings(url, "recovery", 41, true, false)?
+        write(manifest, good)?
+        let repaired = c.await_unit("configs", "active", survivor.process()?)?
+        let worker_again = c.await_unit(CONFIG_WORKER, "active", replaced.process()?)?
+        config_env(repaired, "first", 2, "restarted")?
+        config_env(worker_again, "first", 2, "restarted")?
+        let _ = settings(url, "recovery", 41, false, false)?
+        let final = c.until_config("current")?
+        require(final.session == initial.session, "recovery changed session")?
+    }
+    let log = "${observed.to_str() ?? ""}${c.stop(move client)?}"
+    safe(log)?
+    require(log.contains("order $order_id limit=41 accepted=true checkout=false configured=true") &&
+        log.contains("fulfillment limit=41"), "no typed worker read or callback")?
+    std.sys.Stdio.eprintln("configuration live main/worker, unrelated key, mixed replacement passed")
+}
+
+priv fn Check.config_cold(c: Check, path: str) needs { Host } fails { std.sys.IoError } {
+    c.seed()?
+    let dir = "${c.app()}/configs"
+    let user = "$dir/settings.user.config.json"
+    write(user, r#"{"max_items":999}"#)?
+    let cold = c.start("none()", false, "default", .Off, "second")?
+    {
+        errdefer cold.abort()
+        let initial = c.info()?
+        let base = initial.app_port ?? fail std.sys.io(.Invalid, "no app")
+        require(initial.unit("configs")?.state == "cold", "not cold")?
+        let _ = http_call(http.ClientRequest.get("$base/configs/settings"), 502)?
+        let _ = c.until_config("failed")?
+        config_live_file(path, "1", 1)?
+        write(user, r#"{"max_items":41}"#)?
+        let repaired = c.until_config("repaired")?
+        require(repaired.unit("configs")?.state == "failed", "config repair restarted failed process")?
+        let _ = settings("$base/configs", "hello", 41, false, true)?
+    }
+    let _ = c.stop(move cold)?
+    write(user, "{\n")?
+    let warm = c.start("all()", false, "default", .Off, "second")?
+    {
+        errdefer warm.abort()
+        let status = c.info()?
+        let main = status.unit("configs")?
+        let worker = c.await_unit(CONFIG_WORKER, "active")?
+        config_env(main, "second", 0, "service-local")?
+        let url = "${status.app_port ?? ""}/configs"
+        let _ = settings(url, "hello", 30, false, true)?
+        require(status.config_problems.len() == 1, "malformed layer not reported")?
+        write(user, r#"{"greeting":"off","max_items":41}"#)?
+        let _ = settings(url, "off", 41, true, true)?
+        write("$dir/.env.local", "S91_LAYER=stale\n")?
+        let _ = c.until_config("stale")?
+        write("$dir/.env.local", "S91_LAYER='open\n")?
+        let _ = c.until_config("broken")?
+        write(user, r#"{"greeting":"restored","max_items":42}"#)?
+        std.sys.Clock.sleep(std.time.millis(1200))
+        let _ = settings(url, "off", 41, true, true)?
+        let error = c.invoke(["config", "show", "settings"], 1)?
+        require(error.contains("ENC0048"), "dotenv parse not surfaced")?
+        write("$dir/.env.local", "S91_LAYER=stale\n")?
+        let _ = c.until_config("repaired")?
+        let _ = settings(url, "restored", 42, true, true)?
+        let same = c.info()?
+        require(same.unit("configs")?.pid == main.pid && same.unit(CONFIG_WORKER)?.pid == worker.pid,
+            "watch off replaced a process")?
+    }
+    let _ = c.stop(move warm)?
+    std.sys.Stdio.eprintln("configuration cold refusal, next-demand retry, malformed source and watch-off recovery passed")
+}
+
+priv struct OneOff { client: std.sys.IoChild, pid: u32, url: str }
+
+priv fn Check.once(c: Check, exe: str, test_mode: bool, selected: bool, generation: u64)
+    -> OneOff needs { Host } fails { std.sys.IoError } {
+    let kind = if test_mode { "test" } else { "exec" }
+    let args: Vec<str> = if selected { [kind.clone(), "-s", "configs", "--", exe.clone()] } else { [kind.clone(), "--", exe.clone()] }
+    let cmd = c.cmd(args, "configs", false)
+    if move cmd.env.take() is .Some(env) {
+        for key in ["ENCORE_INFRA_CONFIG_PATH", "ENCORE_RUNTIME_CONFIG", "ENCORE_RUNTIME_CONFIG_PATH", "ENCORE_PROCESS_CONFIG"] {
+            env.push("$key=invalid-inherited-setting")
+        }
+        env.push("CLIENT_MARKER=second")
+        cmd.env = .Some(move env)
+    }
+    let child = std.sys.spawn_io(cmd, .{ stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+    errdefer child.abort()
+    let data = std.bytes.Bytes.new()
+    while data.len() < 65536 {
+        if child.read_stdout_within(mut data, 240_000_000_000)? == 0 { break }
+        let text = data.to_str() ?? continue
+        safe(text)?
+        if !text.ends_with("\n") { continue }
+        for line in text.lines() {
+            if !line.starts_with("listening ") { continue }
+            let fields = line.split(" ")
+            require(fields.len() == 3 && text.contains("credential generation $generation"), "one-off did not use the expected credential")?
+            let pid = std.num.parse_u32(fields[1]) ?? fail std.sys.io(.Invalid, "bad one-off PID")
+            let port = std.num.parse_u16(fields[2]) ?? fail std.sys.io(.Invalid, "bad one-off port")
+            let env = (std.sys.Fs.read_text("/proc/$pid/environ") ?? fail std.sys.io(.Invalid, "missing one-off")).split("\0")
+            require(std.sys.Fs.read_link("/proc/$pid/exe")? == exe && env.contains("CLIENT_MARKER=second") &&
+                env.contains("S91_LAYER=service-local") && !env.any({ v => v.starts_with("SENKETSU_PUBSUB_BINDING=") }) &&
+                !env.any({ v => v.ends_with("=invalid-inherited-setting") }), "one-off isolation")?
+            let template = env.any({ v => v.starts_with("S91_TEMPLATE=") })
+            require(template == (test_mode && selected) && (!template || env.contains("S91_TEMPLATE=${synthetic(generation)}")),
+                "one-off template or scope")?
+            std.sys.Stdio.eprintln("$kind PID=$pid same application binary, credential-generation=$generation, template=$template")
+            return OneOff { client: move child, pid, url: "http://127.0.0.1:$port" }
+        }
+    }
+    fail std.sys.io(.Invalid, data.to_str() ?? "one-off failed")
+}
+
+priv fn OneOff.finish(move app: OneOff) needs { Host } fails { std.sys.IoError } {
+    {
+        errdefer app.client.abort()
+        std.sys.Process.kill(app.pid.to_u64(), std.sys.Signal.Term.number()) ?? fail std.sys.io(.Invalid, "cannot terminate one-off")
+        require(app.client.wait_within(30_000_000_000)?.is_some(), "one-off did not drain")?
+    }
+    let output = app.client.close()?
+    safe(output.stdout)?
+    require(output.status is .Code { code: 0 } && !(std.sys.Fs.exists("/proc/${app.pid}") ?? true), "one-off shutdown")?
+}
+
+priv fn Check.config_once(c: Check, path: str) needs { Host } fails { std.sys.IoError } {
+    c.seed()?
+    let root = c.app()
+    let dir = "$root/configs"
+    let src = "$dir/main.blood"
+    let confirm = r#"let actual = settings().get().api_key.value()
+        assert actual == api_key().value()
+        for n in 1..5 {
+            if actual == std.enc.hex_str(std.crypto.sha256("disposable-config-check-$n")) {
+                std.sys.Stdio.eprintln("credential generation $n")
+            }
+        }
+        let configured = "#
+    write(src, read(src)?.replace("let configured = ", confirm))?
+    write("$root/secrets.user.toml", "[configs]\nApiKey=\"${synthetic(1)}\"\n")?
+    write("$root/secrets.test.toml", "[configs]\nApiKey=\"${synthetic(2)}\"\n")?
+    write("$root/secrets.test.user.toml", "[configs]\nApiKey=\"${synthetic(3)}\"\n")?
+    write("$dir/settings.test.config.toml", "max_items=33\n[feature]\nenabled=false\n")?
+    write("$dir/settings.@test.config.toml", "max_items=35\n")?
+    write("$dir/settings.user.config.json", r#"{"max_items":41,"tags":["c"],"motto":"here"}"#)?
+    write("$root/flags.user.config.json", r#"{"new_checkout":false}"#)?
+    let run = c.start("all()", false, "default", .On, "first", 0, "credential generation 1")?
+    {
+        errdefer run.abort()
+        let initial = c.info()?
+        let pid = initial.unit("configs")?.process()?
+        let exe = std.sys.Fs.read_link("/proc/$pid/exe")?
+        require(exe.starts_with("${c.data}/"), "foreign Run application")?
+        let url = "${initial.app_port ?? ""}/configs"
+        let _ = settings(url, "hello", 41, false, false)?
+        config_live_file(path, "1", 2)?
+        let service = c.once(exe, true, true, 3)?
+        {
+            errdefer service.client.abort()
+            let t = settings(service.url, "hello", 35, false, true)?
+            require(!t.feature.enabled && t.motto.is_none() && t.tags == ["a", "b"], "test overlays")?
+            let _ = c.until_config("released")?
+            let exec = c.once(exe, false, false, 1)?
+            {
+                errdefer exec.client.abort()
+                let _ = c.until_config("leased")?
+                let e = settings(exec.url, "hello", 41, false, false)?
+                require(e.feature.enabled && e.motto == .Some("here") && e.tags == ["c"], "exec overlays")?
+                write("$dir/settings.@test.config.toml", "max_items=36\n")?
+                write("$dir/settings.user.config.json", r#"{"max_items":44}"#)?
+                let _ = settings(url, "hello", 44, true, false)?
+                let _ = settings(service.url, "hello", 35, false, true)?
+                let _ = settings(exec.url, "hello", 41, false, false)?
+                config_live_file(path, "2", 2)?
+            }
+            exec.finish()?
+            let _ = c.until_config("released")?
+        }
+        service.finish()?
+        write("$root/secrets.test.user.toml", "[configs]\nApiKey=\"${synthetic(4)}")?
+        let error = c.invoke(["test", "-s", "configs", "--", exe.clone()], 1)?
+        require(error.contains("secrets.test.user.toml") && error.contains("malformed"), "test secret not validated")?
+        std.sys.Fs.remove("$root/secrets.test.user.toml")?
+        let repaired = c.once(exe, true, false, 2)?
+        {
+            errdefer repaired.client.abort()
+            let _ = settings(repaired.url, "hello", 36, false, true)?
+        }
+        repaired.finish()?
+        let trial = c.invoke(["test", "-s", "configs"])?
+        require(trial.contains("service test restored limit=36"), "native service test did not inherit the test revision")?
+        let _ = c.invoke(["exec", "--", "/usr/bin/false"], 1)?
+        let final = c.until_config("released")?
+        require(initial.session == final.session && final.unit("configs")?.process()? == pid, "one-off displaced Run")?
+    }
+    let _ = c.stop(move run)?
+    std.sys.Stdio.eprintln("configuration Run/Test/Exec isolation, startup snapshots and lease release passed")
+}
+
+@derive(std.Json)
+priv struct ConfigGrant { name: str, scope: str, services: Vec<str> }
+
+@derive(std.Json)
+priv struct ConfigGraph { settings: Vec<ConfigGrant> }
+
+priv fn Check.config_graph(c: Check) needs { Host } fails { std.sys.IoError } {
+    let root = c.app()
+    write("$root/events/limits.blood", r#"namespace onboarding
+@derive(std.Json)
+pub struct Limits { pub quota: u32 }
+"#)?
+    let user = r#"namespace accounts
+pub fn limits() -> senketsu.config.Config<onboarding.Limits> {
+    senketsu.config.Config.new<onboarding.Limits>("limits").min("quota", 1u32)
+}
+pub fn everywhere() -> senketsu.config.Config<bool> {
+    senketsu.config.Config.new<bool>("everywhere").global()
+}
+pub fn unseen() -> senketsu.config.Config<bool> {
+    senketsu.config.Config.new<bool>("unseen").shared()
+}
+pub fn spelling() -> str { unseen().name() }
+pub fn quota_line() -> str needs { senketsu.config.Runtime, std.sys.Env } {
+    "limit=${limits().get().quota} value=${std.sys.Env.var("DEMO_REGION") ?? "unset"}"
+}
+"#
+    let mail = r#"namespace mailer
+pub fn limits() -> senketsu.config.Config<onboarding.Limits> {
+    senketsu.config.Config.new<onboarding.Limits>("limits").min("quota", 1u32)
+}
+@derive(std.Json)
+pub struct Boxed {
+    pub key: Option<senketsu.secrets.Secret>,
+}
+pub fn key() -> senketsu.secrets.Secret {
+    senketsu.secrets.Secret.new("Key").shared()
+}
+pub fn payment() -> senketsu.config.Config<Boxed> {
+    senketsu.config.Config.new<Boxed>("payment").shared().secret("key","Key")
+}
+pub fn read_payment() -> Boxed needs { senketsu.config.Runtime } { payment().get() }
+"#
+    let u = "$root/users/limits.blood"
+    let m = "$root/mailer/limits.blood"
+    write(u, user)?
+    write(m, mail)?
+    write("$root/users/limits.config.toml", "quota=5\n")?
+    write("$root/mailer/limits.config.toml", "quota=3\n")?
+    write("$root/everywhere.config.json", "false")?
+    write("$root/unseen.config.json", "true")?
+    let graph = c.discover()?
+    let parsed = std.json.decode<ConfigGraph>(graph) ?? fail std.sys.io(.Invalid, "settings graph")
+    require(parsed.settings.len() == 6 && graph.contains("secret_field") && !graph.contains("\"caller\":\"accounts.spelling\"") &&
+        graph.contains("\"caller\":\"accounts.quota_line\"") && graph.contains("\"DEMO_REGION\""),
+        "incorrect config usage")?
+    for d in parsed.settings {
+        let expected: Vec<str> = match d.name {
+            "everywhere" => ["*"],
+            "payment" | "Key" => ["mailer"],
+            "unseen" => [],
+            "limits" => continue,
+            _ => fail std.sys.io(.Invalid, "unexpected setting"),
+        }
+        require(d.services == expected, "wrong ${d.scope} grant ${d.name}")?
+    }
+    let choices = c.invoke(["config", "show", "limits"], 1)?
+    require(choices.contains("users.limits") && choices.contains("mailer.limits"), "ambiguous choices")?
+    for (service, quota) in [("users", 5u64), ("mailer", 3u64)] {
+        let single = c.invoke(["config", "show", "$service.limits", "--json"])?
+        require(single.contains("\"quota\": $quota"), "qualified value $service")?
+    }
+    write(m, mail.replace("Secret.new(\"Key\").shared()", "Secret.new(\"Key\").global()"))?
+    let _ = c.discover("ENC0036")?
+    write(m, mail)?
+    write(u, user.replace("\"limits\").min", "\"limits\").shared().min"))?
+    let _ = c.discover("ENC0005")?
+    write(u, user.replace("1u32", "-1i32"))?
+    let _ = c.discover("ENC0040")?
+    write(u, user.replace("\"limits\"", "std.text.ascii_lower_str(\"LIMITS\")"))?
+    let _ = c.discover("ENC0003")?
+    write(u, user)?
+    write("$root/users/.env", r"TPL=${secret:Missing}")?
+    let _ = c.invoke(["config", "show", "users.limits"], 1)?
+    write("$root/users/.env", r"TPL=${secret:Key}")?
+    let repaired = c.discover()?
+    require(repaired.contains("\"operation\":\"dotenv\"") && repaired.contains("\"services\":[\"mailer\",\"users\"]"),
+        "missing effective template read")?
+    let _ = c.invoke(["config", "validate"])?
+    std.sys.Stdio.eprintln("configuration compiler graph: cross-package types, distinct owners, scope and positioned refusals recovered")
+}

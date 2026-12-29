@@ -1,0 +1,119 @@
+namespace senketsu
+
+@derive(std.Json)
+priv struct ConfigExample {
+    limit: u32 = 50,
+    delay: senketsu.config.Duration,
+    auth: senketsu.secrets.Secret,
+    optional: Option<senketsu.secrets.Secret>,
+}
+
+test "local runtime bytes, typed values, retained secret handle, isolated overrides and confidentiality" {
+    provide { std.sys.Host } {
+        let schema = std.json.Value.parse(r#"{"type":"object","required":["delay"],"properties":{
+           "limit":{"type":"integer","maximum":500},"delay":{"type":"string","x-encore-format":"duration"},
+           "auth":{"x-encore-secret":"Key"},"optional":{"anyOf":[{"x-encore-secret":"Other"},{"type":"null"}]}
+        },"additionalProperties":false}"#)?
+        let declarations = [
+            appconfig.Decl { name: "settings", scope: "global", services: ["*"], schema },
+            appconfig.Decl { name: "Key", scope: "global", services: ["*"], kind: "secret" },
+        ]
+        let state = appconfig.Run {}
+        state.good.insert("settings", std.json.Value.parse(r#"{"delay":"1m30s"}"#)?)
+        let secrets = Map.new<str, str>()
+        secrets.insert("Key", "synthetic-runtime")
+        let values = appconfig.launch(declarations, state, secrets, ["shop"])?
+        let cfg = decode_runtime(RUNTIME_VALUE, values.encode("store", "indexer", false))?
+        assert cfg.deployment.hosted_services[0].worker == .Some("indexer")
+        let process = senketsu.config.Process.open(launch_values(cfg)?)?
+        exercise_settings(process)?
+        assert (try std.json.decode<senketsu.secrets.Secret>(r#"{"$encore_secret":"","other":true}"#)).is_err()
+        assert std.json.encode(senketsu.config.Duration.parse("2007ns")?) == "\"2us\""
+    }
+}
+
+priv fn exercise_settings(process: senketsu.config.Process) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { senketsu.config.Error, std.json.Bad } {
+    let settings = senketsu.config.Config.new<ConfigExample>("settings")
+    let secret = senketsu.secrets.Secret.new("Key")
+    provide { senketsu.config.Runtime.Local(process) } {
+        let handle = settings.bind()
+        defer handle.close()
+        let a = handle.get()
+        defer a.release()
+        let b = handle.get()
+        defer b.release()
+        assert b.strong_count() == 3
+        let before = settings.get()
+        assert before.limit == 50 && before.delay.as_secs() == 90
+        assert before.optional.is_none() && before.auth.value() == "synthetic-runtime"
+        assert !std.json.encode(before).contains("synthetic-runtime")
+        assert (try senketsu.testing.set_config(settings, before)).is_err()
+        assert (try senketsu.testing.set_secret(secret, "ignored")).is_err()
+        let watch = settings.subscribe()
+        provide { senketsu.config.Runtime.ServiceTest } {
+            senketsu.testing.set_secret(secret, "synthetic-override")?
+            assert before.auth.value() == "synthetic-override"
+            let next = std.json.Value.parse(r#"{"limit":2,"delay":"30s"}"#)?
+            senketsu.testing.set_config(settings, next)?
+            assert settings.get().limit == 2 && before.limit == 50
+            let changed = handle.get()
+            defer changed.release()
+            assert changed.with { value => value.limit } == 2 && watch.changed().is_none()
+            let invalid = std.json.Value.parse(r#"{"limit":501,"delay":"1s"}"#)?
+            assert (try senketsu.testing.set_config(settings, invalid)).is_err()
+            assert settings.get().limit == 2
+            senketsu.testing.set_secret(secret, [255u8])?
+            assert (try before.auth.try_value()).is_err()
+        }
+        let restored = handle.get()
+        defer restored.release()
+        assert restored.with { value => value.limit } == 50 && watch.changed().is_none()
+        assert settings.get().limit == 50 && secret.value() == "synthetic-runtime"
+        assert senketsu.secrets.Secret.new("Unset").value() == ""
+    }
+}
+
+test "process overlay picks the service before validation; higher priority invalid inputs never fall through" {
+    provide { std.sys.SystemStdio, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Test } {
+        let input = appconfig.Launch { hosted: ["web"], configs: [
+            appconfig.Row { name: "limits", services: ["web"], schema: "{}", bytes: .Some(std.bytes.of_str("not json")) },
+            appconfig.Row { name: "limits", services: ["jobs"], schema: "{}", bytes: .Some(std.bytes.of_str("45")) },
+        ] }
+        std.sys.Env.Test.set(RUNTIME_VALUE, input.encode("shop", "", false))
+        assert (try initialize()).is_err()
+        let spec = ProcessOverlay { hosted_services: ["jobs"], hosted_gateways: [], local_service_ports: Map.new() }
+        spec.local_service_ports.insert("web", 1234)
+        std.sys.Env.Test.set("ENCORE_PROCESS_CONFIG", std.enc.base64_str(std.json.encode(spec), .Standard))
+        let process = initialize()?
+        provide { senketsu.config.Runtime.Local(process) } {
+            assert senketsu.config.Config.new<u64>("limits").get() == 45
+            assert (try senketsu.secrets.Secret.new("Unavailable").try_value()).is_err()
+        }
+        std.sys.Env.Test.set(INFRA_PATH, "/missing")
+        assert (try initialize()).is_err()
+    }
+}
+
+test "embedded and compressed environment sources preserve literal JSON keys and never echo unreadable bytes" {
+    provide { std.sys.SystemStdio, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Env.Test } {
+        let packed = std.compress.gzip.compress(r#"{"data.key":{"string":"one","bytes":"!"}}"#)
+        std.sys.Env.Test.set("DATA", std.enc.base64_str(packed, .Standard))
+        let data = RuntimePassword { source: RuntimeSource { env: .Some("DATA") },
+            sub_path: .Some(RuntimeKey { json_key: "data.key" }), encoding: std.json.Value.from_u64(2) }
+        assert secret_bytes(data) == .Some(std.bytes.of_str("one"))
+        let cfg = RuntimeConfig {}
+        cfg.infra.resources.app_secrets = [
+            RuntimeSecret { encore_name: "Invalid", services: ["*"], data: .Some(RuntimePassword {
+                source: RuntimeSource { embedded: .Some(std.enc.base64_str([255u8], .Standard)) } }) },
+            RuntimeSecret { encore_name: "Absent", services: ["*"], data: .Some(RuntimePassword {
+                source: RuntimeSource { env: .Some("NOT_SET") } }) },
+        ]
+        let process = senketsu.config.Process.open(launch_values(cfg)?)?
+        provide { senketsu.config.Runtime.Local(process) } {
+            let .Err(.Invalid(invalid)) = try senketsu.secrets.Secret.new("Invalid").try_value() else { assert false; return }
+            let .Err(.Invalid(absent)) = try senketsu.secrets.Secret.new("Absent").try_value() else { assert false; return }
+            assert invalid == "secret Invalid is not valid UTF-8" && absent == "secret Absent could not be read"
+        }
+    }
+}

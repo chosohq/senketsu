@@ -1,0 +1,126 @@
+namespace senketsu.config
+
+@derive(Show)
+pub enum Error { Invalid(str), FailedPrecondition(str) }
+
+pub struct Config<T: std.Json> { priv key: str }
+
+pub fn Config.new<T: std.Json>(name: str) -> Config<T> { Config<T> { key: name.clone() } }
+
+pub fn Config.name<T: std.Json>(c: Config<T>) -> str { c.key.clone() }
+
+pub fn Config.shared<T: std.Json>(c: Config<T>) -> Config<T> { Config.new<T>(c.key) }
+
+pub fn Config.global<T: std.Json>(c: Config<T>) -> Config<T> { Config.new<T>(c.key) }
+
+pub fn Config.tag<T: std.Json>(c: Config<T>, _key: str, _value: str) -> Config<T> { Config.new<T>(c.key) }
+
+pub fn Config.secret<T: std.Json>(c: Config<T>, _field: str, _secret: str) -> Config<T> { Config.new<T>(c.key) }
+
+pub fn Config.min<T: std.Json, N: std.Json>(c: Config<T>, _field: str, _value: N) -> Config<T> { Config.new<T>(c.key) }
+
+pub fn Config.max<T: std.Json, N: std.Json>(c: Config<T>, _field: str, _value: N) -> Config<T> { Config.new<T>(c.key) }
+
+pub fn Config.min_len<T: std.Json>(c: Config<T>, _field: str, _value: u64) -> Config<T> { Config.new<T>(c.key) }
+
+pub fn Config.max_len<T: std.Json>(c: Config<T>, _field: str, _value: u64) -> Config<T> { Config.new<T>(c.key) }
+
+pub fn Config.min_items<T: std.Json>(c: Config<T>, _field: str, _value: u64) -> Config<T> { Config.new<T>(c.key) }
+
+pub fn Config.max_items<T: std.Json>(c: Config<T>, _field: str, _value: u64) -> Config<T> { Config.new<T>(c.key) }
+
+pub fn Config.pattern<T: std.Json>(c: Config<T>, _field: str, _value: str) -> Config<T> { Config.new<T>(c.key) }
+
+pub struct Revision { pub number: u64 = 0, pub json: str = "{}", pub replacement: bool = false }
+
+pub shareable service Runtime {
+    fn watch(stop: std.sync.Atomic<bool>)
+    fn current(name: str) -> Option<Revision>
+    fn secret(name: str) -> str fails { Error }
+    fn service_test() -> bool
+    fn prepare(name: str, value: std.json.Value) -> str fails { Error }
+    fn override_config(name: str, json: str) fails { Error }
+    fn override_secret(name: str, data: Vec<u8>) fails { Error }
+}
+
+priv fn read<T: std.Json>(revision: Revision) -> T from {} {
+    loop {
+        if move (try std.json.decode<T>(revision.json)) is .Ok(value) { return move value }
+        assert false
+    }
+}
+
+pub fn Config.get<T: std.Json>(c: Config<T>) -> T from {} needs { Runtime } {
+    read<T>(Runtime.current(c.key) ?? Revision {})
+}
+
+pub struct Watch<T: std.Json> {
+    priv name: str,
+    priv seen: Option<u64>,
+}
+
+pub fn Config.subscribe<T: std.Json>(c: Config<T>) -> Watch<T> needs { Runtime } {
+    let seen: Option<u64> = if Runtime.current(c.key) is .Some(rev) && !rev.replacement { .Some(rev.number) } else { .None }
+    Watch<T> { name: c.key.clone(), seen }
+}
+
+pub fn Watch.changed<T: std.Json>(mut w: Watch<T>) -> Option<T> from {} needs { Runtime } {
+    let .Some(seen) = w.seen else { return .None }
+    let .Some(revision) = Runtime.current(w.name) else { return .None }
+    if revision.replacement || seen == revision.number { return .None }
+    w.seen = .Some(revision.number)
+    .Some(read<T>(revision))
+}
+
+@inline
+pub fn Watch.on_change<T: std.Json>(initial: Watch<T>, stop: std.sync.Atomic<bool>, callback: T -> () from { callback })
+    needs { Runtime, std.sys.Clock } {
+    let w = Watch<T> { name: initial.name.clone(), seen: initial.seen }
+    if w.seen.is_none() { return }
+    while !stop.load(.Acquire) {
+        if move w.changed() is .Some(value) { callback(value) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+@inline
+pub fn Config.on_change<T: std.Json>(c: Config<T>, stop: std.sync.Atomic<bool>, callback: T -> () from { callback })
+    needs { Runtime, std.sys.Clock } {
+    c.subscribe().on_change(stop, callback)
+}
+
+pub struct Handle<T: std.Json + std.Portable + std.Shareable> {
+    priv name: str,
+    priv cache: std.sync.Mutex<Cache<T>>,
+}
+
+priv struct Cache<T: std.Json + std.Portable + std.Shareable> {
+    number: u64,
+    replacement: bool,
+    value: std.sync.Shared<T>,
+}
+
+pub fn Config.bind<T: std.Json + std.Portable + std.Shareable>(c: Config<T>) -> Handle<T> needs { Runtime } {
+    let rev = Runtime.current(c.key) ?? Revision {}
+    let initial = Cache<T> { number: rev.number, replacement: rev.replacement, value: std.sync.Shared.new(read<T>(rev)) }
+    Handle<T> { name: c.key.clone(), cache: std.sync.Mutex.new(move initial) }
+}
+
+pub fn Handle.get<T: std.Json + std.Portable + std.Shareable>(h: Handle<T>) -> std.sync.Shared<T> from {} needs { Runtime } {
+    let rev = Runtime.current(h.name) ?? Revision {}
+    if rev.replacement { return std.sync.Shared.new(read<T>(rev)) }
+    h.cache.with { mut c =>
+        if c.replacement || c.number < rev.number {
+            let old = std.mem.replace(mut c.value, std.sync.Shared.new(read<T>(rev)))
+            old.release()
+            c.number = rev.number
+            c.replacement = false
+        }
+        c.value.share()
+    }
+}
+
+pub fn Handle.close<T: std.Json + std.Portable + std.Shareable>(move h: Handle<T>) {
+    let state = std.sync.Mutex.into_inner(move h.cache)
+    state.value.release()
+}

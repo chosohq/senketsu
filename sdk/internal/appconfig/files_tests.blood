@@ -1,0 +1,81 @@
+namespace appconfig
+
+fn sample() -> Decl {
+    let schema = std.json.Value.parse(r##"{"type":"object","properties":{
+        "max_items":{"type":"integer","minimum":1,"maximum":500},
+        "currencies":{"type":"array","items":{"type":"string"}},
+        "promo":{"anyOf":[{"$ref":"#/$defs/Promo"},{"type":"null"}]},
+        "api_key":{"x-encore-secret":"Key"},
+        "timeout":{"type":"string","x-encore-format":"duration"}},
+        "additionalProperties":false,"required":["max_items"],
+        "$defs":{"Promo":{"type":"object","properties":{"code":{"type":"string"},"discount":{"type":"integer"}},
+            "required":["code","discount"],"additionalProperties":false}}}"##) ?? { assert false; empty() }
+    Decl { name: "checkout", service: "orders", dir: "orders", schema }
+}
+
+fn file(path: str, text: str) -> File {
+    let source = classify("orders", path) ?? { assert false; File { path: "", name: "", dir: "", overlay: "", ext: "" } }
+    source.text = .Some(text.clone())
+    source
+}
+
+test "Rust config duration precision and cross-SDK cap" {
+    for ok in ["0s", "1m30s", "10µs", "1h1m1s1ms1us1ns", "2562047h47m16.8547758079999s",
+        "9223372036854775807ns", "2562047.7880152155h", "0.0000000000000000000000000000001s"] {
+        assert validate(sample().schema, replace(empty(), "timeout", .Some(string(ok))), .Layer).is_empty()
+    }
+    for bad in ["", "30", "+1s", "1.s", ".5s", "1d", "1S", "1 s", "1sec", "2562047h47m16.854775808s",
+        "9223372036854775808ns", "2562047.7880152156h", "99999999999999999999h"] {
+        assert validate(sample().schema, replace(empty(), "timeout", .Some(string(bad))), .Layer).len() == 1
+    }
+    assert duration("1h1m1s1ms1us1ns") == .Some((3661, 1001001))
+}
+
+test "strict JSON and TOML position and syntax" {
+    let parsed = parse("{\n  \"checkout\": {\"é\": [\"USD\", \"é\"]}}\n", true)?
+    assert parsed.positions.get("/checkout/é/1")? == Position { line: 2, column: 29 }
+    for invalid in [r#"{"a":1,"a":2}"#, r#"{"a":"\uD800"}"#, "[1,]", "{} {}"] {
+        assert (try parse(invalid, true)).is_err()
+    }
+    let doc = parse(r#"
+[checkout]
+max_items = 50
+currencies = ["USD", "EUR"]
+promo = { code = "FALL26", discount = 10 }
+starts = 2026-10-01T00:00:00Z
+[[checkout.rules]]
+id = "a"
+[[checkout.rules]]
+id = "b"
+"#, false)?
+    assert doc.positions.get("/checkout/promo/discount")? == Position { line: 5, column: 28 }
+    assert doc.positions.get("/checkout/rules/1/id")? == Position { line: 10, column: 1 }
+    assert (try parse("a = +inf", false)).is_err()
+    assert !integer(parse("a = 2.0", false)?.value.get("a")?)
+}
+
+test "layer and full errors, RFC 7396 and per-leaf winning origin" {
+    let files: Vec<File> = [
+        file("checkout.config.toml", "max_items = 50\ncurrencies = [\"USD\", \"EUR\"]\n[promo]\ncode=\"A\"\ndiscount=5"),
+        file("checkout.production.config.toml", "max_items=200\n[promo]\ndiscount=10"),
+        file("checkout.@eu.config.json", r#"{"currencies":["EUR"],"promo":{}}"#),
+        file("checkout.user.config.json", r#"{"promo":null,"max_items":2}"#),
+    ]
+    let prod = resolve_one(sample(), files, target("production", .Some("eu"), .None)?)
+    assert prod.valid && prod.layers.len() == 3 && prod.origins.len() == 4
+    assert prod.origins[0].pointer == "/currencies" && prod.origins[0].layer == 2
+    assert prod.origins[2].pointer == "/promo/code" && prod.origins[2].line == 4 && prod.origins[2].layer == 0
+    assert prod.origins[3].pointer == "/promo/discount" && prod.origins[3].layer == 1
+    let local = resolve_one(sample(), files, Target {})
+    assert local.valid && local.origins.len() == 2 && local.layers[1].origins.len() == 2
+    assert local.value.get_view("promo").is_none()
+    files.push(file("checkout.user.config.json", "{}"))
+    assert !resolve_one(sample(), files, Target {}).valid
+    let typo = resolve_one(sample(), [files[0].clone(), file("checkout.prod.config.json", r#"{"max_items":0}"#)], Target {})
+    assert typo.valid && typo.diagnostics.len() == 1 && !typo.diagnostics[0].warning
+    let invalid = resolve_one(sample(), [file("checkout.config.toml", "max_items=2\n[promo]\ncode=\"x\"")], Target {})
+    assert !invalid.valid && invalid.diagnostics[0].line == 2 && invalid.diagnostics[0].column == 2
+    let partial = parse(r#"{"max_items":2.0,"api_key":null,"promo":{"code":"X"}}"#, true)?
+    assert validate(sample().schema, partial.value, .Layer).len() == 2
+    assert validate(sample().schema, partial.value, .Full).len() == 3
+}

@@ -1,0 +1,255 @@
+namespace appconfig
+
+pub enum Part { Text(str), Secret(str) }
+
+pub struct Assignment {
+    pub key: str,
+    pub file: str,
+    pub line: u64,
+    pub parts: Vec<Part> = [],
+}
+
+pub struct Environment {
+    pub entries: Map<str, Assignment> = Map.new(),
+    pub warnings: Vec<Diagnostic> = [],
+}
+
+pub fn Assignment.resolve(a: Assignment, secrets: Map<str, str>) -> str fails { Error } {
+    let text = ""
+    for part in a.parts {
+        match part {
+            .Text(value) => text.push(value),
+            .Secret(name) => {
+                let .Some(secret) = secrets.lookup(name) else { fail error("missing secret $name for ${a.key}; omitted") }
+                if secret.contains("\0") { fail error("secret $name is not valid in ${a.key}; omitted") }
+                text.push(secret)
+            },
+        }
+    }
+    text
+}
+
+pub fn reserved(key: str) -> bool { key.starts_with("ENCORE_") || key.starts_with("SENKETSU_") || key == "PORT" }
+
+priv fn valid_variable(name: str) -> bool {
+    if name.is_empty() || !(std.text.is_ascii_alpha(name.byte(0)) || name.byte(0) == '_') { return false }
+    for b in std.bytes.of_str(name) {
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn Assignment.append(mut a: Assignment, mut value: std.bytes.Bytes) fails { Error } {
+    if value.len() == 0 { return }
+    a.parts.push(.Text(value.to_str() ?? fail error("invalid UTF-8 in dotenv")))
+    value = std.bytes.Bytes.new()
+}
+
+pub fn Environment.parse(mut out: Environment, text: str, file: str) fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let line: u64 = 1
+    let inputs = out.entries.clone()
+    let warnings: Vec<Diagnostic> = []
+    while i < bytes.len() {
+        let start = i
+        let bad = error("$file:$line:1: ENC0048: invalid dotenv assignment, escape or unterminated quote")
+        while i < bytes.len() && bytes[i] != '\n' && bytes[i] != '=' && bytes[i] != '#' { i += 1 }
+        let key = text[start..i].trim()
+        if i == bytes.len() || bytes[i] != '=' {
+            if !key.is_empty() { fail bad }
+            while i < bytes.len() && bytes[i] != '\n' { i += 1 }
+            i += 1
+            line += 1
+            continue
+        }
+        if key.starts_with("export ") || key.starts_with("export\t") { key = key[7..].trim() }
+        if !valid_variable(key) { fail bad }
+        let entry = Assignment { file: file.clone(), line, key: key.clone() }
+        i += 1
+        while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
+        let quote: u8 = 0
+        let value = std.bytes.Bytes.new()
+        let end = false
+        let expanded: u64 = 0
+        let first = i
+        while i < bytes.len() {
+            let b = bytes[i]
+            i += 1
+            if b == 0 { fail bad }
+            if b == '\n' { line += 1 }
+            if quote == 0 && (b == '\n' || b == '\r') { break }
+            if quote == 0 && (b == ' ' || b == '\t') { end = true; continue }
+            if quote == 0 && b == '#' && (end || first + 1 == i) {
+                while i < bytes.len() && bytes[i] != '\n' { i += 1 }
+                break
+            }
+            if end { fail bad }
+            if quote == b { quote = 0; continue }
+            if quote == 0 && (b == '\'' || b == '"') { quote = b; continue }
+            if quote == '\'' { value.push_byte(b); continue }
+            if b == '\\' {
+                if i == bytes.len() { fail bad }
+                let escaped = bytes[i]
+                i += 1
+                match escaped {
+                    '\\' | '\'' | '"' | '$' | ' ' => value.push_byte(escaped),
+                    'n' => value.push_byte('\n'),
+                    _ => fail bad,
+                }
+            } else if b == '$' {
+                let braced = i < bytes.len() && bytes[i] == '{'
+                if braced { i += 1 }
+                let from = i
+                while i < bytes.len() && (if braced { bytes[i] != '}' && bytes[i] != '\n' } else {
+                    std.text.is_ascii_alnum(bytes[i]) || bytes[i] == '_'
+                }) { i += 1 }
+                let name = text[from..i].clone()
+                if braced {
+                    if i == bytes.len() || bytes[i] != '}' { fail bad }
+                    i += 1
+                }
+                if name.is_empty() { continue }
+                expanded += value.len()
+                entry.append(mut value)?
+                if braced && name.starts_with("secret:") {
+                    if !valid_name(name[7..]) { fail bad }
+                    entry.parts.push(.Secret(name[7..].clone()))
+                } else if inputs.lookup(name) is .Some(previous) {
+                    for part in previous.parts {
+                        if part is .Text(t) { expanded += t.len() }
+                        if expanded > 131072 || entry.parts.len() > 65536 { fail bad }
+                        entry.parts.push(part.clone())
+                    }
+                } else {
+                    warnings.push(Diagnostic { file: file.clone(), line: entry.line, column: 1, warning: true,
+                        message: "ENC0049: undefined variable in $key expands to empty" })
+                }
+            } else { value.push_byte(b) }
+            if expanded + value.len() > 131072 { fail bad }
+        }
+        if quote != 0 || expanded + value.len() > 131072 { fail bad }
+        entry.append(mut value)?
+        if reserved(key) && key != "PORT" && key != "ENCORE_LISTEN_ADDR" && key != "SENKETSU_LISTEN_ADDR" {
+            warnings.push(Diagnostic { file: file.clone(), line: entry.line, column: 1, warning: true,
+                message: "ENC0062: reserved variable $key is ignored" })
+        }
+        inputs.insert(key.clone(), move entry)
+    }
+    out.entries = move inputs
+    for warning in move warnings { out.warnings.push(move warning) }
+}
+
+pub fn directory(root: str, dir: str) -> Environment needs { std.sys.Fs } fails { Error } {
+    let result = Environment {}
+    for name in [".env", ".env.local"] {
+        let file = std.path.join(dir, name)
+        let path = std.path.join(root, file)
+        let meta = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => fail error("$file: ENC0048: cannot inspect dotenv"),
+        }
+        if !(meta.kind is .File) { continue }
+        let .Some(text) = read_regular(path) else { fail error("$file: ENC0048: cannot read dotenv") }
+        result.parse(text, file)?
+    }
+    result
+}
+
+pub fn Environment.over(local: Environment, base: Environment) -> Environment {
+    let result = base.clone()
+    for (key, item) in local.entries.entries() { result.entries.insert(key.clone(), item.clone()) }
+    for warning in local.warnings { result.warnings.push(warning.clone()) }
+    result
+}
+
+pub fn Environment.resolve(env: Environment, secrets: Map<str, str>, keep_port: bool = false)
+    -> (Map<str, str>, Vec<str>) {
+    let vars = Map.new<str, str>()
+    let warnings: Vec<str> = []
+    for (key, entry) in env.entries.entries() {
+        if reserved(key) && !(keep_port && key == "PORT") { continue }
+        match try entry.resolve(secrets) {
+            .Ok(text) => vars.insert(key.clone(), text.clone()),
+            .Err(e) => warnings.push("${entry.file}:${entry.line}: ${e.message}"),
+        }
+    }
+    (vars, warnings)
+}
+
+pub struct Credential { pub service: str, pub name: str, pub value: str }
+
+pub fn secret_entries(text: str, file: str) -> Vec<Credential> fails { Error } {
+    let data = toml.parse(text) catch { e => {
+        let at = position(text, e.offset)
+        fail error("$file:${at.line}:${at.column}: malformed secrets file")
+    } }
+    let doc = parse_doc(text, false) ?? fail error("$file: malformed secrets file")
+    let result: Vec<Credential> = []
+    let .Table { entries: tables } = data else { fail error("$file: expected a table") }
+    for section in tables {
+        let at = pointer("", section.key)
+        let mark = doc.positions.get(at) ?? Position {}
+        if section.key.is_empty() { fail error("$file:${mark.line}:${mark.column}: expected a service name") }
+        let .Table { entries } = section.value else {
+            fail error("$file:${mark.line}:${mark.column}: put secrets under [shared] or a service table")
+        }
+        for entry in entries {
+            let .Str { v } = entry.value else {
+                let pos = doc.positions.get(pointer(at, entry.key)) ?? mark
+                fail error("$file:${pos.line}:${pos.column}: secret value must be a string")
+            }
+            let service = if section.key == "shared" { "" } else { section.key.clone() }
+            result.push(Credential { service, name: entry.key.clone(), value: v.clone() })
+        }
+    }
+    result
+}
+
+pub fn read_secrets(text: str, file: str) -> Map<str, str> fails { Error } {
+    let result = Map.new<str, str>()
+    for entry in secret_entries(text, file)? {
+        if !valid_name(entry.name, true) { continue }
+        let key = if entry.service.is_empty() { entry.name.clone() } else { "${entry.service}.${entry.name}" }
+        result.insert(key, entry.value.clone())
+    }
+    result
+}
+
+pub fn secret_file(root: str, name: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let path = "$root/$name"
+    let meta = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail error("$name: cannot read secrets file"),
+    }
+    if !(meta.kind is .File) { fail error("$name: expected a regular file") }
+    .Some(read_regular(path) ?? fail error("$name: cannot read secrets file"))
+}
+
+pub fn load_secrets(root: str, testing: bool) -> (Map<str, str>, Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let values = Map.new<str, str>()
+    let warnings: Vec<str> = []
+    for file in ["secrets.user.toml", "secrets.test.toml", "secrets.test.user.toml"] {
+        let local = file == "secrets.user.toml"
+        if !local && !testing { continue }
+        let parsed = try {
+            let text = secret_file(root, file)? ?? ""
+            read_secrets(text, file)?
+        }
+        match parsed {
+            .Ok(map) => for (k, v) in map.entries() { values.insert(k.clone(), v.clone()) },
+            .Err(e) if local => warnings.push(e.message.clone()),
+            .Err(e) => fail e.clone(),
+        }
+    }
+    (values, warnings)
+}
+
+pub fn scoped_secrets(decls: [Decl], all: Map<str, str>, service: str) -> Map<str, str> {
+    let result = Map.new<str, str>()
+    for d in decls {
+        if d.kind != "secret" || !d.services.contains("*") && !d.services.contains(service) { continue }
+        if all.lookup(d.key()) is .Some(value) { result.insert(d.name.clone(), value.clone()) }
+    }
+    result
+}

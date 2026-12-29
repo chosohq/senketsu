@@ -1,0 +1,108 @@
+namespace discovery
+
+priv fn sample_types() -> Map<str, Definition> {
+    let types = Map.new<str, Definition>()
+    define(mut types, "Policy", 9, r#"/// Shipping
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Policy {
+    /// Time to deliver
+    pub retry_time: senketsu.config.Duration,
+    pub limit: u16 = 50,
+    pub payment: Option<Card>,
+    pub tier: Tier<u16>,
+    pub mode: Mode,
+}"#, [])
+    define(mut types, "Card", 19, r#"@derive(std.Json)
+struct Card { key: Option<senketsu.secrets.Secret> }"#, [])
+    define(mut types, "Mode", 22, r#"@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+enum Mode { SameDay, Within { days: u8 } }"#, [])
+    define(mut types, "Tier", 26, r#"@derive(std.Json)
+struct Tier<T: std.Json> { low: T, high: T }"#, [])
+    types
+}
+
+priv fn shipping(rules: str) -> Definition {
+    let defs = Map.new<str, Definition>()
+    define(mut defs, "shipping", 2, "pub fn shipping() -> senketsu.config.Config<Policy> {\n    senketsu.config.Config.new<Policy>(\"shipping\")$rules\n}",
+        ["senketsu.config.Config.new", "senketsu.config.Config.secret", "senketsu.config.Config.min", "senketsu.config.Config.max",
+            "senketsu.config.Config.shared", "senketsu.config.Config.global", "senketsu.config.Config.tag",
+            "senketsu.config.Config.min_len", "senketsu.config.Config.max_len"])
+    defs.get("signups.shipping") ?? { assert false; Definition { caller: Caller { name: "", kind: "", line: 0, file: "" } } }
+}
+
+test "setting declaration binds generic, enum, defaults, doc comments and nested nullable secrets" {
+    let d = shipping(r#".secret("payment.key","Key").min("limit", 1u16).max("limit", 500u16).tag("team","shop")"#)
+    let row = scoped_declaration(app_fixture(), d, sample_types(), false)?
+    let schema = row.decl.schema
+    assert row.decl.services == ["users"] && row.decl.dir == "users" && row.decl.key() == "users.shipping"
+    assert row.decl.doc == "Shipping" && row.binding.tags[0].key == "team"
+    assert row.binding.at == "examples/signups/users/events.blood:3" && row.binding.column == 40
+    assert appconfig.lookup(schema, "/properties/retryTime/description") == .Some(appconfig.string("Time to deliver"))
+    assert appconfig.lookup(schema, "/properties/limit/maximum") == .Some(std.json.Value.parse("500")?)
+    assert appconfig.lookup(schema, "/required") == .Some(std.json.Value.parse(r#"["retryTime","tier","mode"]"#)?)
+    assert row.fields.len() == 1 && !row.fields[0].required() && row.fields[0].path == ["payment", "key"]
+    let good = std.json.Value.parse(r#"{"retryTime":"90s","tier":{"low":2,"high":50},"mode":{"kind":"same_day"}}"#)?
+    assert appconfig.validate(schema, good, .Full).is_empty()
+    let bad = std.json.Value.parse(r#"{"retryTime":"1d","tier":{"low":-1,"high":65536},"mode":{"kind":"within"}}"#)?
+    assert appconfig.validate(schema, bad, .Full).len() == 4
+}
+
+test "setting checks construction, constraints, scope, recursive and collection paths" {
+    let app = app_fixture()
+    let types = sample_types()
+    let suffix = r#".secret("payment.key","Key")"#
+    for invalid in ["", "$suffix.global().shared()", "$suffix.min(\"missing\", 0)", "$suffix.max(\"limit\", 65536)",
+        "$suffix.min_len(\"retryTime\", 1)", "$suffix.max_len(\"retryTime\", 3)",
+        "$suffix.min(\"limit\", 10).max(\"limit\", 2)", "$suffix.tag(\"team\", \"ok\").tag(\"team\",\"other\")"] {
+        assert (try scoped_declaration(app, shipping(invalid), types, false)).is_err()
+    }
+    for field in ["Vec<Card>", "Map<str,Card>", "Option<Policy>", "Vec<Policy>"] {
+        let body = types.get("signups.Policy")?
+        body.text = body.text.replace("pub mode: Mode,", "pub mode: $field,")
+        let modified = types.clone()
+        modified.insert("signups.Policy", body)
+        assert (try scoped_declaration(app, shipping(suffix), modified, false)).is_err()
+    }
+    let outside = shipping(suffix)
+    outside.caller.file = "examples/signups/common.blood"
+    let .Err(scope) = try scoped_declaration(app, outside, types, false) else { assert false; return }
+    assert scope.message.contains("ENC0039")
+    let ok = shipping("$suffix.shared()")
+    let dynamic = ok.clone()
+    dynamic.text = ok.text.replace("\"shipping\"", "key()")
+    let .Err(e) = try scoped_declaration(app, dynamic, types, false) else { assert false; return }
+    assert e.message.contains("ENC0003")
+}
+
+test "setting reads are positioned per use and name alone grants nothing" {
+    let app = app_fixture()
+    let rows = [scoped_declaration(app, shipping(r#".secret("payment.key","Key").shared()"#), sample_types(), false)?]
+    let defs = Map.new<str, Definition>()
+    define(mut defs, "key", 12,
+        r#"fn key() -> senketsu.secrets.Secret { senketsu.secrets.Secret.new("Key").shared() }"#,
+        ["senketsu.secrets.Secret.new", "senketsu.secrets.Secret.shared"])
+    let secret = scoped_declaration(app, defs.get("signups.key")?, sample_types(), true)?
+    let both: Vec<Scoped> = [rows[0].clone(), secret]
+    let sites: Vec<Site> = []
+    define(mut defs, "caller", 15, "fn caller() {\n  let _ = shipping().name()\n}", ["signups.shipping"])
+    reads(app, defs.get("signups.caller")?, mut both, mut sites)?
+    assert sites.is_empty() && both[0].decl.services.is_empty() && both[1].decl.services.is_empty()
+    define(mut defs, "caller", 15, "fn caller() {\n  let _ = shipping().get()\n  let _ = shipping().bind()\n}", ["signups.shipping"])
+    let caller = defs.get("signups.caller")?
+    reads(app, caller, mut both, mut sites)?
+    assert sites.len() == 4 && sites[0].at.ends_with(":16") && sites[0].column == 11 && sites[2].at.ends_with(":17")
+    assert sites[1].operation == "secret_field" && both[0].decl.services == ["users"] && both[1].decl.services == ["users"]
+    define(mut defs, "line", 25, r##"fn line() -> str {
+    let _ = r#"${shipping().get().limit}"#
+    let _ = "$${shipping().get().limit}"
+    "got ${shipping().get().limit}, ${if true { "ok ${shipping().get().limit}" } else { "" }}"
+}"##, ["signups.shipping"])
+    reads(app, defs.get("signups.line")?, mut both, mut sites)?
+    assert sites.len() == 8 && sites[4].at.ends_with(":28") && sites[4].column == 12 && sites[6].at.ends_with(":28")
+    both[0].decl.service = "mail"
+    both[0].decl.scope = "service"
+    let .Err(e) = try reads(app, caller, mut both, mut sites) else { assert false; return }
+    assert e.message.contains("ENC0034")
+}

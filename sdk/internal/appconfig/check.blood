@@ -1,0 +1,142 @@
+namespace appconfig
+
+@derive(std.Json)
+pub struct Problem {
+    @std.Json(flatten)
+    pub diagnostic: Diagnostic,
+    pub environments: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Check {
+    pub checked: Vec<str> = [],
+    pub diagnostics: Vec<Problem> = [],
+    pub valid: bool = true,
+}
+
+fn Check.include(mut out: Check, label: str, diagnostics: [Diagnostic], wanted: Vec<str>) {
+    out.checked.push(label.clone())
+    for d in diagnostics {
+        if !wanted.is_empty() && !wanted.contains(d.config) { continue }
+        if !d.warning { out.valid = false }
+        let found = for i in 0..out.diagnostics.len() {
+            if out.diagnostics[i].diagnostic != d { continue }
+            if !out.diagnostics[i].environments.contains(label) { out.diagnostics[i].environments.push(label.clone()) }
+            break true
+        } else { false }
+        if !found { out.diagnostics.push(Problem { diagnostic: d.clone(), environments: [label.clone()] }) }
+    }
+}
+
+pub fn check(decls: [Decl], files: [File], selection: Option<Target>, wanted: Vec<str>) -> Check {
+    let out = Check {}
+    if selection is .Some(t) {
+        let label = if t.name.is_empty() { t.kind.clone() } else { "${t.kind}@${t.name}" }
+        out.include(label, resolve(decls, files, t).diagnostics, wanted)
+        return out
+    }
+    for kind in types() {
+        let t = Target { kind: kind.clone(), name: "", user: kind == "local" }
+        out.include(kind, resolve(decls, files, t).diagnostics, wanted)
+    }
+    let names: Vec<str> = []
+    for f in files {
+        if f.rank() != 2 || names.contains(f.overlay) || f.ext != "json" && f.ext != "toml" { continue }
+        for d in decls {
+            if d.kind == "config" && f.name == d.name { names.push(f.overlay.clone()); break }
+        }
+    }
+    names.sort()
+    for label in names {
+        let choices: Vec<Resolution> = []
+        for kind in ["development", "preview", "production"] {
+            choices.push(resolve(decls, files, Target { kind: kind.clone(), name: label[1..].clone(), user: false }))
+        }
+        let common: Vec<Diagnostic> = []
+        for d in choices[0].diagnostics {
+            if choices[1].diagnostics.contains(d) && choices[2].diagnostics.contains(d) { common.push(d.clone()) }
+        }
+        for config in choices[0].configs {
+            if choices.any({ r => r.configs.any({ c => c.key == config.key && c.valid }) }) ||
+                common.any({ d => d.config == config.key && !d.warning }) { continue }
+            for r in choices {
+                for d in r.diagnostics {
+                    if d.config == config.key && !common.contains(d) { common.push(d.clone()) }
+                }
+            }
+        }
+        sort_issues(mut common)
+        out.include(label, common, wanted)
+    }
+    out
+}
+
+pub fn defaulted(schema: std.json.Value, value: std.json.Value) -> Vec<str> {
+    let root = ref_target(schema, schema) ?? schema.clone()
+    let names: Vec<str> = []
+    let .Some(.Object { keys, values }) = root.get_view("properties") else { return names }
+    let required = std.json.decode<Vec<str>>((root.get("required") ?? std.json.Value.Null).encode()) ?? []
+    for i in 0..keys.len() {
+        if required.contains(keys[i]) || value.get_view(keys[i]).is_some() || values[i].get_view("x-encore-secret").is_some() { continue }
+        names.push(keys[i].clone())
+    }
+    names
+}
+
+pub fn find(decls: [Decl], key: str) -> Decl fails { Error } {
+    let names: Vec<str> = []
+    let matches: Vec<str> = []
+    let result: Option<Decl> = .None
+    for d in decls {
+        if d.kind != "config" { continue }
+        if d.key() == key { return d.clone() }
+        names.push(d.key())
+        if d.name == key { matches.push(d.key()); result = .Some(d.clone()) }
+    }
+    if matches.len() > 1 { fail error("multiple services declare `$key`; specify one of: ${std.text.join(matches, ", ")}") }
+    if names.is_empty() { fail error("the app declares no configs") }
+    result ?? fail error("no config `$key`: the app declares ${std.text.join(names, ", ")}")
+}
+
+priv fn transform(v: std.json.Value, whole: bool) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            if (try v.get("x-encore-secret")) is .Ok(.Str { value: name }) {
+                obj.push("not", empty())
+                obj.push("x-encore-secret", string(name))
+                obj.push("description", string("Read from the secret $name; config cannot set it."))
+            } else {
+                for i in 0..keys.len() {
+                    if !whole && keys[i] == "required" { continue }
+                    obj.push(keys[i], transform(values[i], whole))
+                }
+            }
+            obj.finish()
+        },
+        .List { items } => {
+            let result = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { result.push(transform(items[i], whole)) }
+            .List { items: move result }
+        },
+        _ => v.clone(),
+    }
+}
+
+pub fn editor_schema(d: Decl, whole: bool, url: str) -> std.json.Value {
+    let root = d.schema.clone()
+    if ref_target(d.schema, d.schema) is .Some(.Object { keys, values }) {
+        root = replace(root, r"$ref", .None)
+        for i in 0..keys.len() {
+            if root.get_view(keys[i]).is_none() { root = replace(root, keys[i], .Some(values[i].clone())) }
+        }
+    }
+    if field(root, "type") == "object" {
+        let directive = replace(empty(), "type", .Some(string("string")))
+        let properties = replace(root.get("properties") ?? empty(), r"$schema", .Some(directive))
+        root = replace(root, "properties", .Some(properties))
+    }
+    root = replace(root, "title", .Some(string("config ${d.key()}")))
+    root = replace(root, r"$id", .Some(string(url)))
+    transform(root, whole)
+}

@@ -34,7 +34,11 @@ priv struct Source {
 }
 
 @derive(std.Json)
-priv struct SourcePlan { source: Source }
+priv struct SourcePlan {
+    source: Source,
+    settings: Vec<appconfig.Decl> = [],
+    warnings: Vec<appconfig.Diagnostic> = [],
+}
 
 struct Scope { root: str, compiler: str, source: str, entry: str }
 
@@ -51,6 +55,8 @@ struct Plan {
     catalog: str,
     checked_revision: str = "",
     policy: apppolicy.Report = apppolicy.Report {},
+    settings: Vec<appconfig.Decl> = [],
+    warnings: Vec<appconfig.Diagnostic> = [],
 }
 
 fn Registration.policy(r: Registration) -> senketsu.pubsub.Policy {
@@ -182,7 +188,8 @@ fn parse_plan(scope: Scope, catalog: str) -> Plan fails { Error } {
         r.policy().check() ?? fail problem("invalid delivery policy")
     }
     Plan { root: root.clone(), compiler: compiler.clone(), source: source.clone(), app: graph.app.clone(),
-        mains, entry: entry.clone(), registrations: origins.source.registrations.clone(), topics, jobs, catalog: catalog.clone() }
+        mains, entry: entry.clone(), registrations: origins.source.registrations.clone(), topics, jobs, catalog: catalog.clone(),
+        settings: origins.settings.clone(), warnings: origins.warnings.clone() }
 }
 
 fn Plan.directory(plan: Plan, state: State, name: str) -> State needs { std.sys.Fs } fails { Error } {
@@ -192,10 +199,12 @@ fn Plan.directory(plan: Plan, state: State, name: str) -> State needs { std.sys.
 }
 
 fn Plan.current(plan: Plan) -> Plan needs { Host } fails { Error } {
+    let revision = plan.revision()?
     let catalog = discovery.cron_metadata(plan.compiler, plan.source) catch { e => fail problem(e.message) }
     let latest = parse_plan(Scope { root: plan.root.clone(), compiler: plan.compiler.clone(), source: plan.source.clone(),
         entry: plan.entry.clone() }, catalog)?
     if latest.identity() != plan.identity() { fail problem("application changed; use run new") }
+    latest.checked_revision = revision
     latest
 }
 
@@ -252,17 +261,29 @@ fn source_revision(root: str, source: str, binary: bool = false, skip: Vec<str> 
     let path = "$root/$source"
     if source.is_empty() || source.starts_with("/") || source.split("/").contains("..") ||
         (std.sys.Fs.resolve(path) ?? "") != std.path.normalize(path) { fail problem("invalid application source") }
+    let env_dirs = Set.new<str>()
+    let _ = env_dirs.insert(path.clone())
+    if appconfig.read_regular("$path/senketsu.app.json") is .Some(text) &&
+        (try apppolicy.document(text, "senketsu.app.json", true)) is .Ok(doc) &&
+        doc.value.get_view("services") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i].get_view("root") is .Some(.Str { value }) { let _ = env_dirs.insert("$path/$value") }
+        }
+    }
     let dirs: Vec<str> = [path]
     let inputs: Vec<str> = []
     let bad = problem("cannot read service sources")
     while !dirs.is_empty() {
         let dir = dirs.pop() ?? fail bad
-        for e in std.sys.Fs.list(dir) ?? fail bad {
+        let entries = std.sys.Fs.list(dir) ?? fail bad
+        let owns_env = env_dirs.contains(dir) || entries.any({ e => e.name == "senketsu.service.json" && e.kind is .File })
+        for e in entries {
             let dotenv = e.name == ".env" || e.name == ".env.local"
-            if e.name.starts_with(".") && !dotenv { continue }
+            if e.name.starts_with(".") && !(dotenv && owns_env) { continue }
             let path = "$dir/${e.name}"
             if skip.contains(path) { continue }
             if e.kind is .Dir { dirs.push(move path); continue }
+            if e.name.ends_with(".config.json") && appconfig.classify("", e.name).is_some() { continue }
             if binary && (e.name == "senketsu.app.json" || e.name == "senketsu.domain.json" || e.name == "senketsu.service.json") { continue }
             if !(e.kind is .File) || (!dotenv && !e.name.ends_with(".blood") && !e.name.ends_with(".json")) { continue }
             let contents = std.sys.Fs.read_regular_bounded_nofollow(path, 16_777_216) ?? fail bad

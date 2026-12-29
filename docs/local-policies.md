@@ -76,9 +76,16 @@ only read fields common to all of them.
 | `resource:pubsub_topic:signups` | `id`, `kind`, `name`, `domain`, `pubsub_topic.ordered`, `pubsub_topic.exactly_once` |
 | `resource:pubsub_subscription:signups.send-welcome` | `pubsub_subscription.topic`, `.service`, `.message_retention`, `.max_attempts` |
 | `resource:cron_job:review-signups` | `cron_job.service`, `.path`, `.schedule` |
+| `resource:config:configs.settings` | `config.scope`, `config.service`, `tags` |
+| `resource:secret:configs.ApiKey` | `secret.scope`, `secret.service`, `tags` |
 | `resource_link:users->pubsub_topic:signups` | `service`, `resource`, `access`, `operations`, `locations`, `crossing` |
 | `service_link:front->users` | `caller`, `callee`, `locations`, `crossing` |
 | `subscription_link:mailer->pubsub_topic:signups` | `service`, `topic`, `subscription`, `crossing` |
+
+Shared and global config and secret IDs omit the service qualifier. A config
+read also links its secret fields. Effective dotenv templates count as
+secret reads; `name()` and global availability don't add a grant. Neither
+values nor credentials belong in the policy model.
 
 Service links come from declared `calls` (or `clients`) and direct,
 compiler-identified `Catalog.resolve`/`Catalog.client` references with

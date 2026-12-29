@@ -1,0 +1,297 @@
+namespace discovery
+
+const CONFIG: str = "senketsu.config.Config"
+const SECRET: str = "senketsu.secrets.Secret"
+
+@derive(std.Json)
+struct EnvironmentRead { service: str, name: str, at: str, column: u64 }
+
+priv struct Scoped {
+    binding: Binding,
+    decl: appconfig.Decl,
+    fields: Vec<appconfig.SecretField> = [],
+}
+
+priv fn scoped_declaration(app: App, def: Definition, types: Map<str, Definition>, secret: bool) -> Scoped fails { Error } {
+    let s = source(def.caller, def.text)?
+    let sdk = if secret { SECRET } else { CONFIG }
+    let kind = if secret { "secret" } else { "config" }
+    let invalid = s.error("ENC0004: expected a typed zero-argument $kind declaration")
+    let _ = s.take("pub") || s.take("priv")
+    if !s.take("fn") || !def.caller.name.ends_with(".${s.word()?}") || !s.take("(") || !s.take(")") ||
+        !s.take("-") || !s.take(">") || s.path()? != sdk { fail invalid }
+    let shape = Shape { name: sdk.clone() }
+    if !secret {
+        s.expect("<")?
+        shape = s.shape(Map.new())?
+        s.expect(">")?
+    }
+    if !s.take("{") || s.path()? != "$sdk.new" { fail invalid }
+    if !secret && s.take("<") {
+        if s.shape(Map.new())?.label() != shape.label() { fail s.error("ENC0040: inconsistent config type") }
+        s.expect(">")?
+    }
+    s.expect("(")?
+    let at = s.at()
+    let token = s.tokens.get(s.pos) ?? fail invalid
+    let name = s.string_arg("ENC0003: $kind name must be a string literal")?
+    if !appconfig.valid_name(name, true) { fail problem("$at:${token.column}", "ENC0006: invalid $kind name") }
+    s.end_args("ENC0003: expected only a name")?
+    let scope = "service"
+    let tags: Vec<apppolicy.Tag> = []
+    let values = Map.new<str, str>()
+    let description: Option<str> = .None
+    let rules: Vec<Constraint> = []
+    while s.take(".") {
+        let option = s.word()?
+        let bad = "ENC0003: invalid $kind option `$option`"
+        if !def.edges.contains("$sdk.$option") || !s.take("(") { fail s.error(bad) }
+        match option {
+            "shared" | "global" => {
+                if scope != "service" { fail s.error("ENC0003: scope set more than once") }
+                scope = option.clone()
+            },
+            "tag" => tags.push(s.tag(app.root, mut values)?),
+            "description" if secret && description.is_none() => description = .Some(s.string_arg(bad)?),
+            "secret" | "pattern" | "min" | "max" | "min_items" | "max_items" | "min_len" | "max_len" if !secret => {
+                let path = s.string_arg(bad)?
+                s.expect(",")?
+                let loc = s.at()
+                let value = if option == "secret" || option == "pattern" {
+                    appconfig.string(s.string_arg(bad)?)
+                } else {
+                    let number = if s.take("-") { "-" } else { "" }
+                    while !s.is_next(",") && !s.is_next(")") && s.pos < s.tokens.len() {
+                        number.push(s.tokens[s.pos].text.replace("_", ""))
+                        s.pos += 1
+                    }
+                    for suffix in ["u8","u16","u32","u64","i8","i16","i32","i64","f32","f64"] {
+                        if number.ends_with(suffix) { number = number[..number.len() - suffix.len()].clone(); break }
+                    }
+                    std.json.Value.parse(number) ?? fail s.error("ENC0040: expected a number literal")
+                }
+                rules.push(Constraint { path, kind: option.clone(), value, at: loc })
+            },
+            _ => fail s.error(bad),
+        }
+        s.end_args(bad)?
+    }
+    if !s.take("}") || s.pos != s.tokens.len() { fail invalid }
+    let d = appconfig.Decl { kind: kind.clone(), name, scope, doc: doc_text(def.text) ?? (description ?? "") }
+    if d.scope == "service" {
+        let code = if secret { "ENC0031" } else { "ENC0039" }
+        d.service = app.owner(def.caller.file) ?? fail problem(at, "$code: $kind must be inside a service")
+        let .Some(c) = app.components.find({ c => c.name == d.service }) else { fail invalid }
+        if c.root != app.root { d.dir = std.path.relative(app.root, c.root) }
+        d.services = [d.service.clone()]
+    } else if d.scope == "global" { d.services = ["*"] }
+    if !secret {
+        d.schema = schema(types, shape, rules, d.doc, at)?
+        if d.doc.is_empty() { d.doc = appconfig.field(d.schema, "description") }
+    }
+    let resource = Resource { kind: d.kind.clone(), name: d.name.clone(), service: d.service.clone(),
+        detail: d.scope.clone(), secret_scope: if secret && d.scope != "service" { d.scope.clone() } else { "" } }
+    let binding = Binding { symbol: def.caller.name.clone(), at, column: token.column, service: d.service.clone(),
+        payload: shape.label(), resource, tags, doc: d.doc.clone() }
+    let fields = appconfig.secret_fields(d.schema)
+    Scoped { decl: d, binding, fields }
+}
+
+priv fn declared(rows: [Scoped], key: str, service: str, kind: str) -> Option<u64> {
+    for i in 0..rows.len() {
+        let d = rows[i].decl
+        if d.kind == kind && d.name == key && (d.service.is_empty() || d.service == service) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_site(mut rows: Vec<Scoped>, index: u64, service: str, site: Site, mut sites: Vec<Site>) fails { Error } {
+    let d = rows[index].decl.clone()
+    if d.scope == "global" { return }
+    if service.is_empty() || !d.service.is_empty() && service != d.service {
+        fail problem("${site.at}:${site.column}", "ENC0034: cannot read ${d.kind} `${d.key()}` from this service")
+    }
+    if !d.services.contains(service) { rows[index].decl.services.push(service.clone()) }
+    let access = site.clone()
+    access.service = service.clone()
+    access.kind = d.kind.clone()
+    access.name = d.name.clone()
+    access.binding = rows[index].binding.symbol.clone()
+    sites.push(move access)
+    if d.kind != "config" { return }
+    for f in rows[index].fields.clone() {
+        let .Some(target) = declared(rows, f.name, service, "secret") else { fail problem(site.at, "ENC0036: unknown secret") }
+        let dependency = site.clone()
+        dependency.operation = "secret_field"
+        read_site(mut rows, target, service, dependency, mut sites)?
+    }
+}
+
+priv fn reads(app: App, def: Definition, mut rows: Vec<Scoped>, mut sites: Vec<Site>) fails { Error } {
+    if !rows.any({ r => def.edges.contains(r.binding.symbol) }) { return }
+    let s = source(def.caller, def.text, true)?
+    let owner = app.owner(def.caller.file) ?? ""
+    let seen = Set.new<str>()
+    for i in 0..s.tokens.len() {
+        if !ident(s.tokens[i].text.byte(0)) || i > 0 && s.tokens[i - 1].text == "." { continue }
+        s.pos = i
+        let path = s.path() ?? continue
+        if s.is_next("=") || s.is_next(":") { continue }
+        let direct = s.take("(") && s.take(")")
+        let first = std.text.split_once(def.text, "\n") ?? continue
+        let prefix = if first.before.starts_with("namespace ") && first.before.ends_with(";") {
+            first.before[10..first.before.len() - 1].clone()
+        } else { "" }
+        let symbol = if path.contains(".") || prefix.is_empty() { s.qualified(path)? } else { "$prefix.$path" }
+        if !def.edges.contains(symbol) { continue }
+        for j in 0..rows.len() {
+            if rows[j].binding.symbol != symbol { continue }
+            let _ = seen.insert(symbol.clone())
+            let secret = rows[j].decl.kind == "secret"
+            let helper = if secret { "set_secret" } else { "set_config" }
+            if direct && i >= 6 && s.tokens[i - 1].text == "(" && s.tokens[i - 2].text == helper &&
+                s.tokens[i - 3].text == "." && s.tokens[i - 4].text == "testing" && s.tokens[i - 5].text == "." &&
+                s.tokens[i - 6].text == "senketsu" && s.is_next(",") { break }
+            let operation = if direct && s.take(".") { s.word()? } else { "" }
+            let token = s.tokens[i]
+            let valid = if secret { operation == "value" || operation == "try_value" }
+                else { operation == "get" || operation == "on_change" || operation == "bind" || operation == "subscribe" }
+            if (!valid && operation != "name") || !s.is_next("(") {
+                fail problem("${def.caller.file}:${token.line}:${token.column}", "ENC0034: call a method directly on $symbol()")
+            }
+            if operation == "name" { break }
+            let access = Site { service: "", kind: "", name: "", binding: "", action: "read", operation,
+                at: "${def.caller.file}:${token.line}", column: token.column, caller: def.caller.name.clone() }
+            read_site(mut rows, j, owner, access, mut sites)?
+            break
+        }
+    }
+    for row in rows {
+        if def.edges.contains(row.binding.symbol) && !seen.contains(row.binding.symbol) {
+            fail problem(def.caller.at(), "ENC0034: cannot locate a direct use of ${row.binding.symbol}()")
+        }
+    }
+}
+
+priv fn origins(app: App, service: str, env: appconfig.Environment, mut report: Report) {
+    let keys = env.entries.keys()
+    keys.sort()
+    for name in keys {
+        if appconfig.reserved(name) { continue }
+        let .Some(entry) = env.entries.lookup(name) else { continue }
+        report.dotenv.push(EnvironmentRead { name: name.clone(), service: service.clone(),
+            at: "${app.root}/${entry.file}:${entry.line}", column: 1 })
+    }
+}
+
+priv fn variables(app: App, mut report: Report, mut rows: Vec<Scoped>, mut sites: Vec<Site>)
+    needs { std.sys.Fs } fails { Error } {
+    let base = appconfig.directory(app.root, "") catch { e => fail Error { message: e.message } }
+    report.warnings = base.warnings.clone()
+    origins(app, "", base, mut report)
+    let missing = Map.new<str, Vec<str>>()
+    for c in app.components {
+        let dir = if c.root == app.root { "" } else { std.path.relative(app.root, c.root) }
+        let local = if dir.is_empty() { appconfig.Environment {} }
+            else { appconfig.directory(app.root, dir) catch { e => fail Error { message: e.message } } }
+        for w in local.warnings { report.warnings.push(w.clone()) }
+        origins(app, c.name, local, mut report)
+        let combined = local.over(base)
+        let keys = combined.entries.keys()
+        keys.sort()
+        for key in keys {
+            if appconfig.reserved(key) { continue }
+            let .Some(entry) = combined.entries.lookup(key) else { continue }
+            for part in entry.parts {
+                let .Secret(name) = part else { continue }
+                let at = "${app.root}/${entry.file}:${entry.line}"
+                let .Some(target) = declared(rows, name, c.name, "secret") else {
+                    let message = "$at:1: ENC0063: `$key` references unknown secret `$name` for"
+                    let services = missing.remove(message) ?? []
+                    if !services.contains(c.name) { services.push(c.name.clone()) }
+                    missing.insert(message, services)
+                    continue
+                }
+                let site = Site { service: "", kind: "", name: "", action: "read", binding: "", operation: "dotenv",
+                    at, column: 1, caller: key.clone() }
+                read_site(mut rows, target, c.name, site, mut sites)?
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let messages: Vec<str> = []
+        for (message, services) in missing.entries() { messages.push("$message ${std.text.join(services, ", ")}") }
+        messages.sort()
+        fail Error { message: std.text.join(messages, "\n") }
+    }
+    for file in app.sources {
+        let service = app.owner(file) ?? ""
+        let text = appconfig.read_regular(file) ?? fail problem(file, "cannot read app source")
+        if !text.contains("Env") { continue }
+        let caller = Caller { name: service.clone(), file: file.clone(), kind: "file", line: 1 }
+        let s = source(caller, "\n$text", true)?
+        for i in 0..s.tokens.len() {
+            s.pos = i
+            if !s.take("std") || !s.take(".") || !s.take("sys") || !s.take(".") || !s.take("Env") || !s.take(".") ||
+                !(s.take("var") || s.take("var_bytes")) || !s.take("(") { continue }
+            let name = s.string_arg("") ?? continue
+            if !s.is_next(")") && !s.is_next(",") { continue }
+            let token = s.tokens[i]
+            report.env_reads.push(EnvironmentRead { service: service.clone(), name, at: "$file:${token.line - 1}", column: token.column })
+        }
+    }
+}
+
+fn add_settings(compiler: str, app: App, defs: Map<str, Definition>, mut report: Report, located: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let names = defs.keys()
+    names.sort()
+    let rows: Vec<Scoped> = []
+    let types = Map.new<str, Definition>()
+    for name in names {
+        let .Some(def) = defs.lookup(name) else { continue }
+        let secret = def.edges.contains("$SECRET.new")
+        if !secret && !def.edges.contains("$CONFIG.new") { continue }
+        if !secret && types.is_empty() { types = type_bodies(compiler, app)? }
+        let row = scoped_declaration(app, def, types, secret)?
+        for prev in rows {
+            if prev.decl.kind == row.decl.kind && prev.decl.name == row.decl.name &&
+                (prev.decl.scope != row.decl.scope || prev.decl.service == row.decl.service) {
+                fail problem(row.binding.at, "ENC0005: duplicate or conflicting scope, first declared at ${prev.binding.at}")
+            }
+        }
+        rows.push(move row)
+    }
+    rows.sort_by_key({ r => (r.decl.kind.clone(), r.decl.service.clone(), r.decl.name.clone()) })
+    for row in rows {
+        for f in row.fields {
+            if !rows.any({ r => r.decl.kind == "secret" && r.decl.scope == row.decl.scope &&
+                r.decl.name == f.name && row.decl.service == r.decl.service }) {
+                fail problem(row.binding.at, "ENC0036: ${row.decl.key()} requires secret `${f.name}` of the same scope")
+            }
+        }
+    }
+    let sites: Vec<Site> = []
+    for name in names {
+        if defs.lookup(name) is .Some(def) { reads(app, def, mut rows, mut sites)? }
+    }
+    variables(app, mut report, mut rows, mut sites)?
+    let bindings = report.bindings.clone() ?? []
+    let all = report.sites.clone() ?? []
+    for row in move rows {
+        row.decl.services.sort()
+        report.resources.push(row.binding.resource.clone())
+        report.settings.push(move row.decl)
+        if located { bindings.push(move row.binding) }
+    }
+    for site in move sites {
+        if !report.uses.any({ u => u.service == site.service && u.kind == site.kind && u.name == site.name && u.action == site.action }) {
+            report.uses.push(Grant { service: site.service.clone(), kind: site.kind.clone(), name: site.name.clone(), action: "read" })
+        }
+        if located { all.push(move site) }
+    }
+    if located { report.bindings = .Some(bindings); report.sites = .Some(all) }
+    else { report.env_reads = []; report.dotenv = [] }
+    report.uses.sort_by_key({ u => "${u.service}:${u.kind}:${u.name}:${u.action}" })
+    report.resources.sort_by_key({ r => "${r.kind}:${r.name}:${r.detail}:${r.service}" })
+}
