@@ -69,7 +69,8 @@ protected route itself, not on the presence of an optional credential.
   A failed decision commits none of them. Never put secrets in attributes.
   Only unprotected server roots accept them: 32 keys, 128-byte printable
   names, 1,024-byte texts, finite floats, integers and booleans, no
-  framework namespaces. Trace, routing, framing, browser policy and private
+  framework namespaces. `Telemetry.Redacted` also strips these attributes
+  when installed closest to the handler. Trace, routing, framing, browser policy and private
   metadata headers cannot be edited. The legacy strict adapter is separate.
 * Each request or response hook has a fresh five-second budget by default.
   `with_timeout` cancels cooperative waits and a monotonic check discards

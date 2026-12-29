@@ -87,7 +87,7 @@ receiver. Neither the proofs nor the fixture certify an arbitrary collector.
 | telemetry-journal-totals | sdk/trace.blood:165 | Every completion, including background, unsampled and unretained work, contributes once to count and duration, and only statuses at least 500 increment errors. |
 | telemetry-journal-bytes | sdk/trace.blood:201 | Reported trace bytes equal the serialized lengths of retained records only, excluding array delimiters and evictions. |
 | telemetry-structural-projection | sdk/export/structural.blood:38 | Structural JSON preserves links, timing and outcomes but only permits validated service and allowlisted method and kind text, never routes, names, details or resources. |
-| telemetry-structural-sink | sdk/export/structural.blood:74 | Structural telemetry attempts one stdout line per sampled segment only and exposes neither recent records nor metrics, even on write failure. |
+| telemetry-structural-sink | sdk/export/structural.blood:75 | Structural telemetry attempts one stdout line per sampled segment only and exposes neither recent records nor metrics, even on write failure. |
 | telemetry-redacted-trace | sdk/export/structural.blood:54 | Redaction strips paths, custom names, resources, details and arbitrary method, kind and span-service text while preserving IDs, links, timing, sampling and outcomes. |
 | telemetry-redacted-scope | sdk/export/README.md:52 | Redacted development mode covers both gateway and captured worker telemetry without mutating live data or suppressing wrapped metric reads. |
 | telemetry-otlp-delegation | sdk/export/otlp.blood:58 | The OTLP wrapper passes every original segment once to its underlying telemetry and preserves recent and metric reads regardless of export eligibility. |

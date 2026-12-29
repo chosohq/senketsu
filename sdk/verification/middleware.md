@@ -33,6 +33,7 @@ or process trap is not a recoverable callback error.
 | middleware-edits | sdk/routing/middleware/views.blood:45 | Replace, append and delete in order on a staged copy; a forbidden or malformed later operation cannot commit any earlier edit. |
 | middleware-reply | sdk/routing/middleware/views.blood:167 | Permit a final status with either a valid structured error or raw bytes, rejecting illegal combinations and protected headers. |
 | middleware-attributes | sdk/routing/middleware/attributes.blood:19 | Preserve typed values with bounded count and lengths, replacing repeated keys without overwriting framework attributes. |
+| middleware-redaction | sdk/export/structural.blood:58 | Explicit redaction removes all four gateway attribute types from a previously unprotected request before downstream storage and export. |
 | middleware-admission | sdk/routing/middleware/chain.blood:3 | A limited request hook refuses excess work without incrementing its count, and each admitted permit can be released exactly once. |
 | middleware-context | sdk/routing/middleware/views.blood:20 | Set and clear typed fields in order and reject aggregate overflow without changing the committed snapshot. |
 | middleware-state | sdk/routing/middleware/api.blood:251 | Request IDs isolate insertions, replacements and removals. A removed value stays absent without affecting the other request. |
