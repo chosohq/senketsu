@@ -1,0 +1,52 @@
+namespace senketsu
+
+priv layer EarlyProbe: gateway.Middleware {
+    fn on_request(name: str, _request: gateway.RequestView, mut _ctx: Context) -> Result<gateway.Decision, gateway.HookError> {
+        if name == "deny" { return .Ok(gateway.reject("permission_denied", "no")) }
+        .Ok(.Continue(gateway.Continue { attributes: [gateway.Attribute { key: "plan", value: .Text("private-plan") }] }))
+    }
+    fn on_response(name: str, _id: u64, _response: gateway.ResponseView, _ctx: Context)
+        -> Result<Vec<gateway.HeaderEdit>, gateway.HookError> {
+        .Ok([.Add { name: "X-Observer", value: name.clone() }])
+    }
+}
+
+priv fn observe_response(chain: GatewayChain) -> http.Response
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, gateway.Middleware, Application, Telemetry } {
+    provide { Gateway.Hosted(chain) } { http.call(.Get, "/public/7") }
+}
+
+priv fn early_observation() -> (http.Response, str)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { InvalidPlan } {
+    provide { EarlyProbe, RecordingApp, Telemetry.Local } {
+        let plan = recording_plan()
+        plan.services[1].recording = .None
+        let table = plan.gateway([GatewayRule { service: "library", path: "/public/{id}", rewrite: "/books/{id}" }])?
+        let first = candidate("first", .All([]))
+        first.hooks.response = true
+        let deny = candidate("deny", .All([]))
+        deny.hooks.response = true
+        let later = candidate("later", .All([]))
+        later.hooks.response = true
+        let observer = gateway.Registration { name: "observer", hooks: gateway.Hooks { response: true } }
+        let chain = table.middleware([move first, move deny, move later, move observer])?
+        defer chain.release()
+        let response = observe_response(chain)
+        (move response, Telemetry.recent())
+    }
+}
+
+test "gateway middleware early response honors response-only observers" {
+    let (response, _) = provide { std.sys.Host, std.tasks.PoolTasks } { early_observation()? }
+    assert response.status == 403
+    assert response.headers.contains("observer\r\n")
+    assert response.headers.contains("first\r\n")
+    assert !response.headers.contains("deny\r\n") && !response.headers.contains("later\r\n")
+    assert response.headers.find("observer")? < response.headers.find("first")?
+}
+
+test "gateway middleware early response excludes forward attributes" {
+    let (response, recorded) = provide { std.sys.Host, std.tasks.PoolTasks } { early_observation()? }
+    assert response.status == 403
+    assert !recorded.contains("private-plan")
+}

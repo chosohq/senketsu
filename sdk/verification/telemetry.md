@@ -52,16 +52,16 @@ receiver. Neither the proofs nor the fixture certify an arbitrary collector.
 
 | Rule | Source | Safety contract |
 | --- | --- | --- |
-| telemetry-trace-seed | sdk/trace.blood:62 | Starting a segment fails on random-source failure, a seed other than 24 bytes or a resulting zero trace ID. |
-| telemetry-trace-parent | sdk/trace.blood:64 | A valid parent supplies the trace ID, root parent and sampling bit; absent or invalid parents start a sampled local trace without a parent. |
-| telemetry-trace-root | sdk/trace.blood:73 | Starting a context creates a server root except for SUB and RELAY, which create consumer roots. |
-| telemetry-span-ancestry | sdk/trace.blood:105 | Each recorded span gets a distinct nonzero 16-hex-digit segment-local ID and links to the active parent; end closes in reverse order. |
-| telemetry-active-parent | sdk/trace.blood:86 | The outbound traceparent identifies the active recorded span and preserves sampling, or is empty with no active span. |
-| telemetry-span-limit | sdk/trace.blood:101 | A context records at most 128 spans including its root; ending skipped operations cannot close a recorded span. |
-| telemetry-text-limits | sdk/trace.blood:110 | Clip on UTF-8 boundaries to 63 service, 16 method, 512 pattern, 32 kind, 160 name, 128 resource and 1024 detail bytes. |
-| telemetry-span-time | sdk/trace.blood:134 | Segment offsets and durations use elapsed monotonic microseconds, saturating backwards intervals at zero. |
-| telemetry-span-finish | sdk/trace.blood:138 | Finish preserves completed outcomes, fails unfinished children and sets the segment status and root success from status below 400. |
-| telemetry-context-log | sdk/trace.blood:121 | A context log records a completed info span of kind log under the active span without changing the enclosing operation. |
+| telemetry-trace-seed | sdk/trace.blood:64 | Starting a segment fails on random-source failure, a seed other than 24 bytes or a resulting zero trace ID. |
+| telemetry-trace-parent | sdk/trace.blood:66 | A valid parent supplies the trace ID, root parent and sampling bit; absent or invalid parents start a sampled local trace without a parent. |
+| telemetry-trace-root | sdk/trace.blood:75 | Starting a context creates a server root except for SUB and RELAY, which create consumer roots. |
+| telemetry-span-ancestry | sdk/trace.blood:107 | Each recorded span gets a distinct nonzero 16-hex-digit segment-local ID and links to the active parent; end closes in reverse order. |
+| telemetry-active-parent | sdk/trace.blood:88 | The outbound traceparent identifies the active recorded span and preserves sampling, or is empty with no active span. |
+| telemetry-span-limit | sdk/trace.blood:103 | A context records at most 128 spans including its root; ending skipped operations cannot close a recorded span. |
+| telemetry-text-limits | sdk/trace.blood:112 | Clip on UTF-8 boundaries to 63 service, 16 method, 512 pattern, 32 kind, 160 name, 128 resource and 1024 detail bytes. |
+| telemetry-span-time | sdk/trace.blood:136 | Segment offsets and durations use elapsed monotonic microseconds, saturating backwards intervals at zero. |
+| telemetry-span-finish | sdk/trace.blood:140 | Finish preserves completed outcomes, fails unfinished children and sets the segment status and root success from status below 400. |
+| telemetry-context-log | sdk/trace.blood:123 | A context log records a completed info span of kind log under the active span without changing the enclosing operation. |
 | telemetry-field-name | sdk/fields.blood:18 | Accept field names of 1–63 bytes starting with a lowercase letter, then lowercase letters, digits or internal hyphens, excluding the senketsu- prefix. |
 | telemetry-field-codec | sdk/fields.blood:41 | Field values round-trip as unpadded base64url JSON; reject malformed encoding, invalid UTF-8 and incompatible typed JSON. |
 | telemetry-field-size | sdk/fields.blood:19 | Encode and decode enforce the encoded-value limit of 4096 bytes, reduced to 1024 for message fields. |
@@ -74,23 +74,23 @@ receiver. Neither the proofs nor the fixture certify an arbitrary collector.
 | telemetry-safe-inputs | docs/design.md:9 | Framework-generated spans use route and SQL templates, not private path parameters, query values, authorization headers, bodies or SQL arguments. |
 | telemetry-policy-catalog | sdk/export/recording.blood:59 | Reject wrong service, duplicate operation names or targets, undeclared routes, oversized policies and malformed projection trees when validating a catalog. |
 | telemetry-policy-target | sdk/export/recording.blood:77 | Match the service, method and full destination template before clipping; ambiguous or missing matches in a protected service grant no payload visibility. |
-| telemetry-policy-text | sdk/trace.blood:107 | Protected spans retain structural kinds, ancestry, timing and outcomes, not caller-provided service, names, resource, detail or free-form log messages. |
+| telemetry-policy-text | sdk/trace.blood:109 | Protected spans retain structural kinds, ancestry, timing and outcomes, not caller-provided service, names, resource, detail or free-form log messages. |
 | telemetry-policy-copy | sdk/export/recording.blood:90 | Explicit JSON copies mask marked subtrees and repeated array elements in the selected direction while retaining declared safe siblings and leaving input bytes unchanged. |
 | telemetry-policy-withhold | sdk/export/recording.blood:130 | Withhold malformed JSON, unknown fields, duplicate traversed keys, shape mismatches, input above 64 KiB and projections exceeding 1024 bytes, never a raw or partial fallback. |
 | telemetry-policy-limits | sdk/export/recording.blood:139 | No JSON log span without a policy and direction shape, on a sensitive endpoint or after 128 spans; skipped logs do not change the active span. |
-| telemetry-policy-sinks | sdk/trace.blood:75 | Gateway replies retain original bytes and metadata; journal, structural and OTLP projections exclude marked values, with stricter redaction still removing all details. |
+| telemetry-policy-sinks | sdk/trace.blood:77 | Gateway replies retain original bytes and metadata; journal, structural and OTLP projections exclude marked values, with stricter redaction still removing all details. |
 | telemetry-policy-miss | sdk/export/recording.blood:160 | An unresolved or ambiguous protected target emits no path or OTLP route, and uses the method alone or HTTP for an unknown method as its span name. |
 | telemetry-policy-consumer | sdk/export/recording.blood:174 | Delivery.context joins both initial and repeat claims to the publish span using the subscription name, not the message body, fields, attributes, ordering key or application text. |
 | telemetry-policy-backpressure | sdk/export/recording_flow_tests.blood:128 | Queue overflow, failed flush and recovery never expose protected input in the journal or OTLP bytes, including the rejected batch. |
-| telemetry-journal-oversize | sdk/trace.blood:167 | An encoded segment over 256 KiB is not retained and cannot evict existing records. |
-| telemetry-journal-retention | sdk/trace.blood:168 | Each local journal retains the newest eligible records first, evicting oldest records until both 200 entries and 2 MiB fit. |
-| telemetry-journal-totals | sdk/trace.blood:163 | Every completion, including background, unsampled and unretained work, contributes once to count and duration, and only statuses at least 500 increment errors. |
-| telemetry-journal-bytes | sdk/trace.blood:199 | Reported trace bytes equal the serialized lengths of retained records only, excluding array delimiters and evictions. |
+| telemetry-journal-oversize | sdk/trace.blood:169 | An encoded segment over 256 KiB is not retained and cannot evict existing records. |
+| telemetry-journal-retention | sdk/trace.blood:170 | Each local journal retains the newest eligible records first, evicting oldest records until both 200 entries and 2 MiB fit. |
+| telemetry-journal-totals | sdk/trace.blood:165 | Every completion, including background, unsampled and unretained work, contributes once to count and duration, and only statuses at least 500 increment errors. |
+| telemetry-journal-bytes | sdk/trace.blood:201 | Reported trace bytes equal the serialized lengths of retained records only, excluding array delimiters and evictions. |
 | telemetry-structural-projection | sdk/export/structural.blood:38 | Structural JSON preserves links, timing and outcomes but only permits validated service and allowlisted method and kind text, never routes, names, details or resources. |
-| telemetry-structural-sink | sdk/export/structural.blood:74 | Structural telemetry attempts one stdout line per sampled segment only and exposes neither recent records nor metrics, even on write failure. |
+| telemetry-structural-sink | sdk/export/structural.blood:75 | Structural telemetry attempts one stdout line per sampled segment only and exposes neither recent records nor metrics, even on write failure. |
 | telemetry-redacted-trace | sdk/export/structural.blood:54 | Redaction strips paths, custom names, resources, details and arbitrary method, kind and span-service text while preserving IDs, links, timing, sampling and outcomes. |
 | telemetry-redacted-scope | sdk/export/README.md:52 | Redacted development mode covers both gateway and captured worker telemetry without mutating live data or suppressing wrapped metric reads. |
-| telemetry-otlp-delegation | sdk/export/otlp.blood:58 | The OTLP wrapper passes every original segment once to its underlying telemetry and preserves recent and metric reads regardless of export eligibility. |
+| telemetry-otlp-delegation | sdk/export/otlp.blood:59 | The OTLP wrapper passes every original segment once to its underlying telemetry and preserves recent and metric reads regardless of export eligibility. |
 | telemetry-otlp-eligibility | sdk/export/otlp.blood:14 | Unsampled or invalid trace IDs and invalid span or nonempty parent IDs consume no queue capacity or counters; a bad span does not discard valid siblings. |
 | telemetry-otlp-time | sdk/export/otlp.blood:23 | Convert millisecond bases and microsecond offsets and durations to exact nanoseconds, skipping negative bases and unrepresentable timestamps before enqueue. |
 | telemetry-otlp-identity | sdk/export/otlp_tests.blood:57 | Exported spans retain trace, span and parent IDs, with remote parent set only for a parented segment root, plus mapped kind and success status. |

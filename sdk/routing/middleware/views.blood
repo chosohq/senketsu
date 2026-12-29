@@ -1,0 +1,194 @@
+namespace senketsu
+
+pub struct GatewayField {
+    priv name: str,
+    priv value: Option<str>,
+    priv pubsub: bool,
+}
+
+pub fn RequestField.assign<T: std.Json>(field: RequestField<T>, value: T) -> GatewayField fails { gateway.HookError } {
+    let encoded = std.enc.base64_str(std.json.encode(value), .UrlNoPad)
+    let _ = field.decode(encoded) ?? fail .Invalid
+    GatewayField { name: field.name.clone(), value: .Some(move encoded), pubsub: field.pubsub }
+}
+
+pub fn RequestField.unset<T: std.Json>(field: RequestField<T>) -> GatewayField fails { gateway.HookError } {
+    if !valid_name(field.name, "field") || field.name.starts_with("senketsu-") { fail .Invalid }
+    GatewayField { name: field.name.clone(), value: .None, pubsub: false }
+}
+
+priv fn middleware_fields(mut fields: Vec<FieldValue>, changes: Vec<GatewayField>) fails { gateway.HookError } {
+    for change in changes {
+        fields.retain { field => field.name != change.name }
+        if change.value is .Some(value) {
+            fields.push(FieldValue { name: change.name.clone(), value: value.clone(), pubsub: change.pubsub })
+        }
+    }
+    if fields.len() > 64 { fail .Invalid }
+    let size: u64 = 0
+    for field in fields { size += field.value.len() }
+    if size > 8192 { fail .Invalid }
+}
+
+priv fn middleware_editable(name: str, value: str) -> bool {
+    if !http.is_valid_header(name, value) || middleware_private(name) { return false }
+    let key = std.text.ascii_lower_str(name).replace("_", "-")
+    if key.starts_with("x-trace-") || key.starts_with("access-control-") { return false }
+    match key {
+        "traceparent" | "tracestate" | "content-length" | "transfer-encoding" | "connection"
+        | "keep-alive" | "proxy-connection" | "te" | "trailer" | "upgrade" | "host" | "origin"
+        | "sec-fetch-site" | "expect" => false
+        _ => true
+    }
+}
+
+priv fn middleware_edits(mut headers: http.ClientHeaders, edits: Vec<gateway.HeaderEdit>) fails { gateway.HookError } {
+    for edit in edits {
+        match edit {
+            .Set { name, value } | .Add { name, value } => {
+                if !middleware_editable(name, value) { fail .Invalid }
+                if edit is .Set { .. } {
+                    headers.set(name, value) ?? fail .Invalid
+                } else { headers.append(name, value) ?? fail .Invalid }
+            }
+            .Remove(name) => {
+                if !middleware_editable(name, "") { fail .Invalid }
+                headers.remove(name)
+            }
+        }
+    }
+}
+
+priv fn middleware_headers(raw: [u8], public_request: bool) -> http.ClientHeaders fails { gateway.HookError } {
+    let result = http.ClientHeaders.new()
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), '\r')
+        let colon = std.bytes.find_byte(raw, at, end, ':')
+        if colon >= end || end + 1 >= raw.len() || raw[end + 1] != '\n' { fail .Invalid }
+        let name = std.bytes.to_str(raw[at..colon]) ?? fail .Invalid
+        if !public_request || !middleware_private(name) {
+            let lo = colon + 1
+            let hi = end
+            while lo < hi && (raw[lo] == ' ' || raw[lo] == '\t') { lo += 1 }
+            while hi > lo && (raw[hi - 1] == ' ' || raw[hi - 1] == '\t') { hi -= 1 }
+            result.append_bytes(name, raw[lo..hi]) ?? fail .Invalid
+        }
+        at = end + 2
+    }
+    result
+}
+
+priv fn middleware_replace_headers(mut req: http.Request, headers: http.ClientHeaders) -> bool {
+    let start = req.rx.len()
+    for pair in headers.entries() {
+        if req.rx.len() + pair.name.len() + pair.value.len() + 4 > std.u32.MAX.to_u64() { return false }
+        req.rx.push_str(pair.name)
+        req.rx.push_str(": ")
+        req.rx.push_bytes(pair.value)
+        req.rx.push_str("\r\n")
+    }
+    req.head.headers = std.bytes.Span { off: start.to_u32(), len: (req.rx.len() - start).to_u32() }
+    req.head.header_count = headers.len().to_u32()
+    req.head.header_mask = 0xff
+    true
+}
+
+priv fn middleware_header_pairs(headers: http.ClientHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in headers.entries() {
+        if middleware_private(pair.name) { continue }
+        out.push((std.text.ascii_lower_str(pair.name), std.text.from_utf8_lossy(pair.value)))
+    }
+    out
+}
+
+priv fn middleware_query(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for item in query.split("&") {
+        if item.is_empty() { continue }
+        let sep = item.find("=") ?? item.len()
+        let key: str = ""
+        let value: str = ""
+        std.enc.push_percent_decode_form_lossy(mut key, item[..sep])
+        if sep < item.len() { std.enc.push_percent_decode_form_lossy(mut value, item[sep + 1..]) }
+        out.push((move key, move value))
+    }
+    out
+}
+
+priv fn middleware_cookies(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let values: Vec<(str, str)> = []
+    for (name, value) in pairs {
+        if name == "cookie" {
+            for cookie in move gateway.cookies(value) { values.push(move cookie) }
+        }
+    }
+    values
+}
+
+priv fn middleware_read(pairs: Vec<(str, str)>, names: Vec<str>, header: bool = false) -> Vec<(str, str)> {
+    if names.contains("*") { return pairs.clone() }
+    let out: Vec<(str, str)> = []
+    for (name, value) in pairs {
+        if (header && names.any({ key => key.eq_ignore_ascii_case(name) })) || (!header && names.contains(name)) {
+            out.push((name.clone(), value.clone()))
+        }
+    }
+    out
+}
+
+priv fn middleware_probe(req: http.Request, headers: http.ClientHeaders) -> MiddlewareProbe {
+    let path: str = ""
+    std.enc.push_percent_decode_lossy(mut path, std.text.from_utf8_lossy(req.path()))
+    let pairs = middleware_header_pairs(headers)
+    let cookies = middleware_cookies(pairs)
+    MiddlewareProbe {
+        method: http.method_name(req.method()), path: middleware_segments(path), headers: move pairs,
+        query: middleware_query(std.text.from_utf8_lossy(req.query())), cookies,
+    }
+}
+
+priv fn middleware_view(id: u64, plan: HostedPlan, req: http.Request, probe: MiddlewareProbe, ctx: Context,
+    reads: gateway.Reads, hooks: gateway.Hooks) -> gateway.RequestView {
+    let route = plan.routes[req.route_id.to_u64()]
+    let params: Vec<(str, str)> = []
+    for i in 0..route.captures.len() { params.push((route.captures[i].name.clone(), req.param(i) ?? "")) }
+    let fields: Vec<(str, str)> = []
+    for field in ctx.fields { fields.push((field.name.clone(), field.value.clone())) }
+    gateway.RequestView {
+        id, gateway: plan.name.clone(), service: route.rule.service.clone(), route: route.rule.path.clone(),
+        method: probe.method.clone(), path: std.text.from_utf8_lossy(req.path()), host: req.header("Host"),
+        params, headers: middleware_read(probe.headers, reads.headers, true), query: middleware_read(probe.query, reads.query),
+        cookies: middleware_read(probe.cookies, reads.cookies), traceparent: ctx.traceparent(), context: move fields, hooks,
+    }
+}
+
+priv fn middleware_reply(rejection: gateway.Rejection) -> http.Response fails { gateway.HookError } {
+    if rejection.status < 200 || rejection.status > 599 { fail .Invalid }
+    let result = http.Response.empty(rejection.status)
+    for header in rejection.headers {
+        if !middleware_editable(header.name, header.value) { fail .Invalid }
+        let reply = std.mem.replace(mut result, http.Response.empty(500))
+        result = reply.with_added_header(header.name, header.value)
+    }
+    if rejection.code is .Some(code) {
+        if gateway.error_status(code).is_none() || rejection.body.is_some() { fail .Invalid }
+        result.content_type = "application/json"
+        let message = std.json.encode(rejection.message)
+        result.body = .Text("{\"code\":\"$code\",\"message\":$message,\"details\":null}")
+    } else if rejection.body is .Some(bytes) {
+        result.body = .Bytes(bytes.clone())
+    }
+    result
+}
+
+priv fn middleware_failure(error: gateway.HookError) -> http.Response {
+    let busy = error is .Overloaded || error is .TimedOut
+    let rejected = if busy {
+        gateway.Rejection { status: 503, code: .Some("unavailable"), message: "the service is currently unavailable" }
+    } else {
+        gateway.Rejection { status: 500, code: .Some("internal"), message: "an internal error occurred" }
+    }
+    middleware_reply(rejected) ?? http.Response.status(500)
+}

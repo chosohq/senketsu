@@ -1,0 +1,460 @@
+namespace hello
+
+priv fn middleware_plan() -> senketsu.GatewayPlan fails { senketsu.InvalidPlan } {
+    let c = catalog()
+    c.gateways = .Some([senketsu.GatewaySpec { name: "api", expose: [
+        senketsu.GatewayRule { service: "greeter", path: "/v2/{id}", rewrite: "/hello/{id}" },
+        senketsu.GatewayRule { service: "greeter", path: "/unmatched" },
+    ] }])
+    c.select_gateway("api")?
+}
+
+priv struct HookHistory {
+    calls: Vec<str> = [],
+    completed: Vec<senketsu.gateway.Completed> = [],
+    interrupted: u64 = 0,
+    writes: u64 = 0,
+    request_bytes: u64 = 0,
+    response_bytes: u64 = 0,
+    waiting: bool = false,
+}
+
+priv layer Observe(history: std.sync.Mutex<HookHistory>): senketsu.gateway.Middleware needs { std.tasks.Tasks } {
+    fn on_request(name: str, request: senketsu.gateway.RequestView, mut ctx: senketsu.Context)
+        -> Result<senketsu.gateway.Decision, senketsu.gateway.HookError> {
+        history.with { mut h => h.calls.push("$name:request") }
+        let field: senketsu.RequestField<str> = senketsu.RequestField { name: "identity" }
+        let mode = request.param("id") ?? ""
+        if name == "limit" && mode == "held" {
+            history.with { mut h => h.waiting = true }
+            std.tasks.sleep(std.time.seconds(10)) ?? history.with { mut h => h.interrupted += 1 }
+        }
+        if name == "outer" {
+            if request.gateway != "api" || request.service != "greeter" || request.route != "/v2/{id}"
+                || request.header("x-encore-service").is_some() || request.header("x_senketsu_meta_user").is_some() {
+                return .Err(.Failed)
+            }
+            let edit = field.assign("Ada") ?? return .Err(.Invalid)
+            return .Ok(.Continue(senketsu.gateway.Continue {
+                fields: [move edit],
+                edits: [
+                    .Remove("Authorization"), .Set { name: "X-Tag", value: "one" },
+                    .Add { name: "X-Tag", value: "two" }, .Set { name: "Cookie", value: "team=\"new\"" },
+                ],
+                attributes: [
+                    senketsu.gateway.Attribute { key: "plan", value: .Text("free") },
+                    senketsu.gateway.Attribute { key: "limit", value: .Int(7) },
+                    senketsu.gateway.Attribute { key: "price", value: .Float(1.25) },
+                    senketsu.gateway.Attribute { key: "active", value: .Bool(true) },
+                ],
+            }))
+        }
+        if name == "optional" {
+            if mode == "open" || mode == "open-deny" {
+                if mode == "open-deny" { return .Ok(senketsu.gateway.reject("permission_denied", "denied")) }
+                let edit = field.assign("leak") ?? return .Err(.Invalid)
+                return .Ok(.Continue(senketsu.gateway.Continue {
+                    fields: [move edit], edits: [.Set { name: "X-Bad", value: "leak" }, .Remove("Connection")],
+                }))
+            }
+            if mode == "open-timeout" {
+                std.tasks.sleep(std.time.seconds(10)) ?? history.with { mut h => h.interrupted += 1 }
+            }
+        }
+        if name == "auth" {
+            let identity = field.get(ctx) ?? return .Err(.Invalid)
+            if identity != .Some("Ada") || request.header("Authorization").is_some() || request.header("X-Bad").is_some()
+                || request.header_values("x-tag") != ["one", "two"] || request.cookie("team") != .Some("new") {
+                return .Err(.Invalid)
+            }
+            match mode {
+                "deny" => return .Ok(senketsu.gateway.reject("unauthenticated", "invalid \"user\""))
+                "early" => return .Ok(.Respond(senketsu.gateway.Rejection {
+                    status: 302, headers: [senketsu.HookHeader { name: "Location", value: "/login" }],
+                    body: .Some([0, 255, 1]),
+                }))
+                "failed" => return .Err(.Failed)
+                "busy" => return .Err(.Overloaded)
+                "invalid" => return .Ok(.Continue(senketsu.gateway.Continue { edits: [.Remove("X_Encore-Meta_Ctx-User")] }))
+                "slow" => {
+                    std.tasks.sleep(std.time.seconds(10)) ?? history.with { mut h => h.interrupted += 1 }
+                }
+                "skip" => return .Ok(.Continue(senketsu.gateway.Continue { skip: senketsu.gateway.Hooks {
+                    response: true, complete: true, response_body: true,
+                } }))
+                _ => ()
+            }
+        }
+        .Ok(senketsu.gateway.proceed())
+    }
+
+    fn on_response(name: str, id: u64, response: senketsu.gateway.ResponseView, ctx: senketsu.Context)
+        -> Result<Vec<senketsu.gateway.HeaderEdit>, senketsu.gateway.HookError> {
+        history.with { mut h => h.calls.push("$name:response") }
+        if name == "auth" {
+            match response.header("X-Mode") ?? "" {
+                "bad-edit" => return .Ok([.Add { name: "X-Leak", value: "secret" }, .Remove("Tracestate")])
+                "response-error" => return .Err(.Failed)
+                "late" => {
+                    std.tasks.sleep(std.time.seconds(10)) ?? history.with { mut h => h.interrupted += 1 }
+                    return .Ok([.Set { name: "X-Leak", value: "late" }])
+                }
+                _ => ()
+            }
+        }
+        let order = response.header("X-Order") ?? ""
+        .Ok([.Set { name: "X-Order", value: "$order$name" }, .Add { name: "X-Step", value: name.clone() }])
+    }
+
+    fn on_request_body(name: str, id: u64, chunk: [u8], end: bool, ctx: senketsu.Context) {
+        history.with { mut h =>
+            h.calls.push("$name:input:$end")
+            h.request_bytes += chunk.len()
+        }
+    }
+    fn on_response_body(name: str, id: u64, chunk: [u8], end: bool, ctx: senketsu.Context) {
+        history.with { mut h =>
+            h.calls.push("$name:output:$end")
+            h.response_bytes += chunk.len()
+        }
+    }
+    fn on_complete(name: str, done: senketsu.gateway.Completed, ctx: senketsu.Context) {
+        history.with { mut h =>
+            h.calls.push("$name:complete")
+            h.completed.push(done.clone())
+        }
+    }
+    fn on_finish(name: str, id: u64) { history.with { mut h => h.calls.push("$name:finish") } }
+}
+
+priv fn middleware_chain(capacity: u64 = 4096) -> senketsu.GatewayChain fails { senketsu.InvalidPlan } {
+    let plan = middleware_plan()?
+    plan.policy.credentialed_origins = ["https://allowed.example"]
+    plan.middleware([
+        senketsu.gateway.Registration {
+            name: "outer", hooks: senketsu.gateway.Hooks { request: true, response: true },
+            matching: .Route { template: "/v2/{book}", method: .None },
+        },
+        senketsu.gateway.Registration {
+            name: "optional", hooks: senketsu.gateway.Hooks { request: true },
+            matching: .PathPrefix("/v2"), timeout_ms: 100, on_error: .FailOpen,
+        },
+        senketsu.gateway.Registration {
+            name: "auth", hooks: senketsu.gateway.Hooks.all(), timeout_ms: 100,
+            matching: .All([.Service(["greeter"]), .PathGlob("/v2/*"), .Header { name: "AUTHORIZATION", cond: .Present }]),
+        },
+        senketsu.gateway.Registration {
+            name: "forged", hooks: senketsu.gateway.Hooks { request: true },
+            matching: .Header { name: "X-Tag", cond: .Equals("two") },
+        },
+        senketsu.gateway.Registration {
+            name: "after", hooks: senketsu.gateway.Hooks { request: true, response: true, complete: true },
+            matching: .PathPrefix("/v2"), reads: senketsu.gateway.Reads { headers: ["X-Tag"], query: ["q"], cookies: [] },
+        },
+        senketsu.gateway.Registration {
+            name: "audit", hooks: senketsu.gateway.Hooks { complete: true }, matching: .PathPrefix("/v2"),
+        },
+    ], capacity)?
+}
+
+priv fn local_call(chain: senketsu.GatewayChain, method: http.Method, path: str, headers: str = "Authorization: Bearer x")
+    -> http.Response needs { senketsu.gateway.Middleware, senketsu.Application, senketsu.Telemetry,
+        std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide { senketsu.Gateway.Hosted(chain) } { http.call(method, path, headers) }
+}
+
+priv fn observe_order(history: std.sync.Mutex<HookHistory>)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { senketsu.InvalidPlan, std.Malformed } {
+    provide { Observe(history), Greeter, senketsu.Telemetry.Local } {
+        let chain = middleware_chain()?
+        defer chain.release()
+        assert chain.warnings().is_empty()
+        let reply = local_call(chain, .Get, "/v2/a%3Ab?q=one&other=x&q=two+words", "Authorization: Bearer x\r\nX-Encore-Service: forged")
+        assert reply.status == 200
+        assert std.bytes.to_str(reply.body.as_bytes())? == r#"{"hello":"a%3Ab"}"#
+        assert reply.header("X-Order") == .Some("afterauthouter")
+        assert !chain.shutdown(std.time.millis(1))
+        chain.run_completions()
+        assert chain.shutdown(std.time.seconds(1))
+        let seen = history.with { mut h => h.clone() }
+        assert seen.calls == [
+            "outer:request", "optional:request", "auth:request", "after:request", "auth:input:true",
+            "after:response", "auth:response", "outer:response", "auth:output:true",
+            "auth:complete", "after:complete", "audit:complete",
+            "outer:finish", "optional:finish", "auth:finish", "after:finish", "audit:finish",
+        ]
+        assert seen.completed.len() == 3
+        let req = seen.completed[1].request
+        assert req.path == "/v2/a%3Ab" && req.param("id") == .Some("a%3Ab")
+        assert req.headers.len() == 2 && req.cookie("team").is_none()
+        assert req.query_values("q") == ["one", "two words"] && req.query_param("other").is_none()
+        assert req.context.len() == 1 && req.traceparent.contains(reply.header("X-Trace-Id") ?? "missing")
+        assert seen.completed[0].request.id == req.id && seen.completed[2].request.id == req.id
+    }
+}
+
+test "gateway middleware compiles the real catalog, matches once, unwinds and finishes after completion" {
+    let history = std.sync.Mutex.new(HookHistory {})
+    defer { let _ = history.into_inner() }
+    provide { std.sys.Host, std.tasks.PoolTasks } { observe_order(history)? }
+}
+
+priv layer WriteGreeting(history: std.sync.Mutex<HookHistory>): senketsu.Application {
+    fn handle(service: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {
+        if service != "greeter" || req.header("X-Identity") != .Some("Ada") || req.pattern != "/hello/{name}" {
+            return http.Response.status(403)
+        }
+        let mode = req.param(0) ?? return http.Response.status(400)
+        if mode == "service-error" { return http.Response.text(500, "not written") }
+        history.with { mut h => h.writes += 1 }
+        let value = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+        http.Response.text(201, move value).with_header("Location", "/v2/$mode")
+    }
+}
+
+priv layer ForwardGreeting(peer: senketsu.Client): senketsu.Application needs { http.Client, std.sys.Clock } {
+    fn handle(service: str, req: http.Request, mut ctx: senketsu.Context) -> http.Response {
+        let field: senketsu.RequestField<str> = senketsu.RequestField { name: "identity" }
+        let identity = field.get(ctx) ?? return http.Response.status(500)
+        let mode = req.param(0) ?? return http.Response.status(400)
+        if service != "greeter" || req.pattern != "/hello/{id}" || !std.bytes.eq(req.path(), "/hello/$mode")
+            || !std.bytes.eq(req.query(), "x=1") || req.header("Authorization").is_some()
+            || req.header("Cookie") != .Some("team=\"new\"") || req.header("X-Tag") != .Some("one")
+            || req.header("X-Encore-Service").is_some() || req.header("X-Bad").is_some() {
+            return http.Response.status(400)
+        }
+        let text = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+        let request = http.ClientRequest.post("/hello/$mode").with_text_body(text)
+            .with_header("X-Identity", identity ?? "") ?? return http.Response.status(500)
+        let result = peer.send(mut ctx, move request) ?? return http.Response.status(502)
+        let body = result.text() ?? return http.Response.status(502)
+        http.Response.text(result.status, move body).with_header("X-Mode", mode)
+            .with_header("Location", result.header("Location") ?? "")
+    }
+}
+
+priv fn private_greetings(history: std.sync.Mutex<HookHistory>, fd: std.os.Fd, stop: std.sync.Atomic<bool>) -> bool
+    needs { senketsu.Telemetry, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let service = catalog()
+    service.services[0].routes[0].method = "POST"
+    provide { WriteGreeting(history), senketsu.Gateway(move service) } {
+        http.serve_on(fd, tick_ms: .Some(5), drain_ms: 100) { _ =>
+            if stop.load(.Acquire) { .Stop } else { .Continue }
+        } ?? return false
+    }
+    true
+}
+
+priv fn send_gateway(port: u16, mode: str, text: str = "saved") -> http.ClientResponse
+    needs { http.Client } fails { http.ClientError } {
+    let url = "http://127.0.0.1:$port/v2/$mode?x=1"
+    let request = try {
+        http.ClientRequest.post(url).with_text_body(text).with_header("Authorization", "Bearer test")?
+            .with_header("X-Encore-Service", "forged")?.with_header("X-Tag", "before")?
+            .with_header("Origin", "https://allowed.example")?
+            .with_timeout(http.ClientTimeout { total_ms: 4000 })
+    } catch { err => fail http.ClientError.Request { method: .Post, url, kind: .InvalidHeader { err } } }
+    http.Client.execute(request)?
+}
+
+priv fn exercise_gateway(port: u16, history: std.sync.Mutex<HookHistory>)
+    needs { http.Client, std.r#test.Asserts } fails { http.ClientError } {
+    let unavailable = r#"{"code":"unavailable","message":"the service is currently unavailable","details":null}"#
+    let internal = r#"{"code":"internal","message":"an internal error occurred","details":null}"#
+    for (mode, status, body) in [
+        ("deny", 401u16, r#"{"code":"unauthenticated","message":"invalid \"user\"","details":null}"#),
+        ("open-deny", 403u16, r#"{"code":"permission_denied","message":"denied","details":null}"#),
+        ("failed", 500u16, internal.clone()), ("invalid", 500u16, internal), ("busy", 503u16, unavailable.clone()),
+        ("slow", 503u16, unavailable),
+    ] {
+        let reply = send_gateway(port, mode)?
+        assert reply.status == status && reply.text()? == body
+        assert reply.header("Content-Type") == .Some("application/json")
+        assert reply.header("X-Order") == .Some("outer")
+        assert reply.header("Access-Control-Allow-Origin") == .Some("https://allowed.example")
+    }
+    let early = send_gateway(port, "early")?
+    assert early.status == 302 && early.body == [0u8, 255u8, 1u8]
+    assert early.header("Location") == .Some("/login") && early.header("X-Order") == .Some("outer")
+    let failed = send_gateway(port, "service-error")?
+    assert failed.status == 500 && failed.text()? == "not written"
+    assert failed.header("X-Order") == .Some("afterauthouter")
+    assert history.with({ mut h => h.writes }) == 0
+    let writes: u64 = 0
+    for mode in ["open", "open-timeout", "bad-edit", "response-error", "late", "skip", "recovered"] {
+        let text = if mode == "recovered" { std.text.repeat("ok", 12500) } else { "saved $mode" }
+        let reply = send_gateway(port, mode, text)?
+        assert reply.status == 201 && reply.text()? == text && reply.header("Location") == .Some("/v2/$mode")
+        assert reply.header("X-Leak").is_none() && reply.header("X-Trace-Id").is_some()
+        let edited = mode == "open" || mode == "open-timeout" || mode == "recovered"
+        if edited {
+            assert reply.header("X-Order") == .Some("afterauthouter")
+            assert reply.headers.get_all("X-Step") == ["after", "auth", "outer"]
+        } else {
+            assert reply.header("X-Order") == .Some("afterouter")
+            assert reply.headers.get_all("X-Step") == ["after", "outer"]
+        }
+        writes += 1
+        assert history.with({ mut h => h.writes }) == writes
+    }
+}
+
+priv fn loopback_chain(history: std.sync.Mutex<HookHistory>)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Poll, std.tasks.Tasks, http.Client, std.r#test.Asserts }
+    fails { senketsu.InvalidPlan, std.sys.IoError, senketsu.CallError, http.ClientError } {
+    let gateway = http.listen_on(http.LOOPBACK, 0)?
+    defer std.sys.Net.close_quiet(move gateway)
+    let backend = http.listen_on(http.LOOPBACK, 0)?
+    defer std.sys.Net.close_quiet(move backend)
+    let port = std.sys.Net.local_port(gateway)?
+    let target = std.sys.Net.local_port(backend)?
+    let c = catalog()
+    c.services.push(senketsu.Service { name: "edge", calls: ["greeter"] })
+    let peer = c.client("edge", "greeter", "http://127.0.0.1:$target")?
+    let stop = std.sync.Atomic.new(false)
+    provide { Observe(history), senketsu.Telemetry.Local } {
+        let chain = middleware_chain()?
+        defer chain.release()
+        let ok = scope {
+            let service = fork { private_greetings(history, backend, stop) }
+            let edge = fork {
+                provide { ForwardGreeting(peer) } { chain.serve_on(gateway, stop) ?? false }
+            }
+            let ran = try exercise_gateway(port, history)
+            stop.store(true, .Release)
+            let served = edge.join_ok()
+            let written = service.join_ok()
+            ran?
+            served && written
+        }
+        assert ok && chain.dropped_completions() == 0
+        let seen = history.with { mut h => h.clone() }
+        assert seen.interrupted == 3 && seen.writes == 7
+        assert seen.calls.contains("auth:input:false") && seen.calls.contains("auth:output:false")
+        assert !seen.calls.contains("forged:request")
+        assert seen.completed.len() == 44
+        assert seen.completed[0].status == 401 && seen.completed[0].rejected_by == .Some("auth")
+        assert seen.completed[0].upstream_duration_ns.is_none() && seen.completed[0].request_body_size == 0
+        let last = seen.completed[43]
+        assert last.status == 201 && last.rejected_by.is_none() && last.upstream_duration_ns.is_some()
+        assert last.request_body_size == 25000 && last.response_body_size == 25000
+        assert last.request.id != seen.completed[0].request.id
+        assert last.request.header("Authorization").is_none() && last.request.header("X-Bad").is_none()
+    }
+}
+
+test "gateway middleware over two loopback listeners preserves writes across failures, cancellation and recovery" {
+    let history = std.sync.Mutex.new(HookHistory {})
+    defer { let _ = history.into_inner() }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        loopback_chain(history)?
+    }
+}
+
+priv fn queue_cases(history: std.sync.Mutex<HookHistory>)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.r#test.Asserts } fails { senketsu.InvalidPlan } {
+    provide { Observe(history), Greeter, senketsu.Telemetry.Local } {
+        let chain = middleware_chain(1)?
+        defer chain.release()
+        for path in ["/v2/%2f", "/v2/a//b", "/nope", "/dev"] {
+            assert local_call(chain, .Get, path).status >= 400
+        }
+        assert local_call(chain, .Post, "/v2/deny", "X-Senketsu-Meta-Ctx-identity: unsafe").status == 403
+        assert local_call(chain, .Post, "/v2/deny", "Origin: https://elsewhere.example\r\nCookie: a=b").status == 403
+        assert local_call(chain, .Options, "/v2/deny",
+            "Origin: https://allowed.example\r\nAccess-Control-Request-Method: POST").status == 204
+        assert local_call(chain, .Get, "/unmatched").status == 200
+        assert history.with({ mut h => h.calls.is_empty() })
+        for _ in 0..3 { assert local_call(chain, .Get, "/v2/deny").status == 401 }
+        assert chain.dropped_completions() == 6
+        let dropped = history.with { mut h => h.clone() }
+        assert dropped.completed.is_empty()
+        assert !dropped.calls.contains("after:finish") && !dropped.calls.contains("audit:finish")
+        assert dropped.calls.contains("auth:finish") && !dropped.calls.contains("auth:response")
+        assert !chain.shutdown(std.time.millis(1))
+        chain.run_completions()
+        assert chain.shutdown(std.time.seconds(1))
+        assert local_call(chain, .Get, "/v2/recovered").status == 200
+        assert chain.dropped_completions() == 9
+        let drained = history.with { mut h => h.clone() }
+        assert drained.completed.len() == 3 && drained.completed[2].rejected_by == .Some("auth")
+        let auth: u64 = 0
+        let after: u64 = 0
+        let audit: u64 = 0
+        for event in drained.calls {
+            if event == "auth:finish" { auth += 1 }
+            if event == "after:finish" { after += 1 }
+            if event == "audit:finish" { audit += 1 }
+        }
+        assert auth == 4 && after == 2 && audit == 1
+    }
+}
+
+test "gateway middleware drains once, counts dropped completions and finishes only owed callbacks" {
+    let history = std.sync.Mutex.new(HookHistory {})
+    defer { let _ = history.into_inner() }
+    provide { std.sys.Host, std.tasks.PoolTasks } { queue_cases(history)? }
+}
+
+priv fn bump(mut text: str) { text.push("!") }
+
+test "gateway middleware state isolates replacements, mutations and finish removals" {
+    let state = senketsu.gateway.State.new<str>()
+    defer state.release()
+    state.insert(1, "Ada")
+    state.insert(17, "Grace")
+    state.insert(1, "Marie")
+    assert state.with(1, bump)
+    let copy = state.get(1) ?? ""
+    copy.push("x")
+    assert state.get(1) == .Some("Marie!")
+    assert state.remove(17) == .Some("Grace")
+    assert !state.with(17, bump) && state.get(17).is_none()
+    assert state.remove(1) == .Some("Marie!")
+}
+
+priv fn concurrent_gateway(chain: senketsu.GatewayChain, history: std.sync.Mutex<HookHistory>)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.r#test.Asserts, senketsu.gateway.Middleware, senketsu.Telemetry } {
+    let status = scope {
+        let held = fork {
+            provide { Greeter } { local_call(chain, .Get, "/v2/held").status }
+        }
+        for _ in 0..500 {
+            if history.with({ mut h => h.waiting }) { break }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        let overloaded = provide { Greeter } { local_call(chain, .Get, "/v2/second").status }
+        held.cancel()
+        overloaded
+    }
+    assert status == 503
+    let before = history.with { mut h => h.clone() }
+    assert before.waiting && before.interrupted == 1
+    assert before.calls == ["limit:request", "limit:finish"]
+    let reply = provide { Greeter } { local_call(chain, .Get, "/v2/recovered") }
+    assert reply.status == 200
+}
+
+priv fn cancel_gateway(history: std.sync.Mutex<HookHistory>)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.r#test.Asserts } fails { senketsu.InvalidPlan } {
+    provide { Observe(history), senketsu.Telemetry.Local } {
+        let chain = middleware_plan()?.middleware([senketsu.gateway.Registration {
+            name: "limit", hooks: senketsu.gateway.Hooks { request: true, complete: true }, max_concurrency: .Some(1),
+        }])?
+        defer chain.release()
+        concurrent_gateway(chain, history)
+        let _ = chain.shutdown(std.time.millis(1))
+        chain.run_completions()
+        let seen = history.with { mut h => h.clone() }
+        assert seen.completed.len() == 2
+        assert seen.completed[0].status == 503 && seen.completed[0].rejected_by == .Some("limit")
+        assert seen.completed[1].status == 200 && seen.completed[1].rejected_by.is_none()
+    }
+}
+
+test "gateway middleware concurrent admission rejects a second request then releases the cancelled permit" {
+    let history = std.sync.Mutex.new(HookHistory {})
+    defer { let _ = history.into_inner() }
+    provide { std.sys.Host, std.tasks.PoolTasks } { cancel_gateway(history)? }
+}
