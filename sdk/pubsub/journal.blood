@@ -5,17 +5,60 @@ priv const MAX_DELIVERIES: u64 = 10_000
 @derive(Copy)
 priv struct Cursor {
     position: u64 = 0,
-    attempt: u32 = 0,
+    failed: u32 = 0,
     busy: bool = false,
 }
 
 priv struct Journal {
     items: Vec<Publication> = [],
     cursors: Map<str, Cursor> = Map.new(),
+    filters: Map<str, pubsubfilter.Filter> = Map.new(),
 }
 
-pub layer Runtime.ServiceTest: Runtime needs { std.sys.Random, std.sys.Clock } {
-    let state: std.sync.Mutex<Journal> = std.sync.Mutex.new(Journal {})
+priv fn journal_from(raw: str) -> Journal fails { Error } {
+    let invalid = Error.Invalid("invalid service-test subscription filters")
+    let entries = std.json.decode<Vec<pubsubfilter.Entry>>(raw) ?? fail invalid
+    let journal = Journal {}
+    for entry in move entries {
+        let key = "${entry.topic}/${entry.subscription}"
+        if !valid_name(entry.topic, true) || !valid_name(entry.subscription, false) || journal.filters.contains(key) {
+            fail invalid
+        }
+        entry.filter.verify_source() ?? fail invalid
+        journal.filters.insert(move key, move entry.filter)
+    }
+    move journal
+}
+
+pub struct TestScope { journal: Journal = Journal {} }
+
+pub fn TestScope.load() -> TestScope needs { std.sys.Env } fails { Error } {
+    let .Some(raw) = std.sys.Env.var_bytes("SENKETSU_TEST_SUBSCRIPTION_FILTERS") else { return TestScope {} }
+    let text = raw.to_str() ?? fail Error.Invalid("invalid service-test subscription filters")
+    TestScope { journal: journal_from(text)? }
+}
+
+priv fn service_state(move props: TestScope) -> std.sync.Mutex<Journal> {
+    std.sync.Mutex.new(move props.journal)
+}
+
+priv fn Journal.bind(mut journal: Journal, topic: str, subscription: str, source: Option<str>) fails { Error } {
+    if !valid_name(topic, true) || !valid_name(subscription, false) {
+        fail .Invalid("invalid service-test subscription")
+    }
+    let key = "$topic/$subscription"
+    let .Some(text) = source else { return }
+    if journal.filters.get_view(key) is .Some(existing) {
+        if existing.source != text { fail .Invalid("subscription filter differs from test metadata") }
+        return
+    }
+    if journal.cursors.contains(key) { fail .Invalid("cannot change the subscription filter during a test") }
+    let f = pubsubfilter.parse(text) ?? fail Error.Invalid("invalid subscription filter")
+    journal.filters.insert(move key, move f)
+}
+
+pub layer Runtime.ServiceTest(move props: TestScope): Runtime needs { std.sys.Random, std.sys.Clock } {
+    let state: std.sync.Mutex<Journal> = service_state(move props)
 
     fn send(topic: str, move bytes: Vec<u8>, move attributes: Map<str, str>) -> str fails { Error } {
         let id = message_id()?
@@ -26,7 +69,7 @@ pub layer Runtime.ServiceTest: Runtime needs { std.sys.Random, std.sys.Clock } {
         id
     }
 
-    fn published(topic: str) -> Vec<Publication> {
+    fn published(topic: str) -> Vec<Publication> fails { Error } {
         state.with { journal =>
             let found: Vec<Publication> = []
             for item in journal.items {
@@ -49,39 +92,48 @@ pub layer Runtime.ServiceTest: Runtime needs { std.sys.Random, std.sys.Clock } {
         results
     }
 
+    fn prepare(topic: str, subscription: str, source: Option<str>) fails { Error } {
+        let result = state.with<Journal, Result<(), Error>> { mut journal => try journal.bind(topic, subscription, source) }
+        result?
+    }
+
     fn take(topic: str, subscription: str, handled: u64) -> Option<(Publication, u32)> fails { Error } {
         let result = state.with<Journal, Result<Option<(Publication, u32)>, Error>> { mut journal =>
             let key = "$topic/$subscription"
             let cursor = journal.cursors.lookup(key) ?? Cursor {}
             if cursor.busy { return .Err(.FailedPrecondition("already delivering this subscription")) }
-            while cursor.position < journal.items.len() && journal.items[cursor.position].topic != topic {
+            let filter = journal.filters.get_view(key)
+            while cursor.position < journal.items.len() {
+                let item = journal.items[cursor.position]
+                if item.topic == topic && !(filter is .Some(f) && !f.matches(item.attributes)) { break }
                 cursor.position += 1
+                cursor.failed = 0
             }
             if cursor.position == journal.items.len() { return .Ok(.None) }
             if handled == MAX_DELIVERIES {
+                journal.cursors.insert(move key, move cursor)
                 let reason = "subscription \"$subscription\" processed $MAX_DELIVERIES messages in a single deliver() call"
                 return .Err(.ResourceExhausted(
                     "$reason and more remain: check whether the handler publishes back to its own topic \"$topic\" on every invocation"
                 ))
             }
-            cursor.attempt = cursor.attempt.saturating_add(1)
             cursor.busy = true
-            let next = (journal.items[cursor.position].clone(), cursor.attempt)
+            let next = (journal.items[cursor.position].clone(), cursor.failed.saturating_add(1))
             journal.cursors.insert(move key, move cursor)
             .Ok(.Some(move next))
         }
         result?
     }
 
-    fn complete(topic: str, subscription: str, success: bool) {
+    fn complete(topic: str, subscription: str, success: Option<bool>) {
         state.with { mut journal =>
             let key = "$topic/$subscription"
             let cursor = journal.cursors.lookup(key) ?? return
             if !cursor.busy { return }
-            if success {
+            if success == .Some(true) {
                 cursor.position += 1
-                cursor.attempt = 0
-            }
+                cursor.failed = 0
+            } else if success == .Some(false) { cursor.failed = cursor.failed.saturating_add(1) }
             cursor.busy = false
             journal.cursors.insert(move key, move cursor)
         }
@@ -102,14 +154,19 @@ pub fn Topic.published<T: std.Json>(topic: Topic<T>) -> Vec<Message<T>> needs { 
 pub fn Subscription.deliver<T: std.Json>(
     sub: Subscription<T>, handler: (Message<T>) -> Result<(), Error> from { handler }
 ) -> u64 needs { Runtime } fails { Error } {
+    Runtime.prepare(sub.topic.name, sub.name, sub.filter_source)?
     let count: u64 = 0
     while Runtime.take(sub.topic.name, sub.name, count)? is .Some(pair) {
         let (item, attempt) = pair
         {
-            errdefer Runtime.complete(sub.topic.name, sub.name, false)
-            sub.invoke(item, attempt, handler)?
+            let success: Option<bool> = .None
+            defer Runtime.complete(sub.topic.name, sub.name, success)
+            if std.tasks.scope_cancelled() { fail .Unavailable("service delivery cancelled") }
+            let result = try sub.invoke(item, attempt, handler)
+            if std.tasks.scope_cancelled() { fail .Unavailable("service delivery cancelled") }
+            success = .Some(result.is_ok())
+            result?
         }
-        Runtime.complete(sub.topic.name, sub.name, true)
         count += 1
     }
     count

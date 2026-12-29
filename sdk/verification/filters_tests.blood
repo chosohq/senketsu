@@ -1,0 +1,232 @@
+namespace senketsu
+
+priv fn filter_admission(i: u64) -> Observation {
+    let input = ["has(attrs.a)", "'a.b' in attrs", "attrs['A_1'].startsWith('p')", "'a' == attrs.b",
+        "attrs.k in ['a','b']", "attrs.k != 'a'", "", "  ", "true", "body.a == 'a'", "has(attrs.abc) and true",
+        "attrs.a startsWith 'x'", "attrs.a in []", "attrs.a == 1", "attrs.a == attrs.b", "has(attrs.encore_traceparent)",
+        "has(attrs.googtest)", "'AWS.a' in attrs", "attrs.a == ''", "attrs.a == '\\x22'", "attrs.a.matches('x')"][i]
+    observe((try pubsubfilter.parse(input)).is_ok() == (i < 6), i >= 6)
+}
+
+priv fn filter_normalization(i: u64) -> Observation {
+    let original = "!(attrs.zone in ['a','b','a'] || (has(attrs.x) || has(attrs.y)))"
+    let source = [
+        "!(attrs.zone in ['a','b']) && !has(attrs.x) && !has(attrs.y)",
+        "!((attrs.zone in ['a','a','b'] || has(attrs.x)) || has(attrs.y))",
+        "!(!(attrs.zone in ['a','b']) || (has(attrs.x) || has(attrs.y)))",
+        "!(attrs.zone in ['b','a'] || has(attrs.x) || has(attrs.y))",
+        "!(attrs.zone in ['a','b'] || has(attrs.y) || has(attrs.x))",
+    ][i]
+    let f = pubsubfilter.parse(original) ?? return .Violation
+    let second = pubsubfilter.parse(source) ?? return .Violation
+    observe(f.canonical() == r#"!(attrs.zone in ["a", "b"]) && !has(attrs.x) && !has(attrs.y)"# &&
+        (second.canonical() == f.canonical()) == (i < 2), i >= 2)
+}
+
+priv fn filter_missing(i: u64) -> Observation {
+    let kind = i % 5
+    let attrs = Map.new<str, str>()
+    if kind > 0 { attrs.insert("zone", ["", "", "eu", "eu-west", "us"][kind].clone()) }
+    let input = ["has(attrs.zone)", "attrs.zone != 'eu'", "has(attrs.zone) && attrs.zone != 'eu'",
+        "attrs.zone.startsWith('eu')", "!(attrs.zone.startsWith('eu') || 'hidden' in attrs)"][i / 5]
+    let expected = [kind > 0, kind != 2, kind > 0 && kind != 2, kind == 2 || kind == 3, kind < 2 || kind == 4][i / 5]
+    let f = pubsubfilter.parse(input) ?? return .Violation
+    observe(f.matches(attrs) == expected, !expected)
+}
+
+priv fn filter_gcp(i: u64) -> Observation {
+    let value = "é".repeat(119)
+    if i > 0 { value.push("x".repeat(i)) }
+    let text = "attrs.a == '$value'"
+    let rendered = "attributes.a = \"$value\""
+    let ok = rendered.len() <= 256
+    match try pubsubfilter.parse(text) {
+        .Ok(f) => observe(ok && f.gcp() == rendered, false),
+        .Err(e) => observe(!ok && e.path.contains("it is ${rendered.len()} bytes"), true),
+    }
+}
+
+priv fn filter_sns(i: u64) -> Observation {
+    let input = ["attrs.a != 'x'", "has(attrs.a) && attrs.a != 'x'", "!has(attrs.a) && attrs.a != 'x'",
+        "attrs.a in ['x','y'] && attrs.b != 'z'", "attrs.a == 'x' && attrs.a == 'y'",
+        "has(attrs.a) && !has(attrs.a)", "!has(attrs.a) && attrs.a == 'x'",
+        "has(attrs.a) && has(attrs.b) && has(attrs.c) && has(attrs.d) && has(attrs.e) && has(attrs.f)"][i]
+    let f = pubsubfilter.parse(input) ?? return observe(i >= 4, true)
+    let sns = f.sns() ?? return .Violation
+    observe(i < 4 && sns.combinations == [2u64, 1, 1, 4][i] && sns.keys == (if i == 3 { 2 } else { 1 }), false)
+}
+
+priv fn filter_metadata(i: u64) -> Observation {
+    let f = pubsubfilter.parse("attrs.k == 'one'") ?? return .Violation
+    let raw = std.json.encode(f)
+    let text = [raw.clone(), raw.replace("'one'", "'two'"), raw.replace("\"one\"", "\"two\""),
+        raw.replace("\"values\":[\"one\"]", "\"values\":[]"), raw.replace("attrs.k == 'one'", " "), "null", "{}"][i]
+    let tree = std.json.decode<pubsubfilter.Filter>(text) ?? return observe(i > 0, true)
+    observe((try tree.verify_source()).is_ok() == (i == 0), i > 0)
+}
+
+priv fn filter_launch(i: u64) -> Observation {
+    let tree = pubsubfilter.parse("has(attrs.k)") ?? return .Violation
+    let encoded = std.json.encode(tree)
+    let at = "\"filter_at\":{\"file\":\"mail/events.blood\",\"line\":1,\"column\":1,\"end_line\":1,\"end_column\":15}"
+    let checked = NAMED_GRAPH.replace("\"detail\":\"users.new\"", "\"detail\":\"users.new\",\"filter\":$encoded")
+        .replace("\"symbol\":\"mail.notify\"", "\"symbol\":\"mail.notify\",$at")
+        .replace("\"ack_deadline_ms\":", "\"filter\":$encoded,$at,\"ack_deadline_ms\":")
+    let candidate = [NAMED_GRAPH.clone(), checked.clone(), checked.replace("\"filter\":$encoded,$at,", ""),
+        checked.replace("\"line\":1", "\"line\":0"), checked.replace("has(attrs.k)", "has(attrs.j)"),
+        checked.replace("\"column\":1", "\"column\":18"), checked.replace("\"mail.send\"", "\"unknown\"")][i]
+    let result = appcli.processes(candidate, "app", "") ?? return observe(i > 1, true)
+    observe(i < 2 && result.len() == 2 && result[0].topics == ["users.new"] && result[1].topics.is_empty(), false)
+}
+
+priv fn filter_assignment(i: u64) -> Observation {
+    let checked = pubsubfilter.parse("has(attrs.k)") ?? return .Violation
+    let b = senketsu.pubsub.Binding { endpoint: "127.0.0.1:4150", service: "mailer", topic: "users.new",
+        subscription: "notify", filter: .Some(checked.clone()) }
+    if i == 1 || i == 3 {
+        b.receivers.push(senketsu.pubsub.Receiver { topic: "other", subscription: "notify", worker: "dispatch",
+            policy: senketsu.pubsub.Policy {}, filter: .Some(checked.clone()) })
+    }
+    if i >= 2 { b.subscription = ""; b.publish = true }
+    observe((try b.check()).is_ok() == (i < 2), i >= 2)
+}
+
+test "proof filters-admission" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("filters-admission", 21, filter_admission)
+        assert_inputs("filters-normalization", 5, filter_normalization)
+        assert_inputs("filters-missing", 25, filter_missing)
+        assert_inputs("filters-gcp", 5, filter_gcp)
+        assert_inputs("filters-sns", 8, filter_sns)
+        assert_inputs("filters-metadata", 7, filter_metadata)
+        assert_inputs("filters-launch", 7, filter_launch)
+        assert_inputs("filters-assignment", 4, filter_assignment)
+    }
+}
+
+priv fn filtered_send(t: senketsu.pubsub.Topic<str>, zone: str) -> str needs { senketsu.pubsub.Runtime } fails { senketsu.pubsub.Error } {
+    let attrs = Map.new<str, str>()
+    attrs.insert("zone", zone.clone())
+    t.publish_with(zone, move attrs)?
+}
+
+priv fn filter_journal(i: u64) -> Observation needs { senketsu.pubsub.Runtime } fails { senketsu.pubsub.Error } {
+    let topic = senketsu.pubsub.Topic.new<str>("account.new")
+    let west = senketsu.pubsub.Subscription.new(topic, "mail").filter("attrs.zone == 'eu'")
+    let any = senketsu.pubsub.Subscription.new(topic, "audit").filter("has(attrs.zone)")
+    let sent = filtered_send(topic, if i % 2 == 0 { "eu" } else { "us" })?
+    let _ = topic.publish("missing")?
+    let order: Vec<str> = []
+    for sub in (if i < 2 { [west, any] } else { [any, west] }) {
+        let n = sub.deliver { msg => order.push(msg.id.clone()); .Ok(()) }?
+        if n != (if sub.name == "audit" || i % 2 == 0 { 1 } else { 0 }) { return .Violation }
+    }
+    observe(order.all({ id => id == sent }) && topic.published()?.len() == 2, i % 2 != 0)
+}
+
+priv fn filter_retry(i: u64) -> Observation needs { senketsu.pubsub.Runtime } fails { senketsu.pubsub.Error } {
+    let topic = senketsu.pubsub.Topic.new<str>("events")
+    let sub = senketsu.pubsub.Subscription.new(topic, "mail").filter("attrs.zone == 'eu'")
+    let _ = filtered_send(topic, "us")?
+    let id = filtered_send(topic, "eu")?
+    for j in 0..i {
+        let result = try sub.deliver { msg =>
+            if msg.delivery_attempt.to_u64() == j + 1 && msg.id == id { .Err(.Handler("reject")) } else { .Ok(()) }
+        }
+        if !(result is .Err(.Handler("reject"))) { return .Violation }
+    }
+    let n = sub.deliver { msg =>
+        if msg.id != id || msg.delivery_attempt.to_u64() != i + 1 { return .Err(.Handler("attempt")) }
+        .Ok(())
+    }?
+    observe(n == 1 && sub.deliver({ _ => .Ok(()) })? == 0 && topic.published()?[1].delivery_attempt == 1, i > 0)
+}
+
+priv fn filter_budget(i: u64) -> Observation needs { senketsu.pubsub.Runtime } fails { senketsu.pubsub.Error } {
+    let topic = senketsu.pubsub.Topic.new<str>("events")
+    let sub = senketsu.pubsub.Subscription.new(topic, "mail").filter("attrs.zone == 'eu'")
+    for _ in 0..10000 { let _ = filtered_send(topic, "eu")? }
+    let _ = filtered_send(topic, "us")?
+    let tail = if i == 1 { filtered_send(topic, "eu")? } else { "" }
+    let count = 0u64
+    let result = try sub.deliver { _ => count += 1; .Ok(()) }
+    if count != 10000 { return .Violation }
+    if i == 0 { return observe(result is .Ok(10000) && sub.deliver({ _ => .Ok(()) })? == 0, false) }
+    let n = sub.deliver { msg =>
+        if msg.id != tail || msg.delivery_attempt != 1 { return .Err(.Handler("charged tail")) }
+        .Ok(())
+    }?
+    observe(result is .Err(.ResourceExhausted(_)) && n == 1, true)
+}
+
+test "proof filters-cursors" {
+    provide { std.sys.SystemStdio, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let independent: Vec<Observation> = []
+        let failures: Vec<Observation> = []
+        let budget: Vec<Observation> = []
+        for i in 0..4 {
+            provide { senketsu.pubsub.Runtime.ServiceTest(senketsu.pubsub.TestScope {}) } { independent.push(filter_journal(i)?) }
+            provide { senketsu.pubsub.Runtime.ServiceTest(senketsu.pubsub.TestScope {}) } { failures.push(filter_retry(i)?) }
+            if i < 2 { provide { senketsu.pubsub.Runtime.ServiceTest(senketsu.pubsub.TestScope {}) } { budget.push(filter_budget(i)?) } }
+        }
+        assert_rule<SignupRuns, Decision, u64>("filters-cursors", SignupRuns { outcomes: independent })
+        assert_rule<SignupRuns, Decision, u64>("filters-attempt", SignupRuns { outcomes: failures })
+        assert_rule<SignupRuns, Decision, u64>("filters-budget", SignupRuns { outcomes: budget })
+    }
+}
+
+test "proof filters-system" {
+    provide { std.sys.Host } {
+        let misuse: Vec<Observation> = []
+        let t = senketsu.pubsub.Topic.new<str>("events")
+        let sub = senketsu.pubsub.Subscription.new(t, "mail")
+        provide { senketsu.pubsub.Runtime.ServiceTest(senketsu.pubsub.TestScope {}) } {
+            misuse.push(observe(t.published()?.is_empty() && sub.deliver({ _ => .Ok(()) })? == 0, false))
+        }
+        let b = senketsu.pubsub.Binding { service: "svc", topic: "events", endpoint: "127.0.0.1:4150", system: true, subscription: "mail" }
+        provide { senketsu.pubsub.Runtime.Local(b) } {
+            misuse.push(observe((try t.published()) is .Err(.Unimplemented(_)) &&
+                (try sub.deliver({ _ => .Ok(()) })) is .Err(.FailedPrecondition(_)), true))
+        }
+        assert_rule<SignupRuns, Decision, u64>("filters-system", SignupRuns { outcomes: misuse })
+    }
+}
+
+priv fn filter_store(i: u64, change: bool) -> Observation fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let b = nsq.Broker.open()?
+        defer nsq.Broker.close(move b)
+        let eu = pubsubfilter.parse("attrs.region == 'eu'")?
+        let us = pubsubfilter.parse("attrs.region == 'us'")?
+        let a = nsq.ChannelPlan { topic: "t", channel: "mail", config: .{ checked: .Some(eu.clone()) } }
+        let other = nsq.ChannelPlan { topic: "t", channel: "log", config: .{ checked: .Some(us.clone()) } }
+        if i >= 2 { other.config.checked = .Some(eu.clone()) }
+        b.install(["t"], [a.clone(), other.clone()])?
+        b.pause("t", .Some("mail"))?
+        let read: fn([u8]) -> nsq.Description = nsq_meta
+        let sent = b.publish("t", if i % 2 == 0 { b"\x01" } else { b"\x02" }, .Some(read))?
+        if !change {
+            let message = b.message(sent.id)? ?? return .Violation
+            return observe(sent.channels.contains("mail") == (i % 2 == 0) && sent.channels.contains("log") == (i == 1 || i == 2)
+                && message.summary.deliveries.len() == sent.channels.len(), i % 2 == 1)
+        }
+        let _ = b.publish_many("t", [[1]], 500, .Some(read))?
+        a.config.checked = .Some(us.clone())
+        if i >= 2 { other.config.wire = "mismatch" }
+        let result = try b.install(["t"], [a.clone(), other.clone()])
+        let total = b.queue("t", "mail")?.total
+        let f = b.config("t", "mail")?.checked
+        if i >= 2 { return observe(result.is_err() && f == .Some(eu) && total == (if i == 2 { 2 } else { 1 }), true) }
+        observe(result.is_ok() && f == .Some(us) && total == 0, false)
+    }
+}
+
+priv fn filter_fanout(i: u64) -> Observation { filter_store(i, false) ?? .Violation }
+priv fn filter_replace(i: u64) -> Observation { filter_store(i, true) ?? .Violation }
+
+test "proof filters-fanout" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("filters-fanout", 4, filter_fanout)
+        assert_inputs("filters-replace", 4, filter_replace)
+    }
+}

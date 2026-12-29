@@ -1,0 +1,305 @@
+namespace senketsu
+
+priv const PRIVACY_SCHEMA: str = r#"
+    directive @sensitive on FIELD_DEFINITION | INPUT_FIELD_DEFINITION | ARGUMENT_DEFINITION
+    input Form { name: String! pin: String @sensitive more: [Form] }
+    type Account { label: String code: String @sensitive friends: [Account] hidden: Account @sensitive }
+    type Query { read(token: String @sensitive, plain: String, form: Form, secret: Form @sensitive): Account }
+    type Mutation { update(form: Form): Account }
+    type Subscription { changes: Account }
+"#
+
+priv fn gql_sample(query: str, values: str = "{}", selected: str = "") -> str {
+    let pick = if selected.is_empty() { "" } else { ",\"operationName\":${std.json.encode(selected)}" }
+    "{\"query\":${std.json.encode(query)},\"variables\":$values$pick}"
+}
+
+priv fn gql_policy(query: str, values: str = "{}", selected: str = "", sdl: str = PRIVACY_SCHEMA)
+    -> (GraphqlOperation, str) fails { GraphqlInvalid } {
+    let schema = graphql_recording_schema(sdl) ?? fail GraphqlInvalid {}
+    graphql_copy_request(schema, gql_sample(query, values, selected))?
+}
+
+priv fn gql_response(op: GraphqlOperation, input: str) -> str fails { GraphqlInvalid } {
+    let doc = graphql_body(input)?
+    graphql_copy_response(op, doc.root())?
+}
+
+priv fn gql_manifest_case(i: u64) -> Observation {
+    let config = if i % 2 == 0 { senketsu.graphql_probe.recording() } else { senketsu.graphql_admin.recording() }
+    let owner = if i < 2 { "catalog" } else { "other" }
+    let policy = config.policy(owner)
+    let endpoint = policy.endpoints[0]
+    let admin = i % 2 == 1
+    observe(policy.service == owner && endpoint.sensitive == (admin || i >= 2) && config.schema.is_empty() == admin
+        && endpoint.name == (if admin { "admin" } else { "graphql" }) && endpoint.path == (if admin { "/admin" } else { "/graphql" })
+        && endpoint.request.is_empty() && endpoint.response.is_empty(), i != 0)
+}
+
+priv fn gql_schema_case(i: u64) -> Observation {
+    let a = if i % 2 == 1 { "@sensitive" } else { "" }
+    let b = if i / 2 % 2 == 1 { "@sensitive" } else { "" }
+    let c = if i >= 4 { "@sensitive" } else { "" }
+    let source = "schema { query: Read } type Read { ok: Boolean } # @sensitive\nextend type Read { field(arg: Form $a): String $b } input Form { \"@sensitive\" key: String = \"canary-default\" $c }"
+    let policy = graphql_recording_schema(source) ?? return .Violation
+    let op = graphql_operation(policy, r#"query ReadIt($x: Form){f:field(arg:$x)}"#, "") ?? return .Violation
+    let variable = op.variables.get("x") ?? return .Violation
+    let output = op.output.get("/f") ?? return .Violation
+    let input = op.schema.fields.get("Form.key") ?? return .Violation
+    observe(!policy.contains("canary") && variable.mask == !a.is_empty() && output.mask == !b.is_empty()
+        && input.mask == !c.is_empty(), i != 0)
+}
+
+priv fn gql_interface_case(i: u64) -> Observation {
+    let a = if i % 3 == 1 { "@sensitive" } else { "" }
+    let b = if i % 3 == 2 { "@sensitive" } else { "" }
+    let source = "interface Node { name: String $a } type User implements Node { name: String $b } type Query { user: Node }"
+    let selection = if i < 3 { "name" } else { "... on User {name}" }
+    let (op, _) = gql_policy("{user{$selection}}", "{}", "", source) ?? return .Violation
+    let response = gql_response(op, r#"{"data":{"user":{"name":"visible"}}}"#) ?? return .Violation
+    observe(response.contains("visible") == (i % 3 == 0) && response.contains("[REDACTED]") == (i % 3 != 0), i % 3 != 0)
+}
+
+priv fn gql_operation_case(i: u64) -> Observation {
+    let suffix = ["", " mutation B{update{code}}", " query A{read{code}}"][i / 3]
+    let chosen = ["", "A", "B"][i % 3]
+    let valid = i == 0 || i == 1 || i == 4 || i == 5
+    let (op, detail) = gql_policy("query A{read{label}}$suffix", "{}", chosen) ?? return observe(!valid, true)
+    observe(valid && op.name == (if i == 5 { "B" } else { "A" })
+        && op.output.contains("/update/code") == (i == 5) && !detail.contains("query A"), false)
+}
+
+priv fn gql_fragment_case(i: u64) -> Observation {
+    let spread = ["...F", "... on Account {field:code}", "field:code field:code", "...Missing", "...Cycle", "field:missing"][i % 6]
+    let guards = if i < 6 { "" } else { "@include(if:true)" }
+    let query = "fragment F on Account{field:code} fragment Cycle on Account{...Cycle} query A{a:read $guards{label $spread}}"
+    let (op, _) = gql_policy(query) ?? return observe(i % 6 >= 3, true)
+    let response = gql_response(op, r#"{"data":{"a":{"label":"visible","field":"canary"}}}"#) ?? return .Violation
+    observe(i % 6 < 3 && response.contains("visible") && response.contains("REDACTED") && !response.contains("canary"), false)
+}
+
+priv fn gql_condition_case(i: u64) -> Observation {
+    let source = "type Query { find: Search } union Search = User | Bot type User { value: String @sensitive } type Bot { value: String } type Other { value: String }"
+    let condition = ["User", "Bot", "Other", "Missing"][i % 4]
+    let query = if i < 4 { "{find{... on $condition {value}}}" }
+        else { "{find{...F}} fragment F on $condition {value}" }
+    let (op, _) = gql_policy(query, "{}", "", source) ?? return observe(i % 4 >= 2, true)
+    let reply = gql_response(op, r#"{"data":{"find":{"value":"test-value"}}}"#) ?? return .Violation
+    observe(i % 4 < 2 && reply.contains("test-value") == (i % 4 == 1), false)
+}
+
+priv fn gql_argument_case(i: u64) -> Observation {
+    let args = [r#"plain:"visible""#, r#"plain:"visible",token:"canary""#,
+        r#"form:{name:"visible",pin:"canary"}"#, r#"secret:{name:"canary",more:[{name:"canary"}]}"#,
+        r#"form:{name:"visible",pin:$key}"#, r#"secret:{name:$key}"#][i]
+    let head = if i >= 4 { "query X($$key:String!)" } else { "" }
+    let vars = if i >= 4 { r#"{"key":"canary"}"# } else { "{}" }
+    let (_, request) = gql_policy("$head{read($args){label}}", vars) ?? return .Violation
+    observe(!request.contains("canary") && request.contains("[REDACTED]") == (i > 0)
+        && request.contains("visible") == (i != 3 && i != 5), i > 0)
+}
+
+priv fn gql_variable_case(i: u64) -> Observation {
+    let args = ["plain:$$v", "plain:$$v token:$$v", "token:$$v plain:$$v", "token:$$unknown",
+        "form:$$v", "plain:$$v plain:$$v"][i % 6]
+    let vars = if i < 6 { r#"{"v":"test-value"}"# } else { r#"{"v":"test-value","extra":"canary"}"# }
+    let (_, request) = gql_policy("query A($$v:String){read($args){code}}", vars) ?? return observe(i >= 3, true)
+    observe(i < 3 && request.contains("test-value") == (i == 0) && request.contains("[REDACTED]") == (i != 0), i != 0)
+}
+
+priv fn gql_nested_case(i: u64) -> Observation {
+    let value = [r#"[null,{"name":"visible","pin":"canary"}]"#, "null",
+        r#"{"name":"visible","pin":"canary"}"#, r#"[{"unknown":"canary"}]"#][i % 4]
+    let query = r#"mutation M($f:Form){update(form:$f){label hidden{label} friends{code label}}}"#
+    let (op, request) = gql_policy(query, "{\"f\":{\"name\":\"public\",\"more\":$value}}") ?? return observe(i % 4 == 3, true)
+    let friends = if i >= 4 { r#"{"label":"canary"}"# } else { r#"[null,{"label":"visible","code":"canary"}]"# }
+    let response = gql_response(op, "{\"data\":{\"update\":{\"label\":null,\"hidden\":{\"label\":\"canary\"},\"friends\":$friends}}}")
+        ?? return observe(i >= 4, true)
+    observe(i < 3 && !request.contains("canary") && !response.contains("canary") && response.contains("visible")
+        && request.contains("public") && response.contains("\"hidden\":\"[REDACTED]\""), false)
+}
+
+priv fn gql_partial_case(i: u64) -> Observation {
+    let (op, _) = gql_policy("{read{label code}}") ?? return .Violation
+    let data = [r#"{"read":{"label":"visible","code":"canary"}}"#, "null", "false"][i / 3]
+    let errors = ["[]", r#"[{"message":"canary","extensions":{"cause":"canary"}}]"#, r#""canary""#][i % 3]
+    let valid = i == 0 || i == 1 || i == 4
+    let copy = gql_response(op, "{\"data\":$data,\"errors\":$errors,\"extensions\":{\"extra\":\"canary\"}}")
+        ?? return observe(!valid, true)
+    observe(valid && !copy.contains("canary") && copy.contains("visible") == (i < 3)
+        && copy.contains("\"errorCount\":1") == (i != 0), i != 0)
+}
+
+priv fn gql_malformed_case(i: u64) -> Observation {
+    let (op, _) = gql_policy("{read{label code}}") ?? return .Violation
+    let value = [r#"{"data":{"read":{"label":"visible","code":"canary"}}}"#, "{", "[]", "{}",
+        r#"{"data":{},"d\u0061ta":{"read":{"label":"canary"}}}"#,
+        r#"{"data":{"read":{"label":"canary","la\u0062el":"visible"}}}"#,
+        r#"{"data":{"read":{"label":"visible","extra":"canary"}}}"#, r#"{"data":{"read/label":"canary"}}"#,
+        r#"{"data":{"read":{"label":{"text":"canary"}}}}"#, r#"{"data":{"read":{"label":"\ud800"}}}"#][i]
+    let result = gql_response(op, value) ?? return observe(i != 0, true)
+    observe(i == 0 && result.contains("visible") && !result.contains("canary"), false)
+}
+
+priv fn gql_limits_case(i: u64) -> Observation {
+    let schema = graphql_recording_schema(PRIVACY_SCHEMA) ?? return .Violation
+    let request = gql_sample("{read{label}}")
+    if i < 2 {
+        let padded = "$request${" ".repeat(65536 - request.len() + i)}"
+        return observe((try graphql_copy_request(schema, padded)).is_ok() == (i == 0), i > 0)
+    }
+    if i < 4 {
+        let (op, _) = gql_policy("{read{label}}") ?? return .Violation
+        let n = "{\"errorCount\":0,\"data\":{\"read\":{\"label\":\"\"}}}".len()
+        let input = "{\"data\":{\"read\":{\"label\":\"${"v".repeat(1024 - n + i - 2)}\"}}}"
+        return observe((try gql_response(op, input)).is_ok() == (i == 2), i > 2)
+    }
+    let nested = i == 5
+    let query = "{read{${"friends{".repeat(if nested { 60 } else { 5 })}label${"}".repeat(if nested { 60 } else { 5 })}}}"
+    observe((try gql_policy(query)).is_ok() != nested, nested)
+}
+
+priv fn gql_binding_case(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let config = senketsu.graphql_probe.recording()
+        let policy = config.policy("catalog")
+        if i == 1 { policy.endpoints[0].name = "other" }
+        if i == 2 { policy.endpoints[0].path = "/other" }
+        if i == 3 { policy.endpoints[0].sensitive = true }
+        if i == 4 { policy.endpoints[0].method = "GET" }
+        if i == 5 { policy.service = "other" }
+        let request = RequestInfo { service: "catalog", method: "POST", pattern: "/graphql" }
+        let ctx = Context.start(request, .Some(policy)) ?? return .Violation
+        let exchange = config.request(mut ctx, gql_sample("{lookup{title}}"))
+        if i == 6 { ctx.trace.spans[0].id = "0123456789abcdef" }
+        exchange.response(mut ctx, r#"{"data":{"lookup":{"title":"visible"}}}"#)
+        let saved = std.json.encode(ctx.finish(200))
+        observe(saved.contains("visible") == (i == 0) && saved.contains("operationName") == (i == 0 || i == 6), i != 0)
+    }
+}
+
+priv fn gql_scope_case(i: u64) -> Observation {
+    let ctx = tool_call_context()
+    if i % 3 != 0 {
+        let rule = withheld_endpoint()
+        rule.name = "previous"
+        rule.sensitive = i % 3 == 2
+        ctx.recording = .Some(move rule)
+    }
+    let before = std.json.encode(ctx.recording)
+    let event = try ctx.record_graphql { mut outer =>
+        let enabled = outer.record_graphql { mut inner => graphql_enabled(inner) }
+        if i >= 3 { fail GraphqlInvalid {} }
+        enabled
+    }
+    observe(before == std.json.encode(ctx.recording) && !graphql_enabled(ctx)
+        && (if i >= 3 { event.is_err() } else { event is .Ok(value) && value == (i != 2) }), i >= 2)
+}
+
+priv fn gql_client_case(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let peer = gql_catalog().client("portal", "catalog", "http://catalog") ?? return .Violation
+        let ctx = Context.start(RequestInfo { service: "portal", method: "GET", pattern: "/" }) ?? return .Violation
+        let call = GraphqlCall {}
+        http.ClientStubCtrl.on_post("/graphql", if i >= 4 { 503 } else { 200 }, if i / 2 == 1 { "bad" } else { GQL_GOOD })
+        let valid = ctx.record_graphql { mut active =>
+            if i % 2 == 0 {
+                let result = try senketsu.graphql_probe.execute_find(peer, mut active, mut call, gql_variables("visible"))
+                if i == 2 { result is .Err(e) && e.code == .Unknown }
+                else if i >= 4 { result is .Err(e) && e.status == 503 }
+                else { result is .Ok(r) && r.result.hidden == "canary-response" }
+            } else {
+                let result = try senketsu.graphql_probe.call_find(peer, mut active, gql_variables("visible"))
+                if i == 3 { result is .Err(.InvalidResponse) }
+                else if i >= 4 { result is .Err(.Status(503)) }
+                else { result is .Ok(r) && r.data is .Some(data) && data.result.hidden == "canary-response" }
+            }
+        }
+        let requests = http.ClientStubCtrl.requests()
+        if requests.len() != 1 { return .Violation }
+        let .Json { data } = requests[0].body else { return .Violation }
+        let saved = std.json.encode(ctx.finish(200))
+        observe(valid && data.contains("canary-token") && data.contains("canary-pin") && !data.contains("REDACTED")
+            && !saved.contains("canary") && saved.contains("visible-child") == (i / 2 != 1)
+            && saved.contains("WITHHELD") == (i / 2 == 1) && saved.contains("REDACTED"), i >= 2)
+    }
+}
+
+priv fn gql_stream_case(i: u64) -> Observation {
+    let schema = graphql_recording_schema(PRIVACY_SCHEMA) ?? return .Violation
+    let (exchange, _) = graphql_prepare(schema, gql_sample("subscription S{changes{label code}}"), "")
+    let frame = [r#"{"type":"next","id":"1","payload":{"data":{"changes":{"label":"visible","code":"canary"}}}}"#,
+        r#"{"type":"error","id":"1","payload":[{"message":"canary"}]}"#,
+        r#"{"type":"next","id":"1","payload":{"data":{"changes":{"unknown":"canary"}}}}"#,
+        r#"{"type":"next","id":"2","payload":{"data":{"changes":{"label":"canary"}}}}"#,
+        r#"{"type":"complete","id":"1"}"#, r#"{"type":"ping"}"#, "bad"][i]
+    let step = graphql_step(true, frame) ?? return observe(i == 6, true)
+    if !(step is .Next(_) | .Error(_)) { return observe(i >= 3 && i < 6, true) }
+    let copy = graphql_frame_copy(exchange, frame) ?? return observe(i == 2, true)
+    observe(!copy.contains("canary") && copy.contains("visible") == (i == 0)
+        && copy.contains("\"errorCount\":1") == (i == 1), i != 0)
+}
+
+priv fn gql_destination_case(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        let base = gql_catalog().client("portal", "catalog", "http://catalog") ?? return .Violation
+        let peer = base.with_redirects(["http://other"]) ?? return .Violation
+        let ctx = Context.start(RequestInfo { service: "portal", method: "GET", pattern: "/" }) ?? return .Violation
+        let call = GraphqlCall {}
+        if i % 3 == 0 { http.ClientStubCtrl.on_post("/graphql", 200, GQL_GOOD) }
+        else {
+            let url = if i % 3 == 1 { "http://catalog/admin" } else { "http://other/graphql" }
+            if !redirect_reply("http://catalog/graphql", 307, url) { return .Violation }
+            http.ClientStubCtrl.add_route(http.StubRoute.any(.Url { url }, .Ok { status: 200, body: std.bytes.of_str(GQL_GOOD) }))
+        }
+        let ok = ctx.record_graphql { mut active =>
+            if i < 3 { (try senketsu.graphql_probe.execute_find(peer, mut active, mut call, gql_variables("visible"))).is_ok() }
+            else { (try senketsu.graphql_probe.call_find(peer, mut active, gql_variables("visible"))).is_ok() }
+        }
+        let saved = std.json.encode(ctx.finish(200))
+        observe(ok && !saved.contains("canary") && saved.contains("visible-result") == (i % 3 == 0), i % 3 != 0)
+    }
+}
+
+priv fn gql_budget_case(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let config = senketsu.graphql_probe.recording()
+        let policy = config.policy("catalog")
+        let ctx = Context.start(RequestInfo { service: "catalog", method: "POST", pattern: "/graphql" }, .Some(policy)) ?? return .Violation
+        for _ in 0..(125 + i) { ctx.log("", "canary") }
+        let before = ctx.traceparent()
+        let exchange = config.request(mut ctx, gql_sample("{lookup{title}}"))
+        exchange.response(mut ctx, r#"{"data":{"lookup":{"title":"visible"}}}"#)
+        let saved = std.json.encode(ctx.trace)
+        observe(ctx.trace.spans.len() == 128 && before == ctx.traceparent() && !saved.contains("canary")
+            && saved.contains("operationName") == (i < 2) && saved.contains("visible") == (i == 0), i > 0)
+    }
+}
+
+test "proof graphql-manifest" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("graphql-manifest", 4, gql_manifest_case)
+        assert_inputs("graphql-schema", 8, gql_schema_case)
+        assert_inputs("graphql-interfaces", 6, gql_interface_case)
+        assert_inputs("graphql-operation", 9, gql_operation_case)
+        assert_inputs("graphql-fragments", 12, gql_fragment_case)
+        assert_inputs("graphql-condition", 8, gql_condition_case)
+        assert_inputs("graphql-arguments", 6, gql_argument_case)
+        assert_inputs("graphql-variables", 12, gql_variable_case)
+        assert_inputs("graphql-nested", 8, gql_nested_case)
+    }
+}
+
+test "proof graphql-partial" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("graphql-partial", 9, gql_partial_case)
+        assert_inputs("graphql-malformed", 10, gql_malformed_case)
+        assert_inputs("graphql-limits", 6, gql_limits_case)
+        assert_inputs("graphql-binding", 7, gql_binding_case)
+        assert_inputs("graphql-scope", 6, gql_scope_case)
+        assert_inputs("graphql-client", 6, gql_client_case)
+        assert_inputs("graphql-destination", 6, gql_destination_case)
+        assert_inputs("graphql-stream", 7, gql_stream_case)
+        assert_inputs("graphql-budget", 4, gql_budget_case)
+    }
+}

@@ -1,0 +1,337 @@
+namespace senketsu
+
+priv fn meta_char(n: u64) -> str {
+    if n < 128 { return std.text.from_utf8([n.to_u8()]) ?? "" }
+    if n == 128 { "ë" } else { "猫" }
+}
+
+priv fn meta_key(i: u64) -> Observation {
+    let c = meta_char(i % 130)
+    let key = if i == 260 { "" } else if i < 130 { "${c}1" } else { "9$c" }
+    let allowed = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let valid = i != 260 && (allowed.contains(c) || (i >= 130 && (c == "-" || c == "_")))
+    let tags = Map.new<str, str>()
+    tags.insert(key.clone(), "v")
+    observe(object_metadata_valid(tags, 8192) == valid && tags.lookup(key) == .Some("v"), !valid)
+}
+
+priv fn meta_value(i: u64) -> Observation {
+    let value = if i == 130 { "" } else { meta_char(i) }
+    let valid = i == 130 || (i >= 32 && i <= 126)
+    let tags = Map.new<str, str>()
+    tags.insert("k", value.clone())
+    observe(object_metadata_valid(tags, 8192) == valid && tags.lookup("k") == .Some(value.clone()), !valid)
+}
+
+priv fn meta_pairs(i: u64) -> Observation {
+    let values = ["", " remain ", "a\tb", "x".repeat(8193)]
+    let first = [("a-b_c9", values[i / 4].clone()), ("0", "keep")]
+    let last = [("a-b_c9", "ignored"), ("a-b_c9", values[i % 4].clone())]
+    let local = (UploadOptions {}).with_metadata(first).with_metadata(last)
+    let cloud = (CloudHeaders {}).with_metadata(first).with_metadata(last)
+    let valid = i % 4 < 2
+    for tags in [local.metadata, cloud.metadata] {
+        if tags.len() != 2 || tags.lookup("0") != .Some("keep") || tags.lookup("a-b_c9") != .Some(values[i % 4].clone()) ||
+            object_metadata_valid(tags, 8192) != valid { return .Violation }
+    }
+    observe(true, !valid)
+}
+
+priv fn meta_size(i: u64) -> Observation {
+    let sizes: Vec<u64> = [2047, 2048, 2049, 8191, 8192, 8193]
+    let n = sizes[i % 6]
+    let tags = Map.new<str, str>()
+    if i < 6 { tags.insert("a".repeat(n), "") }
+    else if i < 12 { tags.insert("a", "\"".repeat(n - 1)) }
+    else {
+        for j in 0..64 { tags.insert("${100 + j}", " ") }
+        tags.insert("b", "x".repeat(n - 257))
+    }
+    let local = UploadOptions { metadata: tags.clone() }
+    observe((try bucket_validate_upload(local)).is_ok() == (n <= 8192) &&
+        cloud_metadata_valid(tags, .Some(.Gcs)) == (n <= 8192) &&
+        cloud_metadata_valid(tags, .Some(.S3)) == (n <= 2048), n > 2048)
+}
+
+priv fn meta_content(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "images" }
+        let n = i / 2
+        let valid = n >= 32 && n != 127
+        let options = UploadOptions { content_type: "text/${meta_char(n)}" }
+        let read = false
+        let result = if i % 2 == 0 { try bucket.upload_with("k", b"", options) }
+            else { try bucket.upload_stream("k", 0, options) { read = true; .None } }
+        if !valid { return observe(result is .Err(.InvalidMetadata) && !read, true) }
+        observe(result is .Ok(saved) && saved.content_type == options.content_type && read == (i % 2 == 1), false)
+    }
+}
+
+priv fn meta_preflight(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "files" }
+        let invalid = i >= 4
+        let opts = (UploadOptions { condition: .Match { revision: "stale" } })
+            .with_metadata([(if invalid { "_x" } else { "x" }, "")])
+        let read = false
+        let outcome = match i % 4 {
+            0 => try bucket.upload_with("k", b"body", opts),
+            1 => try bucket.upload_stream("k", 0, opts) { read = true; .None },
+            2 => try bucket.replace_metadata_if_etag("k", opts.metadata, "stale"),
+            _ => try bucket.replace_metadata_if_match("k", opts.metadata, "stale"),
+        }
+        let touched = std.sys.Fs.exists(".senketsu") ?? return .Violation
+        if invalid { return observe(outcome is .Err(.InvalidMetadata) && !read && !touched, true) }
+        observe(outcome is .Err(.PreconditionFailed) && touched && read == (i == 1), false)
+    }
+}
+
+priv fn meta_history_case(i: u64) -> Observation fails { BucketError, std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "files", versioned: true }
+        let first = bucket.upload_with("k", b"a", (UploadOptions {}).with_metadata([("old", "")]))?
+        let live = bucket.upload_with("k", b"b", (UploadOptions {}).with_metadata([("new", "b")]))?
+        let cases = [("a-b_c9", " keep "), ("Upper", ""), ("-a", "b"), ("k", "b\n"), ("q", "é"), ("q", "x".repeat(8192))]
+        let options = (UploadOptions { condition: .Match { revision: live.revision.clone() } }).with_metadata([cases[i / 4].clone()])
+        let calls: u64 = 0
+        let result = match i % 4 {
+            0 => try bucket.upload_with("k", b"c", options),
+            1 => try bucket.upload_stream("k", 1, options) {
+                calls += 1
+                if calls == 1 { .Some([99]) } else { .None }
+            },
+            2 => try bucket.replace_metadata_if_etag("k", options.metadata, live.etag),
+            _ => try bucket.replace_metadata_if_match("k", options.metadata, live.revision),
+        }
+        if std.json.encode(bucket.attrs_version("k", first.revision)?) != std.json.encode(first) ||
+            bucket.download_version("k", first.revision)? != [97] { return .Violation }
+        if i < 4 {
+            return observe(result.is_ok() && bucket.attrs("k")?.metadata.lookup("a-b_c9") == .Some(" keep ") &&
+                bucket.download_version("k", live.revision)? == [98] && calls == (if i == 1 { 2 } else { 0 }), false)
+        }
+        if !(result is .Err(.InvalidMetadata)) || calls != 0 || std.json.encode(bucket.attrs("k")?) != std.json.encode(live) ||
+            bucket.download("k")? != [98] || std.sys.Fs.list(".senketsu/storage")?.len() != 3 { return .Violation }
+        let saved = bucket.upload_if_match("k", b"d", live.revision)?
+        observe(saved.revision != live.revision && bucket.download_version("k", live.revision)? == [98] &&
+            bucket.download("k")? == [100], true)
+    }
+}
+
+priv fn meta_history(i: u64) -> Observation { meta_history_case(i) ?? .Violation }
+
+priv fn meta_record(i: u64) -> Observation {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let bucket = Bucket { name: "files" }
+        let saved = bucket.upload("k", b"x") ?? return .Violation
+        let samples = [r#"{"a":"b"}"#, r#"{"Legacy":"\n"}"#, r#"{"a":"b","a":"c"}"#, r#"{"a":"b","\u0061":"c"}"#]
+        let body = std.json.encode(saved).replace("{}", samples[i])
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u32_le(body.len().to_u32())
+        bytes.push_str(body)
+        bytes.push_str("x")
+        std.sys.Fs.write_atomic(".senketsu/storage/${bucket_leaf(bucket, "k")}", bytes) ?? return .Violation
+        let found = try bucket.attrs("k")
+        if i >= 2 { return observe(found is .Err(.Corrupt), true) }
+        observe(found is .Ok(attrs) && std.json.encode(attrs.metadata) == samples[i], false)
+    }
+}
+
+test "proof objectmeta-key" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("objectmeta-key", 261, meta_key)
+        assert_inputs("objectmeta-value", 131, meta_value)
+        assert_inputs("objectmeta-pairs", 16, meta_pairs)
+        assert_inputs("objectmeta-size", 18, meta_size)
+        assert_inputs("objectmeta-content", 260, meta_content)
+        assert_inputs("objectmeta-preflight", 8, meta_preflight)
+        assert_inputs("objectmeta-history", 24, meta_history)
+        assert_inputs("objectmeta-record", 4, meta_record)
+    }
+}
+
+priv fn meta_provider(i: u64) -> Observation {
+    let bindings: Vec<Option<CloudObjectProvider>> = [.None, .Some(.S3), .Some(.Gcs)]
+    let binding = i / 15
+    let target = i / 5 % 3
+    let size = [2047u64, 2048, 2049, 8192, 8193][i % 5]
+    let revision = ["", "s3:abc", "gcs:2"][target]
+    let gcs = binding == 2 || target == 2
+    let valid = (binding == 0 || target == 0 || target == binding) && size <= (if gcs { 8192 } else { 2048 })
+    let headers = (CloudHeaders {}).with_metadata([("1", "x".repeat(size - 1))])
+    let bucket = CloudBucket { name: "files", provider: bindings[binding] }
+    provide { http.Client.Stub(.empty()) } {
+        let reply = if gcs { CLOUD_OBJECT_REPLY.replace("s3:abc", "gcs:2").replace("v2", "2") } else { CLOUD_OBJECT_REPLY }
+        http.ClientStubCtrl.on(.Post, .Any, 200, reply)
+        let result = if target == 0 { try bucket.put_with_attrs("k", b"", headers) }
+            else { try bucket.put_if_match("k", b"", revision, headers) }
+        if !valid { return observe(result is .Err(.Invalid) && http.ClientStubCtrl.request_count() == 0, true) }
+        let sent = http.ClientStubCtrl.requests()
+        if !result.is_ok() || sent.len() != 1 { return .Violation }
+        let provider = if gcs { CloudObjectProvider.Gcs } else { CloudObjectProvider.S3 }
+        let action = if target == 0 { "put-with-attrs" } else { "put-if-match" }
+        let .Upload { headers: received, .. } = provider.decode_mutation(action, boundary_json(sent[0])) ?? return .Violation
+            else { return .Violation }
+        observe(std.json.encode(received) == std.json.encode(headers), false)
+    }
+}
+
+priv fn meta_chunk(mut calls: u64, n: u64) -> Option<Vec<u8>> fails { CloudInputInterrupted } {
+    calls += 1
+    if calls == 1 { return .Some([0]) }
+    if calls == 2 {
+        if n == 1 { return .None }
+        if n == 2 { return .Some([]) }
+        if n == 3 { return .Some([1, 2, 3]) }
+        return .Some([1, 255])
+    }
+    if n == 4 { fail CloudInputInterrupted {} }
+    .None
+}
+
+priv fn meta_stream(i: u64) -> Observation {
+    let bucket = CloudBucket { name: "files" }
+    let n = i % 8
+    let op = i / 8
+    let calls: u64 = 0
+    let headers = (CloudHeaders {}).with_metadata([("a-b_c9", if n == 5 { "\t" } else { " ok " })])
+    let size: u64 = if n == 6 { 4194305 } else { 3 }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, if n == 7 { 503 } else { 200 }, CLOUD_OBJECT_REPLY)
+        let success = try {
+            let result = if op == 2 {
+                bucket.put_stream_if_match("k", size, "s3:old", headers) { meta_chunk(mut calls, n)? }?
+            } else {
+                bucket.put_stream_with_attrs("k", size, headers, op == 1) { meta_chunk(mut calls, n)? }?
+            }
+            n == 0 && result.revision == "s3:abc"
+        } catch {
+            CloudInputInterrupted {} => n == 4,
+            CloudError.Invalid => n == 1 || n == 2 || n == 3 || n == 5,
+            CloudError.TooLarge => n == 6,
+            CloudError.Unavailable => n == 7,
+            CloudError.InvalidName | CloudError.Forbidden | CloudError.NotFound | CloudError.Exists |
+                CloudError.PreconditionFailed | CloudError.BadResponse | CloudError.InvalidEncoding => false,
+        }
+        let expected: Vec<u64> = [3, 2, 2, 2, 3, 0, 0, 3]
+        if !success || calls != expected[n] { return .Violation }
+        if n != 0 && n != 7 { return observe(http.ClientStubCtrl.request_count() == 0, true) }
+        let action = ["put-with-attrs", "create-with-attrs", "put-if-match"][op]
+        let condition = if op == 2 { r#","if_match":"s3:old""# } else { "" }
+        let body = "{\"key\":\"k\",\"data\":\"AAH/\",\"if_absent\":${op == 1}$condition,\"headers\":${std.json.encode(headers)}}"
+        observe(object_post(action, body, 2048), n == 7)
+    }
+}
+
+priv fn meta_envelope(i: u64) -> Observation {
+    let verb = i / 16
+    let n = i % 16
+    let action = ["put-with-attrs", "create-with-attrs", "put-if-match", "replace-metadata-if-match"][verb]
+    let data = if verb == 3 { "" } else { "\"data\":\"eA==\",\"if_absent\":${verb == 1}," }
+    let condition = if verb >= 2 { r#""if_match":"s3:abc","# } else { "" }
+    let content = if verb == 3 { "" } else { "text/plain" }
+    let header = "{\"content_type\":\"$content\",\"cache_control\":\"\",\"metadata\":{\"k\":\"v\"}}"
+    let good = "{\"key\":\"k\",$data$condition\"headers\":$header}"
+    let body = match n {
+        0 | 15 => good.clone(),
+        1 => good.replace("\"key\":\"k\"", "\"key\":\"..\""),
+        2 => good.replace("\"key\"", "\"key\":\"k\",\"\\u006bey\""),
+        3 => good.replace("\"headers\"", "\"version\":\"v1\",\"headers\""),
+        4 => good.replace("\"metadata\"", "\"metadata\":{},\"metadata\""),
+        5 => good.replace("\"cache_control\"", "\"other\""),
+        6 => good.replace("\"cache_control\":\"\"", "\"cache_control\":\"bad\\r\""),
+        7 => good.replace("\"content_type\":\"$content\"", if verb == 3 { "\"content_type\":\"x\"" } else { "\"content_type\":\"\"" }),
+        8 => good.replace("\"headers\"", "\"if_match\":null,\"headers\""),
+        9 => if verb == 3 { good.replace("\"headers\"", "\"data\":null,\"headers\"") } else { good.replace("eA==", "eB==") },
+        10 => if verb == 3 { good.replace("\"headers\"", "\"if_absent\":false,\"headers\"") } else { good.replace("eA==", "eA") },
+        11 => if verb < 2 { good.replace("\"headers\"", "\"if_match\":\"s3:abc\",\"headers\"") }
+            else { good.replace("s3:abc", "gcs:1") },
+        12 => if verb == 3 { good.replace("s3:abc", "") } else { good.replace("$data", "") },
+        13 => if verb == 3 { good.replace(condition, "") } else { good.replace("${verb == 1}", "${verb != 1}") },
+        _ => "$good{}",
+    }
+    let result = try CloudObjectProvider.S3.decode_mutation(if n == 15 { "put" } else { action }, body)
+    if n != 0 { return observe(result is .Err(.Invalid), true) }
+    let .Ok(op) = result else { return .Violation }
+    match op {
+        .Upload { key, data: bytes, headers, if_absent, if_match } =>
+            observe(verb < 3 && key == "k" && bytes == [120] && if_absent == (verb == 1) &&
+                if_match == (if verb == 2 { .Some("s3:abc") } else { .None }) && headers.metadata.lookup("k") == .Some("v"), false),
+        .ReplaceMetadata { key, metadata, if_match } =>
+            observe(verb == 3 && key == "k" && if_match == "s3:abc" && metadata.lookup("k") == .Some("v"), false),
+    }
+}
+
+priv fn meta_wire_case(n: u64) -> str {
+    let forms = [r#"{"a-b_c9":" ~ "}"#, "{}", r#"{"\u0030_":""}"#, r#"{"x":"y","x":"z"}"#,
+        r#"{"x":"a","\u0078":"b"}"#, r#"{"x":null}"#, r#"{"x":[]}"#, r#"{"x":1}"#, r#"{"x":"\n"}"#,
+        r#"{"A":"ok"}"#, r#"{"_x":"v"}"#, r#"{"a":"ê"}"#, "[]", "null", r#"{"x":"\u007f"}"#]
+    if n < forms.len() { return forms[n].clone() }
+    "{\"x\":\"${"a".repeat(2048)}\"}"
+}
+
+priv fn meta_wire(i: u64) -> Observation {
+    let n = i % 16
+    let edit = i >= 16
+    let head = if edit { r#"{"key":"k","if_match":"s3:a","headers":{"content_type":"""# }
+        else { r#"{"key":"k","data":"","if_absent":false,"headers":{"content_type":"text/plain""# }
+    let body = "$head,\"cache_control\":\"\",\"metadata\":${meta_wire_case(n)}}}"
+    let result = try CloudObjectProvider.S3.decode_mutation(if edit { "replace-metadata-if-match" } else { "put-with-attrs" }, body)
+    if n >= 3 { return observe(result is .Err(.Invalid), true) }
+    let .Ok(operation) = result else { return .Violation }
+    let fields = match operation {
+        .Upload { headers, .. } => std.json.encode(headers.metadata),
+        .ReplaceMetadata { metadata, .. } => std.json.encode(metadata),
+    }
+    observe(fields == meta_wire_case(n).replace("\\u0030", "0"), false)
+}
+
+priv fn meta_response(i: u64) -> Observation {
+    let n = i % 16
+    let opposite = i >= 32
+    let bucket = CloudBucket { name: "files", provider: .Some(if opposite { .Gcs } else { .S3 }) }
+    let body = CLOUD_OBJECT_INFO.replace(r#"{"owner":"team"}"#, meta_wire_case(n))
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Any, 200, body)
+        let result = if i / 16 % 2 == 0 { try bucket.attrs("a/b") } else { try bucket.attrs_version("a/b", "v1") }
+        if n >= 3 || opposite { return observe(result is .Err(.BadResponse), true) }
+        let .Ok(found) = result else { return .Violation }
+        observe(std.json.encode(found.metadata) == meta_wire_case(n).replace("\\u0030", "0"), false)
+    }
+}
+
+priv fn meta_wire_size(i: u64) -> Observation {
+    if i < 4 {
+        let edit = i >= 2
+        let limit: u64 = if edit { 131072 } else { 6291456 }
+        let body = if edit { r#"{"key":"k","if_match":"s3:abc","headers":{"content_type":"","cache_control":"","metadata":{}}}"# }
+            else { r#"{"key":"k","data":"","if_absent":false,"headers":{"content_type":"x","cache_control":"","metadata":{}}}"# }
+        let action = if edit { "replace-metadata-if-match" } else { "put-with-attrs" }
+        let padded = body.concat(" ".repeat(limit + i % 2 - body.len()))
+        let decoded = try CloudObjectProvider.S3.decode_mutation(action, padded)
+        if i % 2 == 1 { return observe(decoded is .Err(.TooLarge), true) }
+        return observe(decoded.is_ok(), false)
+    }
+    let gcs = i >= 6
+    let buckets = CloudBucket { name: "files", provider: .Some(if gcs { .Gcs } else { .S3 }) }
+    let allowance: u64 = if gcs { 131072 } else { 32768 }
+    let info = if gcs { CLOUD_OBJECT_INFO.replace("s3:abc", "gcs:1").replace("v1", "1") } else { CLOUD_OBJECT_INFO }
+    provide { http.Client.Stub(.empty()) } {
+        let padded = info.concat(" ".repeat(allowance + 1024 + i % 2 - info.len()))
+        http.ClientStubCtrl.on(.Post, .Any, 200, padded)
+        let result = try buckets.attrs("a/b")
+        if !object_post("attrs", r#"{"key":"a/b"}"#, allowance) { return .Violation }
+        if i % 2 == 1 { return observe(result is .Err(.TooLarge), true) }
+        observe(result.is_ok(), false)
+    }
+}
+
+test "proof objectmeta-provider" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("objectmeta-provider", 45, meta_provider)
+        assert_inputs("objectmeta-stream", 24, meta_stream)
+        assert_inputs("objectmeta-envelope", 64, meta_envelope)
+        assert_inputs("objectmeta-wire", 32, meta_wire)
+        assert_inputs("objectmeta-wire-size", 8, meta_wire_size)
+        assert_inputs("objectmeta-response", 64, meta_response)
+    }
+}

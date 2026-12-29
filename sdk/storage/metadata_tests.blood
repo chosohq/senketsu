@@ -1,0 +1,101 @@
+namespace senketsu
+
+test "O01 invalid metadata never consumes a producer, changes live bytes or alters history" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, OpenSsl } {
+        let dir = std.r#test.TempDir.with_prefix("senketsu-metadata")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", dir.path())
+        let bucket = (Bucket { name: "probe", versioned: true }).profiled()
+        for profile in ["local", "external"] {
+            if profile == "external" { std.sys.Env.Test.set("SENKETSU_SECURITY_PROFILE", "external") }
+            let first = bucket.upload_with("item", b"first", (UploadOptions {}).with_metadata([("older", "yes")]))?
+            let options = (UploadOptions { content_type: "text/plain", condition: .Match { revision: first.revision.clone() } })
+                .with_metadata([("a-b_c9", "bad\nvalue"), ("keep", "  ~ "), ("0", "")])
+                .with_metadata([("a-b_c9", "x y"), ("a--__", "ok")])
+            let live = bucket.upload_with("item", b"current", options)?
+            assert live.metadata.len() == 4 && live.metadata.get("a-b_c9")? == "x y"
+            assert live.metadata.get("0")?.is_empty() && live.metadata.get("keep")? == "  ~ "
+            let root = if profile == "external" { dir.join("sha256")? } else { dir.path().clone() }
+            for (name, value) in [("Caps", "x"), ("-dash", "x"), ("_under", "x"), ("ctrl", "a\nb"),
+                ("other", "é"), ("", ""), ("ü", "abc"), ("a.b", "v"), ("a/b", "v"), ("a ", "v"), ("aB", ""),
+                ("k", "\0"), ("k", "\r"), ("k", "\t"), ("k", "\u{7f}"), ("k", "x".repeat(8192))] {
+                let bad = (UploadOptions { condition: .Match { revision: live.revision.clone() } })
+                    .with_metadata([(name.clone(), value.clone())])
+                assert (try bucket.upload_with("item", b"new", metadata: bad.metadata.clone())) is .Err(.InvalidMetadata)
+                assert (try bucket.upload_with("item", b"new", bad)) is .Err(.InvalidMetadata)
+                assert (try bucket.upload_with("missing", b"new", bad)) is .Err(.InvalidMetadata)
+                assert (try bucket.replace_metadata_if_match("item", bad.metadata, live.revision)) is .Err(.InvalidMetadata)
+                assert (try bucket.replace_metadata_if_etag("item", bad.metadata, live.etag)) is .Err(.InvalidMetadata)
+                let called = false
+                assert (try bucket.upload_stream("item", 0, bad) { called = true; .None }) is .Err(.InvalidMetadata)
+                assert !called && !bucket.exists("missing")?
+                assert std.sys.Fs.list(root)?.len() == 3
+                assert std.json.encode(bucket.attrs("item")?) == std.json.encode(live)
+                assert std.json.encode(bucket.attrs_version("item", first.revision)?) == std.json.encode(first)
+                assert bucket.download("item")? == std.bytes.of_str("current")
+                assert bucket.download_version("item", first.revision)? == std.bytes.of_str("first")
+            }
+            let retry = (UploadOptions { condition: .Match { revision: live.revision.clone() } })
+                .with_metadata([("a-b_c9", "ready")])
+            let chunks: Vec<Vec<u8>> = [std.bytes.of_str("red"), std.bytes.of_str("resto")]
+            let saved = bucket.upload_stream("item", 8, retry) {
+                if chunks.is_empty() { .None } else { .Some(chunks.pop()?) }
+            }?
+            assert saved.revision != live.revision && saved.metadata.len() == 1
+            assert bucket.attrs("item")?.metadata.get("a-b_c9")? == "ready"
+            assert bucket.download("item")? == std.bytes.of_str("restored")
+            assert bucket.download_version("item", live.revision)? == std.bytes.of_str("current")
+            assert bucket.attrs_version("item", live.revision)?.metadata.get("keep")? == "  ~ "
+            assert (try bucket.upload_stream("item", 0, retry) { .None }) is .Err(.PreconditionFailed)
+            assert bucket.attrs("item")?.revision == saved.revision && std.sys.Fs.list(root)?.len() == 4
+        }
+    }
+}
+
+test "object metadata budgets count final bytes, not escaped JSON, fields or earlier values" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("senketsu-budget")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", dir.path())
+        let bucket = Bucket { name: "files", versioned: true }
+        let key = "k".repeat(256)
+        let tags = Map.new<str, str>()
+        for i in 0..64 { tags.insert("a${100 + i}", "") }
+        tags.insert(key.clone(), "x".repeat(9000))
+        let value = "\"\\".repeat(3840)
+        tags.insert(key.clone(), value.clone())
+        let first = bucket.upload_with("key", b"old", metadata: tags.clone())?
+        let next = try bucket.upload_stream("key", 0, UploadOptions { metadata: tags.clone(), condition: .Absent }) { .None }
+        assert next is .Err(.PreconditionFailed)
+        let live = bucket.upload_stream("key", 0, UploadOptions { metadata: tags.clone(),
+            condition: .Match { revision: first.revision.clone() } }) { .None }?
+        assert bucket.attrs("key")?.metadata.get(key)? == value
+        assert bucket.list("")?[0].metadata.len() == 65
+        tags.insert("a100", "!")
+        assert (try bucket.replace_metadata_if_match("key", tags, live.revision)) is .Err(.InvalidMetadata)
+        assert (try bucket.upload_with("key", b"bad", metadata: tags.clone())) is .Err(.InvalidMetadata)
+        assert bucket.attrs("key")?.revision == live.revision
+        let cleared = bucket.replace_metadata_if_match("key", Map.new(), live.revision)?
+        assert cleared.metadata.is_empty() && bucket.attrs("key")?.metadata.is_empty()
+        assert bucket.attrs_version("key", first.revision)?.metadata.get(key)? == value
+    }
+}
+
+test "duplicate decoded object metadata is corruption, not a typed pair update" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("senketsu-header")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", dir.path())
+        let bucket = Bucket { name: "files" }
+        let saved = bucket.upload_with("k", b"x", (UploadOptions {}).with_metadata([("a", "b")]))?
+        let path = dir.join(bucket_leaf(bucket, "k"))?
+        let json = std.json.encode(saved).replace(r#""a":"b""#, r#""a":"b","\u0061":"c""#)
+        let header = std.bytes.Bytes.new()
+        header.push_u32_le(json.len().to_u32())
+        header.push_str(json)
+        header.push_str("x")
+        std.sys.Fs.write_atomic(path, header)?
+        assert (try bucket.attrs("k")) is .Err(.Corrupt)
+        assert (try bucket.upload("k", b"new")) is .Err(.Corrupt)
+    }
+}

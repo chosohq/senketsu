@@ -1,0 +1,188 @@
+namespace senketsu
+
+test "Redis streams: group creation, start IDs, consumers and destruction stay local" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let reader = cache.read_primary()?
+        defer reader.close()
+        let keys = [key.clone()]
+        assert (try conn.xgroup_create(key, "all", "0")) == .Err(.Server)
+        conn.xgroup_create_mkstream(key, "all", "0")?
+        let initial = reader.xinfo_stream(key)?
+        assert initial.groups == 1 && initial.length == 0 && initial.first_entry.is_none()
+        assert (try conn.xgroup_create_mkstream(key, "all", "0")) == .Err(.Server)
+        assert conn.xgroup_createconsumer(key, "all", "old")?
+        assert !conn.xgroup_createconsumer(key, "all", "old")?
+        assert conn.xgroup_delconsumer(key, "all", "old")? == 0
+        for i in 1..3 { assert conn.xadd(key, "$i-0", [("index", "$i")])? == "$i-0" }
+        conn.xgroup_create(key, "future", "$$")?
+        conn.xgroup_create(key, "middle", "1-0")?
+        assert conn.xread_group("future", "one", keys, [">"])?.is_empty()
+        assert conn.xadd(key, "3-0", [("index", "3")])? == "3-0"
+        let info = conn.xinfo_stream(key)?
+        assert info.groups == 3 && info.length == 3 && info.last_generated_id == "3-0"
+        assert (info.first_entry ?? fail CacheError.WrongType).id == "1-0"
+        assert (info.last_entry ?? fail CacheError.WrongType).id == "3-0"
+        assert conn.xread_group("future", "one", keys, [">"])?[0].ids[0].id == "3-0"
+        assert conn.xgroup_destroy(key, "future")? && !conn.xgroup_destroy(key, "future")?
+        assert (try conn.xread_group("future", "one", keys, [">"])) == .Err(.Server)
+        assert conn.xread_group("middle", "two", keys, [">"])?[0].ids == conn.xrange(key, "2", "+")?
+        assert conn.xread_group("all", "one", keys, [">"])?[0].ids.len() == 3
+        assert conn.xgroup_delconsumer(key, "all", "one")? == 3
+        assert conn.xpending(key, "all")?.count == 0 && reader.xpending(key, "middle")?.count == 2
+        conn.xgroup_setid(key, "all", "2-0")?
+        assert conn.xread_group("all", "two", keys, [">"])?[0].ids[0].id == "3-0"
+        assert conn.del(key)?
+    }
+}
+
+test "Redis streams: independent cursors, delivery history, per-stream limits and ACK over RESP2 and RESP3" {
+    provide { std.sys.Host } {
+        let (cache, first) = test_cache()
+        let second = "${cache_prefix(cache)}$first"
+        let keys = [first.clone(), second.clone()]
+        let url = std.sys.Env.var(cache.env_key()) ?? fail CacheError.MissingConfig
+        for protocol in [redis.Protocol.Resp2, .Resp3] {
+            let target = cache_target(cache)?
+            target.config.protocol = protocol
+            let pool = cache_pool(cache, target.clone(), 1)?
+            defer pool.close()
+            let lease = pool.acquire()?
+            defer lease.release()
+            let peer = open_cache_connection(target, cache_prefix(cache))?
+            defer peer.close()
+            let env = channel_env(cache, url, "app")
+            let reader = provide { std.sys.Env.Fixed(env) } { cache.read()? }
+            defer reader.close()
+            for key in keys {
+                lease.conn.xgroup_create_mkstream(key, "streams", "0")?
+                for i in 1..3 {
+                    assert peer.xadd(key, "$i-0", [("f", key.clone()), ("f", "$i")])? == "$i-0"
+                }
+            }
+            let available = lease.conn.xread(keys, ["1-0", "0"])?
+            assert available.len() == 2 && available[0].key == first && available[1].key == second
+            assert available[0].ids.len() == 1 && available[1].ids.len() == 2
+            assert available[0].ids[0].fields == [("f", first.clone()), ("f", "2")]
+            assert reader.xread(keys, ["2-0", "2-0"])?.is_empty()
+            assert reader.xread(keys, ["2-0", "1-0"])?[0].key == second
+            assert reader.xread(keys, ["0", "0"], .Some(1))? ==
+                (reader.blocking().xread_block(keys, ["0", "0"], std.time.millis(25), .Some(1))? ?? fail CacheError.Timeout)
+            let a = lease.conn.xread_group("streams", "block", keys, [">", ">"], .Some(1))?
+            assert a.len() == 2 && a[0].key == first && a[1].key == second
+            assert a[0].ids.len() == 1 && a[1].ids.len() == 1 && a[0].ids[0].id == "1-0"
+            let b = pool.blocking().xread_group_block("streams", "b", keys, [">", ">"], std.time.millis(25), .Some(1))?
+                ?? fail CacheError.Timeout
+            assert b.len() == 2 && b[0].ids[0].id == "2-0" && b[1].ids[0].id == "2-0"
+            assert peer.xread_group("streams", "b", keys, [">", ">"])?.is_empty()
+            assert peer.xread_group("streams", "b", keys, ["0", "0"])? == b
+            for key in keys {
+                let pending = reader.xpending(key, "streams")?
+                assert pending.count == 2 && pending.start_id == .Some("1-0") && pending.end_id == .Some("2-0")
+                assert pending.consumers.contains(("block", 1)) && pending.consumers.contains(("b", 1))
+                let detail = reader.xpending_range(key, "streams", "-", "+", 5, .Some("b"))?
+                assert detail.len() == 1 && detail[0].id == "2-0" && detail[0].deliveries == 2
+                assert peer.xack(key, "streams", ["1-0", "99-0"])? == 1
+                assert peer.xack(key, "streams", ["1-0", "99-0"])? == 0
+                assert peer.xpending(key, "streams")?.start_id == .Some("2-0")
+                assert lease.conn.xack(key, "streams", ["2-0"])? == 1
+                let empty = lease.conn.xpending(key, "streams")?
+                assert empty.count == 0 && empty.start_id.is_none() && empty.end_id.is_none() && empty.consumers.is_empty()
+            }
+            assert peer.del_many(keys)? == 2
+        }
+    }
+}
+
+test "Redis streams: lost consumers, selective idle claims, cursor resume and deleted pending entries" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let keys = [key.clone()]
+        let admin = redis.Client.connect(cache_config(cache)?)?
+        defer admin.close()
+        let conn = cache.connect()?
+        defer conn.close()
+        for automatic in [false, true] {
+            {
+                let lost = cache.connect()?
+                defer lost.close()
+                lost.xgroup_create_mkstream(key, "g", "0")?
+                for i in 1..6 { let _ = lost.xadd(key, "$i-0", [("i", "$i")])? }
+                assert lost.xread_group("g", "gone", keys, [">"])?[0].ids.len() == 5
+            }
+            let physical = "${cache_prefix(cache)}$key"
+            let _ = admin.cmd_strs(["XCLAIM", physical, "g", "gone", "0", "1-0", "2-0", "4-0", "IDLE", "120000", "JUSTID"])?
+            assert conn.xread_group("g", "next", keys, [">"])?.is_empty()
+            let old = conn.xpending_range(key, "g", "-", "+", 5, .Some("gone"), .Some(60000))?
+            assert old.len() == 3 && old[0].id == "1-0" && old[1].id == "2-0" && old[2].id == "4-0"
+            assert old[0].idle_ms >= 60000
+            if automatic {
+                let start = conn.xautoclaim(key, "g", "next", 60000, "2-0", .Some(1))?
+                assert start.claimed.len() == 1 && start.claimed[0].id == "2-0" && start.next_stream_id != "0-0"
+                let rest = conn.xautoclaim(key, "g", "next", 60000, start.next_stream_id)?
+                assert rest.next_stream_id == "0-0" && rest.claimed.len() == 1 && rest.claimed[0].id == "4-0"
+            } else {
+                let claimed = conn.xclaim(key, "g", "next", 60000, ["2-0", "3-0", "4-0", "99-0"])?
+                assert claimed.len() == 2 && claimed[0].id == "2-0" && claimed[1].id == "4-0"
+                assert conn.xclaim(key, "g", "gone", 60000, ["2-0", "4-0"])?.is_empty()
+            }
+            let pending = conn.xpending_range(key, "g", "-", "+", 5)?
+            assert pending.len() == 5 && pending[0].consumer == "gone" && pending[1].consumer == "next"
+            assert pending[2].consumer == "gone" && pending[3].consumer == "next" && pending[4].consumer == "gone"
+            assert pending[1].deliveries == 2 && pending[2].deliveries == 1
+            assert conn.xdel(key, ["5-0"])? == 1
+            let tombstone = conn.xread_group("g", "gone", keys, ["4-0"])?[0].ids[0].clone()
+            assert tombstone.deleted && tombstone.id == "5-0" && tombstone.fields.is_empty()
+            let scrub = conn.xautoclaim(key, "g", "next", 0, "5-0")?
+            assert scrub.claimed.is_empty() && scrub.deleted_ids == ["5-0"] && !scrub.invalid_entries
+            assert conn.xpending(key, "g")?.count == 4 && conn.xack(key, "g", ["5-0"])? == 0
+            assert conn.xack(key, "g", ["2-0", "4-0"])? == 2
+            assert conn.xautoclaim(key, "g", "next", 0, "0-0")?.claimed.len() == 2
+            assert conn.xgroup_delconsumer(key, "g", "gone")? == 0
+            assert conn.xack(key, "g", ["1-0", "3-0"])? == 2
+            assert conn.xpending(key, "g")?.count == 0 && conn.del(key)?
+        }
+    }
+}
+
+test "Redis streams: queued typed operations wait for execution and retain per-command results" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let reader = cache.read_primary()?
+        defer reader.close()
+        let batch = CacheBatch.new()
+        batch.xgroup_create_mkstream(key, "g", "0")?
+        batch.xadd(key, "1-0", [("f", "1")], .Some(5))?
+        batch.xadd(key, "2-0", [("f", "2")], .None)?
+        batch.xgroup_create(key, "from-now", "$$")?
+        batch.xinfo_stream(key)?
+        batch.xlen(key)?
+        batch.xrange(key, "-", "+", .Some(1))?
+        batch.xrevrange(key, "+", "-", .None)?
+        batch.xread_group("g", "a", [key.clone()], [">"], .None)?
+        batch.xpending(key, "g")?
+        batch.xclaim(key, "g", "b", 0, ["1-0"])?
+        batch.xautoclaim(key, "g", "b", 0, "2-0")?
+        assert batch.len() == 12 && reader.xlen(key)? == 0 && !conn.exists(key)?
+        let results = batch.pipeline_exec(mut conn)?
+        assert results.len() == 12 && results[0] == .SimpleString("OK") && results[5] == .Int(2)
+        assert stream_info(results[4].clone())?.groups == 2
+        assert cache_stream_entries(results[6].clone())? == reader.xrange(key, "-", "+", .Some(1))?
+        assert cache_stream_entries(results[7].clone())? == reader.xrevrange(key, "+", "-")?
+        assert stream_pending(results[9].clone())?.consumers == [("a", 2)]
+        assert cache_stream_entries(results[10].clone())?[0].id == "1-0"
+        assert stream_auto_claim(results[11].clone())?.claimed[0].id == "2-0"
+        let tx = CacheBatch.new()
+        tx.xack(key, "g", ["1-0", "2-0"])?
+        tx.xdel(key, ["1-0"])?
+        tx.xtrim(key, 0)?
+        tx.xgroup_destroy(key, "g")?
+        assert reader.xpending(key, "g")?.consumers == [("b", 2)]
+        assert tx.transaction(mut conn)? == [.Ok(.Int(2)), .Ok(.Int(1)), .Ok(.Int(1)), .Ok(.Int(1))]
+        assert reader.xinfo_stream(key)?.length == 0 && conn.del(key)?
+    }
+}

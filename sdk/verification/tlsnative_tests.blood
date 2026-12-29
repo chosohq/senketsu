@@ -1,0 +1,208 @@
+namespace senketsu
+
+priv fn tlsnative_input(i: u64) -> Observation {
+    let size = [0u64, 1, 2, 254, 255, 256][i % 6]
+    let limit = [1u64, 255, CLIENT_ROOT_LIMIT][i / 24]
+    let bytes = Vec.filled<u8>(size, 65)
+    let zero = i / 6 % 4
+    if size > 0 && zero != 0 {
+        bytes[if zero == 1 { 0 } else if zero == 2 { size / 2 } else { size - 1 }] = 0
+    }
+    let expected = size != 0 && size <= limit && zero == 0
+    observe(tls_input(bytes, limit) == expected, !expected)
+}
+
+priv fn tlsnative_end(i: u64) -> Observation {
+    let errors = [0u64, 108, 0x0480006c, 0x04800064, 0x0400006c, 0x8480006c]
+    let accepted = tls_pem_end(i % 2 == 1, i % 4 >= 2, errors[i / 4])
+    observe(accepted == (i == 11), i != 11)
+}
+
+priv fn tlsnative_size(i: u64) -> Observation {
+    let sizes = [0u64, 1, 16384, 2147483647, 2147483648, 4294967296, std.u64.MAX]
+    let allowed = i >= 1 && i <= 3
+    observe(tls_size(sizes[i]) == allowed, !allowed)
+}
+
+priv fn tlsnative_error(i: u64) -> Observation {
+    let code = i.to_i32() - 1
+    let expected: i32 = match code { 2 => -2, 6 => 0, _ => -1 }
+    observe(tls_step(code) == expected, expected == -1)
+}
+
+priv struct TlsBundleMatrix { outcomes: Vec<bool>, clean: Vec<bool> }
+
+priv fn tlsnative_bundles() -> TlsBundleMatrix needs { OpenSslClient } {
+    let root = CLIENT_TLS_TEST_ROOT
+    let blocks = ["", "-----BEGIN OTHER-----\nYQ==\n-----END OTHER-----", root.clone(),
+        root.replace("CERTIFICATE", "X509 CERTIFICATE"), root.replace("CERTIFICATE", "TRUSTED CERTIFICATE"),
+        "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----", "-----BEGIN CERTIFICATE-----\n!",
+        root.replace("MIIBlT", "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00000000000000000000000000000000\n\nMIIBlT"),
+        "$root\0"]
+    let matrix = TlsBundleMatrix { outcomes: [], clean: [] }
+    for first in blocks {
+        for second in blocks {
+            matrix.outcomes.push(client_tls_load("$first\n$second\n"))
+            matrix.clean.push(ClientTlsNative.last_error().to_u64() == 0)
+        }
+    }
+    matrix
+}
+
+impl SafetyRule<Option<u64>, u64> for TlsBundleMatrix {
+    fn init(_m: Self, mut out: Vec<Option<u64>>) { out.push(.None) }
+    fn actions(_m: Self, s: Option<u64>, mut out: Vec<u64>) {
+        if s.is_none() { for i in 0..81 { out.push(i) } }
+    }
+    fn step(_m: Self, _s: Option<u64>, i: u64) -> Option<Option<u64>> { .Some(.Some(i)) }
+    fn audit(m: Self, s: Option<u64>) -> Observation {
+        let .Some(i) = s else { return .Pending }
+        let a = i / 9
+        let b = i % 9
+        let expected = a <= 4 && b <= 4 && (a >= 2 || b >= 2)
+        observe(m.clean[i] && m.outcomes[i] == expected, !expected)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RootPhase { Method, Allocate, Minimum, Verify, Options, Store, Bio, Read, Decode, Add, DropBlock, Finish, Done }
+
+@derive(Copy, Eq, Hash)
+priv struct RootState {
+    phase: RootPhase = .Method,
+    context: bool = false, minimum: bool = false, verify: bool = false, options: bool = false,
+    store: bool = false, bio: bool = false,
+    blocks: u8 = 0, decoded: u8 = 0, added: u8 = 0, buffers_freed: u8 = 0, certs_freed: u8 = 0,
+    failed: bool = false, eof: bool = false, handed_off: bool = false,
+    contexts_freed: u8 = 0, bios_freed: u8 = 0,
+}
+
+@derive(Copy)
+priv struct RootOwnership {}
+
+impl SafetyRule<RootState, u8> for RootOwnership {
+    fn init(_m: Self, mut out: Vec<RootState>) { out.push(RootState {}) }
+    fn actions(_m: Self, s: RootState, mut out: Vec<u8>) {
+        let count: u64 = match s.phase {
+            .Done => 0,
+            .Verify | .DropBlock | .Finish => 1,
+            .Read if s.blocks < 2 => 5,
+            _ => 2,
+        }
+        for a in 0..count { out.push(a.to_u8()) }
+    }
+    fn step(_m: Self, s: RootState, a: u8) -> Option<RootState> {
+        let n = s
+        n.phase = match s.phase {
+            .Method => if a == 0 { .Finish } else { .Allocate },
+            .Allocate => { n.context = a == 1; if n.context { .Minimum } else { .Finish } },
+            .Minimum => { n.minimum = a == 1; if n.minimum { .Verify } else { .Finish } },
+            .Verify => { n.verify = true; .Options },
+            .Options => { n.options = a == 1; if n.options { .Store } else { .Finish } },
+            .Store => { n.store = a == 1; if n.store { .Bio } else { .Finish } },
+            .Bio => { n.bio = a == 1; if n.bio { .Read } else { .Finish } },
+            .Read => {
+                if a < 2 {
+                    n.eof = a == 0
+                    n.handed_off = tls_pem_end(s.added > 0, n.eof, 0x0480006c)
+                    .Finish
+                } else {
+                    n.blocks += 1
+                    n.failed = a == 3
+                    if a == 4 { .Decode } else { .DropBlock }
+                }
+            },
+            .Decode => {
+                n.failed = a == 0
+                if n.failed { .DropBlock } else { n.decoded += 1; .Add }
+            },
+            .Add => {
+                n.failed = a == 0
+                if !n.failed { n.added += 1 }
+                n.certs_freed += 1
+                .DropBlock
+            },
+            .DropBlock => { n.buffers_freed += 3; if n.failed { .Finish } else { .Read } },
+            .Finish => {
+                if s.bio { n.bios_freed += 1 }
+                if s.context { n.contexts_freed += 1 }
+                .Done
+            },
+            .Done => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: RootState) -> Observation {
+        if !(s.phase is .Done) { return .Pending }
+        let ready = s.context && s.minimum && s.verify && s.options && s.store && s.bio &&
+            s.added > 0 && s.eof && !s.failed
+        observe(s.handed_off == ready && s.certs_freed == s.decoded && s.buffers_freed == 3 * s.blocks &&
+            s.contexts_freed == (if s.context { 1 } else { 0 }) && s.bios_freed == (if s.bio { 1 } else { 0 }),
+            s.failed && s.added > 0)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum SessionPhase { Allocate, Offer, Identity, Sni, Method, Input, Output, Attach, Finish, Done }
+
+@derive(Copy, Eq, Hash)
+priv struct SessionState {
+    phase: SessionPhase = .Allocate,
+    ip: bool, allocated: bool = false, offered: bool = false, identity: bool = false, sni: bool = false,
+    bios: u8 = 0, attached: bool = false, session_frees: u8 = 0, direct: u8 = 0, via_ssl: u8 = 0,
+}
+
+@derive(Copy)
+priv struct SessionOwnership {}
+
+impl SafetyRule<SessionState, u8> for SessionOwnership {
+    fn init(_m: Self, mut out: Vec<SessionState>) {
+        for ip in [false, true] { out.push(SessionState { ip }) }
+    }
+    fn actions(_m: Self, s: SessionState, mut out: Vec<u8>) {
+        if s.phase is .Done { return }
+        out.push(0)
+        if !(s.phase is .Attach | .Finish) { out.push(1) }
+    }
+    fn step(_m: Self, s: SessionState, a: u8) -> Option<SessionState> {
+        let n = s
+        n.phase = match s.phase {
+            .Allocate => { n.allocated = a == 1; if n.allocated { .Offer } else { .Finish } },
+            .Offer => { n.offered = a == 0; if n.offered { .Identity } else { .Finish } },
+            .Identity => {
+                n.identity = a == 1
+                if !n.identity { .Finish } else if n.ip { .Method } else { .Sni }
+            },
+            .Sni => { n.sni = a == 1; if n.sni { .Method } else { .Finish } },
+            .Method => if a == 0 { .Finish } else { .Input },
+            .Input => if a == 0 { .Finish } else { n.bios += 1; .Output },
+            .Output => if a == 0 { .Finish } else { n.bios += 1; .Attach },
+            .Attach => { n.attached = true; .Finish },
+            .Finish => {
+                if s.allocated { n.session_frees += 1 }
+                if s.attached { n.via_ssl += 2 } else { n.direct += s.bios }
+                .Done
+            },
+            .Done => return .None,
+        }
+        .Some(n)
+    }
+    fn audit(_m: Self, s: SessionState) -> Observation {
+        if !(s.phase is .Done) { return .Pending }
+        let ready = s.allocated && s.offered && s.identity && s.sni != s.ip && s.bios == 2
+        observe(s.attached == ready && !(s.ip && s.sni) && s.session_frees == (if s.allocated { 1 } else { 0 }) &&
+            s.direct + s.via_ssl == s.bios && s.via_ssl == (if ready { 2 } else { 0 }), s.bios == 1)
+    }
+}
+
+test "proof tlsnative-input" {
+    provide { std.sys.SystemStdio, OpenSslClient } {
+        assert_inputs("tlsnative-input", 72, tlsnative_input)
+        assert_inputs("tlsnative-end", 24, tlsnative_end)
+        assert_rule<TlsBundleMatrix, Option<u64>, u64>("tlsnative-bundles", tlsnative_bundles())
+        assert_rule<RootOwnership, RootState, u8>("tlsnative-context", RootOwnership {})
+        assert_rule<SessionOwnership, SessionState, u8>("tlsnative-session", SessionOwnership {})
+        assert_inputs("tlsnative-size", 7, tlsnative_size)
+        assert_inputs("tlsnative-error", 16, tlsnative_error)
+    }
+}

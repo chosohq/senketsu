@@ -1,0 +1,219 @@
+namespace senketsu
+
+pub struct GraphqlRecording {
+    pub service: str,
+    pub endpoint: str,
+    pub path: str,
+    pub schema: str,
+}
+
+pub fn GraphqlRecording.policy(config: GraphqlRecording, service: str) -> RecordingPolicy {
+    let sensitive = config.schema.is_empty() || (!config.service.is_empty() && config.service != service)
+    RecordingPolicy { service: service.clone(), endpoints: [
+        EndpointRecording { name: config.endpoint.clone(), path: config.path.clone(), method: "POST",
+            sensitive, request: [], response: [] },
+    ] }
+}
+
+pub fn Context.record_graphql<R>(mut ctx: Context, handle: (mut Context) -> R from { handle } fails E) -> R fails E {
+    if ctx.recording is .Some(rule) && rule.sensitive { return handle(mut ctx)? }
+    let scope = EndpointRecording { name: "", method: "GRAPHQL", path: "", sensitive: false, request: [], response: [] }
+    let previous = std.mem.replace(mut ctx.recording, .Some(move scope))
+    defer { ctx.recording = move previous }
+    handle(mut ctx)?
+}
+
+pub struct GraphqlExchange {
+    priv trace: str,
+    priv root: str = "",
+    priv operation: Option<GraphqlOperation> = .None,
+    priv enabled: bool = false,
+}
+
+priv fn graphql_unique(node: std.json.DocNode) -> bool {
+    if node.is_object() {
+        let keys = Set.new<str>()
+        let fields = node.fields()
+        while fields.next(node) is .Some(f) {
+            if !keys.insert(f.key_str()) || !graphql_unique(f.value) { return false }
+        }
+    } else if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(child) {
+            if !graphql_unique(child) { return false }
+        }
+    }
+    true
+}
+
+priv fn graphql_body(data: [u8]) -> std.json.Doc fails { GraphqlInvalid } {
+    if data.len > 65536 { fail GraphqlInvalid {} }
+    let doc = std.json.Doc.parse_bytes_with(data, max_depth: 32, surrogates: .Reject) ?? fail GraphqlInvalid {}
+    if !doc.root().is_object() || !graphql_unique(doc.root()) { fail GraphqlInvalid {} }
+    doc
+}
+
+priv fn graphql_project(op: GraphqlOperation, input: bool, path: str, ty: GraphqlType,
+    node: std.json.DocNode, mut out: std.bytes.Bytes) fails { GraphqlInvalid } {
+    if out.len() > 1024 { fail GraphqlInvalid {} }
+    if ty.mask {
+        out.push_str("\"[REDACTED]\"")
+    } else if node.is_null() {
+        out.push_str("null")
+    } else if ty.lists > 0 && node.is_array() {
+        let element = ty.clone()
+        element.lists -= 1
+        out.push_byte('[')
+        let items = node.elems()
+        let start = out.len()
+        while items.next(node) is .Some(item) {
+            if out.len() > start { out.push_byte(',') }
+            graphql_project(op, input, path, element, item, mut out)?
+        }
+        out.push_byte(']')
+    } else if ty.lists > 0 && !input {
+        fail GraphqlInvalid {}
+    } else {
+        let kind = op.schema.kinds.get_cloned(ty.name) ?? ""
+        if kind == "scalar" {
+            out.push_str("\"[REDACTED]\"")
+        } else if ty.name.is_empty() || (input && kind == "input")
+            || (!input && (kind == "type" || kind == "interface" || kind == "union")) {
+            if !node.is_object() { fail GraphqlInvalid {} }
+            let fields = node.fields()
+            out.push_byte('{')
+            let start = out.len()
+            while fields.next(node) is .Some(f) {
+                let key = f.key_str()
+                if key.contains("/") { fail GraphqlInvalid {} }
+                let child = "$path/$key"
+                let field = if !input { op.output.get_cloned(child) }
+                    else if ty.name.is_empty() { op.variables.get_cloned(key) }
+                    else { op.schema.fields.get_cloned("${ty.name}.$key") }
+                if out.len() > start { out.push_byte(',') }
+                std.json.push_str(mut out, key)
+                out.push_byte(':')
+                graphql_project(op, input, child, field ?? fail GraphqlInvalid {}, f.value, mut out)?
+            }
+            out.push_byte('}')
+        } else if (ty.name == "String" && node.is_str()) || (ty.name == "Boolean" && node.is_bool())
+            || (ty.name == "ID" && (node.is_str() || (input && node.as_i64().is_some())))
+            || (ty.name == "Int" && node.as_i64().is_some()) || (ty.name == "Float" && node.is_number())
+            || (kind == "enum" && node.as_str() is .Some(value) && op.schema.kinds.contains("${ty.name}.$value")) {
+            out.push_bytes(node.raw_bytes())
+        } else { fail GraphqlInvalid {} }
+    }
+    if out.len() > 1024 { fail GraphqlInvalid {} }
+}
+
+priv fn graphql_copy_request(schema: str, data: [u8]) -> (GraphqlOperation, str) fails { GraphqlInvalid } {
+    let doc = graphql_body(data)?
+    let body = doc.root()
+    let source = body.get("query") ?? fail GraphqlInvalid {}
+    let query = source.as_str() ?? fail GraphqlInvalid {}
+    let name = ""
+    if body.get("operationName") is .Some(chosen) && !chosen.is_null() {
+        name = chosen.as_str() ?? fail GraphqlInvalid {}
+        if name.is_empty() { fail GraphqlInvalid {} }
+    }
+    let op = graphql_operation(schema, query, name)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"operation\":${std.json.encode(op.kind)},\"operationName\":${std.json.encode(op.name)},\"variables\":")
+    if body.get("variables") is .Some(vars) && !vars.is_null() {
+        graphql_project(op, true, "", GraphqlType { name: "" }, vars, mut out)?
+    } else { out.push_str("{}") }
+    if !op.arguments.is_empty() { out.push_str(",\"arguments\":${std.json.encode(op.arguments)}") }
+    out.push_byte('}')
+    if out.len() > 1024 { fail GraphqlInvalid {} }
+    let detail = out.to_str() ?? fail GraphqlInvalid {}
+    op.arguments.clear()
+    (move op, move detail)
+}
+
+priv fn graphql_error_count(errors: std.json.DocNode) -> u64 fails { GraphqlInvalid } {
+    if !errors.is_array() { fail GraphqlInvalid {} }
+    let items = errors.elems()
+    while items.next(errors) is .Some(item) {
+        if !item.is_object() { fail GraphqlInvalid {} }
+    }
+    errors.len()
+}
+
+priv fn graphql_copy_response(op: GraphqlOperation, body: std.json.DocNode) -> str fails { GraphqlInvalid } {
+    if !body.is_object() { fail GraphqlInvalid {} }
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    if body.get("errors") is .Some(errors) && !errors.is_null() { count = graphql_error_count(errors)? }
+    out.push_str("{\"errorCount\":$count")
+    if body.get("data") is .Some(data) {
+        if data.is_null() && count == 0 { fail GraphqlInvalid {} }
+        out.push_str(",\"data\":")
+        graphql_project(op, false, "", GraphqlType { name: "" }, data, mut out)?
+    } else if count == 0 { fail GraphqlInvalid {} }
+    out.push_byte('}')
+    if out.len() > 1024 { fail GraphqlInvalid {} }
+    out.to_str() ?? fail GraphqlInvalid {}
+}
+
+priv fn graphql_prepare(schema: str, data: [u8], trace: str) -> (GraphqlExchange, str) {
+    let result = GraphqlExchange { trace: trace.clone(), enabled: true }
+    let (op, detail) = graphql_copy_request(schema, data) ?? return (result, "[WITHHELD]")
+    result.operation = .Some(move op)
+    (move result, move detail)
+}
+
+priv fn graphql_record(mut ctx: Context, schema: str, data: [u8]) -> GraphqlExchange needs { std.sys.Clock } {
+    if schema.is_empty() || ctx.trace.spans.len() >= 128 { return GraphqlExchange { trace: "" } }
+    let (result, detail) = graphql_prepare(schema, data, ctx.trace.id)
+    result.root = ctx.trace.spans[0].id.clone()
+    record_log(mut ctx, "", "request", move detail)
+    result
+}
+
+pub fn GraphqlRecording.request(config: GraphqlRecording, mut ctx: Context, data: [u8]) -> GraphqlExchange
+    needs { std.sys.Clock } {
+    if ctx.recording is .Some(rule) && !rule.sensitive && rule.method == "POST" && rule.path == config.path
+        && rule.name == config.endpoint && (config.service.is_empty() || config.service == ctx.trace.service) {
+        return graphql_record(mut ctx, config.schema, data)
+    }
+    GraphqlExchange { trace: "" }
+}
+
+priv fn graphql_enabled(ctx: Context) -> bool {
+    ctx.recording is .Some(rule) && !rule.sensitive && rule.method == "GRAPHQL" && rule.name.is_empty()
+        && rule.path.is_empty() && ctx.trace.spans.len() < 128
+}
+
+priv fn graphql_outbound(mut ctx: Context, schema: str, request: http.ClientRequest) -> GraphqlExchange
+    needs { std.sys.Clock } {
+    if graphql_enabled(ctx) && request.body is .Json { data } {
+        return graphql_record(mut ctx, schema, data)
+    }
+    GraphqlExchange { trace: "" }
+}
+
+pub fn GraphqlExchange.response(recording: GraphqlExchange, mut ctx: Context, data: [u8]) needs { std.sys.Clock } {
+    if !recording.enabled || recording.trace != ctx.trace.id || ctx.trace.spans.len() >= 128
+        || ctx.trace.spans.is_empty() || recording.root != ctx.trace.spans[0].id { return }
+    let .Some(rule) = ctx.recording else { return }
+    if rule.sensitive { return }
+    let detail = "[WITHHELD]"
+    if recording.operation is .Some(op) && (try graphql_body(data)) is .Ok(doc) {
+        detail = graphql_copy_response(op, doc.root()) ?? "[WITHHELD]"
+    }
+    record_log(mut ctx, "", "response", move detail)
+}
+
+priv fn graphql_frame_copy(recording: GraphqlExchange, text: str) -> str fails { GraphqlInvalid } {
+    let .Some(op) = recording.operation else { fail GraphqlInvalid {} }
+    let doc = graphql_body(text)?
+    let frame = doc.root()
+    let payload = frame.get("payload") ?? fail GraphqlInvalid {}
+    let kind = frame.get("type") ?? fail GraphqlInvalid {}
+    if kind.as_str() == .Some("error") {
+        let count = graphql_error_count(payload)?
+        if count == 0 { fail GraphqlInvalid {} }
+        return "{\"errorCount\":$count}"
+    }
+    graphql_copy_response(op, payload)?
+}

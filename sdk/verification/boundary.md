@@ -76,15 +76,15 @@ documented cloud delivery contract, not to specify application business policy.
 | boundary-cloud-errors | sdk/cloud/protocol.blood:76 | Only a valid 200 envelope succeeds; map known statuses and transport failures to typed errors without exposing upstream data, treating other statuses as bad responses. |
 | boundary-cloud-cleanup | sdk/cloud/protocol.blood:80 | Zeroize every received body on exit and the encoded data of secret or signed-link replies after use, including decode failures. |
 | boundary-cloud-base64 | sdk/cloud/protocol.blood:93 | Decode only standard padded base64 within both encoded and decoded size limits. |
-| boundary-cloud-keys | sdk/cloud/storage.blood:26 | Keys are relative UTF-8 paths of at most 1024 bytes without control characters, backslashes, empty or dot segments; only prefixes may be empty or end in one slash. |
-| boundary-cloud-object | sdk/cloud/storage.blood:41 | Get, put and delete preserve the exact key and binary contents as applicable; reads and writes through the bridge are limited to 4 MiB. |
+| boundary-cloud-keys | sdk/cloud/storage.blood:27 | Keys are relative UTF-8 paths of at most 1024 bytes without control characters, backslashes, empty or dot segments; only prefixes may be empty or end in one slash. |
+| boundary-cloud-object | sdk/cloud/storage.blood:42 | Get, put and delete preserve the exact key and binary contents as applicable; reads and writes through the bridge are limited to 4 MiB. |
 | boundary-cloud-create | providers/bridge/awsprovider/bucket.go:77 | Only create-only puts set a single provider-side absence precondition, using S3 If-None-Match star or GCS generation zero, never a read followed by an unconditional write. |
 | boundary-cloud-conflict | providers/bridge/awsprovider/errors_test.go:51 | A failed create precondition reports Exists; a temporary write conflict or uncertain outcome must not be mistaken for an existing object or success. |
-| boundary-cloud-page-request | sdk/cloud/storage.blood:89 | Request a single page with the supplied prefix and opaque cursor of at most 16 KiB and 1–1000 entries, defaulting to 100. |
-| boundary-cloud-page-result | sdk/cloud/storage.blood:96 | Reject excessive page counts, cursors over 16 KiB and invalid or out-of-prefix keys instead of returning partial results. |
-| boundary-cloud-secret | sdk/cloud/storage.blood:103 | Return at most 64 KiB of secret data as a redacted value, preserving binary bytes and rejecting invalid UTF-8 for text reads. |
-| boundary-cloud-sign-request | sdk/cloud/storage.blood:65 | Signing requires a valid object key and lifetime of 1–604800 seconds, defaulting to 3600, with distinct upload and download actions. |
-| boundary-cloud-sign-result | sdk/cloud/storage.blood:70 | Expose only a redacted, parseable HTTPS link of at most 16 KiB with a query and no fragment. |
+| boundary-cloud-page-request | sdk/cloud/storage.blood:90 | Request a single page with the supplied prefix and opaque cursor of at most 16 KiB and 1–1000 entries, defaulting to 100. |
+| boundary-cloud-page-result | sdk/cloud/storage.blood:97 | Reject excessive page counts, cursors over 16 KiB and invalid or out-of-prefix keys instead of returning partial results. |
+| boundary-cloud-secret | sdk/cloud/storage.blood:104 | Return at most 64 KiB of secret data as a redacted value, preserving binary bytes and rejecting invalid UTF-8 for text reads. |
+| boundary-cloud-sign-request | sdk/cloud/storage.blood:66 | Signing requires a valid object key and lifetime of 1–604800 seconds, defaulting to 3600, with distinct upload and download actions. |
+| boundary-cloud-sign-result | sdk/cloud/storage.blood:71 | Expose only a redacted, parseable HTTPS link of at most 16 KiB with a query and no fragment. |
 | boundary-cloud-publish | sdk/cloud/messages.blood:41 | A publication sends one typed JSON value with a 256 KiB limit including any context envelope and succeeds only with a nonempty ID of at most 16 KiB. |
 | boundary-cloud-envelope | sdk/cloud/messages.blood:69 | Only opted-in messages use validated context; opted-in pull accepts legacy data but never treats an invalid reserved envelope as legacy. |
 | boundary-cloud-delivery | sdk/cloud/messages.blood:62 | A delivery requires nonempty ID and token each at most 16 KiB and at most 256 KiB of decodable typed UTF-8 JSON; malformed deliveries are not acknowledged. |

@@ -198,6 +198,15 @@ an undeclared channel on a declared topic. Removing a subscription does
 **not** stop durable fan-out. Reintroducing it may expose a backlog; no
 automatic purge or republish occurs.
 
+Use a [checked subscription filter](../signups/README.md#selecting-deliveries)
+on either side of `.worker(...)` and `.tag(...)`. For example,
+`.filter("attrs.region == 'eu'").worker("fulfillment")` only routes matching
+publications to that worker. The publisher's permissions and the named
+consumer's service identity are unchanged. The filter belongs to the resolved
+topic and subscription pair, not the alias or the worker. Pausing one
+channel never stops admission to another. `show` returns an unmatched record,
+a single delivery or an array of deliveries for the publication.
+
 ## Installed acceptance
 
 After bootstrap, from the checkout root:
@@ -210,6 +219,8 @@ blood --frozen run --dev namedcheck.main -- drain
 blood --frozen run --dev namedcheck.main -- reload
 blood --frozen run --dev namedcheck.main -- commands
 blood --frozen run --dev namedcheck.main -- authority
+blood --frozen run --dev namedcheck.main -- filters
+blood --frozen run --dev namedcheck.main -- single-filter
 ```
 
 The native driver copies the installed programs and sources into a private
@@ -217,6 +228,10 @@ temporary checkout. `core`, `recovery` and `pairs` can also run separately
 as arguments to the built driver. They exercise real caller and handler
 processes, manual and scheduled cron on the same Run, wrong grants, malformed
 and repaired source, abrupt process and owner loss, independent namespaces
-and simultaneous same-named subscriptions. No cloud tests or external
+and simultaneous same-named subscriptions. `filters` copies the named app,
+wires two filtered consumers on separate workers and checks SDK sends,
+independent pauses, Test recipients, handler effects and reopened receipts.
+`single-filter` copies signups, checks diagnostics and stale metadata, and
+changes the filter with paused work in a Run. No cloud tests or external
 services. The [verification inventory](../../sdk/verification/named.md)
 states the finite model boundaries.

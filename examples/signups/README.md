@@ -114,6 +114,39 @@ opt-in revokes the grant. An operator command can start the private owner
 without opening a Run, an application database, a service or a TCP
 management port.
 
+## Selecting deliveries
+
+Add one `.filter` directly to `welcome()`'s `Subscription.new` declaration:
+
+```blood
+senketsu.pubsub.Subscription.new(signups(), "send-welcome")
+    .filter("!has(attrs.region) || attrs.region in ['eu', 'uk']")
+```
+
+The existing producer doesn't send `region`, so this expression admits it.
+Try an operator publication with `--attr region=us --confirm`: `show ID`
+reports `unmatched`, not a failed delivery. Use the typed `publish_with`
+or batch methods to send application attributes. A positive test on a missing
+key is false, so `attrs.region != 'us'` alone also admits a missing key.
+To require presence, combine `has(attrs.region)` and the comparison with `&&`.
+
+The argument must be a string literal. Supported CEL tests are `==`, `!=`,
+`in` with a nonempty string list, `startsWith`, `has(attrs.key)` and
+`'key' in attrs`. Use `attrs['x.region']` for a quoted key; combine conditions
+with `!`, `&&`, `||` and parentheses. No payload access, computed operands,
+regular expressions or arbitrary CEL functions. Both provider representations
+must fit: GCP's rendered 256-byte limit is checked before SNS's five distinct
+attributes, compatible tests per attribute and 150 value combinations.
+This is local validation, not provisioning. Omit `.filter` to admit all;
+blank, invalid or repeated options fail discovery. The checked catalog
+contains the expression and its source range, so don't put secrets in it.
+
+Run updates matching channel policies together. Narrowing prunes excluded
+waiting and retrying work; in-flight work may finish. A dead letter can still
+be inspected but is discarded on release if it no longer matches. Widening
+or removing the filter never recreates missed or discarded deliveries.
+After a catalog change, opt in again to use the private operator.
+
 ## Test
 
 Run `../../.senketsu/bin/senketsu test` from `examples/signups`. This is
@@ -123,17 +156,23 @@ separate execution modes are:
 1. [Service tests](users/events_tests.blood) intercept the same producer in
    a fresh scoped journal. No subscriber runs on publish. `deliver` calls
    the real handler once and returns one; the next call returns zero.
-   Each call handles at most 10,000 messages, including new ones the
-   handler publishes to the same topic. If more remain, it returns
+   `TestScope.load()` reads checked filters before wiring
+   `senketsu.pubsub.Runtime.ServiceTest(move inputs)`. Load once for each
+   fresh journal. The environment is not forwarded to parallel callbacks.
+   `published` is a non-destructive snapshot of all original publications;
+   `deliver` skips nonmatches before decoding. Each subscription has its
+   own cursor. Each call handles at most 10,000 matches, including new ones the
+   handler publishes to the same topic. If another match remains, it returns
    `ResourceExhausted` and leaves the next message untouched. A handler
    error stops delivery immediately; the next call retries that message
    with an incremented attempt. Run the [boundary and recovery tests](users/journal_tests.blood)
    with `blood --frozen test examples/signups` from the checkout root.
 2. Explicit test instances use one native **in-memory** broker with physical
    topic and channel suffixes. The alpha channel exists before sending;
-   beta's send cannot enter it.
+   beta's send cannot enter it. This bare transport does not install Run
+   filters or declared retry budgets.
 3. The **system** case starts actual executables against a separate temporary
-   `pubsub/broker.db`. The observer checks a matching publisher and handler,
+   `pubsub/broker.db` with the checked filter. The observer checks a matching publisher and handler,
    including the propagated test ID, independent scope, quiet interval,
    trace linkage and durable ACK after reopening. A service with the wrong
    assignment must exit without consuming. The waiting test then fails
@@ -141,7 +180,9 @@ separate execution modes are:
    test ID settles independently. The session is removed
    afterward. The [negative caller](probe/main.blood) deliberately reads the
    service-only journal **after** a successful live send. Its expected exit
-   101 is checked separately from the normal publisher's exit 0.
+   101 is checked separately from the normal publisher's exit 0. In system
+   mode `published` reports `Unimplemented`, while `deliver` reports
+   `FailedPrecondition`: handlers are already running in their own services.
 
 The additional recovery exercise uses a separate test store, a bounded
 policy and an incompatible JSON value to force five decoder failures, then
@@ -154,9 +195,10 @@ final ACKs are checked again after closing and reopening the store.
 The guide itself has no deliberately failing handler. Test policy overrides do
 not change the default application delivery policy.
 
-The selected launcher currently accepts one registered JSON publisher
-and same-service subscriber. Additional service graphs, NSQ clusters and
-cloud provisioning aren't activated by this example. The companion entry
+This example uses one registered JSON publisher and a same-service
+subscriber. For a named consumer and separate worker roles, see
+[onboarding](../onboarding/README.md). NSQ clusters and cloud provisioning
+aren't activated by this example. The companion entry
 convention is `<package>.publisher.main` for the attached call and
 `<package>.probe.main` for the isolated negative test and case inputs.
 For the published model bounds, see [verification](../../sdk/verification/signups.md).
