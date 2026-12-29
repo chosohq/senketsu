@@ -1,0 +1,234 @@
+namespace appcli
+
+pub struct ServiceChoice {
+    pub name: str,
+    pub calls: Vec<str> = [],
+    pub uses: Vec<str> = [],
+}
+
+pub struct ServiceSelection {
+    pub names: Vec<str>,
+    pub unknown: Vec<str>,
+}
+
+priv struct SelectionInput { text: str, at: u64 = 0 }
+
+priv struct Choices {
+    services: Vec<ServiceChoice>,
+    aliases: Map<str, str>,
+    stack: Vec<str> = [],
+    expanded: Map<str, Vec<str>> = Map.new(),
+    unknown: Vec<str> = [],
+}
+
+priv fn SelectionInput.skip(mut p: SelectionInput) {
+    while p.at < p.text.len() && std.text.is_ascii_space(p.text.byte(p.at)) { p.at += 1 }
+}
+
+priv fn SelectionInput.take(mut p: SelectionInput, token: str) -> bool {
+    p.skip()
+    if !p.text[p.at..].starts_with(token) { return false }
+    p.at += token.len()
+    true
+}
+
+priv fn SelectionInput.bad(p: SelectionInput) -> Error {
+    problem("invalid run.default-services expression at position ${p.at}")
+}
+
+priv fn SelectionInput.word(mut p: SelectionInput) -> str fails { Error } {
+    if p.take("\"") {
+        let word = std.bytes.Bytes.new()
+        while p.at < p.text.len() {
+            let b = p.text.byte(p.at)
+            p.at += 1
+            if b == '"' { return word.to_str() ?? fail p.bad() }
+            if b == '\\' && p.at < p.text.len() && (p.text.byte(p.at) == '"' || p.text.byte(p.at) == '\\') {
+                b = p.text.byte(p.at)
+                p.at += 1
+            }
+            word.push_byte(b)
+        }
+        fail p.bad()
+    }
+    let start = p.at
+    while p.at < p.text.len() {
+        let b = p.text.byte(p.at)
+        if !(std.text.is_ascii_lower(b) || b == '_' || p.at > start && (std.text.is_ascii_digit(b) || b == '-')) { break }
+        p.at += 1
+    }
+    while p.at > start && p.text.byte(p.at - 1) == '-' { p.at -= 1 }
+    if p.at == start { fail p.bad() }
+    p.text[start..p.at].clone()
+}
+
+priv fn matches_service(name: str, glob: str) -> bool {
+    let word: u64 = 0
+    let pos: u64 = 0
+    let star: u64 = 0
+    let retry: u64 = 0
+    while word < name.len() {
+        if pos < glob.len() && (glob.byte(pos) == '?' || glob.byte(pos) == name.byte(word)) {
+            word += 1
+            pos += 1
+        } else if pos < glob.len() && glob.byte(pos) == '*' {
+            pos += 1
+            star = pos
+            retry = word
+        } else if star > 0 {
+            retry += 1
+            word = retry
+            pos = star
+        } else { return false }
+    }
+    while pos < glob.len() && glob.byte(pos) == '*' { pos += 1 }
+    pos == glob.len()
+}
+
+priv fn Choices.all(c: Choices) -> Vec<str> { [s.name.clone() for s in c.services] }
+
+priv fn Choices.follow(c: Choices, roots: Vec<str>, reverse: bool, transitive: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let queue = roots.clone()
+    if transitive { out = roots.clone() }
+    while !queue.is_empty() {
+        let source = queue.pop() ?? break
+        for item in c.services {
+            for target in item.calls {
+                if (if reverse { target } else { item.name }) != source { continue }
+                let node = if reverse { item.name.clone() } else { target.clone() }
+                if out.contains(node) || !c.services.any({ service => service.name == node }) { continue }
+                out.push(node.clone())
+                if transitive { queue.push(node) }
+            }
+        }
+    }
+    out
+}
+
+priv fn Choices.function(c: Choices, name: str, arg: str) -> Vec<str> fails { Error } {
+    match name {
+        "lang" if arg == "blood" => c.all(),
+        "lang" if arg == "go" || arg == "ts" || arg == "typescript" || arg == "rs" || arg == "rust" || arg == "py" || arg == "python" => [],
+        "kind" if arg == "service" => c.all(),
+        "kind" if arg == "suite" || arg == "frontend" => [],
+        "has" => {
+            let kinds: Vec<str> = match arg {
+                "db" => ["database"],
+                "cache" | "redis" => ["cache", "redis"],
+                "pubsub" => ["topic", "subscription"],
+                "secrets" => ["secret"],
+                "clickhouse" | "cron" | "bucket" => [arg.clone()],
+                _ => fail problem("unknown resource kind '$arg'"),
+            }
+            [s.name.clone() for s in c.services if s.uses.any({ use => kinds.contains(use) })]
+        },
+        _ => fail problem("unknown service selector '$name($arg)'"),
+    }
+}
+
+priv fn Choices.primary(mut c: Choices, mut p: SelectionInput, depth: u64) -> Vec<str> fails { Error } {
+    if depth > 64 { fail problem("service expression too deep") }
+    if p.take("(") {
+        let nested = c.expression(mut p, depth + 1, false)?
+        if !p.take(")") { fail p.bad() }
+        return nested
+    }
+    let quoted = p.text[p.at..].starts_with("\"")
+    let name = p.word()?
+    if !quoted && p.take("(") {
+        if name == "all" || name == "none" {
+            if !p.take(")") { fail p.bad() }
+            return if name == "all" { c.all() } else { [] }
+        }
+        let arg = p.word()?
+        if !p.take(")") { fail p.bad() }
+        return c.function(name, arg)?
+    }
+    if !quoted && !p.text[p.at..].starts_with("::") && p.take(":") {
+        p.skip()
+        if name != "glob" || !p.text[p.at..].starts_with("\"") { fail p.bad() }
+        let glob = p.word()?
+        return [s.name.clone() for s in c.services if matches_service(s.name, glob)]
+    }
+    if !quoted && c.aliases.contains(name) {
+        if c.stack.contains(name) { fail problem("circular alias '$name'") }
+        if c.expanded.lookup(name) is .Some(result) { return result.clone() }
+        c.stack.push(name.clone())
+        let input = SelectionInput { text: c.aliases.get(name) ?? fail p.bad() }
+        let result = c.expression(mut input, depth + 1, true)?
+        input.skip()
+        if input.at != input.text.len() { fail input.bad() }
+        let _ = try c.stack.pop()
+        c.expanded.insert(name.clone(), result.clone())
+        return result
+    }
+    if c.services.any({ s => s.name == name }) { return [name.clone()] }
+    if !c.unknown.contains(name) { c.unknown.push(name.clone()) }
+    []
+}
+
+priv fn Choices.term(mut c: Choices, mut p: SelectionInput, depth: u64) -> Vec<str> fails { Error } {
+    let complement = false
+    while p.take("~") { complement = !complement }
+    let reverse = p.take("::")
+    let out = c.primary(mut p, depth)?
+    if reverse { out = c.follow(out, true, true) }
+    else {
+        loop {
+            if p.take("+") { out = c.follow(out, false, false) }
+            else if p.take("-") { out = c.follow(out, true, false) }
+            else if p.take("::") {
+                out = c.follow(out, false, true)
+                p.skip()
+                if p.at == p.text.len() { break }
+                let b = p.text.byte(p.at)
+                if b == '(' || b == '_' || b == '"' || std.text.is_ascii_lower(b) {
+                    let right = c.primary(mut p, depth)?
+                    let back = c.follow(right, true, true)
+                    out.retain({ name => back.contains(name) })
+                    break
+                }
+            } else { break }
+        }
+    }
+    if complement { return [s.name.clone() for s in c.services if !out.contains(s.name)] }
+    out
+}
+
+priv fn Choices.expression(mut c: Choices, mut p: SelectionInput, depth: u64, outer: bool) -> Vec<str> fails { Error } {
+    let result: Vec<str> = []
+    loop {
+        let part = c.term(mut p, depth)?
+        loop {
+            let difference = p.take("~")
+            if !difference && !p.take("&") { break }
+            let other = c.term(mut p, depth)?
+            part.retain({ name => other.contains(name) != difference })
+        }
+        for name in part { if !result.contains(name) { result.push(name.clone()) } }
+        if !p.take("|") && !(outer && p.take(",")) { break }
+    }
+    result
+}
+
+pub fn check_selection(services: Vec<ServiceChoice>, aliases: Map<str, str>, input: str) -> ServiceSelection fails { Error } {
+    let c = Choices { services: services.clone(), aliases: aliases.clone() }
+    for name in aliases.keys_view() {
+        if name == "all" || name == "none" || name == "lang" || name == "has" || name == "kind" || name == "glob" {
+            fail problem("alias shadows a built-in")
+        }
+        let alias = SelectionInput { text: name.clone() }
+        let _ = c.expression(mut alias, 0, true)?
+        if alias.at != name.len() { fail alias.bad() }
+    }
+    c.unknown = []
+    c.expanded = Map.new()
+    let p = SelectionInput { text: if input.is_empty() { "none()" } else { input.clone() } }
+    let names = c.expression(mut p, 0, true)?
+    p.skip()
+    if p.at != p.text.len() { fail p.bad() }
+    names.sort()
+    c.unknown.sort()
+    ServiceSelection { names, unknown: c.unknown }
+}

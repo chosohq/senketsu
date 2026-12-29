@@ -1,0 +1,222 @@
+namespace namedcheck
+
+priv fn launch(command: std.sys.Command) -> std.sys.IoChild needs { Host } fails { std.sys.IoError } {
+    std.sys.spawn_io(command, .{ stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn until_line(mut child: std.sys.IoChild, pattern: str) -> str needs { Host } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    while text.len() < 1048576 {
+        if child.read_stdout_within(mut text, 300000000000)? == 0 { break }
+        let raw = text.to_str() ?? continue
+        if raw.contains(pattern) { return raw }
+    }
+    fail std.sys.io(.Invalid, "missing live output: $pattern")
+}
+
+priv fn captured(cmd: std.sys.Command, input: str = "") -> std.sys.Output needs { Host } fails { std.sys.IoError } {
+    let child = launch(cmd)?
+    {
+        errdefer child.abort()
+        if !input.is_empty() { child.write_all(input)? }
+        child.close_stdin()
+    }
+    child.close()?
+}
+
+priv fn Check.exec_probe(c: Check, probe: str, mode: str) -> std.sys.Command needs { Host } {
+    let cmd = c.cmd(["exec", "--", probe.clone(), mode.clone()], "configs/deep")
+    if move cmd.env.take() is .Some(env) {
+        env.push("LAB_SHELL=terminal")
+        env.push("SENKETSU_DISCOVERY=invalid")
+        env.push("SENKETSU_POSTGRES_BINDING=invalid")
+        cmd.env = .Some(env)
+    }
+    move cmd
+}
+
+priv fn Check.exec_stdio(c: Check, probe: str) needs { Host } fails { std.sys.IoError } {
+    let cwd = "${c.app()}/configs/deep"
+    let cmd = c.exec_probe(probe, "read")
+    cmd.args = ["exec", "--redact", "--", std.path.relative(cwd, probe), "read", "a b", "", "c;d", "--redact", "--", "π"]
+    let pipe = launch(cmd)?
+    let pid = pipe.pid()
+    {
+        errdefer pipe.abort()
+        pipe.write_all("payload\n")?
+        pipe.close_stdin()
+    }
+    let result = pipe.close()?
+    require(result.status is .Code { code: 37 } && result.stdout.contains("pid=$pid tty=false:false:false") &&
+        result.stdout.contains("cwd=$cwd") && result.stdout.contains(r#"["read","a b","","c;d","--redact","--","π"]"#) &&
+        result.stdout.contains("bytes=8") && result.stderr.contains("probe:stderr") &&
+        result.stdout.contains("ENCORE_REDACT=1") && result.stdout.contains("LAB_SCOPE=service-local") &&
+        result.stdout.contains("LAB_LOCAL=root-local") &&
+        result.stdout.contains("LAB_EXPANDED=service/two") && result.stdout.contains("LAB_SHELL=terminal") &&
+        result.stdout.contains("PORT=3939") && result.stderr.contains("LAB_TEMPLATE"), "foreground Exec pipe or dotenv")?
+    std.sys.Stdio.eprintln("same PID $pid, exact argv, stdin, stderr, status 37, redaction and dotenv")
+    let pty = c.exec_probe(probe, "read")
+    pty.program = "/usr/bin/script"
+    pty.args = ["-qefc", "'${c.root}/.senketsu/bin/senketsu' exec -- '$probe' read", "/dev/null"]
+    let terminal = captured(pty, "terminal input\n")?
+    require(terminal.status is .Code { code: 37 } && terminal.stdout.contains("tty=true:true:true") &&
+        terminal.stdout.contains("bytes=15"), "Exec must inherit all terminal descriptors")?
+    let own = captured(c.exec_probe(probe, "term"))?
+    require(own.status is .Signal { number: 15 }, "self signal was translated")?
+    let held = launch(c.exec_probe(probe, "hold"))?
+    let tool = held.pid()
+    {
+        errdefer held.abort()
+        let _ = until_line(mut held, "pid=$tool ")?
+        require(std.sys.Fs.read_link("/proc/$tool/exe")? == probe, "Exec process owner mismatch")?
+        std.sys.Process.kill(tool.to_u64(), 15) ?? fail std.sys.io(.Invalid, "cannot terminate held tool")
+    }
+    let exit = held.close()?
+    require(exit.status is .Signal { number: 15 } && !std.sys.Fs.exists("/proc/$tool")?, "tool outlived Exec")?
+    require(c.status()?.session.is_none(), "plain program opened a Run")?
+    std.sys.Stdio.eprintln("PTY, self and launcher-directed signals passed; no app Run")
+}
+
+fn Check.app_exec(c: Check) needs { Host } fails { std.sys.IoError } {
+    let root = c.app()
+    let dir = "$root/configs"
+    let probe = "${c.root}/tool"
+    let build = std.sys.command(std.sys.which("blood", .BinaryOnly) ?? fail std.sys.io(.Invalid, "blood not found"))
+    build.cwd = c.root.clone()
+    build.args = ["--frozen", "build", "--dev", "commandprobe.main", "-o", probe.clone()]
+    build.stderr = .Inherit
+    let _ = std.sys.Process.run(build) ?? fail std.sys.io(.Invalid, "cannot build external SDK tool")
+    std.sys.Fs.make_dir_all("$dir/deep")?
+    write("$root/.env", "LAB_SCOPE=root\nLAB_SHELL=file\nLAB_LOCAL=root\n")?
+    write("$root/.env.local", "LAB_LOCAL=root-local\n")?
+    write("$dir/.env", "LAB_SCOPE=service\nPORT=3939\n")?
+    write("$dir/.env.local", r#"LAB_EXPANDED=$LAB_SCOPE/two
+LAB_SCOPE=service-local
+LAB_TEMPLATE=${secret:ApiKey}
+"#)?
+    write("$dir/deep/.env", "LAB_SCOPE=unexpected\n")?
+    let bad = captured(c.cmd(["exec"]))?
+    require(bad.status is .Code { code: 2 }, "empty Exec usage")?
+    write("$root/.env.local", "LAB_LOCAL='oops\n")?
+    let invalid = captured(c.exec_probe(probe, "env"))?
+    require(invalid.status is .Code { code: 1 } && !invalid.stdout.contains("pid="), "invalid dotenv dispatched")?
+    write("$root/.env.local", "LAB_LOCAL=root-local\n")?
+    c.exec_stdio(probe)?
+    let published = captured(c.exec_probe(probe, "publish"))?
+    let id = (std.text.split_once(published.stdout, "published=") ?? fail std.sys.io(.Invalid, "SDK publisher not attached")).after.trim()
+    require(published.status is .Code { code: 0 } && !id.is_empty(), "scoped publisher failed")?
+    let session = c.status()?.session ?? fail std.sys.io(.Invalid, "Exec did not open Run")
+    let other = captured(c.cmd(["exec", "-n", "other", "--", probe.clone(), "publish"], "configs"))?
+    require(other.status is .Code { code: 40 } && c.status()?.session == .Some(session.clone()), "foreign namespace attached")?
+    let denied = captured(c.cmd(["pubsub", "show", id.clone()]))?
+    require(denied.status is .Code { code: 1 }, "Exec conferred operator authority")?
+    let run = c.start("none()", true, "default", .Off, "", 0, "", .Attach)?
+    {
+        errdefer run.abort()
+        let deadline = std.sys.Clock.now() + 180_000_000_000
+        loop {
+            let delivered = c.call(["pubsub", "show", id.clone()])?
+            let message = std.json.decode<Message>(delivered.stdout) ?? fail std.sys.io(.Invalid, "missing publisher record")
+            require(message.id == id && message.topic == "orders" && message.subscription == "fulfill", "wrong message owner")?
+            if message.state == "acked" { require(message.attempts == 1, "duplicate delivery")?; break }
+            require(std.sys.Clock.now() < deadline, "SDK message not acknowledged")?
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        let call = captured(c.exec_probe(probe, "call"))?
+        require(call.status is .Code { code: 0 } && call.stdout.contains("matched flags") && c.status()?.session == .Some(session),
+            "SDK service demand or Run reuse failed")?
+        let tool = launch(c.exec_probe(probe, "attached"))?
+        {
+            errdefer tool.abort()
+            let _ = until_line(mut tool, "attached\n")?
+            let clients = c.status()?.clients
+            require(clients.len() == 2 && std.json.encode(clients).contains("exec (${tool.pid()})"), "Exec client count")?
+            let _ = c.call(["run", "stop"])?
+            tool.write_all("x")?
+        }
+        require(tool.close()?.status is .Code { code: 0 }, "stale SDK reused a stopped Run")?
+    }
+    require(run.close()?.status is .Code { code: 0 } && c.status()?.session.is_none(), "Run cleanup")?
+    std.sys.Stdio.eprintln("checked publisher $id, scoped calls, no operator grant, independent Run and SDK lifetimes passed")
+}
+
+fn Check.app_check(c: Check) needs { Host } fails { std.sys.IoError } {
+    let root = c.app()
+    let manifest = "$root/senketsu.app.json"
+    let original = read(manifest)?
+    write("$root/.env", "LAB_SCOPE=root\n")?
+    write("$root/api/.env", "LAB_SCOPE=service\n")?
+    let invalid = captured(c.cmd(["check"]), "curl /health\ncurl service://api/health\n")?
+    require(invalid.status is .Code { code: 2 } && invalid.stdout.is_empty() && invalid.stderr.contains("<stdin>:2:") &&
+        c.status()?.owner == 0, "bad script dispatched")?
+    let no_gateway = original.replace(", \"gateway\": {}", "")
+    write(manifest, no_gateway)?
+    let timeout = captured(c.cmd(["check", "--timeout", "1"]))?
+    require(timeout.status is .Code { code: 1 } && timeout.stdout.is_empty() && timeout.stderr.contains("timed out") &&
+        c.status()?.session.is_none(), "stable gateway requirement")?
+    write(manifest, original)?
+    let settings = "$root/.senketsu"
+    std.sys.Fs.make_dir_all(settings)?
+    write("$settings/settings.toml", "[run]\ndefault-services=\"none()\"\n")?
+    let cold = captured(c.cmd(["check", "--timeout", "1"]))?
+    require(cold.status is .Code { code: 0 } && cold.stderr.contains("0/0 services ready"), "cold Check boot")?
+    let demand = captured(c.cmd(["check", "--timeout", "1", "curl /health; curl /slow; curl /slow"]))?
+    require(demand.status is .Code { code: 0 } && demand.stderr.contains("3/3 commands succeeded") &&
+        demand.stdout.contains(":service") && demand.elapsed_ms > 1000, "ready deadline truncated transfers")?
+    write("$settings/settings.toml", "[run]\ndefault-services=\"api |\"\n")?
+    let denied = captured(c.cmd(["check", "curl /health"]))?
+    require(denied.status is .Code { code: 1 } && denied.stdout.is_empty(), "malformed service set")?
+    std.sys.Fs.remove("$settings/settings.toml")?
+    let service = "$root/api/main.blood"
+    let source = read(service)?
+    write(service, source.replace("let signals = std.sys.Signals.open", "fail std.sys.io(.Invalid, \"not ready\")\n        let signals = std.sys.Signals.open"))?
+    let failed = captured(c.cmd(["check", "--timeout", "180", "curl /health"]))?
+    require(failed.status is .Code { code: 1 } && failed.stdout.is_empty() && c.status()?.session.is_none(), "broken app ran a command")?
+    write(service, source)?
+    let bare = captured(c.cmd(["check", "--timeout", "180"]))?
+    require(bare.status is .Code { code: 0 } && bare.stdout.is_empty() && bare.stderr.contains("1/1 services ready"), "bare Check")?
+    let script = r#"curl /echo -d '{"title":"a;b"}' -H 'X-Request-Id: semi; colon'; curl /status/399
+curl /status/400; curl /status/400 --no-fail; curl /slow --max-time 0.1; curl /health"#
+    let out = captured(c.cmd(["check", "--timeout=180"]), script)?
+    require(out.status is .Code { code: 1 } && out.stderr.contains("4/6 commands succeeded") &&
+        out.stdout.contains(r#"semi; colon:{"title":"a;b"}"#) && out.stdout.contains("--- exit: 22 ---") &&
+        out.stdout.contains("--- exit: 28 ---") && out.stdout.contains("=== [6/6] curl /health ===") &&
+        out.stdout.contains(":service\n--- exit: 0 ---") && !out.stdout.contains("listening "), "Check frames or outcomes")?
+    std.sys.Stdio.eprintln(out.stdout)
+    let active = launch(c.cmd(["run", "--watch=false", "--port", "0"]))?
+    {
+        errdefer active.abort()
+        let _ = until_line(mut active, "Session ")?
+        let run = c.status()?
+        let pid = run.unit("api")?.process()?
+        let address = run.app_port ?? fail std.sys.io(.Invalid, "missing app port")
+        let job = launch(c.cmd(["check", "--timeout", "180", "curl /health; curl /status/400 --retry 3 --retry-delay 10 --retry-all-errors"]))?
+        {
+            errdefer job.abort()
+            let first = until_line(mut job, "--- exit: 0 ---")?
+            require(!first.contains("$pid:service") && first.contains(":service"), "Check reused Run process")?
+            require(http_call(http.ClientRequest.get("$address/api/health"))? == "$pid:service" &&
+                c.status()?.session == run.session, "persistent Run displaced")?
+            std.sys.Process.kill(job.pid().to_u64(), 2) ?? fail std.sys.io(.Invalid, "interrupt Check")
+        }
+        require(job.close()?.status is .Code { code: 130 }, "interrupted Check exit")?
+        let retry = captured(c.cmd(["check", "--timeout", "180", "curl /health"]))?
+        require(retry.status is .Code { code: 0 } && retry.stderr.contains("1/1 commands succeeded") &&
+            c.status()?.unit("api")?.pid == .Some(pid), "Check retry affected Run")?
+    }
+    let _ = c.stop(move active)?
+    require(c.status()?.session.is_none(), "Check leaked a session")?
+    let interrupted = launch(c.cmd(["check", "--timeout", "180", "curl /health; curl /status/400 --retry 4 --retry-delay 10 --retry-all-errors"]))?
+    {
+        errdefer interrupted.abort()
+        let _ = until_line(mut interrupted, "--- exit: 0 ---")?
+        let status = c.status()?
+        require(status.owner != 0 && status.session.is_none(), "private Check reported as Run")?
+        std.sys.Process.kill(status.owner.to_u64(), 15) ?? fail std.sys.io(.Invalid, "cannot stop checked owner")
+        require(interrupted.wait_within(15_000_000_000)?.is_some(), "shutdown stalled during Check")?
+    }
+    require(interrupted.close()?.status is .Code { code: 1 }, "interrupted daemon outcome")?
+    let new_owner = captured(c.cmd(["check", "--timeout", "180", "curl /health"]))?
+    require(new_owner.status is .Code { code: 0 } && new_owner.stdout.contains(":service"), "daemon repair")?
+    std.sys.Stdio.eprintln("parse refusal, gateway deadline, bare, stdin, HTTP failure, transfer timeout, Run overlap, interruption and retry passed")
+}

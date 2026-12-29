@@ -15,6 +15,9 @@ struct Invocation {
     json: bool = false,
     watch: bool = true,
     wait: bool = false,
+    redact: bool = false,
+    timeout: u64 = 60,
+    script: Vec<appcli.Curl> = [],
     tail: Vec<str> = [],
     trigger: Option<Trigger> = .None,
 }
@@ -32,6 +35,21 @@ fn port_number(value: str) -> u16 fails { Error } {
 fn parse(args: [str]) -> Invocation fails { Error } {
     if args.is_empty() { fail problem("expected a local command") }
     let cmd = Invocation { command: args[0].clone() }
+    if cmd.command == "check" { return check_invocation(args[1..])? }
+    if cmd.command == "exec" {
+        let options = appcli.exec_options(args[1..]) catch { e => fail problem(e.message) }
+        if options.space is .Some(name) {
+            if !namespace_name(name) { fail problem("expected one valid local namespace") }
+            cmd.namespace_name = name.clone()
+            cmd.explicit = true
+        }
+        cmd.services = options.service
+        cmd.redact = options.redact
+        cmd.cold = true
+        cmd.tail.push("--")
+        for value in move options.command { cmd.tail.push(move value) }
+        return cmd
+    }
     if cmd.command == "config" {
         for arg in args[1..] { cmd.tail.push(arg.clone()) }
         return cmd
@@ -62,7 +80,7 @@ fn parse(args: [str]) -> Invocation fails { Error } {
     while i < args.len() {
         let arg = args[i]
         i += 1
-        if arg == "--" && (cmd.command == "exec" || cmd.command == "test" && i < args.len()) {
+        if arg == "--" && cmd.command == "test" && i < args.len() {
             for value in args[i - 1..] { cmd.tail.push(value.clone()) }
             break
         }
@@ -73,7 +91,7 @@ fn parse(args: [str]) -> Invocation fails { Error } {
             cmd.namespace_name = args[i].clone()
             cmd.explicit = true
             i += 1
-        } else if (attaching || cmd.command == "exec" || cmd.command == "test") &&
+        } else if (attaching || cmd.command == "test") &&
             (arg == "--services" || arg == "-s" || arg == "--service") && cmd.services.is_none() && i < args.len() {
             if args[i].is_empty() { fail problem("missing service name") }
             cmd.services = .Some(args[i].clone())
@@ -106,7 +124,7 @@ fn parse(args: [str]) -> Invocation fails { Error } {
             continue
         } else if cmd.command == "pubsub" {
             cmd.tail.push(arg.clone())
-        } else if (cmd.command == "test" || cmd.command == "exec") && !arg.starts_with("-") && !arg.is_empty() {
+        } else if cmd.command == "test" && !arg.starts_with("-") && !arg.is_empty() {
             cmd.tail.push("--")
             for value in args[i - 1..] { cmd.tail.push(value.clone()) }
             break
@@ -116,19 +134,13 @@ fn parse(args: [str]) -> Invocation fails { Error } {
     if (cmd.command == "restart" || cmd.command == "stop-unit") && cmd.tail.is_empty() {
         fail problem("expected SERVICE or SERVICE.WORKER")
     }
-    if cmd.command == "exec" {
-        if cmd.tail.len() < 2 || cmd.tail[1].is_empty() ||
-            cmd.tail[1] == "publish" && (cmd.tail.len() != 3 || cmd.tail[2].is_empty()) {
-            fail problem("usage: exec [-n NAME] [--] COMMAND [ARGS...]")
-        }
-        cmd.cold = true
-    }
     move cmd
 }
 
-fn command() -> u8 needs { Host, std.sys.Tty } fails { Error } {
+fn command() -> u8 needs { Host, std.sys.Tty, std.sys.ProcSys } fails { Error } {
     let args = std.os.args()
     if args == ["--workspace"] { daemon()?; return 0 }
+    if !args.is_empty() && args[0] == "check" { return check_command(args[1..])? }
     if !args.is_empty() && args[0] == "secret" { return secret_command(args[1..])? }
     if !args.is_empty() && args[0] == "config" {
         let _ = appconfig.options(args[1..]) catch { e => {
@@ -144,12 +156,18 @@ fn command() -> u8 needs { Host, std.sys.Tty } fails { Error } {
         }
         return cron_client(args)?
     }
-    let invocation = parse(args)?
+    let invocation = parse(args) catch {
+        e => {
+            if args.get_cloned(0) != .Some("exec") { fail e }
+            std.sys.Stdio.eprintln("senketsu: ${e.reason}")
+            return 2
+        }
+    }
     if invocation.command == "cron" || args == ["daemon"] { return cron_client(args)? }
     if invocation.management() { return management(invocation, args)? }
     let plan = load_plan()?
-    if invocation.command == "exec" && invocation.tail[1] != "publish" ||
-        invocation.command == "test" && !invocation.tail.is_empty() && (!plan.settings.is_empty() || invocation.services.is_some()) {
+    if invocation.command == "exec" && invocation.tail[1] != "publish" { return plan.foreground(invocation)? }
+    if invocation.command == "test" && !invocation.tail.is_empty() && (!plan.settings.is_empty() || invocation.services.is_some()) {
         return plan.raw(invocation)?
     }
     if invocation.command == "test" {

@@ -1,0 +1,220 @@
+namespace pubsubd
+
+priv fn Plan.default_services(plan: Plan, fd: std.os.Fd) -> Vec<str> needs { Host } fails { Error } {
+    let expression = "all()"
+    let aliases = Map.new<str, str>()
+    let home = std.sys.Env.var("HOME") ?? fail problem("missing HOME")
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    let files: Vec<str> = ["$config/senketsu/settings.toml"]
+    let dir = "$config/senketsu/settings.d"
+    if std.sys.Fs.exists(dir) ?? false {
+        let extra: Vec<str> = []
+        for entry in std.sys.Fs.list(dir) ?? fail problem("cannot list user settings") {
+            if entry.kind is .File && entry.name.ends_with(".toml") { extra.push("$dir/${entry.name}") }
+        }
+        extra.sort()
+        for path in extra { files.push(path.clone()) }
+    }
+    files.push("${plan.app_root()}/.senketsu/settings.toml")
+    for file in files {
+        let meta = std.sys.Fs.lstat(file) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => fail problem("cannot inspect CLI settings"),
+        }
+        if !(meta.kind is .File) { fail problem("invalid CLI settings file") }
+        let text = appconfig.read_regular(file) ?? fail problem("cannot read CLI settings")
+        let doc = appconfig.parse(text, false) ?? fail problem("cannot parse CLI settings")
+        if doc.value.get_view("run") is .Some(run) && run.get_view("default-services") is .Some(value) {
+            expression = value.as_str() ?? fail problem("run.default-services must be a string")
+        }
+        if doc.value.get_view("svcset-aliases") is .Some(group) {
+            let .Object { keys, values } = group else { fail problem("expected a service alias table") }
+            for i in 0..keys.len() {
+                aliases.insert(keys[i].clone(), values[i].as_str() ?? fail problem("expected a service alias expression"))
+            }
+        }
+    }
+    let graph = std.json.decode<senketsu.Catalog>(plan.catalog) ?? fail problem("invalid service graph")
+    let choices: Vec<appcli.ServiceChoice> = []
+    for unit in graph.services {
+        let item = appcli.ServiceChoice { name: unit.name.clone(), calls: unit.calls.clone() }
+        for access in graph.uses { if access.service == unit.name { item.uses.push(access.kind.clone()) } }
+        for job in plan.jobs { if job.service == unit.name { item.uses.push("cron") } }
+        choices.push(item)
+    }
+    let chosen = appcli.check_selection(choices, aliases, expression) catch { e => fail problem(e.message) }
+    for name in chosen.unknown { check_log(fd, "service set: unknown service `$name`\n")? }
+    if chosen.names.is_empty() { check_log(fd, "service set matched no services\n")? }
+    chosen.names
+}
+
+priv fn Plan.default_gateway(plan: Plan) -> str {
+    let name = ""
+    for unit in plan.mains {
+        if !unit.gateway || unit.entry.is_empty() { continue }
+        if unit.name == "api" { return unit.name.clone() }
+        if name.is_empty() || unit.name < name { name = unit.name.clone() }
+    }
+    name
+}
+
+fn check_connected(socket: std.os.Fd) -> bool needs { Host } {
+    let data = std.bytes.Bytes.new()
+    match try std.sys.Net.recv_upto(socket, mut data, 1) {
+        .Ok(_) => false,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+fn Session.check_tick(mut s: Session, fd: std.os.Fd, store: Store, routes: Routes, stopping: std.sync.Atomic<bool>,
+    failed: std.sync.Atomic<bool>) needs { Host } fails { Error } {
+    if failed.load(.Acquire) { fail problem("the run failed: listener unavailable") }
+    if stopping.load(.Acquire) { fail problem("the daemon is shutting down") }
+    if !check_connected(fd) { fail problem("client gone") }
+    s.update(store, routes)?
+    check_log(fd, s.check_output)?
+    s.check_output = ""
+}
+
+priv fn Session.check_ready(s: Session, selected: Vec<str>) -> bool fails { Error } {
+    let ready = true
+    for unit in s.units {
+        if !selected.contains(s.plan.mains[unit.service].name) || unit.main() && unit.spec.entry.is_empty() { continue }
+        if unit.state.failed { fail problem("service ${unit.name}: ${unit.error}") }
+        if unit.state.serving == 0 { ready = false }
+    }
+    ready
+}
+
+priv fn Session.run_script(mut s: Session, call: Call, store: Store, routes: Routes, stopping: std.sync.Atomic<bool>,
+    failed: std.sync.Atomic<bool>, deadline: u64, selected: Vec<str>, curl_env: Vec<str>) -> CheckEvent needs { Host } fails { Error } {
+    let gateway = s.plan.default_gateway()
+    for i in 0..s.slots.len() {
+        s.slots[i].environment = call.environment.clone()
+        if selected.contains(s.plan.mains[i].name) { s.group(i, .Demand, routes) }
+    }
+    let socket_ready = false
+    loop {
+        if std.sys.Clock.now() >= deadline {
+            if !socket_ready { fail problem("timed out waiting for the app to become ready (${call.cmd.timeout}s)") }
+            fail problem("timed out waiting for the services and their databases to be ready (${call.cmd.timeout}s)")
+        }
+        s.check_tick(call.socket, store, routes, stopping, failed)?
+        if !socket_ready && !gateway.is_empty() {
+            if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port),
+                .Some(std.os.Timespec { sec: 0, nsec: 20_000_000 }))) is .Ok(probe) {
+                std.sys.Net.close_quiet(move probe)
+                socket_ready = true
+                check_log(call.socket, "check: waiting for the services and their databases...\n")?
+            }
+        }
+        if socket_ready && s.check_ready(selected)? && std.sys.Clock.now() < deadline { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let count = selected.len()
+    let label = if count == 1 { "1 service" } else { "$count services" }
+    check_log(call.socket, "check: the app is ready ($label up)\n")?
+    let total = call.cmd.script.len()
+    if total == 0 { return CheckEvent { complete: true, code: 0, text: "check: $count/$count services ready\n" } }
+    let succeeded: u64 = 0
+    for i in 0..total {
+        let request = call.cmd.script[i]
+        let result = s.run_curl(call.socket, store, routes, stopping, failed, request, gateway, curl_env)?
+        result.emit(call.socket, request, i + 1, total)?
+        if result.exit == 0 { succeeded += 1 }
+    }
+    CheckEvent { complete: true, code: if succeeded == total { 0 } else { 1 },
+        text: "check: $succeeded/$total commands succeeded\n" }
+}
+
+priv fn Session.stop_check(move s: Session, fd: std.os.Fd, store: Store, routes: Routes) needs { Host } fails { Error } {
+    for i in 0..routes.units.len() { s.group(i, .Stop, routes) }
+    for i in 0..s.workers.len() { s.workers[i].terminate() }
+    let error: Option<Error> = .None
+    let deadline = std.sys.Clock.now() + 22_000_000_000
+    while !s.workers.is_empty() {
+        if std.sys.Clock.now() >= deadline {
+            for i in 0..s.workers.len() { s.workers[i].guard.close_stdin() }
+            error = .Some(problem("Check drain timed out"))
+            break
+        }
+        if (try s.progress(store, routes)) is .Err(e) { error = .Some(e.clone()); break }
+        check_log(fd, s.check_output) ?? ()
+        s.check_output = ""
+        if !s.workers.is_empty() { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    for left in move s.workers { if (try left.stop()) is .Err(e) { error = .Some(e.clone()) } }
+    for client in move s.clients { std.sys.Net.close_quiet(move client.socket) }
+    for waiter in move s.waiters { complete(move waiter.call, .Err(problem("Check stopped"))) }
+    if error is .Some(e) { fail e }
+}
+
+fn Plan.check_instance(plan: Plan, call: Call, store: Store, stopping: std.sync.Atomic<bool>)
+    -> CheckEvent needs { Host } fails { Error } {
+    if !check_connected(call.socket) { fail problem("client gone") }
+    let selected = plan.default_services(call.socket)?
+    let defaults = plan.command_defaults("")?
+    let (vars, warnings) = defaults.resolve(Map.new())
+    for warning in warnings { check_log(call.socket, "warning: $warning\n")? }
+    let curl_env = process_environment(plan.app_root(), call.environment)?
+    for entry in curl_env {
+        if (try std.text.split_once(entry, "=")) is .Ok(pair) { let _ = vars.remove(pair.before) }
+    }
+    for (key, value) in vars.entries() { curl_env.push("$key=$value") }
+    if plan.revision()? != plan.checked_revision { fail problem("source changed during Check; retry") }
+    let deadline = std.sys.Clock.now() + call.cmd.timeout * 1_000_000_000
+    check_log(call.socket, "check: waiting for the app to become ready (timeout ${call.cmd.timeout}s)...\n")?
+    let id = "check-${identifier(16)?}"
+    let dir = store.state.unit(id)?
+    defer std.sys.Fs.remove_tree(dir.path) ?? ()
+    let app = http.listen(0) ?? fail problem("cannot bind Check app port")
+    defer std.sys.Net.close_quiet(move app)
+    let port = std.sys.Net.local_port(app) ?? fail problem("missing Check port")
+    let servers = Vec.new_linear<nsq.Server>()
+    defer { for server in move servers { nsq.Server.close(move server) } }
+    let endpoint = ""
+    if !store.brokers.is_empty() {
+        let broker = nsq.Server.bind(0) ?? fail problem("cannot bind Check broker")
+        endpoint = broker.endpoint()
+        servers.push(move broker)
+    }
+    let session = plan.session(id, call.cmd.namespace_name, port, endpoint, false)
+    session.check_dir = .Some(dir.clone())
+    session.idle = std.u64.MAX
+    let routes = plan.routes()
+    let stop = std.sync.Atomic.new(false)
+    let failed = std.sync.Atomic.new(false)
+    let history = feed()
+    defer { let _ = std.sync.Mutex.into_inner(move history.state) }
+    let result = scope {
+        let nsq_task = fork {
+            if !servers.is_empty() {
+                if (try servers[0].serve(store.brokers[0], stop, .Some(senketsu.pubsub.describe))).is_err() {
+                    failed.store(true, .Release)
+                }
+            }
+        }
+        let result = scope {
+            let listeners = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 {
+                let listener = fork {
+                    if (try serve_app(app, port, id, routes, history)).is_err() { failed.store(true, .Release) }
+                }
+                listeners.push(move listener)
+            }
+            let outcome = try {
+                session.layout(routes)?
+                session.run_script(call, store, routes, stopping, failed, deadline, selected, curl_env)?
+            }
+            routes.closing.store(true, .Release)
+            for listener in move listeners { listener.cancel() }
+            outcome
+        }
+        let drained = try session.stop_check(call.socket, store, routes)
+        stop.store(true, .Release)
+        nsq_task.join_ok()
+        if result.is_ok() && drained.is_err() { Result<CheckEvent, Error>.Err(problem("Check drain failed")) }
+        else { result }
+    }
+    result?
+}

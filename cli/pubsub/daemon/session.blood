@@ -4,6 +4,7 @@ enum End { Idle, Quit, Next { call: Call } }
 
 struct Client {
     socket: std.os.Fd,
+    exec: Option<ExecPeer> = .None,
     info: ClientInfo,
     failed: bool = false,
     json: bool = false,
@@ -47,6 +48,8 @@ struct Session {
     structural_error: str = "",
     configuration: Configuration = Configuration {},
     settings_check: u64 = 0,
+    check_dir: Option<State> = .None,
+    check_output: str = "",
 }
 
 priv fn seconds(key: str, fallback: u64) -> u64 needs { std.sys.Env } {
@@ -77,6 +80,7 @@ priv fn Session.snapshot(s: Session, plan: Plan, routes: Routes) -> Status needs
 
 fn Session.log(mut s: Session, text: str) needs { Host } {
     if text.is_empty() { return }
+    if s.check_dir.is_some() { s.check_output.push(text); return }
     for i in 0..s.clients.len() {
         let event = std.json.encode(Reply { stream: true, text: log_text(text, s.clients[i].json) })
         if !s.clients[i].failed && s.clients[i].draining.is_empty() && s.clients[i].info.name == "senketsu run" &&
@@ -175,6 +179,8 @@ fn Session.detach(mut s: Session, routes: Routes) needs { Host } fails { Error }
         let leaving = !s.clients[i].draining.is_empty()
         if leaving {
             if s.workers.any({ w => s.clients[i].draining.contains(w.launch.ticket) }) { i += 1; continue }
+        } else if s.clients[i].exec.is_some() {
+            if !s.clients[i].failed && s.poll_exec(i) { i += 1; continue }
         } else if !disconnected(s.clients[i]) { i += 1; continue }
         let c = s.clients.swap_remove(i) ?? fail problem("missing session client")
         for j in 0..routes.units.len() {
@@ -231,6 +237,10 @@ priv fn Session.join(mut s: Session, store: Store, routes: Routes, move call: Ca
     let exec = cmd.command == "exec"
     let info = ClientInfo { id: s.serial, name: if call.caller.is_empty() { "senketsu run" } else { call.caller.clone() },
         environment: same, services }
+    if call.exec.is_some() {
+        s.join_exec(move call, info, routes)
+        return
+    }
     let reply = Reply { stream: true }
     if !call.caller.is_empty() {
         let stale = false
@@ -351,7 +361,7 @@ fn Session.request(mut s: Session, mut w: Workspace, store: Store, route: Routes
     .None
 }
 
-priv fn Session.update(mut s: Session, store: Store, routes: Routes) needs { Host } fails { Error } {
+fn Session.update(mut s: Session, store: Store, routes: Routes) needs { Host } fails { Error } {
     s.progress(store, routes)?
     let channels = if store.brokers.is_empty() { Vec.new<nsq.ChannelSummary>() }
         else { store.brokers[0].channels() ?? fail problem("cannot inspect queued work") }
@@ -398,7 +408,7 @@ priv fn Session.update(mut s: Session, store: Store, routes: Routes) needs { Hos
 }
 
 priv fn Session.drive(mut s: Session, mut w: Workspace, store: Store, route: Routes, failed: std.sync.Atomic<bool>, cron: Cron,
-    updates: std.sync.Channel<Update>)
+    updates: std.sync.Channel<Update>, jobs: std.sync.Channel<CheckJob>, lease: std.sync.Shared<Store>)
     -> End needs { Host } fails { Error } {
     let missing: Option<u64> = .None
     let next_check: u64 = 0
@@ -414,7 +424,11 @@ priv fn Session.drive(mut s: Session, mut w: Workspace, store: Store, route: Rou
         if (std.sys.Signals.wait(w.watcher, .Some(20_000_000)) ?? fail problem("signal wait failed")).is_some() {
             return .Quit
         }
-        if move accept_queued(w.listener, cron)? is .Some(call) {
+        if move w.accept_command(cron)? is .Some(call) {
+            if call.cmd.command == "check" {
+                queue_check(jobs, w.plan, lease, s.name, move call)
+                continue
+            }
             if move s.request(mut w, store, route, move call) is .Some(next) { return .Next(move next) }
         }
         s.detach(route)?
@@ -464,7 +478,8 @@ fn Plan.session(plan: Plan, id: str, name: str, port: u16, endpoint: str, observ
         expiry: seconds("SENKETSU_WORKSPACE_IDLE_SECS", 1800) }
 }
 
-fn serve(mut w: Workspace, store: Store, move first: Call, cron: Cron) -> End needs { Host } fails { Error } {
+fn serve(mut w: Workspace, store: Store, move first: Call, cron: Cron,
+    jobs: std.sync.Channel<CheckJob>, lease: std.sync.Shared<Store>) -> End needs { Host } fails { Error } {
     let (app, server, session) = open(w, store, first) catch {
         e => { complete(move first, .Err(e)); return .Idle }
     }
@@ -508,7 +523,7 @@ fn serve(mut w: Workspace, store: Store, move first: Call, cron: Cron) -> End ne
             let timer = fork { cron.schedule(run, route_state.closing) }
             let review = fork { watching.watch_policy(updates, route_state.closing) }
             session.join(store, route_state, move first)
-            let result = try session.drive(mut w, store, route_state, failed, cron, updates)
+            let result = try session.drive(mut w, store, route_state, failed, cron, updates, jobs, lease)
             cron.serving.store(false, .Release)
             route_state.closing.store(true, .Release)
             timer.cancel()

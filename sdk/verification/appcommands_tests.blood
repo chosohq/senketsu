@@ -1,0 +1,300 @@
+namespace senketsu
+
+priv fn command_route(i: u64) -> Observation {
+    let name = ["exec", "check", "verify", "test"][i % 4]
+    let result: Option<appcli.Action> = try appcli.action([name.clone()], i < 4)
+    let expected: Option<appcli.Action> = match i {
+        2 | 6 | 7 => .Some(.Gate),
+        4 | 5 => .None,
+        _ => .Some(.Session),
+    }
+    observe(result == expected, expected.is_none())
+}
+
+priv fn command_arguments(i: u64) -> Observation {
+    let pre: Vec<Vec<str>> = [[], ["--"], ["--redact"], ["--redact", "-n", "work", "-s", "books", "--"]]
+    if i < 4 {
+        let args = pre[i].clone()
+        let actual: Vec<str> = ["./tool", "a b", "", "--", "--redact", "π", "-s", "other"]
+        for token in actual { args.push(token.clone()) }
+        let cmd = appcli.exec_options(args) ?? return .Violation
+        return observe(cmd.command == actual && cmd.redact == (i >= 2) &&
+            (cmd.space == .Some("work")) == (i == 3) && (cmd.service == .Some("books")) == (i == 3), false)
+    }
+    let bad: Vec<Vec<str>> = [[], ["--"], ["-s"], ["-n", ""], ["--redact", "--redact", "tool"], ["publish"], ["publish", "a", "b"]]
+    observe((try appcli.exec_options(bad[i - 4])) is .Err(appcli.Error { code: 2, .. }), true)
+}
+
+priv fn command_scope(i: u64) -> Observation {
+    let mains: Vec<appcli.Main> = [
+        appcli.Main { root: "app/mail", name: "mail", entry: "mail.main" },
+        appcli.Main { root: "app/mail/code", name: "code", entry: "code.main" },
+    ]
+    let path = ["/w/app/mail", "/w/app/mail/code/deep", "/w/app/mailbox", "/w/app", "/w/app", "/w/app", "/w/app"][i]
+    let pick: Option<str> = if i == 3 || i == 5 { .Some("code") } else if i == 6 { .Some("unknown") } else { .None }
+    let chosen: Option<str> = try appcli.exec_service(mains, "/w", path, pick, if i == 4 || i == 5 { "mail.main" } else { "" })
+    let expected: Vec<Option<str>> = [.Some("mail"), .Some("code"), .Some(""), .Some("code"), .Some("mail"), .None, .None]
+    observe(chosen == expected[i], i == 2 || i >= 5)
+}
+
+priv fn command_files(i: u64) -> Observation {
+    let base = appconfig.Environment {}
+    let service = appconfig.Environment {}
+    base.parse("A=root\nB=first\nPORT=1234\n", ".env") ?? return .Violation
+    base.parse("B=second\n", ".env.local") ?? return .Violation
+    service.parse("A=service\nSENKETSU_SERVICE=forged\n", "svc/.env") ?? return .Violation
+    if (try service.parse(if i == 3 { "A='broken\n" } else { r"A=$A/local
+T=${secret:X}" }, "svc/.env.local")).is_err() { return observe(i == 3, true) }
+    let (values, warnings) = service.over(base).resolve(Map.new(), i != 2)
+    let winner = if i == 1 { "shell" } else { values.get("A") ?? "" }
+    observe(i < 3 && winner == (if i == 1 { "shell" } else { "service/local" }) &&
+        values.lookup("B") == .Some("second") && values.contains("PORT") == (i != 2) &&
+        !values.contains("T") && !values.contains("SENKETSU_SERVICE") && warnings.len() == 1, i == 2)
+}
+
+priv fn command_ambient(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_APP", "app")
+        std.sys.Env.Test.set("SENKETSU_SERVICE", "books")
+        std.sys.Env.Test.set("SENKETSU_SERVICE_INSTANCE_ID", "proc")
+        std.sys.Env.Test.set("SENKETSU_DISCOVERY", r#"{"books":"http://127.0.0.1:4000/books"}"#)
+        let binding = pubsub.Binding { service: "books", topic: "orders", endpoint: "127.0.0.1:4001", publish: true }
+        std.sys.Env.Test.set("SENKETSU_PUBSUB_BINDING", std.json.encode(binding))
+        if i > 0 { std.sys.Env.Test.set("SENKETSU_EXEC", if i == 1 { "forged" } else { "" }) }
+        let ok = (try env.app_meta()).is_ok()
+        observe(ok == (i == 0) && (try env.service("books")).is_ok() == ok && (try pubsub.Binding.load()).is_ok() == ok, i > 0)
+    }
+}
+
+priv fn command_options(i: u64) -> Observation {
+    let inputs: Vec<Vec<str>> = [[], ["--timeout=0"], ["curl /", "--timeout", "7"], ["--", ""], ["--timeout", "-1"],
+        ["--service", "api"], ["a", "b"], ["--timeout", "4294967296"], ["--timeout=1", "--timeout=1"]]
+    let chosen = appcli.check_options(inputs[i]) ?? return observe(i >= 4, true)
+    observe(i < 4 && chosen.timeout == (if i == 2 { 7 } else { 60 }) && chosen.spec.is_some() == (i >= 2), false)
+}
+
+priv fn command_script(i: u64) -> Observation {
+    let lines = [";", "curl /x -d 'a;b' \"\" a\\ b π", "curl url", "wget /x", "curl", "curl / 'open", "curl service://x/y"]
+    let result = try appcli.check_spec("\u{feff} # x\r\ncurl /ok;\r\n${lines[i]}", "<stdin>")
+    match result {
+        .Ok(rows) => observe(rows[0].path == "/ok" && (i == 0 && rows.len() == 1 || i == 1 && rows.len() == 2 &&
+            rows[1].args == ["-d", "a;b", "", "a b", "π"]), false),
+        .Err(e) => observe(i >= 2 && e.code == 2 && e.message.starts_with("<stdin>:3:"), true),
+    }
+}
+
+priv fn command_transfer(i: u64) -> Observation {
+    let args = ["-sf", "--no-fail", "-X POST --fail-with-body", "--fail", "--data-binary --next", "-H -f", "-sH:", "-o/dev/null",
+        "--next", "-:", "-s:"]
+    let commands = appcli.check_spec("curl / ${args[i]}", "<spec>") ?? return observe(i >= 8, true)
+    observe(i < 8 && commands.len() == 1 && commands[0].chooses_failure == (i < 4), false)
+}
+
+priv fn command_gateway(i: u64) -> Observation {
+    let role = ["", "gateway", "other", "gateway", "worker"][i]
+    let entry = if i == 3 { "unknown.main" } else { "api.main" }
+    let graph = r#"{"app":"app","services":[{"name":"api"}],"source":{"version":1,"root":"app","registrations":[]},
+        "components":[{"name":"api","entry":"ENTRY","role":"ROLE","root":"app"}],
+        "packages":[{"name":"api","entry":"api.main","root":"app"}],"resources":[],"bindings":[],"starts":[],"sites":[],"uses":[]}"#
+    let mains = appcli.processes(graph.replace("ROLE", role).replace("ENTRY", entry), "app", "") ?? return observe(i >= 2, true)
+    observe(i < 2 && mains.len() == 1 && mains[0].gateway == (i == 1), i == 0)
+}
+
+priv fn command_services(i: u64) -> Observation {
+    let graph: Vec<appcli.ServiceChoice> = [
+        appcli.ServiceChoice { name: "app", calls: ["orders"] },
+        appcli.ServiceChoice { name: "orders", calls: ["ship-api"], uses: ["database", "topic"] },
+        appcli.ServiceChoice { name: "ship-api", uses: ["subscription"] },
+    ]
+    let aliases = Map.new<str, str>()
+    aliases.insert("back", "has(pubsub)")
+    if i == 13 { aliases.insert("back", "back | orders") }
+    let specs = ["all()", "none()", "app++", "::orders", "app :: ship-api", "orders-", "back ~ has(db)",
+        "glob:\"*-api\" | orders & ~orders", "unknown,orders", "kind(frontend)", "app |", "(app,orders)", "::orders+", "back"]
+    let expected: Vec<Vec<str>> = [["app", "orders", "ship-api"], [], ["ship-api"], ["app", "orders"], ["app", "orders", "ship-api"],
+        ["app"], ["ship-api"], ["ship-api"], ["orders"], []]
+    let choice = appcli.check_selection(graph, aliases, specs[i]) ?? return observe(i >= expected.len(), true)
+    observe(i < expected.len() && choice.names == expected[i] && choice.unknown.contains("unknown") == (i == 8), i == 8)
+}
+
+test "proof appcommands-dispatch" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("appcommands-dispatch", 8, command_route)
+        assert_inputs("appcommands-arguments", 11, command_arguments)
+        assert_inputs("appcommands-selection", 7, command_scope)
+        assert_inputs("appcommands-dotenv", 4, command_files)
+        assert_inputs("appcommands-ambient", 3, command_ambient)
+        assert_inputs("appcommands-options", 9, command_options)
+        assert_inputs("appcommands-script", 7, command_script)
+        assert_inputs("appcommands-transfer", 11, command_transfer)
+        assert_inputs("appcommands-gateway", 5, command_gateway)
+        assert_inputs("appcommands-services", 14, command_services)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ExecPhase { Launcher, Command, Attached, Lost, Done }
+@derive(Copy, Eq, Hash)
+priv struct ExecState {
+    phase: ExecPhase = .Launcher,
+    run: u8 = 0, lease: u8 = 0, peer: bool = false, io: u8 = 7, pid: u8 = 1,
+    signal: u8 = 0, code: u8 = 0, sent: bool = false, refused: bool = false, broken: bool = false,
+}
+@derive(Copy)
+priv enum ExecStep { Replace, Hello(bool), Invoke(bool), Stop, Close, Exit(bool) }
+@derive(Copy)
+priv enum ExecRule { Foreground, Demand, Access, Detach }
+
+impl SafetyRule<ExecState, ExecStep> for ExecRule {
+    fn init(_m: Self, mut out: Vec<ExecState>) {
+        out.push(ExecState {})
+        out.push(ExecState { run: 1, peer: true })
+    }
+    fn actions(_m: Self, _s: ExecState, mut out: Vec<ExecStep>) {
+        for action in [ExecStep.Replace, .Hello(false), .Hello(true), .Invoke(false), .Invoke(true), .Close, .Exit(false), .Exit(true), .Stop] {
+            out.push(action)
+        }
+    }
+    fn step(_m: Self, s: ExecState, action: ExecStep) -> Option<ExecState> {
+        let n = s
+        match action {
+            .Replace if s.phase == .Launcher => n.phase = .Command,
+            .Hello(verified) if s.phase == .Command => {
+                if verified {
+                    if s.run == 0 { n.run = 1 }
+                    n.lease = n.run
+                    n.phase = .Attached
+                } else { n.refused = true }
+            },
+            .Invoke(granted) if s.phase == .Attached || s.phase == .Lost => {
+                if !granted || s.lease == 0 || s.lease != s.run { n.refused = true }
+                else { n.sent = true }
+                if n.sent != s.sent && (!granted || s.phase != .Attached) { n.broken = true }
+            },
+            .Close if s.phase == .Attached => { n.lease = 0; n.phase = .Lost },
+            .Stop if s.run == 1 => {
+                n.run = 2
+                n.peer = false
+                n.lease = 0
+                if s.phase == .Attached { n.phase = .Lost }
+            },
+            .Exit(killed) if s.phase != .Launcher && s.phase != .Done => {
+                if killed { n.signal = 15 } else { n.code = 37 }
+                n.phase = .Done
+                n.lease = 0
+            },
+            _ => return .None,
+        }
+        if !(action is .Stop) && n.peer != s.peer { n.broken = true }
+        if !(action is .Hello(true) | .Stop) && n.run != s.run { n.broken = true }
+        .Some(n)
+    }
+    fn audit(rule: Self, s: ExecState) -> Observation {
+        if s.broken || s.pid != 1 || s.io != 7 || (s.lease != 0) != (s.phase == .Attached) ||
+            s.lease != 0 && s.lease != s.run || s.signal != 0 && s.code != 0 { return .Violation }
+        match rule {
+            .Foreground if s.phase == .Done && s.signal == 15 => .Adverse,
+            .Foreground if s.phase == .Done && s.code == 37 => .Normal,
+            .Demand if s.phase == .Command && s.run == 0 && s.refused => .Adverse,
+            .Demand if s.phase == .Attached && s.run == 1 && !s.peer => .Normal,
+            .Access if s.phase == .Lost && s.refused && !s.sent && s.run == 2 => .Adverse,
+            .Access if s.phase == .Attached && s.sent && s.refused => .Normal,
+            .Detach if s.phase == .Done && s.peer && s.sent && s.signal == 15 => .Adverse,
+            .Detach if s.phase == .Lost && s.peer && s.run == 1 => .Normal,
+            _ => .Pending,
+        }
+    }
+}
+
+test "proof appcommands-foreground" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<ExecRule, ExecState, ExecStep>("appcommands-foreground", ExecRule.Foreground)
+        assert_rule<ExecRule, ExecState, ExecStep>("appcommands-lazy", ExecRule.Demand)
+        assert_rule<ExecRule, ExecState, ExecStep>("appcommands-authority", ExecRule.Access)
+        assert_rule<ExecRule, ExecState, ExecStep>("appcommands-detach", ExecRule.Detach)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum SmokePhase { Start, Ready, Transfer, Drain, Done }
+@derive(Copy, Eq, Hash)
+priv struct SmokeState {
+    phase: SmokePhase = .Start, ready: u8 = 0, age: u8 = 0, frames: u8 = 0, successes: u8 = 0,
+    code: u8 = 0, job: u8 = 1, process: u8 = 1, persistent: u8 = 9, running: bool = false,
+    data: bool = false, retried: bool = false, broken: bool = false,
+}
+@derive(Copy)
+priv enum SmokeStep { Up(u8), Tick, Fail, Request, Reply(bool), Interrupt, Shutdown, Reap, Retry }
+@derive(Copy)
+priv enum SmokeRule { Startup, Sequence, Cleanup, Coexistence, Retry }
+
+impl SafetyRule<SmokeState, SmokeStep> for SmokeRule {
+    fn init(_m: Self, mut out: Vec<SmokeState>) { out.push(SmokeState {}) }
+    fn actions(_m: Self, _s: SmokeState, mut out: Vec<SmokeStep>) {
+        for a in [SmokeStep.Up(1), .Up(2), .Up(4), .Up(8), .Tick, .Fail, .Request, .Reply(true), .Reply(false), .Interrupt,
+            .Shutdown, .Reap, .Retry] { out.push(a) }
+    }
+    fn step(_m: Self, s: SmokeState, action: SmokeStep) -> Option<SmokeState> {
+        let n = s
+        match action {
+            .Up(bit) if s.phase == .Start => {
+                n.ready |= bit
+                if n.ready == 15 { n.phase = .Ready }
+            },
+            .Tick if s.phase != .Done && s.age < 2 => {
+                n.age += 1
+                if n.age == 2 && s.phase == .Start { n.phase = .Drain; n.code = 1 }
+            },
+            .Fail if s.phase == .Start => { n.code = 1; n.phase = .Drain },
+            .Request if s.phase == .Ready => { n.running = true; n.phase = .Transfer },
+            .Reply(ok) if s.phase == .Transfer => {
+                n.running = false
+                n.frames += 1
+                if ok { n.successes += 1; n.data = true }
+                if n.frames == 2 { n.phase = .Drain; n.code = if n.successes < 2 { 1 } else { 0 } }
+                else { n.phase = .Ready }
+            },
+            .Interrupt | .Shutdown if s.phase != .Drain && s.phase != .Done => {
+                n.phase = .Drain
+                n.running = false
+                n.code = if action is .Interrupt { 130 } else { 1 }
+            },
+            .Reap if s.phase == .Drain => { n.phase = .Done; n.process = 0 },
+            .Retry if s.phase == .Done && s.code != 0 && !s.retried => {
+                n = SmokeState { job: 2, process: 2, data: s.data, retried: true }
+            },
+            _ => return .None,
+        }
+        if s.data && !n.data || s.persistent != n.persistent || n.frames > s.frames && !s.running ||
+            n.ready == 15 && s.ready != 15 && s.age >= 2 { n.broken = true }
+        .Some(n)
+    }
+    fn audit(rule: Self, s: SmokeState) -> Observation {
+        if s.broken || s.frames > 2 || s.frames < s.successes || s.process == s.persistent ||
+            s.running != (s.phase == .Transfer) || s.ready != 15 && (s.frames > 0 || s.running) ||
+            s.phase == .Done && (s.process != 0 || s.code == 0 && s.successes != 2) { return .Violation }
+        match rule {
+            .Startup if s.ready == 14 && s.phase == .Done && s.age == 2 && s.frames == 0 => .Adverse,
+            .Startup if s.ready == 15 && s.phase == .Ready && s.age == 1 => .Normal,
+            .Sequence if s.phase == .Done && s.frames == 2 && s.successes == 1 && s.code == 1 => .Adverse,
+            .Sequence if s.age == 2 && s.phase == .Done && s.successes == 2 => .Normal,
+            .Cleanup if s.phase == .Done && s.frames == 1 && s.code == 130 => .Adverse,
+            .Cleanup if s.phase == .Done && s.code == 0 => .Normal,
+            .Coexistence if s.phase == .Done && s.code != 0 && s.data => .Adverse,
+            .Coexistence if s.phase == .Transfer && s.data && s.persistent == 9 => .Normal,
+            .Retry if s.job == 2 && s.phase == .Done && s.code == 0 => .Normal,
+            .Retry if s.job == 2 && s.phase == .Done && s.code == 1 && s.data && s.frames == 0 => .Adverse,
+            _ => .Pending,
+        }
+    }
+}
+
+test "proof appcommands-ready" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<SmokeRule, SmokeState, SmokeStep>("appcommands-ready", SmokeRule.Startup)
+        assert_rule<SmokeRule, SmokeState, SmokeStep>("appcommands-order", SmokeRule.Sequence)
+        assert_rule<SmokeRule, SmokeState, SmokeStep>("appcommands-cleanup", SmokeRule.Cleanup)
+        assert_rule<SmokeRule, SmokeState, SmokeStep>("appcommands-coexist", SmokeRule.Coexistence)
+        assert_rule<SmokeRule, SmokeState, SmokeStep>("appcommands-repair", SmokeRule.Retry)
+    }
+}

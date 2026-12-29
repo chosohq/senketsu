@@ -196,8 +196,8 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-launcher-local | sdk/cmd/launcher/main.blood:31 | Session handoff requires local development, self-hosted target and private bindings, never injected runtime or preview configuration. |
 | tools-launcher-discovery | sdk/cmd/launcher/main.blood:113 | Run discovery with checkout PWD and local Blood; inherited Senketsu settings, secrets and catalogs are not input. |
 | tools-launcher-result | sdk/cmd/launcher/main.blood:124 | Accept only successful, nontruncated UTF-8 discovery output; retain nonzero exit and interruption status. |
-| tools-launcher-catalog | sdk/cmd/launcher/catalog.blood:192 | Check size including the framing newline, source version, scope, registered entry and package; reject malformed, foreign and unsupported resource graphs. |
-| tools-launcher-link | sdk/cmd/launcher/catalog.blood:103 | Each subscription must have a unique registration matching its topic, owner, payload, binding, handler, startup and delivery policy bounds. |
-| tools-launcher-grants | sdk/cmd/launcher/catalog.blood:306 | Consumption and publication grants must agree with attributed source sites and declared bindings. |
+| tools-launcher-catalog | sdk/cmd/launcher/catalog.blood:195 | Check size including the framing newline, source version, scope, registered entry and package; reject malformed, foreign and unsupported resource graphs. |
+| tools-launcher-link | sdk/cmd/launcher/catalog.blood:104 | Each subscription must have a unique registration matching its topic, owner, payload, binding, handler, startup and delivery policy bounds. |
+| tools-launcher-grants | sdk/cmd/launcher/catalog.blood:309 | Consumption and publication grants must agree with attributed source sites and declared bindings. |
 | tools-launcher-environment | sdk/cmd/launcher/main.blood:64 | Replace stale root, source, entry, catalog and runtime bindings from current discovery only; preserve unrelated user values and test mode. |
 | tools-launcher-arguments | sdk/cmd/launcher/main.blood:148 | Prefix the native executable path as argv zero and preserve every original argument and separator in order. |

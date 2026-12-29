@@ -1,0 +1,190 @@
+namespace senketsu.exec
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Reference {
+    pub owner: str,
+    pub socket: str,
+    pub ticket: str,
+}
+
+@derive(std.Json)
+pub struct Identity { pub app: str, pub service: str, pub instance: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Hello {
+    pub ticket: str,
+    pub cwd: str,
+    pub environment: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Demand {
+    pub kind: str,
+    pub name: str = "",
+    pub endpoint: str = "",
+    pub id: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Response {
+    pub id: u64 = 0,
+    pub value: str = "",
+    pub error: str = "",
+    pub warning: str = "",
+    pub fatal: bool = false,
+}
+
+priv const QUERY: str = "=senketsu.exec:"
+priv bundle Transport = { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env }
+
+priv struct Stream {
+    socket: Option<std.os.Fd> = .None,
+    failed: bool = false,
+    id: u64 = 0,
+}
+
+priv fn Stream.close(mut stream: Stream) needs { std.sys.Net } {
+    if move stream.socket.take() is .Some(socket) { std.sys.Net.close_quiet(move socket) }
+    stream.failed = true
+}
+
+priv fn begin() -> std.sync.Mutex<Stream> { std.sync.Mutex.new(Stream {}) }
+
+priv fn finish(move state: std.sync.Mutex<Stream>) needs { std.sys.Net } {
+    let stream = std.sync.Mutex.into_inner(move state)
+    if move stream.socket is .Some(socket) { std.sys.Net.close_quiet(move socket) }
+}
+
+priv fn exchange(fd: std.os.Fd, payload: str, id: u64, seconds: u64) -> Option<Response>
+    needs { std.sys.Clock, std.sys.Net } {
+    let until = std.sys.Clock.now() + seconds * 1000000000
+    let data = std.bytes.Bytes.new()
+    data.push_str(payload)
+    data.push_byte('\n')
+    let offset: u64 = 0
+    while offset < data.len() {
+        if std.sys.Clock.now() >= until || std.tasks.scope_cancelled() { return .None }
+        let n = std.sys.Net.send_from(fd, data, offset) catch {
+            e => {
+                if !(e.kind is .WouldBlock) { return .None }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        if n == 0 { return .None }
+        offset += n
+    }
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < until && !std.tasks.scope_cancelled() && bytes.len() < 16777216 {
+        let n = std.sys.Net.recv_upto(fd, mut bytes, 65536) catch {
+            e => {
+                if !(e.kind is .WouldBlock) { return .None }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+        }
+        if n == 0 { return .None }
+        if bytes.view_of()[bytes.len() - 1] != '\n' { continue }
+        let reply = std.json.decode<Response>(bytes.to_str() ?? return .None) ?? return .None
+        if reply.id != id || reply.fatal { return .None }
+        return .Some(reply)
+    }
+    .None
+}
+
+priv fn connect(raw: str) -> Option<std.os.Fd> needs { Transport } {
+    let reference = std.json.decode<Reference>(raw) ?? return .None
+    if !reference.socket.starts_with("/") || !reference.owner.ends_with("/.senketsu/bin/pubsubd") ||
+        !reference.owner.starts_with("/") || reference.ticket.len() != 64 { return .None }
+    let dir = std.sys.Fs.open(reference.socket, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move dir)
+    let socket = std.sys.Unix.connect("/proc/self/fd/${dir.borrow().raw_fd()}/owner.sock") ?? return .None
+    let ok = try {
+        let peer = std.sys.Unix.peer(socket)?
+        let pid = peer.pid() ?? -1
+        if std.os.current_euid() != .Some(peer.uid()) || pid <= 0 ||
+            std.sys.Fs.read_link("/proc/$pid/exe")? != reference.owner { fail std.sys.io(.Denied, "invalid workspace owner") }
+        std.sys.Net.set_nonblocking(socket, true)?
+        let hello = Hello { ticket: reference.ticket.clone(), cwd: std.sys.Fs.resolve(".")?, environment: [] }
+        for (key, value) in std.sys.Env.vars() {
+            if !key.starts_with("SENKETSU_") && !key.starts_with("ENCORE_") && key != "PWD" && key != "OLDPWD" &&
+                key != "SHLVL" && key != "_" { hello.environment.push("$key=$value") }
+        }
+        let reply = exchange(socket, std.json.encode(hello), 0, 310) ?? fail std.sys.io(.Invalid, "workspace unavailable")
+        if !reply.warning.is_empty() { std.sys.Stdio.eprintln(reply.warning) }
+        if !reply.error.is_empty() { fail std.sys.io(.Invalid, "Exec attachment failed") }
+    }
+    if ok.is_err() { std.sys.Net.close_quiet(move socket); return .None }
+    .Some(move socket)
+}
+
+priv fn Stream.request(mut stream: Stream, raw: str, query: str) -> Option<str> needs { Transport } {
+    if stream.failed { return .None }
+    let demand = std.json.decode<Demand>(query) ?? return .None
+    if demand.kind == "release" { stream.close(); return .None }
+    if stream.socket.is_none() {
+        if move std.mem.replace(mut stream.socket, connect(raw)) is .Some(prior) { std.sys.Net.close_quiet(move prior) }
+    }
+    let .Some(socket) = stream.socket else { stream.failed = true; return .None }
+    stream.id += 1
+    demand.id = stream.id
+    let .Some(reply) = exchange(socket, std.json.encode(demand), demand.id, 10) else {
+        stream.close()
+        return .None
+    }
+    if !reply.error.is_empty() { return .None }
+    .Some(reply.value)
+}
+
+pub layer Local: std.sys.Env needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let state: std.sync.Mutex<Stream> = begin()
+    defer finish(move state)
+
+    fn var(name: str) -> Option<str> {
+        if !name.starts_with(QUERY) { return std.sys.Env.var(name) }
+        let raw = std.sys.Env.var("SENKETSU_EXEC") ?? return .None
+        state.with { mut stream => stream.request(raw, name[QUERY.len()..]) }
+    }
+    ..
+}
+
+pub fn active() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_bytes("SENKETSU_EXEC").is_some() && std.sys.Env.var("SENKETSU_EXEC") != .Some("1")
+}
+
+fn demand(kind: str, name: str = "", endpoint: str = "") -> Option<str> needs { std.sys.Env } {
+    let q = Demand { kind: kind.clone(), name: name.clone(), endpoint: endpoint.clone() }
+    std.sys.Env.var("$QUERY${std.json.encode(q)}")
+}
+
+pub fn metadata() -> senketsu.env.AppMeta needs { std.sys.Env } fails { senketsu.CallError } {
+    let info = demand("identity") ?? fail .Configuration
+    let Identity { app, service, instance } = std.json.decode<Identity>(info) ?? fail .Configuration
+    if app.is_empty() || service.is_empty() || instance.is_empty() { fail .Configuration }
+    senketsu.env.AppMeta { app, deploy: senketsu.env.DeployMeta { service, instance, worker: .None } }
+}
+
+pub fn service(name: str) -> str needs { std.sys.Env } fails { senketsu.CallError } {
+    demand("service", name) ?? fail .Configuration
+}
+
+pub fn publisher() -> senketsu.pubsub.Binding needs { std.sys.Env } fails { senketsu.pubsub.Error } {
+    let denied = senketsu.pubsub.Error.FailedPrecondition("no checked Exec publisher")
+    let raw = demand("publisher") ?? fail denied
+    let b = std.json.decode<senketsu.pubsub.Binding>(raw) ?? fail denied
+    b.check()?
+    let owner = metadata() ?? fail denied
+    if !b.publish || !b.subscription.is_empty() || b.system || b.observe || b.service != owner.deploy.service ||
+        !b.worker.is_empty() || b.process_id != owner.deploy.instance { fail denied }
+    move b
+}
+
+pub fn runtime() -> str needs { std.sys.Env } fails { senketsu.config.Error } {
+    demand("config") ?? fail senketsu.config.Error.FailedPrecondition("Exec SDK unavailable; provide senketsu.Host at process entry")
+}
+
+pub fn release() needs { std.sys.Env } { let _ = demand("release") }

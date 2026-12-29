@@ -1,0 +1,67 @@
+namespace pubsubd
+
+@derive(std.Json)
+struct CheckEvent {
+    text: str = "",
+    frame: str = "",
+    complete: bool = false,
+    code: u8 = 1,
+    error: str = "",
+}
+
+fn check_command(args: [str]) -> u8 needs { Host, std.sys.Tty } fails { Error } {
+    let options = appcli.check_options(args) catch { e => { std.sys.Stdio.eprintln(e.message); return 2 } }
+    let source = "<spec>"
+    let input = move options.spec ?? {
+        source = "<stdin>"
+        if std.sys.Stdio.is_tty(0) { "" } else {
+            let bytes = std.sys.Stdio.read_all_bytes(8_388_608) ?? fail problem("cannot read spec from stdin")
+            bytes.to_str() ?? fail problem("expected a UTF-8 check spec")
+        }
+    }
+    let _ = appcli.check_spec(input, source) catch { e => { std.sys.Stdio.eprintln(e.message); return 2 } }
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) ?? fail problem("cannot watch Check signals")
+    defer watcher.close() ?? ()
+    let plan = load_plan(true)?
+    let fingerprint = std.enc.hex_str(std.crypto.sha256(plan.catalog))
+    let workspace = workspace_state(fingerprint)?
+    let .Some(socket) = move connect(.Some(plan.clone()), workspace)? else { fail problem("workspace unavailable") }
+    defer std.sys.Net.close_quiet(move socket)
+    let req = Request { args: ["check", "--timeout", "${options.timeout}", "--", input], fingerprint, grant: false,
+        identity: plan.identity(), environment: app_environment(plan.app_root()) }
+    transmit(socket, std.json.encode(req))?
+    let bytes = std.bytes.Bytes.new()
+    let delay: u64 = 0
+    loop {
+        if (std.sys.Signals.wait(watcher, .Some(delay)) ?? fail problem("cannot wait for Check signal")).is_some() { return 130 }
+        let before = bytes.len()
+        let event = line(socket, mut bytes) catch { _ => fail problem("check: stream closed unexpectedly without a completion message") }
+        delay = if before == bytes.len() { 5_000_000 } else { 0 }
+        let .Some(text) = event else { continue }
+        let reply = std.json.decode<CheckEvent>(text) ?? fail problem("check: invalid workspace event")
+        if !reply.error.is_empty() { std.sys.Stdio.eprintln("check: ${reply.error}"); return 1 }
+        if !reply.text.is_empty() {
+            std.sys.Stdio.write_err_bytes_no_sigpipe(reply.text) ?? fail problem("cannot write Check diagnostics")
+        }
+        if !reply.frame.is_empty() {
+            let data = std.enc.base64_decode_vec(reply.frame, .Standard) ?? fail problem("invalid curl result")
+            std.sys.Stdio.write_out_no_sigpipe(data) ?? fail problem("cannot write curl result")
+        }
+        if reply.complete { return reply.code }
+    }
+}
+
+fn check_invocation(args: [str]) -> Invocation fails { Error } {
+    let options = appcli.check_options(args) catch { e => fail problem(e.message) }
+    let spec = options.spec ?? fail problem("missing check script")
+    let commands = appcli.check_spec(spec, "<spec>") catch { e => fail problem(e.message) }
+    Invocation { command: "check", timeout: options.timeout, script: commands }
+}
+
+fn check_event(fd: std.os.Fd, event: CheckEvent) needs { Host } fails { Error } {
+    transmit(fd, std.json.encode(event))?
+}
+
+fn check_log(fd: std.os.Fd, text: str) needs { Host } fails { Error } {
+    if !text.is_empty() { check_event(fd, CheckEvent { text: text.clone() })? }
+}

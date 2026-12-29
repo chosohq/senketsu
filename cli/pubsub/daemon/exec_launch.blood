@@ -1,0 +1,94 @@
+namespace pubsubd
+
+fn Plan.caller_service(plan: Plan, cwd: str, requested: Option<str>, entry: str) -> str fails { Error } {
+    appcli.exec_service(plan.mains, plan.root, cwd, requested, entry) catch { e => fail problem(e.message) }
+}
+
+fn Plan.command_defaults(plan: Plan, selected: str) -> appconfig.Environment needs { std.sys.Fs } fails { Error } {
+    let root = plan.app_root()
+    let base = appconfig.directory(root, "") catch { e => fail problem(e.message) }
+    for unit in plan.mains {
+        if unit.root == plan.source { continue }
+        let dir = std.path.relative(plan.source, unit.root)
+        let local = appconfig.directory(root, dir) catch { e => fail problem(e.message) }
+        if unit.name == selected { base = local.over(base) }
+    }
+    base
+}
+
+priv fn Plan.command_env(plan: Plan, selected: str, redact: bool) -> std.sys.EnvMap needs { Host } fails { Error } {
+    let invalid = problem("invalid Exec environment")
+    let defaults = plan.command_defaults(selected)?
+    let env = std.sys.Env.snapshot()
+    let inherited = std.sys.Env.var("ENCORE_REDACT") ?? std.sys.Env.var("SENKETSU_REDACT") ?? ""
+    for pair in env.entries_bytes() {
+        let key = pair.key.to_str() ?? continue
+        if key.starts_with("SENKETSU_") || key.starts_with("ENCORE_") { env = env.unset(key) }
+    }
+    for (key, assignment) in defaults.entries.entries() {
+        if appconfig.reserved(key) && key != "PORT" || env.get_bytes(key).is_some() { continue }
+        let value = assignment.resolve(Map.new()) catch {
+            e => { std.sys.Stdio.eprintln("warning: ${e.message}"); continue }
+        }
+        env = env.set(key, value) ?? fail invalid
+    }
+    if redact || !inherited.is_empty() && inherited != "0" {
+        env = env.set("ENCORE_REDACT", "1") ?? fail invalid
+        env = env.set("SENKETSU_REDACT", "1") ?? fail invalid
+    }
+    move env
+}
+
+fn program(name: str, path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if name.contains("/") { return name.clone() }
+    for dir in path.split(":") {
+        let full = if dir.is_empty() { "./$name" } else { "$dir/$name" }
+        if std.sys.which(full, .BinaryOnly).is_some() { return full }
+    }
+    fail problem("could not run command `$name`: it was not found in PATH")
+}
+
+priv fn Plan.prepare_exec(plan: Plan, cmd: Invocation, service: str) -> str needs { Host } fails { Error } {
+    let state = workspace_state(std.enc.hex_str(std.crypto.sha256(plan.catalog)))?
+    let .Some(socket) = move connect(.Some(plan.clone()), state)? else { fail problem("workspace unavailable") }
+    defer std.sys.Net.close_quiet(move socket)
+    let args: Vec<str> = ["exec"]
+    if cmd.explicit { args.push("-n"); args.push(cmd.namespace_name.clone()) }
+    args.push("--")
+    args.push("prepare")
+    let request = Request { args, grant: false, caller: "prepare exec", identity: plan.identity(), service: service.clone(),
+        fingerprint: state.fingerprint.clone() }
+    transmit(socket, std.json.encode(request))?
+    let deadline = std.sys.Clock.now() + 60_000_000_000
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline {
+        if line(socket, mut bytes)? is .Some(text) {
+            let reply = std.json.decode<Reply>(text) ?? fail problem("invalid preparation response")
+            if !reply.error.is_empty() { fail problem(reply.error) }
+            let _ = std.json.decode<senketsu.exec.Reference>(reply.text) ?? fail problem("missing workspace reference")
+            return reply.text
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail problem("workspace preparation timed out")
+}
+
+fn Plan.foreground(plan: Plan, cmd: Invocation) -> u8 needs { Host, std.sys.ProcSys } fails { Error } {
+    let cwd = std.sys.Fs.resolve(".") ?? fail problem("invalid Exec working directory")
+    let entry = std.sys.Env.var("SENKETSU_ENTRY") ?? ""
+    let selected = plan.caller_service(cwd, cmd.services, entry)?
+    let directory = if cmd.services.is_some() || plan.mains.len() > 1 { selected.clone() }
+        else { plan.caller_service(cwd, .None, "")? }
+    let env = plan.command_env(directory, cmd.redact)?
+    let name = cmd.tail[1]
+    let exe = program(name, env.get("PATH") ?? "/usr/bin:/bin")?
+    let reference = plan.prepare_exec(cmd, selected)?
+    env = env.set("SENKETSU_EXEC", reference) ?? fail problem("cannot install Exec reference")
+    std.sys.exec_replace(exe, cmd.tail.slice(1, cmd.tail.len()), env) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { fail problem("could not run command `$name`: it was not found in PATH") }
+            fail problem("could not run command `$name` (errno $code)")
+        }
+    }
+    1
+}

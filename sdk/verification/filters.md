@@ -19,7 +19,7 @@ ran or an ACK survived restart.
 | filters-gcp | sdk/internal/pubsubfilter/portable.blood:106 | Bound the rendered UTF-8 expression at 256 bytes before evaluating SNS constraints. |
 | filters-sns | sdk/internal/pubsubfilter/portable.blood:49 | Account for absent keys and reject contradictions, competing tests and excess distinct keys. |
 | filters-metadata | sdk/internal/pubsubfilter/filter.blood:68 | A transported expression must agree with the original declaration; reject empty, damaged or swapped trees. |
-| filters-launch | sdk/cmd/launcher/catalog.blood:118 | The resolved dotted pair, resource, binding, source range and handler registration agree without changing grants. |
+| filters-launch | sdk/cmd/launcher/catalog.blood:119 | The resolved dotted pair, resource, binding, source range and handler registration agree without changing grants. |
 | filters-assignment | sdk/pubsub/binding.blood:86 | A checked receiver must have a valid subscription grant, never merely a publisher assignment. |
 | filters-cursors | sdk/pubsub/journal.blood:100 | Independent subscriptions inspect all publications but claim only matching heads; misses cannot be decoded or counted. |
 | filters-attempt | sdk/pubsub/journal.blood:128 | A failed eligible head is retried with the original identity, then success advances to the next match. |

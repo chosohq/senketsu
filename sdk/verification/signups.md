@@ -42,9 +42,9 @@ the compiler, HTTP, signal timing, or eventual delivery. The installed
 | signups-delivery-limit | sdk/pubsub/journal.blood:113 | Handle up to 10,000 matches per call, including matching same-topic publications by the handler. Return ResourceExhausted only if another match remains, before invoking it. |
 | signups-delivery-resume | sdk/pubsub/journal.blood:159 | A later call has a fresh budget and starts at the untouched head on attempt one. Only actual failures increase the attempt, and the first handler error wins. |
 | signups-attributes | sdk/pubsub/declaration.blood:119 | Reject reserved context injection before delivering; preserve application content type overrides. |
-| signups-assignment | sdk/pubsub/binding.blood:164 | A subscriber requires an exact service, topic and subscription match, never a publisher-only assignment. |
+| signups-assignment | sdk/pubsub/binding.blood:165 | A subscriber requires an exact service, topic and subscription match, never a publisher-only assignment. |
 | signups-local | sdk/pubsub/binding.blood:72 | Only loopback endpoints with a real port and consistent service, instance and system assignments are accepted. |
-| signups-instance | sdk/pubsub/binding.blood:154 | Explicit instance names qualify both physical resources without affecting unsuffixed system and run bindings. |
+| signups-instance | sdk/pubsub/binding.blood:155 | Explicit instance names qualify both physical resources without affecting unsuffixed system and run bindings. |
 | signups-budget | sdk/pubsub/binding.blood:16 | Preserve 100 attempts including first, positive concurrency, valid retention, deadline and ordered backoff bounds. |
 | signups-backoff | sdk/pubsub/binding.blood:25 | Double from the first failure, cap at the configured maximum and one-hour NSQ delay. |
 | signups-body | sdk/pubsub/wire.blood:39 | JSON data round-trips byte for byte, binary and whitespace use base64; distinguish missing or malformed bodies from non-envelope messages. |
@@ -55,7 +55,7 @@ the compiler, HTTP, signal timing, or eventual delivery. The installed
 | signups-selection | cli/pubsub/daemon/operator.blood:79 | Unknown IDs and invalid, unconfirmed or ambiguous selectors cannot change the queue. |
 | signups-namespaces | cli/pubsub/daemon/state.blood:38 | Use a different store for each checkout, app and namespace, and a single owner for a given store. |
 | signups-link | cli/pubsub/daemon/plan.blood:167 | The launcher validates a complete source graph, entries, handler, independently attributed grants and shared policy before starting a service. |
-| signups-lifetime | cli/pubsub/daemon/session.blood:467 | The listener is active before publish or cold wake, survives callback drain and closes before the store owner is released. |
+| signups-lifetime | cli/pubsub/daemon/session.blood:481 | The listener is active before publish or cold wake, survives callback drain and closes before the store owner is released. |
 | signups-handler | sdk/pubsub/subscriber.blood:21 | Decode or handler failure is a retry, never an early finish, and a lost lease never sends a resolution. |
 | signups-drain | sdk/pubsub/subscriber.blood:235 | Stop admission while draining active callbacks, and abandon pulled but unstarted work without charging an attempt. |
 | signups-recovery | cli/pubsub/daemon/units.blood:240 | Preserve durable FIN, interrupt unfinished work on reopen and resume waiting messages even when starting cold. |
@@ -64,19 +64,19 @@ the compiler, HTTP, signal timing, or eventual delivery. The installed
 | signups-test-mode | cli/pubsub/daemon/test_sessions.blood:268 | A service journal, explicit in-memory instance and isolated disk system session have distinct lifetime and data ownership. |
 | signups-settlement | cli/pubsub/daemon/test_sessions.blood:83 | Test-id attribution excludes unrelated work; global settlement includes each pending scope, with a fresh quiet interval after activity. |
 | signups-stuck | cli/pubsub/daemon/test_sessions.blood:99 | After two seconds, fail still-pending work for a failed service without a consumer or active handler instead of waiting the full test timeout. |
-| signups-owner | cli/pubsub/daemon/workspace.blood:185 | Competing starts rendezvous on one owner; a dead owner and stale socket cannot keep a run alive. |
-| signups-detach | cli/pubsub/daemon/session.blood:172 | Client loss retains both session listeners and drops only that client's keep-up. |
-| signups-pins | cli/pubsub/daemon/session.blood:159 | Preserve a shared service until the last pin leaves; unpinned demand does not pin it. |
-| signups-demand | cli/pubsub/daemon/session.blood:370 | An open cold service can wake for its own unpaused backlog or direct HTTP request, never merely for a paused queue. |
-| signups-idle | cli/pubsub/daemon/session.blood:389 | Reap quiet unpinned services but not work in flight; expire only a run without clients or running service. |
-| signups-replace | cli/pubsub/daemon/session.blood:324 | Replacement ends the old clients and listeners before admitting the new generation without erasing the namespace. |
-| signups-offline | cli/pubsub/daemon/workspace.blood:18 | Stop leaves the store available for authorized offline operations without starting a service or binding an app port. |
+| signups-owner | cli/pubsub/daemon/workspace.blood:200 | Competing starts rendezvous on one owner; a dead owner and stale socket cannot keep a run alive. |
+| signups-detach | cli/pubsub/daemon/session.blood:176 | Client loss retains both session listeners and drops only that client's keep-up. |
+| signups-pins | cli/pubsub/daemon/session.blood:163 | Preserve a shared service until the last pin leaves; unpinned demand does not pin it. |
+| signups-demand | cli/pubsub/daemon/session.blood:380 | An open cold service can wake for its own unpaused backlog or direct HTTP request, never merely for a paused queue. |
+| signups-idle | cli/pubsub/daemon/session.blood:399 | Reap quiet unpinned services but not work in flight; expire only a run without clients or running service. |
+| signups-replace | cli/pubsub/daemon/session.blood:334 | Replacement ends the old clients and listeners before admitting the new generation without erasing the namespace. |
+| signups-offline | cli/pubsub/daemon/workspace.blood:20 | Stop leaves the store available for authorized offline operations without starting a service or binding an app port. |
 | signups-guard | cli/pubsub/daemon/guard.blood:51 | A lost owner ends the guard's subscriber; a service failure cannot close the workspace or charge an interrupted attempt. |
-| signups-control | cli/pubsub/daemon/control.blood:64 | A socket alone is not authority: require a current owner, same user and matching workspace executable. |
+| signups-control | cli/pubsub/daemon/control.blood:66 | A socket alone is not authority: require a current owner, same user and matching workspace executable. |
 | signups-port | cli/pubsub/daemon/port.blood:3 | Opening prefers an explicit port, then a free remembered one, then the first available default candidate. Conflicting attach never relocates a live port. |
-| signups-choice | cli/pubsub/daemon/session.blood:326 | Existing-only attach and stale stop cannot open or replace; catalog or namespace mismatch cannot join the active Pub/Sub service. |
+| signups-choice | cli/pubsub/daemon/session.blood:336 | Existing-only attach and stale stop cannot open or replace; catalog or namespace mismatch cannot join the active Pub/Sub service. |
 | signups-exec | cli/pubsub/daemon/process.blood:15 | Typed exec opens or joins, receives only a publisher assignment and detaches without pinning. |
-| signups-environment | cli/pubsub/daemon/session.blood:212 | Cold demand adopts a supplied caller environment or the daemon fallback. A warm service retains its snapshot and does not give values to other clients. |
+| signups-environment | cli/pubsub/daemon/session.blood:218 | Cold demand adopts a supplied caller environment or the daemon fallback. A warm service retains its snapshot and does not give values to other clients. |
 | signups-app-port | cli/pubsub/daemon/port.blood:46 | Route by service host or stripped path only, never waking a different service or allowing management through the app port. |
-| signups-caller | cli/pubsub/daemon/workspace.blood:95 | Only an unpinned, grant-free service caller of the same workspace may join independent of an unrelated topic change. |
+| signups-caller | cli/pubsub/daemon/workspace.blood:97 | Only an unpinned, grant-free service caller of the same workspace may join independent of an unrelated topic change. |
 | signups-generation | cli/pubsub/daemon/port.blood:80 | A bound request must name the serving generation even if its port has been recycled. |

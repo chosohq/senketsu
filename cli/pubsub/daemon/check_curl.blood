@@ -1,0 +1,79 @@
+namespace pubsubd
+
+struct Transfer {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    err: std.bytes.Bytes = std.bytes.Bytes.new(),
+    exit: i32 = -1,
+}
+
+priv fn curl_error(why: str) -> Transfer {
+    let result = Transfer {}
+    result.err.push_str("could not run curl: $why\n")
+    result
+}
+
+priv fn frame(fd: std.os.Fd, data: [u8]) needs { Host } fails { Error } {
+    let offset: u64 = 0
+    while offset < data.len() {
+        let end = std.num.min(data.len(), offset + 49152)
+        check_event(fd, CheckEvent { frame: std.enc.base64_str(data[offset..end], .Standard) })?
+        offset = end
+    }
+    if !data.is_empty() && data[data.len() - 1] != '\n' { check_event(fd, CheckEvent { frame: "Cg==" })? }
+}
+
+fn Transfer.emit(t: Transfer, fd: std.os.Fd, req: appcli.Curl, i: u64, total: u64) needs { Host } fails { Error } {
+    frame(fd, "=== [$i/$total] ${req.display()} ===\n")?
+    frame(fd, t.out.view_of())?
+    if t.err.len() > 0 {
+        frame(fd, "--- stderr ---\n")?
+        frame(fd, t.err.view_of())?
+    }
+    frame(fd, "--- exit: ${t.exit} ---\n")?
+}
+
+priv fn curl_command(binary: str, env: Vec<str>, port: u16, gateway: str, request: appcli.Curl, policy: str)
+    -> std.sys.Command {
+    let command = std.sys.command(binary)
+    command.env = .Some(env.clone())
+    command.args = [if policy.is_empty() { "-s" } else { "-sS" }]
+    for arg in request.args { command.args.push(arg.clone()) }
+    if !policy.is_empty() { command.args.push(policy.clone()) }
+    command.args.push("--resolve")
+    command.args.push("$gateway.localhost:$port:127.0.0.1")
+    command.args.push("http://$gateway.localhost:$port${request.path}")
+    move command
+}
+
+priv fn Session.curl_with(mut s: Session, fd: std.os.Fd, store: Store, routes: Routes, stopping: std.sync.Atomic<bool>,
+    failed: std.sync.Atomic<bool>, move command: std.sys.Command) -> Transfer needs { Host } fails { Error } {
+    s.check_tick(fd, store, routes, stopping, failed)?
+    let child = std.sys.spawn_io(command, .{
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }) ?? return curl_error("could not start process")
+    let result = Transfer {}
+    {
+        errdefer child.abort()
+        loop {
+            if (child.wait_within(10_000_000) ?? fail problem("could not wait for curl")).is_some() { break }
+            s.check_tick(fd, store, routes, stopping, failed)?
+        }
+        while (child.read_stdout_some(mut result.out) ?? fail problem("could not read curl output")) != 0 {}
+        while (child.read_stderr_some(mut result.err) ?? fail problem("could not read curl diagnostics")) != 0 {}
+    }
+    if (child.close_exit() ?? fail problem("could not reap curl")) is .Code { code } { result.exit = code.to_i32() }
+    result
+}
+
+fn Session.run_curl(mut s: Session, fd: std.os.Fd, store: Store, routes: Routes, stopping: std.sync.Atomic<bool>,
+    failed: std.sync.Atomic<bool>, request: appcli.Curl, gateway: str, env: Vec<str>) -> Transfer needs { Host } fails { Error } {
+    let path = "/usr/bin:/bin"
+    for pair in env { if pair.starts_with("PATH=") { path = pair[5..].clone() } }
+    let binary = program("curl", path) ?? return curl_error("No such file or directory (os error 2)")
+    let policy = if request.chooses_failure { "" } else { "--fail-with-body" }
+    let result = s.curl_with(fd, store, routes, stopping, failed, curl_command(binary, env, s.port, gateway, request, policy))?
+    if !policy.is_empty() && result.exit == 2 && (result.err.to_str() ?? "").contains(policy) {
+        return s.curl_with(fd, store, routes, stopping, failed, curl_command(binary, env, s.port, gateway, request, "--fail"))?
+    }
+    result
+}

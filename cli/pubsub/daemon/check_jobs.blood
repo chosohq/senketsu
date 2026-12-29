@@ -1,0 +1,86 @@
+namespace pubsubd
+
+struct CheckJob {
+    call: Call,
+    plan: Plan,
+    store: std.sync.Shared<Store>,
+}
+
+fn release_store(move lease: std.sync.Shared<Store>) needs { std.sys.Fs } {
+    lease.release_with { move store => store.close() }
+}
+
+fn Workspace.acquire_store(mut w: Workspace, mut active: Vec<std.sync.Shared<Store>>, name: str)
+    -> std.sync.Shared<Store> needs { Host } fails { Error } {
+    let state = w.plan.state(name)?
+    for lease in active {
+        let prior = lease.with { store => store.state.clone() }
+        if prior.path != state.path { continue }
+        if prior.fingerprint != state.fingerprint { fail problem("application changed during a check; retry") }
+        return lease.share()
+    }
+    let lease = std.sync.Shared.new(w.take_store(name)?)
+    active.push(lease.share())
+    move lease
+}
+
+fn Workspace.reclaim(mut w: Workspace, mut active: Vec<std.sync.Shared<Store>>) needs { Host } fails { Error } {
+    let i: u64 = 0
+    while i < active.len() {
+        if active[i].strong_count() != 1 { i += 1; continue }
+        let lease = active.swap_remove(i) ?? fail problem("missing namespace pin")
+        match move lease.try_unwrap() {
+            .Ok(store) => w.stores.push(move store),
+            .Err(shared) => { active.push(move shared); i += 1 },
+        }
+    }
+}
+
+fn CheckJob.reject(move job: CheckJob) needs { Host } {
+    complete(move job.call, .Err(problem("workspace is stopping or busy")))
+    release_store(move job.store)
+}
+
+fn queue_check(jobs: std.sync.Channel<CheckJob>, plan: Plan, store: std.sync.Shared<Store>, space: str, move call: Call)
+    needs { Host } {
+    if call.grant || !call.caller.is_empty() || call.identity != plan.identity() ||
+        call.fingerprint != std.enc.hex_str(std.crypto.sha256(plan.catalog)) {
+        complete(move call, .Err(problem("application changed; retry Check")))
+        return
+    }
+    call.cmd.namespace_name = space.clone()
+    let job = CheckJob { call: move call, plan: plan.clone(), store: store.share() }
+    match move jobs.try_send(move job) {
+        .Ok(()) => (),
+        .Err(.Full { item }) => item.reject(),
+        .Err(.Closed { item }) => item.reject(),
+    }
+}
+
+fn check_worker(jobs: std.sync.Channel<CheckJob>, stopping: std.sync.Atomic<bool>) needs { Host } {
+    while !stopping.load(.Acquire) {
+        let job = jobs.recv() ?? return
+        let outcome = job.store.with { store => try job.plan.check_instance(job.call, store, stopping) }
+        release_store(move job.store)
+        let event = match outcome {
+            .Ok(done) => done.clone(),
+            .Err(e) => CheckEvent { error: e.reason.clone(), complete: true },
+        }
+        check_event(job.call.socket, event) ?? ()
+        std.sys.Net.close_quiet(move job.call.socket)
+    }
+}
+
+fn Workspace.run_with_checks(mut w: Workspace, lease: std.sync.Shared<Store>, move first: Call, cron: Cron,
+    jobs: std.sync.Channel<CheckJob>) -> End needs { Host } fails { Error } {
+    let initial = Vec.new_linear<Call>()
+    initial.push(move first)
+    defer {
+        for call in move initial { complete(move call, .Err(problem("cannot start session"))) }
+    }
+    let result = lease.with { store =>
+        let call = initial.pop() ?? return Result<End, Error>.Err(problem("missing Run request"))
+        try serve(mut w, store, move call, cron, jobs, lease)
+    }
+    move result?
+}

@@ -17,6 +17,7 @@ they do not share a verdict.
 | Inventory and assumptions | Native models | Subject |
 | --- | --- | --- |
 | [Verification accounting](../sdk/verification/accounting.md) | [Blood](../sdk/verification/accounting_tests.blood) | Required areas, model bindings, compiler execution, proof receipts and totals |
+| [Installed application commands](../sdk/verification/appcommands.md) | [Blood](../sdk/verification/appcommands_tests.blood) | Foreground Exec, lazy workspace ownership, stable Check scripts, readiness, framing and teardown |
 | [Declaration](../sdk/verification/declaration.md) | [Blood](../sdk/verification/declaration_tests.blood) | Catalog, discovery, ownership, policy, workload bindings |
 | [Typed app configuration](../sdk/verification/appconfig.md) | [Blood](../sdk/verification/appconfig_tests.blood) | Declaration and grant admission, selectors, checked layers, secrets, process bootstrap and live revisions |
 | [Ingress](../sdk/verification/ingress.md) | [Blood](../sdk/verification/ingress_tests.blood) | Routing, browser policy, gateway, private admin authorization and audit, developer plane, lifecycle |

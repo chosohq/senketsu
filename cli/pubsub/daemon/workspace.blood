@@ -13,6 +13,8 @@ struct Workspace {
     listener: std.os.Fd,
     watcher: std.sys.SignalWatcher,
     api: u16 = 0,
+    prepared: Vec<PreparedExec> = [],
+    prune: u64 = 0,
 }
 
 fn Workspace.take_store(mut w: Workspace, name: str) -> Store needs { Host } fails { Error } {
@@ -95,6 +97,11 @@ fn Workspace.status(w: Workspace, cmd: Invocation, live: Option<Status>) -> str 
 fn Workspace.validate(w: Workspace, call: Call) fails { Error } {
     if call.cmd.management() { return }
     if !call.service.is_empty() { let _ = w.plan.main_service(call.service)? }
+    if call.exec.is_some() {
+        if call.fingerprint != w.root.fingerprint || call.identity != w.plan.identity() ||
+            call.grant || !call.cmd.cold || call.cmd.command != "run" { fail problem("invalid Exec workspace") }
+        return
+    }
     if !call.caller.is_empty() && call.service.is_empty() && w.plan.mains.len() != 1 {
         fail problem("missing service target")
     }
@@ -126,7 +133,7 @@ fn Workspace.other(mut w: Workspace, cmd: Invocation, live: Option<Status>) -> s
 }
 
 priv fn Workspace.refresh(mut w: Workspace, call: Call) needs { Host } fails { Error } {
-    let opening = call.cmd.command == "new" || call.cmd.command == "run" || call.cmd.command == "exec"
+    let opening = call.cmd.command == "new" || call.cmd.command == "run" || call.cmd.command == "exec" || call.cmd.command == "check"
     if opening && call.fingerprint != w.root.fingerprint {
         let plan = load_plan(true)?
         let root = workspace_state(plan.state(call.cmd.namespace_name)?.fingerprint)?
@@ -145,7 +152,9 @@ priv fn Workspace.refresh(mut w: Workspace, call: Call) needs { Host } fails { E
     w.validate(call)?
 }
 
-priv fn Workspace.loop_requests(mut w: Workspace, cron: Cron) needs { Host } fails { Error } {
+priv fn Workspace.loop_requests(mut w: Workspace, cron: Cron, jobs: std.sync.Channel<CheckJob>) needs { Host } fails { Error } {
+    let active = Vec.new_linear<std.sync.Shared<Store>>()
+    defer { for lease in move active { release_store(move lease) } }
     let next: Option<Call> = .None
     loop {
         let call = match move next {
@@ -154,19 +163,25 @@ priv fn Workspace.loop_requests(mut w: Workspace, cron: Cron) needs { Host } fai
                 if (std.sys.Signals.wait(w.watcher, .Some(30_000_000)) ?? fail problem("signal wait failed")).is_some() {
                     return
                 }
-                let .Some(request) = move accept_queued(w.listener, cron)? else { next = .None; continue }
+                let .Some(request) = move w.accept_command(cron)? else { next = .None; continue }
                 move request
             },
         }
+        if (try w.reclaim(mut active)) is .Err(err) { complete(move call, .Err(err)); next = .None; continue }
         if (try w.refresh(call)) is .Err(err) { complete(move call, .Err(err)); next = .None; continue }
         match call.cmd.command {
             "shutdown" => { complete(move call, .Ok("")); return },
-            "run" | "new" | "exec" => {
-                let store = w.take_store(call.cmd.namespace_name) catch {
+            "run" | "new" | "exec" | "check" => {
+                let store = w.acquire_store(mut active, call.cmd.namespace_name) catch {
                     e => { complete(move call, .Err(e)); next = .None; continue }
                 }
-                let outcome = try serve(mut w, store, move call, cron)
-                w.stores.push(move store)
+                defer release_store(move store)
+                if call.cmd.command == "check" {
+                    queue_check(jobs, w.plan, store, "default", move call)
+                    next = .None
+                    continue
+                }
+                let outcome = try w.run_with_checks(store, move call, cron, jobs)
                 match move outcome? {
                     .Idle => next = .None,
                     .Quit => return,
@@ -218,7 +233,14 @@ priv fn Workspace.run(mut w: Workspace) needs { Host } fails { Error } {
     w.api = port
     cron.api = port
     let root = "${w.plan.root}/${w.plan.source}"
+    let jobs = std.sync.Channel.new<CheckJob>(16)
+    defer jobs.close_drain { move job => job.reject() }
     let result = scope {
+        let checks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4 {
+            let worker = fork { check_worker(jobs, cron.stopping) }
+            checks.push(move worker)
+        }
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..4 {
             let task = fork { cron.worker() }
@@ -226,9 +248,11 @@ priv fn Workspace.run(mut w: Workspace) needs { Host } fails { Error } {
             let api = fork { serve_cron_api(local, port, root, cron) }
             workers.push(move api)
         }
-        let result = try w.loop_requests(cron)
+        let result = try w.loop_requests(cron, jobs)
         cron.stopping.store(true, .Release)
+        jobs.close()
         cron.pending.close()
+        for task in move checks { task.join_ok() }
         for task in move workers { task.cancel() }
         result
     }

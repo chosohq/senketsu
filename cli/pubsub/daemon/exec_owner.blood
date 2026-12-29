@@ -1,0 +1,199 @@
+namespace pubsubd
+
+struct PreparedExec {
+    digest: str,
+    pid: i32,
+    started: str,
+    service: str,
+    space: str,
+    explicit: bool,
+    identity: str,
+    fingerprint: str,
+}
+
+struct ExecPeer {
+    service: str,
+    instance: str,
+    revision: str,
+    config: str,
+    serial: u64 = 0,
+    waiting_until: u64 = 0,
+    started: bool = false,
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn process_stamp(pid: i32) -> Option<(i32, str)> needs { std.sys.Fs } {
+    if pid <= 0 { return .None }
+    let stat = std.text.from_utf8(std.sys.Fs.read("/proc/$pid/stat") ?? return .None) ?? return .None
+    let fields = (std.text.rsplit_once(stat, ") ") ?? return .None).after.split(" ")
+    if fields.len() <= 19 || fields[0] == "Z" || fields[0] == "X" { return .None }
+    let parent = std.num.parse_u64(fields[1]) ?? return .None
+    if parent > 2147483647 { return .None }
+    .Some((parent.to_i32(), fields[19].clone()))
+}
+
+fn Workspace.expire_commands(mut w: Workspace) needs { std.sys.Fs, std.sys.Clock } {
+    if w.prepared.is_empty() || std.sys.Clock.now() < w.prune { return }
+    w.prune = std.sys.Clock.now() + 1_000_000_000
+    let i: u64 = 0
+    while i < w.prepared.len() {
+        let stamp = process_stamp(w.prepared[i].pid)
+        if stamp is .Some(pair) && pair.1 == w.prepared[i].started { i += 1 }
+        else { let _ = try w.prepared.swap_remove(i) }
+    }
+}
+
+priv fn PreparedExec.permits(ref: PreparedExec, process: i32) -> bool needs { std.sys.Fs } {
+    let current = process
+    for _ in 0..128 {
+        let .Some((parent, started)) = process_stamp(current) else { return false }
+        if ref.pid == current { return ref.started == started }
+        if parent <= 1 { return false }
+        current = parent
+    }
+    false
+}
+
+priv fn peer_pid(fd: std.os.Fd) -> i32 needs { std.sys.Unix } fails { Error } {
+    let peer = std.sys.Unix.peer(fd) ?? fail problem("missing Exec peer")
+    if std.os.current_euid() != .Some(peer.uid()) { fail problem("foreign Exec peer") }
+    peer.pid() ?? fail problem("missing Exec peer PID")
+}
+
+priv fn Workspace.prepare_command(mut w: Workspace, call: Call) -> str needs { Host } fails { Error } {
+    if call.cmd.command != "exec" || call.cmd.tail != ["--", "prepare"] || call.grant ||
+        call.identity != w.plan.identity() || w.prepared.len() >= 4096 {
+        fail problem("invalid Exec preparation")
+    }
+    let pid = peer_pid(call.socket)?
+    let (_, started) = process_stamp(pid) ?? fail problem("missing Exec launcher")
+    let ticket = identifier(32)?
+    let owner = std.sys.Fs.read_link("/proc/self/exe") ?? fail problem("missing workspace executable")
+    w.prepared.push(PreparedExec {
+        digest: std.enc.hex_str(std.crypto.sha256(ticket)), pid, started, service: call.service.clone(),
+        explicit: call.cmd.explicit, space: call.cmd.namespace_name.clone(), identity: call.identity.clone(),
+        fingerprint: call.fingerprint.clone(),
+    })
+    std.json.encode(senketsu.exec.Reference { owner, socket: w.root.path.clone(), ticket })
+}
+
+priv fn Workspace.admit_exec(mut w: Workspace, mut call: Call, hello: senketsu.exec.Hello) needs { Host } fails { Error } {
+    let invalid = problem("unknown or expired Exec reference")
+    if hello.ticket.len() != 64 { fail invalid }
+    let digest = std.enc.hex_str(std.crypto.sha256(hello.ticket))
+    let pid = peer_pid(call.socket)?
+    let index = w.prepared.len()
+    for i in 0..w.prepared.len() {
+        if w.prepared[i].digest == digest { index = i; break }
+    }
+    if index == w.prepared.len() || !w.prepared[index].permits(pid) { fail invalid }
+    let prepared = w.prepared.swap_remove(index) ?? fail invalid
+    if prepared.identity != w.plan.identity() || (std.sys.Fs.read_link("/proc/$pid/cwd") ?? "") != hello.cwd { fail invalid }
+    let plan = if w.plan.revision()? == w.plan.checked_revision { w.plan.clone() } else { load_plan(true)? }
+    if plan.identity() != prepared.identity || std.enc.hex_str(std.crypto.sha256(plan.catalog)) != prepared.fingerprint {
+        fail problem("Exec service graph changed; retry")
+    }
+    let service = if prepared.service.is_empty() { plan.caller_service(hello.cwd, .None, "")? }
+        else { plan.main_service(prepared.service)?.name }
+    let hosted: Vec<str> = []
+    if !service.is_empty() { hosted.push(service.clone()) }
+    let config = plan.one_off(false)?.runtime(plan, hosted, "", false)?
+    if plan.revision()? != plan.checked_revision { fail problem("source changed during Exec initialization") }
+    call.cmd = Invocation { command: "run", cold: true, watch: false, services: .Some("none()"),
+        namespace_name: prepared.space, explicit: prepared.explicit }
+    call.identity = prepared.identity
+    call.fingerprint = prepared.fingerprint
+    call.caller = "exec ($pid)"
+    call.service = service.clone()
+    call.environment = process_environment(plan.app_root(), hello.environment)?
+    call.exec = .Some(ExecPeer { service, instance: identifier(16)?, revision: plan.checked_revision, config })
+}
+
+fn Workspace.accept_command(mut w: Workspace, cron: Cron) -> Option<Call> needs { Host } fails { Error } {
+    w.expire_commands()
+    let .Some(call) = move accept_queued(w.listener, cron)? else { return .None }
+    if call.caller == "prepare exec" {
+        let result = try w.prepare_command(call)
+        complete(move call, result)
+        return .None
+    }
+    if move call.hello.take() is .Some(hello) {
+        if (try w.admit_exec(mut call, hello)) is .Err(e) {
+            complete(move call, .Err(e))
+            return .None
+        }
+    }
+    .Some(move call)
+}
+
+fn Session.join_exec(mut s: Session, move call: Call, info: ClientInfo, routes: Routes) needs { Host } {
+    let .Some(peer) = move call.exec.take() else { complete(move call, .Err(problem("missing Exec identity"))); return }
+    if s.clients.is_empty() {
+        let _ = s.replace_stale(routes, [])
+        peer.waiting_until = std.sys.Clock.now() + 300_000_000_000
+    }
+    s.clients.push(Client { socket: move call.socket, info: info.clone(), watch: false, exec: .Some(move peer) })
+    s.last_needed = std.sys.Clock.now()
+}
+
+priv fn Session.project(s: Session, peer: ExecPeer, q: senketsu.exec.Demand) -> str needs { Host } fails { Error } {
+    let denied = problem("Exec resource not granted")
+    if s.testing || !s.structural_error.is_empty() { fail denied }
+    if q.kind == "config" { return peer.config.clone() }
+    if peer.service.is_empty() { fail denied }
+    let unit = s.plan.main_service(peer.service)?
+    if q.kind == "identity" {
+        return std.json.encode(senketsu.exec.Identity { app: s.plan.app.clone(), service: peer.service.clone(), instance: peer.instance.clone() })
+    }
+    if s.plan.checked_revision != peer.revision || s.plan.revision()? != peer.revision { fail denied }
+    if q.kind == "service" {
+        let graph = std.json.decode<senketsu.Catalog>(s.plan.catalog) ?? fail denied
+        if q.name != unit.name && !graph.can_call(unit.name, q.name) { fail denied }
+        let target = s.plan.main_service(q.name)?
+        if target.entry.is_empty() { fail denied }
+        return "http://127.0.0.1:${s.port}/${target.name}"
+    }
+    if q.kind == "publisher" {
+        let binding = s.plan.assignment(unit, s.endpoint, false, .Publisher) ?? fail denied
+        binding.process_id = peer.instance.clone()
+        binding.check() ?? fail denied
+        return std.json.encode(binding)
+    }
+    fail denied
+}
+
+fn Session.poll_exec(mut s: Session, i: u64) -> bool needs { Host } {
+    let .Some(peer) = move s.clients[i].exec.take() else { return false }
+    if !peer.started {
+        if !check_connected(s.clients[i].socket) { return false }
+        if std.sys.Clock.now() < peer.waiting_until && s.units.any({ unit => unit.state.pending != 0 }) {
+            s.clients[i].exec = .Some(move peer)
+            return true
+        }
+        let stale: Vec<str> = []
+        for j in 0..s.slots.len() {
+            if s.stale(j) { stale.push(s.plan.mains[j].name.clone()) }
+        }
+        let warning = if stale.is_empty() { "" } else { "warning: the app's run serves a previous build of ${std.text.join(stale, ", ")}" }
+        let reply = senketsu.exec.Response { warning, value: s.id.clone() }
+        if (try transmit(s.clients[i].socket, std.json.encode(reply))).is_err() { return false }
+        peer.started = true
+        s.clients[i].exec = .Some(move peer)
+        return true
+    }
+    let response = try {
+        if line(s.clients[i].socket, mut peer.input)? is .Some(text) {
+            let q = std.json.decode<senketsu.exec.Demand>(text) ?? fail problem("invalid Exec demand")
+            if q.id != peer.serial + 1 { fail problem("invalid Exec sequence") }
+            peer.serial = q.id
+            let reply = senketsu.exec.Response { id: q.id }
+            match try s.project(peer, q) {
+                .Ok(value) => reply.value = value.clone(),
+                .Err(e) => reply.error = e.reason.clone(),
+            }
+            transmit(s.clients[i].socket, std.json.encode(reply))?
+        }
+    }
+    s.clients[i].exec = .Some(move peer)
+    response.is_ok()
+}

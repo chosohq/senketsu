@@ -80,12 +80,59 @@ for selectors, defaults, tests and exact edit semantics.
 value argument. `secret list --user --missing` checks presence without
 printing values. Local credentials are startup inputs, not live settings.
 
-`exec [--] PROGRAM [ARGS...]` joins a Run for the life of a command;
 `exec -- publish USER_ID` remains the typed publisher path. In a settings
 app `test -s SERVICE [--] PROGRAM [ARGS...]` launches a test command in that
 service, or runs its own Blood tests without a program. Run values and test
 overrides never write back to each other. Try [the HTTP and worker
 example](../../../examples/configs/README.md).
+
+## One-off tools and smoke tests
+
+`exec [--redact] [--service SERVICE] [-n NAME] [--] PROGRAM [ARGS...]`
+replaces the foreground process on Linux. It preserves the caller's working
+directory, stdin (including a terminal), stdout, stderr, arguments and native
+exit or signal status. Everything after the program is its argument, not an
+Exec flag. The shell overrides the selected service's `.env.local`, `.env`,
+then the root `.env.local` and `.env`. The current directory normally selects
+the service. `--service` is a native extension and never changes directory.
+An unresolved secret template is omitted with a warning. An invalid dotenv
+file, including one in another service, refuses launch.
+
+An ordinary tool gets an opaque workspace reference, **not** a Run,
+runtime config, NSQ binding, database URL or operator grant. A Blood SDK
+program opts into managed operations at its application root:
+
+```blood
+pub fn main() fails { senketsu.config.Error } {
+    provide { senketsu.Host } {
+        let process = senketsu.initialize()?
+        provide { senketsu.config.Runtime.Local(process) } {
+            let _ = senketsu.config.Config.new<bool>("enabled").get()
+        }
+    }
+}
+```
+
+See the independent [program](../commandprobe/main.blood) and
+[manifest](../commandprobe/package.blood). Blood 0.0.25 requires the SDK
+dependency's `allow_ffi: true` and an empty `ffi: Ffi {}` grant for the
+provider. No foreign implementation is supplied. `std.sys.Host` alone
+does not wire a managed SDK connection. With `senketsu.Host` the first
+SDK demand starts or joins the checkout Run, with no eager service pin.
+The scoped provider owns one private stream, forwards unrelated environment
+lookups, and closes the stream on scope exit. Ending the Run invalidates
+the stream. A rejected resource request does not terminate it. The daemon
+checks a unique service, the current graph and the exact requested use;
+this is stricter than v2.0.6's combined all-services login. Never use the
+workspace reference as a credential or propagate service bindings manually.
+
+`check [--timeout SECONDS] [SPEC]` is an **installed app** command, not
+the repository's `bin/senketsu check`. It reads a positional script first,
+otherwise redirected stdin. It starts a separate, non-Test instance on
+assigned loopback ports using the current local namespace. Writes survive
+it. It neither replaces an open Run nor appears as one. With no commands
+it reports readiness. See [the working gateway](../../../examples/commands/README.md)
+for syntax, timeouts and cancellation.
 
 ## What stays running
 
@@ -113,8 +160,10 @@ loopback listeners belong to the Run, not to a terminal or a subscriber.
 | `daemon stop` | Close the workspace daemon as well as its Run. The next application command can start another owner. |
 
 An ordinary `run` cannot change a live namespace or address. Use `run new`
-to change them. `-n` defaults to `default` for exec and operator commands;
-choose the same namespace as your Run. A new Run takes `--listen 127.0.0.1:PORT`
+to change them. `-n` defaults to `default` for the reserved publisher and
+operator commands; choose the same namespace as your Run. An ordinary SDK
+command without `-n` uses the live Run's namespace or opens `default`.
+A new Run takes `--listen 127.0.0.1:PORT`
 or `--port PORT` (`-p`, zero for an OS assignment). Otherwise it tries the
 workspace's previous port, 4000, the next available ports and finally an
 OS assignment. It never exposes a public listener. The index is at `/`;
@@ -136,9 +185,9 @@ The scope is a local Linux checkout, zero or one main per service, named
 and standard JSON topics. A named service pin controls that service group.
 The default and `all()` pin every service. `none()` pins none. The app listener
 routes by service prefix or host; pins do not change grants. `exec -s SERVICE`
-selects a checked publisher in a multi-publisher app. Invoking `exec` inside
-a service directory restricts selection to that service. No
-machine-wide worktree registry, generic service expression engine,
+selects a checked publisher in a multi-publisher app. Invoking the reserved
+publisher inside a service directory restricts selection to that service. No
+machine-wide worktree registry, general Run service expression engine,
 multi-service HTTP gateway, interactive TUI, independent
 telemetry history or deployed scheduler. Local app and NSQ traffic is trusted
 loopback. Do not grant untrusted applications or users access to your
