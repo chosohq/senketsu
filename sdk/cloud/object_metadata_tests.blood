@@ -1,0 +1,108 @@
+namespace senketsu
+
+test "provider metadata limits are enforced on final decoded bytes on both sides of the bridge" {
+    provide { http.Client.Stub(.empty()) } {
+        for provider in [CloudObjectProvider.S3, CloudObjectProvider.Gcs] {
+            let gcs = provider == .Gcs
+            let limit: u64 = if gcs { 8192 } else { 2048 }
+            let revision = if gcs { "gcs:2" } else { "s3:abc" }
+            let version = if gcs { "2" } else { "v1" }
+            let bucket = CloudBucket { name: "files", provider: .Some(provider) }
+            let value = "~".repeat(limit - 6)
+            let headers = (CloudHeaders {}).with_metadata([("a-b_c9", "no\n"), ("a-b_c9", value.clone())])
+            let reply = CLOUD_OBJECT_REPLY.replace("s3:abc", revision).replace("v2", version)
+            http.ClientStubCtrl.on(.Post, .Any, 200, reply)
+            let before = http.ClientStubCtrl.request_count()
+            let _ = bucket.put_with_attrs("k", b"x", headers, true)?
+            let _ = bucket.put_stream_with_attrs("k", 0, headers, false) { .None }?
+            let _ = bucket.put_stream_if_match("k", 0, revision, headers) { .None }?
+            let _ = bucket.replace_metadata_if_match("k", headers.metadata, revision)?
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == before + 4
+            let actions = ["create-with-attrs", "put-with-attrs", "put-if-match", "replace-metadata-if-match"]
+            for i in 0..4 {
+                let request = sent[before + i]
+                assert request.url.ends_with("/${actions[i]}")
+                let .Json { data } = request.body else { assert false; return }
+                match provider.decode_mutation(actions[i], data)? {
+                    .Upload { key, data: bytes, headers: got, if_absent, if_match } => {
+                        assert i < 3 && key == "k" && if_absent == (i == 0)
+                        assert if_match == (if i == 2 { .Some(revision.clone()) } else { .None })
+                        assert bytes == (if i == 0 { std.bytes.of_str("x") } else { [] })
+                        assert got.metadata.get("a-b_c9")? == value
+                    },
+                    .ReplaceMetadata { key, metadata, if_match } => {
+                        assert i == 3 && key == "k" && if_match == revision && metadata.get("a-b_c9")? == value
+                    },
+                }
+                assert (try provider.decode_mutation(actions[i], data.replace(value, "${value}~"))) is .Err(.Invalid)
+            }
+            let bad = headers.clone().with_metadata([("x", "")])
+            let called = false
+            assert (try bucket.put_stream_if_match("k", 1, revision, bad) { called = true; .None }) is .Err(.Invalid)
+            assert (try bucket.put_stream_with_attrs("k", 1, bad, true) { called = true; .None }) is .Err(.Invalid)
+            assert (try bucket.put_with_attrs("k", b"x", bad)) is .Err(.Invalid)
+            assert (try bucket.replace_metadata_if_match("k", bad.metadata, revision)) is .Err(.Invalid)
+            let other = if gcs { "s3:abc" } else { "gcs:2" }
+            assert (try bucket.put_stream_if_match("k", 0, other, .{}) { called = true; .None }) is .Err(.Invalid)
+            assert !called && http.ClientStubCtrl.request_count() == before + 4
+            http.ClientStubCtrl.clear_routes()
+            let info = CLOUD_OBJECT_INFO.replace("s3:abc", revision).replace("v1", version)
+                .replace(r#""owner":"team""#, r#""a-b_c9":"team""#).replace("team", value)
+            http.ClientStubCtrl.on(.Post, .Any, 200, info)
+            assert bucket.attrs_version("a/b", version)?.metadata.get("a-b_c9")? == value
+            http.ClientStubCtrl.clear_routes()
+            if gcs {
+                http.ClientStubCtrl.on(.Post, .Any, 200, info.replace(value, "\\u007e".repeat(value.len())))
+                assert bucket.attrs("a/b")?.metadata.get("a-b_c9")? == value
+                http.ClientStubCtrl.clear_routes()
+            }
+            http.ClientStubCtrl.on(.Post, .Any, 200, info.replace(value, "${value}~"))
+            assert (try bucket.attrs("a/b")) is .Err(.BadResponse)
+            http.ClientStubCtrl.clear_routes()
+        }
+    }
+}
+
+test "native object bridge checks decoded payload and document limits before handing off a mutation" {
+    let provider = CloudObjectProvider.Gcs
+    let key = "put-with-attrs"
+    let base = r#"{"key":"k","if_absent":false,"data":"","headers":{"content_type":"text/plain","cache_control":"","metadata":{"k":"v"}}}"#
+    let invalid = std.bytes.of_str(base)
+    invalid[8] = 255
+    assert (try provider.decode_mutation(key, invalid)) is .Err(.Invalid)
+    assert (try provider.decode_mutation(key, " ".repeat(6_291_457))) is .Err(.TooLarge)
+    assert (try provider.decode_mutation("replace-metadata-if-match", " ".repeat(131_073))) is .Err(.TooLarge)
+    for n in [4_194_304u64, 4_194_305] {
+        let encoded = std.enc.base64_str(Vec.filled<u8>(n, 255), .Standard)
+        let json = base.replace(r#""data":"""#, "\"data\":\"$encoded\"")
+        let decoded = try provider.decode_mutation(key, json)
+        if n == 4_194_304 {
+            assert decoded is .Ok(.Upload { data, .. }) && data.len() == n && data[n - 1] == 255
+        } else {
+            assert decoded is .Err(.TooLarge)
+        }
+    }
+}
+
+test "metadata response rejects aliases and malformed fields without rewriting or masking transport failure" {
+    provide { http.Client.Stub(.empty()) } {
+        let bucket = CloudBucket { name: "files" }
+        for field in [r#""Owner":"x""#, r#""name":null"#, r#""a":"x","\u0061":"ok""#, r#""x":"\t""#,
+            r#""x":"\u0080""#, r#""a":"x","a":"y""#, r#""k":42"#] {
+            let body = CLOUD_OBJECT_INFO.replace(r#""owner":"team""#, field)
+            http.ClientStubCtrl.on(.Post, .Any, 200, body)
+            assert (try bucket.attrs("a/b")) is .Err(.BadResponse)
+            assert (try bucket.attrs_version("a/b", "v1")) is .Err(.BadResponse)
+            http.ClientStubCtrl.clear_routes()
+        }
+        let headers = (CloudHeaders {}).with_metadata([("a-b_c9", "  ~ ")])
+        let calls = http.ClientStubCtrl.request_count()
+        http.ClientStubCtrl.on(.Post, .Any, 400, "legacy bridge refusal")
+        assert (try bucket.put_with_attrs("k", b"x", headers)) is .Err(.Invalid)
+        assert http.ClientStubCtrl.request_count() == calls + 1
+        let .Json { data } = http.ClientStubCtrl.requests()[calls].body else { assert false; return }
+        assert data.contains(r#""a-b_c9":"  ~ ""#)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}

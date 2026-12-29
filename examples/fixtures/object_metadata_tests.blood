@@ -1,0 +1,151 @@
+namespace fixtures
+
+@derive(Copy)
+priv struct ObjectProducerStopped {}
+
+test "conditional object stream failure preserves two versions and allows the same revision to retry" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("object-stream")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Env.Test.set("SENKETSU_STORAGE", dir.path())
+        let bucket = senketsu.Bucket { name: "orders", versioned: true }
+        let first = bucket.upload_with("receipt", b"1", (senketsu.UploadOptions {}).with_metadata([("old", "yes")]))?
+        let live = bucket.upload_with("receipt", b"2", (senketsu.UploadOptions {}).with_metadata([("current", "yes")]))?
+        let upload = (senketsu.UploadOptions { condition: .Match { revision: live.revision.clone() } })
+            .with_metadata([("a-b_c9", "done")])
+        let sent = false
+        let interrupted = try {
+            let _ = bucket.upload_stream("receipt", 2, upload) {
+                if sent { fail ObjectProducerStopped {} }
+                sent = true
+                .Some([51])
+            }?
+            false
+        } catch {
+            ObjectProducerStopped {} => true,
+            _ => ?,
+        }
+        assert sent && interrupted && std.sys.Fs.list(dir.path())?.len() == 3
+        let reopened = senketsu.Bucket { name: "orders", versioned: true }
+        assert std.json.encode(reopened.attrs("receipt")?) == std.json.encode(live)
+        assert std.json.encode(reopened.attrs_version("receipt", first.revision)?) == std.json.encode(first)
+        assert reopened.download("receipt")? == [50] && reopened.download_version("receipt", first.revision)? == [49]
+        let saved = reopened.upload_with("receipt", b"3", upload)?
+        assert saved.metadata.get("a-b_c9")? == "done" && reopened.download_version("receipt", live.revision)? == [50]
+    }
+}
+
+priv layer ObjectLoopback(port: u16): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        assert req.url.starts_with("http://127.0.0.1:9410/v1/bucket/files/")
+        let local = req.clone()
+        local.url = req.url.replace("127.0.0.1:9410", "127.0.0.1:$port")
+        http.Client.open(local)?
+    }
+    ..
+}
+
+@derive(std.Json)
+priv struct ObjectLookup { key: str, version: str = "" }
+
+priv fn apply_mutation(bucket: senketsu.Bucket, operation: senketsu.CloudObjectMutation)
+    -> senketsu.ObjectAttrs needs { std.sys.Fs, std.sys.Env } fails { senketsu.BucketError } {
+    match operation {
+        .Upload { key, data, headers, if_absent, if_match } => {
+            let guard: senketsu.UploadCondition = if if_match is .Some(rev) {
+                .MatchEtag { etag: rev[3..rev.len()].clone() }
+            } else if if_absent { .Absent } else { .Any }
+            bucket.upload_with(key, data, senketsu.UploadOptions { metadata: headers.metadata.clone(),
+                content_type: headers.content_type.clone(), condition: guard })?
+        },
+        .ReplaceMetadata { key, metadata, if_match } =>
+            bucket.replace_metadata_if_etag(key, metadata, if_match[3..if_match.len()])?,
+    }
+}
+
+priv layer MetadataFixture(bucket: senketsu.Bucket): http.App needs { std.sys.Fs, std.sys.Env } {
+    fn routes(mut _b: http.RouterBuilder) {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? return http.Response.status(400)
+        let base = "/v1/bucket/files/"
+        if !path.starts_with(base) || req.method() != .Post || req.header("X-Senketsu-Provider") != .Some("1") {
+            return http.Response.status(403)
+        }
+        let action = path[base.len()..path.len()]
+        let ok = r#"{"data":"","id":"","token":"","cursor":"","items":[],"#
+        if action == "attrs" || action == "attrs-version" {
+            let query = req.json<ObjectLookup>() ?? return http.Response.status(400)
+            let attrs = if action == "attrs" { bucket.attrs(query.key) ?? return http.Response.status(404) }
+                else { bucket.attrs_version(query.key, query.version) ?? return http.Response.status(404) }
+            let info = senketsu.CloudObjectAttrs { key: query.key, size: attrs.size, modified: 1,
+                revision: "s3:${attrs.etag}", version: attrs.revision, metadata: attrs.metadata,
+                content_type: attrs.content_type, cache_control: "" }
+            return http.Response.ok("$ok\"attrs\":${std.json.encode(info)}}")
+        }
+        let op = senketsu.CloudObjectProvider.S3.decode_mutation(action, req.body_bytes()) ?? return http.Response.status(400)
+        let result = try apply_mutation(bucket, op)
+        if result is .Err(.PreconditionFailed) {
+            return http.Response.status(if action == "create-with-attrs" { 409 } else { 412 })
+        }
+        let .Ok(saved) = move result else { return http.Response.status(503) }
+        let receipt = senketsu.CloudRevision { revision: "s3:${saved.etag}", version: saved.revision }
+        http.Response.ok("$ok\"written\":${std.json.encode(receipt)}}")
+    }
+}
+
+priv fn object_listener(listener: std.os.Fd, stop: std.sync.Atomic<bool>, bucket: senketsu.Bucket)
+    -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    provide { MetadataFixture(bucket) } {
+        http.serve_on(listener, tick_ms: .Some(5), drain_ms: 100) { _ =>
+            if stop.load(.Acquire) { .Stop } else { .Continue }
+        } ?? return false
+    }
+    true
+}
+
+test "object SDK round trips exact metadata over loopback to a disposable versioned bucket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let dir = std.r#test.TempDir.with_prefix("object-fixture")?
+        defer std.r#test.TempDir.close(move dir)?
+        let env = std.sys.EnvMap.from([("SENKETSU_STORAGE", dir.path().clone())])?
+        let file = senketsu.Bucket { name: "files", versioned: true }
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        provide { std.sys.Env.Fixed(move env), ObjectLoopback(port) } {
+            scope {
+                let task = fork { object_listener(listener, stop, file) }
+                defer { assert task.join_ok() }
+                defer stop.store(true, .Release)
+                let bucket = senketsu.CloudBucket { name: "files" }
+                let first = (senketsu.CloudHeaders { content_type: "text/plain" })
+                    .with_metadata([("keep", ""), ("a-b_c9", "old")]).with_metadata([("a-b_c9", " hello ~ ")])
+                let previous = bucket.put_with_attrs("k", b"hello", first, true)?
+                assert (try bucket.put_with_attrs("k", b"no", first, true)) is .Err(.Exists)
+                let second = (senketsu.CloudHeaders {}).with_metadata([("1-_", "valid")])
+                let step: u64 = 0
+                let live = bucket.put_stream_if_match("k", 3, previous.revision, second) {
+                    step += 1
+                    if step == 1 { .Some([0, 255]) } else if step == 2 { .Some([1]) } else { .None }
+                }?
+                assert (try bucket.put_if_match("k", b"stale", previous.revision, first)) is .Err(.PreconditionFailed)
+                let invalid = first.clone().with_metadata([("Owner", "new")])
+                assert (try bucket.put_if_match("k", b"bad", live.revision, invalid)) is .Err(.Invalid)
+                assert bucket.attrs("k")?.metadata.get("1-_")? == "valid"
+                assert bucket.attrs_version("k", previous.version)?.metadata.get("a-b_c9")? == " hello ~ "
+                assert file.download("k")? == [0, 255, 1] && file.download_version("k", previous.version)? == std.bytes.of_str("hello")
+                let edited = bucket.replace_metadata_if_match("k", first.metadata, live.revision)?
+                assert edited.revision == live.revision && edited.version != live.version
+                let latest = bucket.attrs("k")?
+                assert latest.metadata.len() == 2 && latest.metadata.get("keep")? == ""
+                assert !latest.metadata.contains("1-_") && latest.metadata.get("a-b_c9")? == " hello ~ "
+                let _ = bucket.put_if_match("k", b"retry", live.revision, second)?
+                assert file.download("k")? == std.bytes.of_str("retry")
+                assert file.download_version("k", live.version)? == [0, 255, 1]
+            }
+        }
+    }
+}

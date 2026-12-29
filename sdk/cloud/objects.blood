@@ -82,14 +82,10 @@ priv fn cloud_header_valid(value: str) -> bool {
     true
 }
 
-priv fn cloud_metadata_valid(metadata: Map<str, str>) -> bool {
-    if metadata.len() > 32 { return false }
-    let total: u64 = 0
-    for (key, value) in metadata.entries() {
-        if !valid_name(key, "field") || !cloud_header_valid(value) { return false }
-        total += key.len() + value.len()
-    }
-    total <= 2048
+priv fn cloud_metadata_valid(metadata: Map<str, str>, provider: Option<CloudObjectProvider> = .None, revision: str = "") -> bool {
+    if !cloud_provider_matches(provider, revision) { return false }
+    let gcs = provider is .Some(.Gcs) || revision.starts_with("gcs:")
+    object_metadata_valid(metadata, if gcs { OBJECT_METADATA_LIMIT } else { S3_METADATA_LIMIT })
 }
 
 priv fn cloud_attrs(bucket: CloudBucket, key: str, action: str, version: str)
@@ -99,12 +95,12 @@ priv fn cloud_attrs(bucket: CloudBucket, key: str, action: str, version: str)
     }
     let reply = cloud_request("bucket", bucket.name, action, CloudRequest {
         key: key.clone(), version: version.clone(),
-    }, 32_768)?
+    }, if bucket.provider is .Some(.Gcs) { 131_072 } else { 32_768 })?
     let .Some(attrs) = move reply.attrs else { fail .BadResponse }
     if attrs.key != key || attrs.size > CLOUD_MAX_I64 || attrs.modified > CLOUD_MAX_I64 ||
         (!version.is_empty() && version != attrs.version) || !cloud_revision_pair(attrs.revision, attrs.version) ||
         !cloud_header_valid(attrs.content_type) || !cloud_header_valid(attrs.cache_control) ||
-        !cloud_metadata_valid(attrs.metadata) {
+        !cloud_metadata_valid(attrs.metadata, bucket.provider, attrs.revision) {
         fail .BadResponse
     }
     attrs
@@ -212,7 +208,7 @@ priv fn cloud_write(bucket: CloudBucket, action: str, request: CloudRequest)
     -> CloudRevision needs { http.Client } fails { CloudError } {
     let response = cloud_request("bucket", bucket.name, action, request, 2048)?
     let .Some(written) = move response.written else { fail .BadResponse }
-    if !cloud_revision_pair(written.revision, written.version) ||
+    if !cloud_revision_pair(written.revision, written.version) || !cloud_provider_matches(bucket.provider, written.revision) ||
         (action == "replace-metadata-if-match" && request.if_match != written.revision) {
         fail .BadResponse
     }
@@ -221,9 +217,7 @@ priv fn cloud_write(bucket: CloudBucket, action: str, request: CloudRequest)
 
 priv fn cloud_put(bucket: CloudBucket, key: str, data: [u8], headers: CloudHeaders, if_absent: bool, revision: str)
     -> CloudRevision needs { http.Client } fails { CloudError } {
-    if !cloud_key_valid(key, false) || headers.content_type.is_empty() ||
-        !cloud_header_valid(headers.content_type) || !cloud_header_valid(headers.cache_control) ||
-        !cloud_metadata_valid(headers.metadata) { fail .Invalid }
+    cloud_validate_upload(bucket, key, headers, revision)?
     if data.len() > CLOUD_OBJECT_LIMIT { fail .TooLarge }
     let action = if !revision.is_empty() { "put-if-match" }
         else if if_absent { "create-with-attrs" } else { "put-with-attrs" }
@@ -243,16 +237,23 @@ pub fn CloudBucket.put_stream(bucket: CloudBucket, key: str, size: u64, if_absen
     needs { http.Client } fails { CloudError, E } {
     if !valid_name(bucket.name, "bucket") { fail .InvalidName }
     if !cloud_key_valid(key, false) { fail .Invalid }
+    let data = cloud_collect_stream(size, next)?
+    defer data.zeroize()
+    bucket.put(key, data, if_absent)?
+}
+
+priv fn cloud_collect_stream(size: u64, next: () -> Option<Vec<u8>> from { next } fails E)
+    -> std.bytes.Bytes fails { CloudError, E } {
     if size > CLOUD_OBJECT_LIMIT { fail .TooLarge }
     let data = std.bytes.Bytes.with_capacity(size)
-    defer data.zeroize()
+    errdefer data.zeroize()
     loop {
         let .Some(chunk) = next()? else { break }
         if chunk.is_empty() || chunk.len() > size - data.len() { fail .Invalid }
         data.push_bytes(chunk)
     }
     if data.len() != size { fail .Invalid }
-    bucket.put(key, data, if_absent)?
+    data
 }
 
 pub fn CloudBucket.put_if_match(bucket: CloudBucket, key: str, data: [u8], revision: str,
@@ -264,7 +265,7 @@ pub fn CloudBucket.put_if_match(bucket: CloudBucket, key: str, data: [u8], revis
 
 pub fn CloudBucket.replace_metadata_if_match(bucket: CloudBucket, key: str, metadata: Map<str, str>, revision: str)
     -> CloudRevision needs { http.Client } fails { CloudError } {
-    if !cloud_key_valid(key, false) || !cloud_revision_valid(revision) || !cloud_metadata_valid(metadata) {
+    if !cloud_key_valid(key, false) || !cloud_revision_valid(revision) || !cloud_metadata_valid(metadata, bucket.provider, revision) {
         fail .Invalid
     }
     cloud_write(bucket, "replace-metadata-if-match", CloudRequest {
