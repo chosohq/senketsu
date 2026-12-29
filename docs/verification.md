@@ -27,6 +27,7 @@ they do not share a verdict.
 | [ClickHouse reads](../sdk/verification/clickhouse.md) | [Blood](../sdk/verification/clickhouse_tests.blood) | Read-only streaming transport, RowBinary, typed and dynamic projections, cardinality and cancellation |
 | [Replicas](../sdk/verification/replicas.md) | [Blood](../sdk/verification/replicas_tests.blood) | Read-only routing, recovery state, eligibility, pool lifecycle and no statement replay |
 | [Storage](../sdk/verification/storage.md) | [Blood](../sdk/verification/storage_tests.blood) | Conditional writes, versioned reads, publication, retention and lifecycle |
+| [Object metadata](../sdk/verification/objectmeta.md) | [Blood](../sdk/verification/objectmeta_tests.blood) | Final map validation, preflight and preservation, provider limits, native mutation decoding and conditional streams |
 | [Provider objects](../sdk/verification/objects.md) | [Blood](../sdk/verification/objects_tests.blood) | Ranges, revisions, metadata, optional action scopes and provider conditions |
 | [Lifecycle](../sdk/verification/lifecycle.md) | [Blood](../sdk/verification/lifecycle_tests.blood) | Local object lifecycle preview, execution, archival and failures |
 | [Settings](../sdk/verification/settings.md) | [Blood](../sdk/verification/settings_tests.blood) | Secret resolution, layers, validation and reload |

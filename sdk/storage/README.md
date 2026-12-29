@@ -19,6 +19,17 @@ let data = bucket.download(saved.key)?
 
 `upload_if_absent(key, bytes)`, `upload_if_match(key, bytes, revision)`, and `delete_if_match(key, revision)` fail with `BucketError.PreconditionFailed` if the condition is false. For custom attributes, use `upload_with(key, bytes, senketsu.UploadOptions { content_type: "image/png", metadata: tags })`, where `tags` is a `Map<str, str>`. The encoded header is limited to 64 KiB. Set `versioned: true` consistently on a bucket to retain replaced and deleted revisions for `download_version(key, revision)`.
 
+```blood
+let options = (senketsu.UploadOptions { condition: .Match { revision: saved.revision.clone() } })
+    .with_metadata([("owner", "first"), ("a-b_c9", " x y ")])
+    .with_metadata([("owner", "last")])
+let updated = bucket.upload_with(saved.key, bytes, options)?
+```
+
+`upload_with` and `upload_stream` validate the final map before hashing, staging or calling a producer. Repeated pairs use the last value, preserving other keys. Keys must match `[a-z0-9][a-z0-9_-]*`; values may be empty or contain any printable ASCII bytes (`0x20`–`0x7e`). Spaces are preserved, not trimmed. The [local limit](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/crates/encore_sdk_core/src/objects/validate.rs#L11-L25) is 8,192 bytes of keys and values combined before JSON escaping; use at most 2,048 for S3. Content types cannot contain ASCII controls. Invalid input returns `BucketError.InvalidMetadata` without replacing the object or creating a version. The profiled operations use the same checks.
+
+Both metadata replacement methods enforce the map rules too. Older objects with previously accepted keys or values remain readable and can be corrected with a valid replacement. Duplicate names in a persisted JSON metadata object, including escaped equivalents, are corrupt records, not pair updates.
+
 `replace_metadata_if_match(key, tags, revision)` atomically replaces the entire metadata map, returning new attributes. It preserves the content type, bytes and ETag, advances the revision, and fails with `PreconditionFailed` on a missing or changed object. It copies and verifies the body in 64 KiB chunks before publishing.
 
 `Bucket.storage_class` defaults to `.Standard`. `UploadOptions.storage_class` can override it on a byte or stream upload. Read `attrs.effective_storage_class()` for the resulting class. These are local labels, not physical storage tiers. [Preview and explicitly apply lifecycle rules](CONDITIONS.md#local-lifecycle-execution) to change classes, expire live keys or clean up archived versions. Nothing runs on startup or on ordinary object access.
