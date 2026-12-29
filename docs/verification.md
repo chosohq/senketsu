@@ -43,6 +43,7 @@ they do not share a verdict.
 | [Native local cron](../sdk/verification/cron.md) | [Blood](../sdk/verification/cron_tests.blood) | Static jobs, minute grid, service calls, checkout overrides and Run lifetime |
 | [Pub/Sub operator](../sdk/verification/operator.md) | [Blood](../sdk/verification/operator_tests.blood) | Private checkout, consent, selectors, delivery administration and bounded history |
 | [Telemetry](../sdk/verification/telemetry.md) | [Blood](../sdk/verification/telemetry_tests.blood) | Context, spans, logs, redaction, metrics, OTLP and dashboard projections |
+| [GraphQL recording](../sdk/verification/graphql.md) | [Blood](../sdk/verification/graphql_tests.blood) | Endpoint binding, operations, safe copies, stream frames and scope restoration |
 | [Tools](../sdk/verification/tools.md) | [Blood](../sdk/verification/tools_tests.blood) | Runner, scaffolding, sessions, namespace forks, inspection, MCP, client and streaming RPC generation |
 | [Native OpenAPI](../sdk/verification/openapi.md) | [Blood](../sdk/verification/openapi_tests.blood) | Retained input, strict client and policy schemas, diagnostics, generated source and recorded copies |
 | [Workloads](../sdk/verification/workloads.md) | [Blood](../sdk/verification/workloads_tests.blood) | Runtime bindings, isolated API and worker roles, readiness and worker progress |

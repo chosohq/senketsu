@@ -91,7 +91,7 @@ The access example's startup options and strict JSON queue handler are modeled i
 | ingress-tls-progress | sdk/security/client_tls.blood:143 | Drain pending output before requesting more input or proceeding; only a clean authenticated close can end a close-delimited body. |
 | ingress-tls-lifetime | sdk/security/client_tls.blood:163 | Release each acquired session and socket once on failure or shutdown, including failed handshakes and canceled writes, before independent recovery. |
 | ingress-tls-upload | sdk/routing/upload.blood:166 | Open the verified link before pulling a one-shot producer and never replay it on an error or a body-preserving redirect. |
-| ingress-tls-subscription | sdk/graphql/subscription.blood:230 | Start the WebSocket upgrade only after secure connect; no subscription before an accepted upgrade and acknowledgement, including recovery. |
+| ingress-tls-subscription | sdk/graphql/subscription.blood:258 | Start the WebSocket upgrade only after secure connect; no subscription before an accepted upgrade and acknowledgement, including recovery. |
 | ingress-https-content | sdk/routing/https.blood:97 | Reject cleartext and user framing headers before sending and format the request with its effective authority, target, payload length and content type. |
 | ingress-https-budget | sdk/routing/https.blood:125 | Limit each active phase by the total deadline, respecting zero phase limits and saturating rather than wrapping large inputs. |
 | ingress-https-reuse | sdk/routing/https.blood:74 | Do not reuse a connection for HTTP/1.0, close-delimited, upgrading, closing, ambiguous or trailing responses. |
