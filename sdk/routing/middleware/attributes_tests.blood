@@ -1,0 +1,54 @@
+namespace senketsu
+
+priv layer AttributeHooks: gateway.Middleware {
+    fn on_request(name: str, request: gateway.RequestView, mut ctx: Context) -> Result<gateway.Decision, gateway.HookError> {
+        .Ok(.Continue(gateway.Continue { attributes: [
+            gateway.Attribute { key: "plan", value: .Text("test-tier") },
+            gateway.Attribute { key: "amount", value: .Int(-7) },
+            gateway.Attribute { key: "rate", value: .Float(2.5) },
+            gateway.Attribute { key: "active", value: .Bool(true) },
+            gateway.Attribute { key: "http.response.status_code", value: .Int(404) },
+        ] }))
+    }
+}
+
+priv fn gateway_trace_call(chain: GatewayChain) -> u16
+    needs { Application, Telemetry, gateway.Middleware, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide { Gateway.Hosted(chain) } { http.call(.Get, "/public/7").status }
+}
+
+test "gateway middleware exports typed attributes only on unprotected server roots" {
+    provide { std.sys.Host, std.tasks.PoolTasks, AttributeHooks, http.Client.Stub(.empty()), RecordingApp, Telemetry.Local,
+        Telemetry.Otlp(otel.Resource.empty(), otel.BatchConfig.default()) } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "")
+        for protected in [true, false] {
+            let plan = recording_plan()
+            if !protected { plan.services[1].recording = .None }
+            let table = plan.gateway([GatewayRule { service: "library", path: "/public/{id}", rewrite: "/books/{id}" }])?
+            let chain = table.middleware([candidate("attributes", .All([]))])?
+            defer chain.release()
+            assert gateway_trace_call(chain) == 200
+        }
+        let rows = std.json.decode<Vec<Trace>>(Telemetry.recent())?
+        assert rows.len() == 2 && rows[0].gateway_attributes.len() == 4 && rows[1].gateway_attributes.is_empty()
+        assert !std.json.encode(rows[1]).contains("test-tier")
+        let exporter = otel.OtlpHttpExporter.new()
+        let _ = TraceExport.flush(mut exporter)?
+        let group = posted_batch()?
+        let roots: u64 = 0
+        for span in group.scope_spans[0].spans {
+            if span.context.span.trace_id.to_hex() == rows[0].id && span.kind == .Server {
+                assert span.attributes.contains(otel.Attribute.str("plan", "test-tier"))
+                assert span.attributes.contains(otel.Attribute.int("amount", -7))
+                assert span.attributes.contains(otel.Attribute.float("rate", 2.5))
+                assert span.attributes.contains(otel.Attribute.bool("active", true))
+                assert span.attributes.contains(otel.Attribute.int("http.response.status_code", 200))
+                assert !span.attributes.contains(otel.Attribute.int("http.response.status_code", 404))
+                roots += 1
+            } else {
+                assert !span.attributes.any({ a => a.key == "plan" || a.key == "amount" || a.key == "rate" || a.key == "active" })
+            }
+        }
+        assert roots == 1
+    }
+}

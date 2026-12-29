@@ -135,13 +135,13 @@ priv fn run_hooks(service: str, mut req: http.Request, mut ctx: Context, destina
     unwind_hooks(service, req, mut ctx, move response, hooks.view_of()[..accepted], policy)
 }
 
-priv fn gateway_call(service: str, mut req: http.Request, destination: Rewrite, policy: GatewayPolicy,
-    hooks: Vec<GatewayHook>, recording: Option<RecordingPolicy> = .None)
-    -> http.Response needs { Application, Telemetry, std.sys.Clock, std.sys.Random } {
-    let .Some(state) = browser_headers(req) else { return http.Response.text(403, "permission_denied") }
+priv fn gateway_start(service: str, req: http.Request, destination: Rewrite, policy: GatewayPolicy,
+    recording: Option<RecordingPolicy>) -> (Context, Option<http.CorsConfig>)
+    needs { std.sys.Clock, std.sys.Random } fails { http.Answered } {
+    let state = browser_headers(req) ?? fail http.Answered { answer: http.Response.text(403, "permission_denied") }
     let origin = if state.origin { req.header("Origin") ?? "" } else { "" }
     if (state.origin && !valid_origin(origin)) || !allow_request(req, policy, state, origin) {
-        return http.Response.text(403, "permission_denied")
+        fail http.Answered { answer: http.Response.text(403, "permission_denied") }
     }
     let cors = policy.cors && state.origin
     let config = http.CorsConfig { allow_headers: "Content-Type, Authorization" }
@@ -152,17 +152,28 @@ priv fn gateway_call(service: str, mut req: http.Request, destination: Rewrite, 
         } else if !state.credentials {
             config.allow_origins.push("*")
         }
-        if req.cors_preflight(config) is .Some(reply) { return reply }
+        if req.cors_preflight(config) is .Some(reply) { fail http.Answered { answer: reply.clone() } }
     }
     let ctx = Context.start(RequestInfo {
         service: service.clone(), method: http.method_name(req.method()), pattern: req.pattern.clone(),
-    }, recording, destination.pattern) ?? return http.Response.status(503)
-    let id = ctx.id()
-    let response = run_hooks(service, mut req, mut ctx, destination, hooks, policy.response_hooks)
-    let answer = response.with_header("X-Trace-Id", id)
-    if cors { req.apply_cors(mut answer, config) }
+    }, recording, destination.pattern) ?? fail http.Answered { answer: http.Response.status(503) }
+    (move ctx, if cors { .Some(move config) } else { .None })
+}
+
+priv fn gateway_finish(req: http.Request, move ctx: Context, cors: Option<http.CorsConfig>, move response: http.Response)
+    -> http.Response needs { Telemetry, std.sys.Clock } {
+    let answer = response.with_header("X-Trace-Id", ctx.id())
+    if cors is .Some(config) { req.apply_cors(mut answer, config) }
     Telemetry.record(ctx.finish(answer.status))
     answer
+}
+
+priv fn gateway_call(service: str, mut req: http.Request, destination: Rewrite, policy: GatewayPolicy,
+    hooks: Vec<GatewayHook>, recording: Option<RecordingPolicy> = .None)
+    -> http.Response needs { Application, Telemetry, std.sys.Clock, std.sys.Random } {
+    let (ctx, cors) = gateway_start(service, req, destination, policy, recording) catch { err => return err.answer.clone() }
+    let response = run_hooks(service, mut req, mut ctx, destination, hooks, policy.response_hooks)
+    gateway_finish(req, move ctx, cors, move response)
 }
 
 priv fn no_annotation(_service: str, _req: http.Request, mut _ctx: Context, _response: http.Response) -> Option<HookHeader> {

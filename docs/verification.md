@@ -20,6 +20,7 @@ they do not share a verdict.
 | [Declaration](../sdk/verification/declaration.md) | [Blood](../sdk/verification/declaration_tests.blood) | Catalog, discovery, ownership, policy, workload bindings |
 | [Typed app configuration](../sdk/verification/appconfig.md) | [Blood](../sdk/verification/appconfig_tests.blood) | Declaration and grant admission, selectors, checked layers, secrets, process bootstrap and live revisions |
 | [Ingress](../sdk/verification/ingress.md) | [Blood](../sdk/verification/ingress_tests.blood) | Routing, browser policy, gateway, private admin authorization and audit, developer plane, lifecycle |
+| [Gateway middleware](../sdk/verification/middleware.md) | [Blood](../sdk/verification/middleware_tests.blood) | Compiled matchers, staged edits, admission, reverse response hooks, completion and finish |
 | [Shutdown](../sdk/verification/shutdown.md) | [Blood](../sdk/verification/shutdown_tests.blood) | Process intake, drain budget, resource release, final export and forced exit |
 | [Boundary](../sdk/verification/boundary.md) | [Blood](../sdk/verification/boundary_tests.blood) | Profiles, peers, cloud SDK, bridge and workers |
 | [OpenSSL bindings](../sdk/verification/digest.md) | [Blood](../sdk/verification/digest_tests.blood) | Digest context ownership, provider status and size checks, byte lengths and comparison cleanup |

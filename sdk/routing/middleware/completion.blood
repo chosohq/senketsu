@@ -1,0 +1,148 @@
+namespace senketsu
+
+priv struct MiddlewareSlot {
+    entry: u64,
+    hooks: gateway.Hooks,
+    called: bool = false,
+    passed: bool = false,
+    fields: Vec<FieldValue> = [],
+}
+
+priv struct CompletionJob {
+    id: u64,
+    context: Context,
+    complete: Vec<(u64, gateway.Completed)> = [],
+    finish: Vec<u64> = [],
+}
+
+priv struct HostedPlan {
+    name: str,
+    router: http.Router,
+    routes: Vec<GatewayRoute>,
+    recording: Vec<Option<RecordingPolicy>>,
+    policy: GatewayPolicy,
+}
+
+pub struct GatewayChain {
+    priv plan: HostedPlan,
+    priv entries: Vec<gateway.Registration>,
+    priv selection: GatewaySelection,
+    priv active: Vec<std.sync.Atomic<u64>>,
+    priv jobs: std.sync.Channel<CompletionJob>,
+    priv dropped: std.sync.Atomic<u64>,
+    priv running: std.sync.Atomic<bool>,
+    priv drained: std.sync.Latch,
+}
+
+pub fn GatewayPlan.middleware(move plan: GatewayPlan, move registrations: Vec<gateway.Registration>, capacity: u64 = 4096)
+    -> GatewayChain fails { InvalidPlan } {
+    if registrations.is_empty() { fail InvalidPlan { reason: "Hosted gateway requires middleware" } }
+    if !plan.hooks.is_empty() { fail InvalidPlan { reason: "Cannot mix strict gateway hooks with hosted middleware" } }
+    let selection = compile_selection(plan.routes, registrations)?
+    let active = Vec.zeroed_atomic_u64(registrations.len())
+    let GatewayPlan { name, router, routes, recording, policy, .. } = move plan
+    GatewayChain {
+        plan: HostedPlan { name, router, routes, recording, policy }, entries: move registrations, selection, active,
+        jobs: std.sync.Channel.new(std.num.max<u64>(1, capacity)), dropped: std.sync.Atomic.new(0),
+        running: std.sync.Atomic.new(false), drained: std.sync.Latch.new(1),
+    }
+}
+
+pub fn GatewayChain.warnings(chain: GatewayChain) -> Vec<str> { chain.selection.warnings.clone() }
+
+pub fn GatewayChain.dropped_completions(chain: GatewayChain) -> u64 { chain.dropped.load(.Acquire) }
+
+priv fn finish_called(chain: GatewayChain, id: u64, slots: Vec<MiddlewareSlot>) needs { gateway.Middleware } {
+    for slot in slots {
+        if slot.called { gateway.Middleware.on_finish(chain.entries[slot.entry].name, id) }
+    }
+}
+
+priv fn perform_completion(entries: Vec<gateway.Registration>, job: CompletionJob) needs { gateway.Middleware } {
+    for (entry, done) in job.complete {
+        gateway.Middleware.on_complete(entries[entry].name, done, job.context)
+    }
+    for entry in job.finish { gateway.Middleware.on_finish(entries[entry].name, job.id) }
+}
+
+pub fn GatewayChain.run_completions(chain: GatewayChain) needs { gateway.Middleware } {
+    if chain.running.swap(true, .AcqRel) { return }
+    completion_worker(chain)
+}
+
+priv fn completion_worker(chain: GatewayChain) needs { gateway.Middleware } {
+    defer chain.drained.count_down()
+    loop {
+        let job = chain.jobs.recv() ?? break
+        perform_completion(chain.entries, job)
+    }
+}
+
+pub fn GatewayChain.shutdown(chain: GatewayChain, timeout: std.time.Duration) -> bool {
+    chain.jobs.close()
+    chain.drained.wait_timeout(timeout)
+}
+
+pub fn GatewayChain.serve_on(chain: GatewayChain, listener: std.os.Fd, stop: std.sync.Atomic<bool>,
+    drain_ms: u64 = 5000) -> bool
+    needs { Application, Telemetry, gateway.Middleware, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+        std.sys.Net, std.sys.Poll } fails { std.sys.IoError, http.RouteConflict, InvalidPlan } {
+    if chain.jobs.is_closed() || chain.running.swap(true, .AcqRel) {
+        fail InvalidPlan { reason: "Gateway middleware worker already started or stopped" }
+    }
+    scope {
+        let worker = fork { completion_worker(chain) }
+        defer worker.join_ok()
+        defer chain.jobs.close()
+        provide { Gateway.Hosted(chain) } {
+            http.serve_on(listener, tick_ms: .Some(10), drain_ms: drain_ms) { _ =>
+                if stop.load(.Acquire) { .Stop } else { .Continue }
+            }?
+        }
+        chain.shutdown(std.time.millis(std.num.min<u64>(drain_ms, std.i64.MAX.to_u64() / 1_000_000).to_i64()))
+    }
+}
+
+pub fn GatewayChain.release(move chain: GatewayChain) needs { gateway.Middleware } {
+    chain.jobs.close()
+    while chain.jobs.try_recv() is .Ok(job) { perform_completion(chain.entries, job) }
+    chain.jobs.release()
+}
+
+priv struct MiddlewareRun {
+    id: u64,
+    slots: Vec<MiddlewareSlot>,
+    probe: MiddlewareProbe,
+    rejected_by: Option<str> = .None,
+    error: Option<str> = .None,
+    upstream: Option<u64> = .None,
+    request_size: u64 = 0,
+    response_size: u64 = 0,
+}
+
+priv fn schedule_completion(chain: GatewayChain, run: MiddlewareRun, req: http.Request, ctx: Context, status: u16)
+    needs { gateway.Middleware, std.sys.Clock } {
+    if !run.slots.any({ s => s.hooks.complete }) {
+        finish_called(chain, run.id, run.slots)
+        return
+    }
+    let duration = std.u64.saturating_sub(std.sys.Clock.now(), ctx.start)
+    let job = CompletionJob { id: run.id, context: ctx.clone() }
+    for slot in run.slots {
+        if slot.hooks.complete {
+            let entry = chain.entries[slot.entry]
+            let request = middleware_view(run.id, chain.plan, req, run.probe, ctx, entry.reads, slot.hooks)
+            job.complete.push((slot.entry, gateway.Completed {
+                request, status, rejected_by: run.rejected_by.clone(), error: run.error.clone(),
+                received_ms: ctx.trace.started_ms, duration_ns: duration, upstream_duration_ns: run.upstream,
+                request_body_size: run.request_size, response_body_size: run.response_size,
+            }))
+        }
+        if slot.called || slot.hooks.complete { job.finish.push(slot.entry) }
+    }
+    let count = job.complete.len()
+    if chain.jobs.try_send(move job) is .Err(_) {
+        let _ = chain.dropped.fetch_add(count, .AcqRel)
+        finish_called(chain, run.id, run.slots)
+    }
+}

@@ -1,0 +1,262 @@
+namespace senketsu
+
+priv struct GatewayCandidate {
+    entry: u64,
+    residual: gateway.Match,
+}
+
+priv struct GatewaySelection {
+    routes: Vec<Vec<GatewayCandidate>> = [],
+    patterns: Map<str, regex.Matcher> = Map.new(),
+    warnings: Vec<str> = [],
+}
+
+priv fn middleware_private(name: str) -> bool {
+    let canonical = std.text.ascii_lower_str(name).replace("_", "-")
+    canonical.starts_with("x-encore-") || canonical.starts_with("x-senketsu-")
+}
+
+priv fn middleware_header(name: str) -> bool {
+    http.is_valid_header(name, "") && !middleware_private(name)
+}
+
+priv fn middleware_path(path: str) -> str {
+    if path.len() > 1 && path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() }
+}
+
+priv fn middleware_segments(path: str) -> Vec<str> {
+    let trimmed = middleware_path(path)
+    if trimmed == "/" { return [] }
+    trimmed[1..].clone().split("/")
+}
+
+priv fn middleware_template(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if !parts[i].ends_with("}") { continue }
+        if parts[i].starts_with("{*") { parts[i] = "{*}" }
+        else if parts[i].starts_with("{") && !parts[i].starts_with("{{") { parts[i] = "{}" }
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn middleware_glob(glob: Vec<str>, path: Vec<str>) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let restart: Option<u64> = .None
+    let consumed: u64 = 0
+    while j < path.len() {
+        if i < glob.len() && glob[i] == "**" {
+            i += 1
+            restart = .Some(i)
+            consumed = j
+        } else if i < glob.len() && (glob[i] == "*" || glob[i] == path[j]) {
+            i += 1
+            j += 1
+        } else {
+            i = restart ?? return false
+            consumed += 1
+            j = consumed
+        }
+    }
+    while i < glob.len() && glob[i] == "**" { i += 1 }
+    i == glob.len()
+}
+
+priv fn middleware_field(name: str, cond: gateway.Cond, values: Vec<(str, str)>, patterns: Map<str, regex.Matcher>) -> bool {
+    for (key, value) in values {
+        if key != name { continue }
+        match cond {
+            .Present => return true
+            .Absent => return false
+            .Equals(want) => if value == want { return true }
+            .Prefix(prefix) => if value.starts_with(prefix) { return true }
+            .OneOf(list) => if list.contains(value) { return true }
+            .Regex(pattern) => if patterns.get_view(pattern) is .Some(re) && re.matches(value) { return true }
+        }
+    }
+    cond is .Absent
+}
+
+priv struct MiddlewareProbe {
+    method: str,
+    path: Vec<str>,
+    headers: Vec<(str, str)>,
+    query: Vec<(str, str)>,
+    cookies: Vec<(str, str)>,
+}
+
+priv fn middleware_matches(m: gateway.Match, req: MiddlewareProbe, patterns: Map<str, regex.Matcher>) -> bool {
+    match m {
+        .All(parts) => parts.all({ p => middleware_matches(p, req, patterns) })
+        .AnyOf(parts) => parts.any({ p => middleware_matches(p, req, patterns) })
+        .Not(parts) => !middleware_matches(parts[0], req, patterns)
+        .Method(methods) => methods.any({ verb =>
+            verb.eq_ignore_ascii_case(req.method) || (req.method == "HEAD" && verb.eq_ignore_ascii_case("GET"))
+        })
+        .Path(path) => middleware_segments(path) == req.path
+        .PathPrefix(path) => {
+            let parts = middleware_segments(path)
+            if parts.len() > req.path.len() { return false }
+            for i in 0..parts.len() { if parts[i] != req.path[i] { return false } }
+            true
+        }
+        .PathGlob(path) => middleware_glob(middleware_segments(path), req.path)
+        .Header { name, cond } => middleware_field(std.text.ascii_lower_str(name), cond, req.headers, patterns)
+        .Query { name, cond } => middleware_field(name, cond, req.query, patterns)
+        .Cookie { name, cond } => middleware_field(name, cond, req.cookies, patterns)
+        .Service(_) | .Route { .. } => false
+    }
+}
+
+priv fn validate_condition(name: str, cond: gateway.Cond, mut selection: GatewaySelection) fails { InvalidPlan } {
+    if name.is_empty() { fail InvalidPlan { reason: "Empty gateway field name" } }
+    if cond is .Regex(pattern) && selection.patterns.get_view(pattern).is_none() {
+        let parsed = regex.parse_runtime(pattern) ?? fail InvalidPlan { reason: "Invalid gateway regex" }
+        if parsed.info().has_lookaround { fail InvalidPlan { reason: "Unsupported gateway regex lookaround" } }
+        let re = regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime, ucp: true })
+            ?? fail InvalidPlan { reason: "Invalid gateway regex" }
+        selection.patterns.insert(pattern.clone(), move re)
+    }
+}
+
+priv fn validate_match(m: gateway.Match, owner: str, routes: Vec<GatewayRoute>, mut selection: GatewaySelection)
+    fails { InvalidPlan } {
+    match m {
+        .All(parts) | .AnyOf(parts) | .Not(parts) => {
+            if m is .Not(_) && parts.len() != 1 { fail InvalidPlan { reason: "Gateway not requires one matcher" } }
+            for part in parts { validate_match(part, owner, routes, mut selection)? }
+        }
+        .Service(names) => {
+            for service in names {
+                if service.is_empty() { fail InvalidPlan { reason: "Empty gateway service name" } }
+                if !routes.any({ route => route.rule.service == service }) {
+                    selection.warnings.push("middleware $owner: service $service has no route")
+                }
+            }
+        }
+        .Route { template, method } => {
+            if !template.starts_with("/") || (method is .Some(verb) && !http.is_valid_header(verb, "")) {
+                fail InvalidPlan { reason: "Invalid gateway route matcher" }
+            }
+            let shape = middleware_template(template)
+            if !routes.any({ route => middleware_template(route.rule.path) == shape }) {
+                selection.warnings.push("middleware $owner: unknown route $template")
+            }
+        }
+        .Method(methods) => {
+            if methods.any({ verb => !http.is_valid_header(verb, "") }) {
+                fail InvalidPlan { reason: "Invalid gateway method" }
+            }
+        }
+        .Path(path) | .PathPrefix(path) | .PathGlob(path) => {
+            if !path.starts_with("/") { fail InvalidPlan { reason: "Gateway path must start with /" } }
+            if m is .PathGlob(_) {
+                for part in middleware_segments(path) {
+                    if part.contains("*") && part != "*" && part != "**" {
+                        fail InvalidPlan { reason: "Gateway glob requires whole-segment wildcards" }
+                    }
+                }
+            }
+        }
+        .Header { name, cond } => {
+            if !middleware_header(name) { fail InvalidPlan { reason: "Invalid or private gateway header" } }
+            validate_condition(name, cond, mut selection)?
+        }
+        .Query { name, cond } | .Cookie { name, cond } => validate_condition(name, cond, mut selection)?
+    }
+}
+
+priv fn middleware_known(value: bool) -> gateway.Match {
+    if value { .All([]) } else { .AnyOf([]) }
+}
+
+priv fn middleware_static(m: gateway.Match) -> Option<bool> {
+    if m is .All(parts) && parts.is_empty() { return .Some(true) }
+    if m is .AnyOf(parts) && parts.is_empty() { return .Some(false) }
+    .None
+}
+
+priv fn route_predicate(m: gateway.Match, route: GatewayRoute) -> gateway.Match {
+    match m {
+        .All(parts) | .AnyOf(parts) => {
+            let all = m is .All(_)
+            let left: Vec<gateway.Match> = []
+            for part in parts {
+                let p = route_predicate(part, route)
+                if middleware_static(p) is .Some(known) {
+                    if known != all { return middleware_known(known) }
+                } else { left.push(move p) }
+            }
+            if all { .All(move left) } else { .AnyOf(move left) }
+        }
+        .Not(parts) => {
+            let p = route_predicate(parts[0], route)
+            if middleware_static(p) is .Some(known) { return middleware_known(!known) }
+            .Not([move p])
+        }
+        .Service(names) => middleware_known(names.contains(route.rule.service))
+        .Route { template, method } => {
+            if middleware_template(template) != middleware_template(route.rule.path) { return middleware_known(false) }
+            if method is .Some(verb) { .Method([verb.clone()]) } else { middleware_known(true) }
+        }
+        .Path(path) | .PathPrefix(path) | .PathGlob(path) => {
+            let template = middleware_segments(route.rule.path)
+            let want = middleware_segments(path)
+            if m is .PathGlob(_) && !route.captures.is_empty() { return m.clone() }
+            let dynamic = false
+            let parts: Vec<str> = []
+            for i in 0..template.len() {
+                let seg = template[i]
+                if m is .PathPrefix(_) && i >= want.len() { break }
+                if seg.starts_with("{*") { return m.clone() }
+                if !(m is .PathGlob(_)) && i >= want.len() { return middleware_known(false) }
+                if seg.starts_with("{") {
+                    dynamic = true
+                } else {
+                    let decoded: str = ""
+                    std.enc.push_percent_decode_lossy(mut decoded, seg)
+                    if !(m is .PathGlob(_)) && decoded != want[i] { return middleware_known(false) }
+                    parts.push(move decoded)
+                }
+            }
+            if m is .PathGlob(_) { return middleware_known(middleware_glob(want, parts)) }
+            if want.len() > template.len() { return middleware_known(false) }
+            if dynamic { m.clone() } else { middleware_known(true) }
+        }
+        _ => m.clone()
+    }
+}
+
+priv fn compile_selection(routes: Vec<GatewayRoute>, entries: Vec<gateway.Registration>) -> GatewaySelection fails { InvalidPlan } {
+    let result = GatewaySelection {}
+    for _ in routes { result.routes.push([]) }
+    let names: Vec<str> = []
+    let missed: Vec<str> = []
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let name = entry.name
+        if !valid_name(name, "service") || names.contains(name) || entry.hooks == (gateway.Hooks {})
+            || entry.timeout_ms == 0 || entry.timeout_ms > std.i64.MAX.to_u64() / 1_000_000
+            || entry.max_concurrency == .Some(0) {
+            fail InvalidPlan { reason: "Invalid or duplicate gateway middleware: $name" }
+        }
+        names.push(name.clone())
+        let reads = entry.reads
+        if reads.headers.any({ key => !middleware_header(key) }) || reads.response_headers.any({ key => !middleware_header(key) })
+            || reads.query.contains("") || reads.cookies.contains("") {
+            fail InvalidPlan { reason: "Invalid gateway middleware reads: $name" }
+        }
+        validate_match(entry.matching, name, routes, mut result)?
+        let reached = false
+        for j in 0..routes.len() {
+            let residual = route_predicate(entry.matching, routes[j])
+            if middleware_static(residual) == .Some(false) { continue }
+            reached = true
+            result.routes[j].push(GatewayCandidate { entry: i, residual })
+        }
+        if !reached && !routes.is_empty() { missed.push("middleware $name: matches no request this gateway serves") }
+    }
+    for warning in move missed { result.warnings.push(move warning) }
+    result
+}

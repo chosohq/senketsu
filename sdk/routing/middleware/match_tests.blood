@@ -1,0 +1,131 @@
+namespace senketsu
+
+priv fn middleware_fixture() -> GatewayPlan fails { InvalidPlan } {
+    books_catalog().gateway([
+        GatewayRule { service: "catalog", path: "/users/{id}" },
+        GatewayRule { service: "catalog", path: "/admin/stats" },
+        GatewayRule { service: "catalog", path: "/files/{*rest}" },
+        GatewayRule { service: "catalog", path: "/a%3Ab" },
+    ])?
+}
+
+priv fn match_names(plan: GatewayPlan, specs: Vec<gateway.Registration>, route: u64, probe: MiddlewareProbe)
+    -> Vec<str> fails { InvalidPlan } {
+    let selected = compile_selection(plan.routes, specs)?
+    let names: Vec<str> = []
+    for c in selected.routes[route] {
+        if middleware_matches(c.residual, probe, selected.patterns) { names.push(specs[c.entry].name.clone()) }
+    }
+    names
+}
+
+priv fn candidate(name: str, move m: gateway.Match) -> gateway.Registration {
+    gateway.Registration { name: name.clone(), hooks: gateway.Hooks { request: true }, matching: move m }
+}
+
+test "gateway middleware validates strict matcher and hook JSON, registration limits and unreachable branches" {
+    let source = r#"{"all":[{"header":{"name":"authorization","cond":{"prefix":"Bearer "}}},{"not":{"method":["OPTIONS"]}},{"anyOf":[{"service":["api"]},{"query":{"name":"v","cond":{"oneOf":["one","two"]}}},{"cookie":{"name":"user","cond":{"present":true}}}]},{"path":{"glob":"/a/**"}}]}"#
+    let expr = std.json.decode<gateway.Match>(source)?
+    assert std.json.encode(expr) == source
+    let spec = gateway.Registration.parse(r#"{"name":"auth","interest":{"hooks":["request","requestBody","response","responseBody","complete"],"match":{"method":["GET"]},"reads":{"query":["*"]}},"timeoutMs":250,"maxConcurrency":2,"onError":"failOpen"}"#)?
+    assert spec.hooks == gateway.Hooks.all() && spec.timeout_ms == 250 && spec.max_concurrency == .Some(2)
+    assert spec.on_error == .FailOpen && spec.reads.query == ["*"] && spec.reads.headers.is_empty()
+    assert std.json.encode(spec.hooks) == r#"["request","requestBody","response","responseBody","complete"]"#
+    let defaults = gateway.Registration.parse(r#"{"name":"auth","interest":{"hooks":["request"]}}"#)?
+    assert defaults.timeout_ms == 5000 && defaults.on_error == .FailClosed && defaults.max_concurrency.is_none()
+    assert spec.hooks.contains(defaults.hooks) && defaults.hooks.without(spec.hooks).names().is_empty()
+    for interest in [
+        r#"{"hooks":["request"],"matches":{"service":["a"]}}"#,
+        r#"{"hooks":["sometimes"]}"#,
+        r#"{"hooks":["request"],"match":{"service":["a"],"method":["GET"]}}"#,
+        r#"{"hooks":["request"],"match":{"header":{"name":"a","cond":{"present":false}}}}"#,
+        r#"{"hooks":["request"],"match":{"query":{"name":"a","cond":{"equals":"x","prefix":"y"}}}}"#,
+        r#"{"hooks":["request"],"reads":{"header":["a"]}}"#,
+        r#"{"hooks":["request"],"match":{"path":{"glob":"/a","glob":"/b"}}}"#,
+    ] {
+        assert (try gateway.Registration.parse("{\"name\":\"auth\",\"interest\":$interest}")).is_err()
+    }
+    let plan = middleware_fixture()?
+    let bad: Vec<gateway.Match> = [
+        .Header { name: "a", cond: .Regex("(") },
+        .Query { name: "q", cond: .Regex("(?=x)x") },
+        .Header { name: "bad name", cond: .Present }, .Method(["G E T"]),
+        .PathPrefix("admin"), .PathGlob("/users/a*"), .Route { template: "users", method: .None },
+        .Query { name: "", cond: .Present }, .Cookie { name: "", cond: .Absent }, .Not([]),
+        .Not([.Header { name: "X_Encore-Meta_Ctx_User", cond: .Present }]),
+        .AnyOf([.All([]), .Header { name: "x-senketsu-meta-ctx-user", cond: .Absent }]),
+    ]
+    for m in bad { assert (try compile_selection(plan.routes, [candidate("auth", m.clone())])).is_err() }
+    for name in ["Auth", "-start", "bad--name", "", "end-", "bad_name", "1a"] {
+        assert (try compile_selection(plan.routes, [candidate(name, .All([]))])).is_err()
+    }
+    let base = candidate("auth", .All([]))
+    assert (try compile_selection(plan.routes, [base.clone(), base.clone()])).is_err()
+    for i in 0..4 {
+        let invalid = base.clone()
+        match i {
+            0 => invalid.timeout_ms = 0
+            1 => invalid.max_concurrency = .Some(0)
+            2 => invalid.hooks = gateway.Hooks {}
+            _ => invalid.reads.headers = ["x-encore-meta-userid"]
+        }
+        assert (try compile_selection(plan.routes, [move invalid])).is_err()
+    }
+    let selection = compile_selection(plan.routes, [
+        candidate("a", .AnyOf([.Service(["ghost", "catalog"]), .Route { template: "/nowhere", method: .None }])),
+        candidate("b", .PathPrefix("/nope")),
+    ])?
+    assert selection.warnings.len() == 3
+}
+
+test "gateway middleware evaluates route facts and original repeated fields including nightly wire-order cases" {
+    let plan = middleware_fixture()?
+    let headers = middleware_headers(b"X-Tag: one\r\nx-tag: two\r\nCookie: session=\"a\"; other=skip; broken; theme=dark\r\nCookie: Session=skip; session=b=c\r\n", true)?
+    let pairs = middleware_header_pairs(headers)
+    let probe = MiddlewareProbe {
+        method: "HEAD", path: middleware_segments("/users/a:b/"), headers: pairs.clone(),
+        query: middleware_query("%69d=x+y&other=%20&a+b=%2B&&id&id=%zz&ID=skip"),
+        cookies: middleware_cookies(pairs),
+    }
+    assert middleware_read(probe.query, ["a b", "id", "id"]) == [("id", "x y"), ("a b", "+"), ("id", ""), ("id", "%zz")]
+    assert middleware_read(probe.cookies, ["session", "theme"]) == [("session", "a"), ("theme", "dark"), ("session", "b=c")]
+    let specs: Vec<gateway.Registration> = [
+        candidate("route", .Route { method: .Some("get"), template: "/users/{name}" }),
+        candidate("post", .Method(["POST"])),
+        candidate("head", .Method(["GET", "POST"])),
+        candidate("nested", .All([.Service(["other", "catalog"]), .Not([.PathPrefix("/user")]), .Path("/users/a:b")])),
+        candidate("duplicate", .Header { name: "X-TAG", cond: .Regex("t(w|r)o") }),
+        candidate("substring", .Header { name: "X-TAG", cond: .Regex("wo") }),
+        candidate("fields", .All([.Query { name: "id", cond: .OneOf(["%zz", "two"]) },
+            .Cookie { name: "theme", cond: .Equals("dark") }, .Cookie { name: "session", cond: .Prefix("b=") },
+            .Query { name: "ID", cond: .Present }, .Header { name: "x-missing", cond: .Absent }])),
+        candidate("empty", .AnyOf([])), candidate("all", .All([])),
+        candidate("literal", .Path("/a:b/")),
+    ]
+    assert match_names(plan, specs, 0, probe)? == ["route", "head", "nested", "duplicate", "fields", "all"]
+    assert match_names(plan, specs, 3, probe)? == ["head", "duplicate", "fields", "all", "literal"]
+    for (pattern, path, want) in [
+        ("/**", "/", true), ("/", "/a", false), ("/a/**/a", "/a", false), ("/a/**/a", "/a/a", true),
+        ("/**/a/**/b/**/c", "/b/a/c", false), ("/**/a/**/b/**/c", "/a/a/b/c", true),
+        ("/**/a/*/**/b", "/a/b", false), ("/**/a/*/**/b", "/x/a/y/b/", true),
+        ("/**/a/b/**", "/a/a/b/c", true), ("/users/*/posts", "/users/posts", false),
+        ("/users/*/posts", "/users/1/posts", true), ("/users/**", "/users/", true),
+        ("/**/**/x", "/x", true), ("/admin/**", "/administrators", false),
+    ] { assert middleware_glob(middleware_segments(pattern), middleware_segments(path)) == want }
+}
+
+test "gateway middleware typed fields reject over-limit edits and allow removals in one batch" {
+    let a: RequestField<str> = RequestField { name: "one" }
+    let b: RequestField<str> = RequestField { name: "two" }
+    let c: RequestField<str> = RequestField { name: "three" }
+    let pubsub: RequestField<str> = RequestField { name: "tag", pubsub: true }
+    let big = std.text.repeat("a", 3000)
+    let fields: Vec<FieldValue> = []
+    assert (try pubsub.assign(big)).is_err()
+    assert (try a.assign(std.text.repeat("a", 4096))).is_err()
+    middleware_fields(mut fields, [a.assign(big)?, b.assign(big)?])?
+    let staged = fields.clone()
+    assert (try middleware_fields(mut staged, [c.assign(big)?])).is_err()
+    middleware_fields(mut fields, [b.unset()?, c.assign(big)?])?
+    assert fields.len() == 2 && fields[0].name == "one" && fields[1].name == "three"
+}

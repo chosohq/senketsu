@@ -1,0 +1,211 @@
+namespace senketsu.gateway
+
+pub fn Hooks.union(a: Hooks, b: Hooks) -> Hooks {
+    Hooks {
+        request: a.request || b.request, request_body: a.request_body || b.request_body,
+        response: a.response || b.response, response_body: a.response_body || b.response_body,
+        complete: a.complete || b.complete,
+    }
+}
+
+pub fn Hooks.contains(a: Hooks, b: Hooks) -> bool { a.union(b) == a }
+
+pub fn Hooks.names(h: Hooks) -> Vec<str> {
+    let result: Vec<str> = []
+    if h.request { result.push("request") }
+    if h.request_body { result.push("requestBody") }
+    if h.response { result.push("response") }
+    if h.response_body { result.push("responseBody") }
+    if h.complete { result.push("complete") }
+    result
+}
+
+priv fn malformed() -> std.json.Bad { std.json.Bad { at: 0, expected: "gateway middleware interest", found: .Open } }
+
+impl std.Json for Hooks {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.names(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Hooks fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Hooks fails { std.json.Bad } {
+        let names: Vec<str> = std.Json.from_json_at(bytes, mut at, depth)?
+        let hooks = Hooks {}
+        for name in names {
+            match name {
+                "request" => hooks.request = true
+                "requestBody" => hooks.request_body = true
+                "response" => hooks.response = true
+                "responseBody" => hooks.response_body = true
+                "complete" => hooks.complete = true
+                _ => fail malformed()
+            }
+        }
+        hooks
+    }
+    fn absent() -> Hooks fails { std.json.Bad } { fail malformed() }
+}
+
+priv fn variant(value: std.json.Value) -> (str, std.json.Value) fails { std.json.Bad } {
+    let .Object { keys, values } = value else { fail malformed() }
+    if keys.len() != 1 || values.len() != 1 { fail malformed() }
+    (keys[0].clone(), values[0].clone())
+}
+
+priv fn strings(value: std.json.Value) -> Vec<str> fails { std.json.Bad } {
+    let .List { items } = value else { fail malformed() }
+    let result: Vec<str> = []
+    for i in 0..items.len() { result.push(items[i].as_str() ?? fail malformed()) }
+    result
+}
+
+priv fn condition(value: std.json.Value) -> Cond fails { std.json.Bad } {
+    let (kind, data) = variant(value)?
+    match kind {
+        "present" => if data.as_bool() == .Some(true) { .Present } else { fail malformed() }
+        "absent" => if data.as_bool() == .Some(true) { .Absent } else { fail malformed() }
+        "equals" => .Equals(data.as_str() ?? fail malformed())
+        "prefix" => .Prefix(data.as_str() ?? fail malformed())
+        "oneOf" => .OneOf(strings(data)?)
+        "regex" => .Regex(data.as_str() ?? fail malformed())
+        _ => fail malformed()
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RouteMatch {
+    template: str,
+    @std.Json(omit_empty)
+    method: Option<str> = .None,
+}
+
+priv fn matcher(value: std.json.Value) -> Match fails { std.json.Bad } {
+    let (kind, data) = variant(value)?
+    match kind {
+        "all" | "anyOf" => {
+            let .List { items } = data else { fail malformed() }
+            let parts: Vec<Match> = []
+            for i in 0..items.len() { parts.push(matcher(items[i])?) }
+            if kind == "all" { .All(move parts) } else { .AnyOf(move parts) }
+        }
+        "not" => .Not([matcher(data)?])
+        "service" => .Service(strings(data)?)
+        "method" => .Method(strings(data)?)
+        "route" => {
+            let RouteMatch { template, method } = std.json.decode<RouteMatch>(data.encode())?
+            .Route { template, method }
+        }
+        "path" => {
+            let (op, pattern) = variant(data)?
+            let path = pattern.as_str() ?? fail malformed()
+            match op {
+                "exact" => .Path(move path)
+                "prefix" => .PathPrefix(move path)
+                "glob" => .PathGlob(move path)
+                _ => fail malformed()
+            }
+        }
+        "header" | "query" | "cookie" => {
+            if data.len() != 2 { fail malformed() }
+            let raw = data.get_view("name") ?? fail malformed()
+            let name = raw.as_str() ?? fail malformed()
+            let cond = condition(data.get_view("cond") ?? fail malformed())?
+            match kind {
+                "header" => .Header { name, cond }
+                "query" => .Query { name, cond }
+                _ => .Cookie { name, cond }
+            }
+        }
+        _ => fail malformed()
+    }
+}
+
+priv fn tagged(key: str, value: str) -> str { "{\"$key\":$value}" }
+
+priv fn condition_json(c: Cond) -> str {
+    match c {
+        .Present => tagged("present", "true")
+        .Absent => tagged("absent", "true")
+        .Equals(v) => tagged("equals", std.json.encode(v))
+        .Prefix(v) => tagged("prefix", std.json.encode(v))
+        .OneOf(v) => tagged("oneOf", std.json.encode(v))
+        .Regex(v) => tagged("regex", std.json.encode(v))
+    }
+}
+
+priv fn match_json(m: Match) -> str {
+    match m {
+        .All(parts) | .AnyOf(parts) => {
+            let items: Vec<str> = []
+            for p in parts { items.push(match_json(p)) }
+            tagged(if m is .All(_) { "all" } else { "anyOf" }, "[${std.text.join(items, ",")}]")
+        }
+        .Not(parts) => if parts.len() == 1 { tagged("not", match_json(parts[0])) } else { "null" }
+        .Service(names) => tagged("service", std.json.encode(names))
+        .Method(names) => tagged("method", std.json.encode(names))
+        .Route { template, method } => tagged("route", std.json.encode(RouteMatch { template: template.clone(), method: method.clone() }))
+        .Path(path) => tagged("path", tagged("exact", std.json.encode(path)))
+        .PathPrefix(path) => tagged("path", tagged("prefix", std.json.encode(path)))
+        .PathGlob(path) => tagged("path", tagged("glob", std.json.encode(path)))
+        .Header { name, cond } | .Query { name, cond } | .Cookie { name, cond } => {
+            let key = if m is .Header { .. } { "header" } else if m is .Query { .. } { "query" } else { "cookie" }
+            tagged(key, "{\"name\":${std.json.encode(name)},\"cond\":${condition_json(cond)}}")
+        }
+    }
+}
+
+impl std.Json for Match {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_raw_or_null(mut out, mut at, match_json(x)) }
+    fn from_json(bytes: [u8], mut at: u64) -> Match fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Match fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        matcher(value)?
+    }
+    fn absent() -> Match fails { std.json.Bad } { fail malformed() }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeclaredReads {
+    headers: Vec<str> = [],
+    query: Vec<str> = [],
+    cookies: Vec<str> = [],
+    @std.Json(rename: "responseHeaders")
+    response_headers: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Interest {
+    hooks: Hooks,
+    @std.Json(rename: "match")
+    matching: Option<Match> = .None,
+    reads: DeclaredReads = DeclaredReads {},
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Spec {
+    name: str,
+    interest: Interest,
+    @std.Json(rename: "timeoutMs")
+    timeout: Option<u64> = .None,
+    @std.Json(rename: "maxConcurrency")
+    limit: Option<u64> = .None,
+    @std.Json(rename: "onError")
+    policy: Option<str> = .None,
+}
+
+pub fn Registration.parse(text: str) -> Registration fails { std.json.Bad } {
+    let spec = std.json.decode<Spec>(text)?
+    let policy: OnError = match spec.policy ?? "failClosed" {
+        "failOpen" => .FailOpen
+        "failClosed" => .FailClosed
+        _ => fail malformed()
+    }
+    let reads = spec.interest.reads
+    Registration {
+        name: spec.name.clone(), hooks: spec.interest.hooks, matching: spec.interest.matching.clone() ?? .All([]),
+        reads: Reads { headers: reads.headers.clone(), query: reads.query.clone(), cookies: reads.cookies.clone(),
+            response_headers: reads.response_headers.clone() },
+        timeout_ms: spec.timeout ?? 5000, max_concurrency: spec.limit, on_error: policy,
+    }
+}

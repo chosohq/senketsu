@@ -1,0 +1,220 @@
+namespace senketsu
+
+priv fn middleware_admit(active: std.sync.Atomic<u64>, limit: Option<u64>) -> bool {
+    let count = active.load(.Acquire)
+    loop {
+        if limit is .Some(max) && count >= max { return false }
+        let (observed, acquired) = active.compare_exchange(count, count + 1, .AcqRel, .Acquire)
+        if acquired { return true }
+        count = observed
+    }
+}
+
+priv fn middleware_decision(entry: gateway.Registration, active: std.sync.Atomic<u64>, view: gateway.RequestView, ctx: Context)
+    -> (gateway.Decision, Context) needs { gateway.Middleware, std.tasks.Tasks, std.sys.Clock } fails { gateway.HookError } {
+    if !middleware_admit(active, entry.max_concurrency) { fail .Overloaded }
+    defer { let _ = active.fetch_sub(1, .AcqRel) }
+    let start = std.sys.Clock.now()
+    let (decision, staged) = try {
+        with_timeout(std.time.millis(entry.timeout_ms.to_i64())) {
+            let local = ctx.clone()
+            let answer = gateway.Middleware.on_request(entry.name, view, mut local)
+            (move answer, move local)
+        }
+    } catch { std.tasks.Timeout {} => fail .TimedOut }
+    if hook_expired(start, entry.timeout_ms) || std.tasks.scope_cancelled() { fail .TimedOut }
+    if staged.id() != ctx.id() { fail .Invalid }
+    (decision?, move staged)
+}
+
+priv fn middleware_request(chain: GatewayChain, mut run: MiddlewareRun, index: u64, req: http.Request,
+    mut headers: http.ClientHeaders, mut ctx: Context) -> Option<http.Response>
+    needs { gateway.Middleware, std.tasks.Tasks, std.sys.Clock } fails { gateway.HookError } {
+    let key = run.slots[index].entry
+    let entry = chain.entries[key]
+    let view = middleware_view(run.id, chain.plan, req, run.probe, ctx, entry.reads, entry.hooks)
+    let (decision, staged) = middleware_decision(entry, chain.active[key], view, ctx)?
+    match decision {
+        .Respond(rejection) => .Some(middleware_reply(rejection)?)
+        .Continue(changes) => {
+            middleware_fields(mut staged.fields, changes.fields)?
+            if !changes.edits.is_empty() {
+                let next = headers.clone()
+                middleware_edits(mut next, changes.edits)?
+                run.probe.headers = middleware_header_pairs(next)
+                run.probe.cookies = middleware_cookies(run.probe.headers)
+                headers = move next
+            }
+            run.slots[index].hooks = entry.hooks.without(changes.skip)
+            if staged.recording.is_none() { accept_attributes(mut staged.trace.gateway_attributes, changes.attributes) }
+            ctx = move staged
+            .None
+        }
+    }
+}
+
+priv fn middleware_requests(chain: GatewayChain, mut run: MiddlewareRun, req: http.Request, mut headers: http.ClientHeaders,
+    mut ctx: Context) -> Option<http.Response> needs { gateway.Middleware, std.tasks.Tasks, std.sys.Clock } {
+    for i in 0..run.slots.len() {
+        if std.tasks.scope_cancelled() { return .None }
+        let entry = chain.entries[run.slots[i].entry]
+        if entry.hooks.request {
+            run.slots[i].called = true
+            ctx.begin(Operation { service: ctx.trace.service.clone(), kind: "middleware", name: "middleware ${entry.name} request" })
+            let result = try middleware_request(chain, mut run, i, req, mut headers, mut ctx)
+            ctx.end(result.is_ok())
+            if result is .Err(error) {
+                ctx.log(ctx.trace.service.clone(), "middleware request failed: ${entry.name}")
+                if entry.on_error is .FailClosed {
+                    run.rejected_by = .Some(entry.name.clone())
+                    return .Some(middleware_failure(error))
+                }
+            } else if result is .Ok(.Some(reply)) {
+                run.rejected_by = .Some(entry.name.clone())
+                return .Some(reply.clone())
+            }
+        }
+        run.slots[i].passed = true
+        run.slots[i].fields = ctx.fields.clone()
+    }
+    .None
+}
+
+priv fn middleware_body(chain: GatewayChain, mut run: MiddlewareRun, ctx: Context, bytes: [u8], request: bool) needs { gateway.Middleware } {
+    if request { run.request_size = bytes.len() } else { run.response_size = bytes.len() }
+    let at: u64 = 0
+    loop {
+        let stop = std.num.min<u64>(at + 16384, bytes.len())
+        let end = stop == bytes.len()
+        for i in 0..run.slots.len() {
+            let hooks = run.slots[i].hooks
+            if !run.slots[i].passed || (request && !hooks.request_body) || (!request && !hooks.response_body) { continue }
+            run.slots[i].called = true
+            let local = ctx.clone()
+            local.fields = run.slots[i].fields.clone()
+            let name = chain.entries[run.slots[i].entry].name
+            if request { gateway.Middleware.on_request_body(name, run.id, bytes[at..stop], end, local) }
+            else { gateway.Middleware.on_response_body(name, run.id, bytes[at..stop], end, local) }
+        }
+        if end { break }
+        at = stop
+    }
+}
+
+priv fn middleware_response(entry: gateway.Registration, id: u64, ctx: Context, mut response: http.Response)
+    needs { gateway.Middleware, std.tasks.Tasks, std.sys.Clock } fails { gateway.HookError } {
+    let headers = middleware_headers(response.headers, false)?
+    if !response.content_type.is_empty() { headers.set("content-type", response.content_type) ?? fail .Invalid }
+    let view = gateway.ResponseView {
+        status: response.status, headers: middleware_read(middleware_header_pairs(headers), entry.reads.response_headers, true),
+    }
+    let start = std.sys.Clock.now()
+    let result = try {
+        with_timeout(std.time.millis(entry.timeout_ms.to_i64())) {
+            gateway.Middleware.on_response(entry.name, id, view, ctx)
+        }
+    } catch { std.tasks.Timeout {} => fail .TimedOut }
+    if hook_expired(start, entry.timeout_ms) || std.tasks.scope_cancelled() { fail .TimedOut }
+    let edits = result?
+    if edits.is_empty() { return }
+    middleware_edits(mut headers, edits)?
+    let lines: str = ""
+    let content_type: str = ""
+    for pair in headers.entries() {
+        let value = std.bytes.to_str(pair.value) ?? fail .Invalid
+        if pair.name.eq_ignore_ascii_case("content-type") { content_type = move value }
+        else { lines.push("${pair.name}: $value\r\n") }
+    }
+    response.headers = move lines
+    response.content_type = move content_type
+}
+
+priv fn middleware_responses(chain: GatewayChain, mut run: MiddlewareRun, mut ctx: Context, mut response: http.Response)
+    needs { gateway.Middleware, std.tasks.Tasks, std.sys.Clock } {
+    let i = run.slots.len()
+    while i > 0 {
+        i -= 1
+        if !run.slots[i].passed || !run.slots[i].hooks.response { continue }
+        run.slots[i].called = true
+        let entry = chain.entries[run.slots[i].entry]
+        ctx.begin(Operation { service: ctx.trace.service.clone(), kind: "middleware", name: "middleware ${entry.name} response" })
+        let local = ctx.clone()
+        local.fields = run.slots[i].fields.clone()
+        let result = try middleware_response(entry, run.id, local, mut response)
+        ctx.end(result.is_ok())
+        if result is .Err(error) {
+            let reason = if error is .TimedOut { "timed out" } else { "failed" }
+            ctx.log(ctx.trace.service.clone(), "middleware response $reason; edits dropped: ${entry.name}")
+        }
+    }
+}
+
+priv fn middleware_forward(chain: GatewayChain, mut run: MiddlewareRun, mut req: http.Request, mut ctx: Context,
+    headers: http.ClientHeaders) -> http.Response needs { gateway.Middleware, Application, std.sys.Clock } {
+    let original = req.head
+    let size = req.rx.len()
+    defer {
+        req.head = original
+        req.rx.truncate(size)
+    }
+    if !middleware_replace_headers(mut req, headers) {
+        run.rejected_by = .Some("gateway")
+        run.error = .Some("request headers too large")
+        return http.Response.status(431)
+    }
+    middleware_body(chain, mut run, ctx, req.body_bytes(), true)
+    if std.tasks.scope_cancelled() {
+        run.rejected_by = .Some("gateway")
+        run.error = .Some("cancelled")
+        return middleware_failure(.TimedOut)
+    }
+    let route = chain.plan.routes[req.route_id.to_u64()]
+    let fields = ctx.fields.clone()
+    let start = std.sys.Clock.now()
+    let response = forward_gateway(route.rule.service, mut req, mut ctx, route.destination)
+    run.upstream = .Some(std.u64.saturating_sub(std.sys.Clock.now(), start))
+    ctx.fields = move fields
+    response
+}
+
+priv fn hosted_request(chain: GatewayChain, mut req: http.Request, mut ctx: Context, cors: Option<http.CorsConfig>)
+    -> http.Response needs { gateway.Middleware, Application, Telemetry, std.tasks.Tasks, std.sys.Clock } {
+    let start = req.head.headers.off.to_u64()
+    let raw = req.rx.view_range(start, start + req.head.headers.len.to_u64())
+    let headers = middleware_headers(raw, true) ?? return gateway_finish(req, ctx.clone(), cors, http.Response.status(400))
+    let probe = middleware_probe(req, headers)
+    let slots: Vec<MiddlewareSlot> = []
+    for candidate in chain.selection.routes[req.route_id.to_u64()] {
+        if middleware_matches(candidate.residual, probe, chain.selection.patterns) {
+            slots.push(MiddlewareSlot { entry: candidate.entry, hooks: chain.entries[candidate.entry].hooks })
+        }
+    }
+    let run = MiddlewareRun { id: std.sync.next_unique_id(), slots, probe }
+    let done = false
+    defer { if !done { finish_called(chain, run.id, run.slots) } }
+    let early = middleware_requests(chain, mut run, req, mut headers, mut ctx)
+    if std.tasks.scope_cancelled() { return gateway_finish(req, ctx.clone(), cors, middleware_failure(.TimedOut)) }
+    let response = early ?? middleware_forward(chain, mut run, mut req, mut ctx, headers)
+    if std.tasks.scope_cancelled() && run.upstream.is_none() { return gateway_finish(req, ctx.clone(), cors, move response) }
+    middleware_responses(chain, mut run, mut ctx, mut response)
+    if req.method() == .Head || response.status == 204 || response.status == 205 || response.status == 304 {
+        middleware_body(chain, mut run, ctx, b"", false)
+    } else { middleware_body(chain, mut run, ctx, response.body.as_bytes(), false) }
+    let answer = gateway_finish(req, ctx.clone(), cors, move response)
+    schedule_completion(chain, run, req, ctx, answer.status)
+    done = true
+    answer
+}
+
+pub layer Gateway.Hosted(chain: GatewayChain): http.App
+    needs { Application, Telemetry, gateway.Middleware, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let index = resolve_gateway(mut req, chain.plan.router, chain.plan.routes) catch { err => return err.answer.clone() }
+        let route = chain.plan.routes[index]
+        let (ctx, cors) = gateway_start(route.rule.service, req, route.destination, chain.plan.policy,
+            chain.plan.recording[route.owner]) catch { err => return err.answer.clone() }
+        hosted_request(chain, mut req, mut ctx, cors)
+    }
+}
