@@ -108,6 +108,8 @@ and [Cloud Storage behavior](../../providers/bridge/gcpprovider/README.md#object
 | `put_with_attrs(key, bytes, headers, true)` | `create-with-attrs` | Atomic create-only upload, `.Exists` on failed create precondition. |
 | `put_with_attrs(key, bytes, headers)` | `put-with-attrs` | Unconditional replacement, including metadata. |
 | `put_if_match(key, bytes, revision, headers)` | `put-if-match` | Replace if the live content revision matches. Omitted headers use defaults, not the old headers. |
+| `put_stream_with_attrs(key, size, headers, if_absent) { … }` | `create-with-attrs` or `put-with-attrs` | Validate headers before reading any chunks, then send the complete body once. |
+| `put_stream_if_match(key, size, revision, headers) { … }` | `put-if-match` | Same exact-length producer contract, conditioned on the given live revision. |
 | `replace_metadata_if_match(key, metadata, revision)` | `replace-metadata-if-match` | Replace the custom map on matching live content. An empty map clears it. |
 | `delete_if_match(key, revision)` | `delete-if-match` | Conditionally delete the live key, not a specific archive. |
 
@@ -119,13 +121,32 @@ an empty `version` on unversioned buckets. Historical availability depends
 on provider versioning and retention; the SDK does not configure either.
 
 `CloudHeaders` defaults to `application/octet-stream`, an empty cache
-directive and empty `Map<str, str>`. Use at most 32 metadata pairs and 2,048
-bytes of keys plus values. Names match `[a-z]([a-z0-9-]{0,61}[a-z0-9])?`.
-Header values, including metadata values, use printable ASCII up to 512 bytes
-each, without outer spaces. Range lengths are 1–4,194,304 bytes; the exclusive
+directive and empty `Map<str, str>`. Content type and cache control use
+printable ASCII up to 512 bytes each, without outer spaces. Range lengths are 1–4,194,304 bytes; the exclusive
 end must fit a signed 64-bit integer. Full reads and writes retain the 4 MiB
 limit. Ignored or inconsistent provider ranges fail rather than returning a
 different part of the object.
+
+Custom keys match `[a-z0-9][a-z0-9_-]*`. Values use printable ASCII including
+outer spaces and can be empty. `headers.with_metadata([("a-b_c9", " x ")])`
+adds pairs, replacing earlier values for the same names. The SDK counts the
+final keys and values in bytes: 2,048 for S3, 8,192 for GCS. The revision
+prefix identifies the provider for matched writes and attribute reads. For
+unconditional uploads and creates the portable limit is 2,048 unless you
+declare `senketsu.CloudBucket { name: "files", provider: .Some(.Gcs) }`.
+The provider field checks metadata operations against the expected family;
+it does not select a new endpoint or authorize a different bucket.
+
+**Adapter compatibility:** `CloudObjectProvider.decode_mutation(action, body)`
+decodes the four native attribute-write actions after authorization. Pass the
+operator-bound provider and action, not a value from the JSON body. The
+decoder rejects duplicate decoded names, unknown fields, malformed payloads
+and mismatched conditions. It does not supply authentication or cloud I/O.
+The [existing Go bridge](../../providers/bridge/contract/objects.go) still
+restricts keys to `[a-z]([a-z0-9-]{0,61}[a-z0-9])?`, 32 pairs and 2,048
+bytes total, with 512-byte values and no outer spaces. It will refuse valid
+native forms such as `a-b_c9`. The SDK transmits the exact map, surfaces
+that refusal and never retries with rewritten keys or a different backend.
 
 ## Messages
 
@@ -178,5 +199,7 @@ also return `.Unavailable`. Other statuses and malformed envelopes return
 or provider diagnostics.
 
 Run `BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native sdk/cloud/`
-after `blood pkg fetch`. The tests use `http.Client.Stub` only; no bridge,
-cloud credentials or network access are required for the tests.
+after `blood pkg fetch`. No credentials or network access are required for
+those tests. `blood --frozen test examples/fixtures/object_metadata_tests.blood`
+also exercises the SDK over loopback with a native test adapter backed by a
+temporary versioned file bucket, not a live provider.
