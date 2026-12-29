@@ -150,7 +150,7 @@ bash tests/managed.sh
 bash tests/recovery.sh
 bash tests/staging.sh
 bash tests/chart.sh
-bash tests/acme.sh
+~/.local/share/senketsu/blood-0.0.25/blood --frozen run --dev acmecheck.main
 ```
 
 `verify` runs the [framework safety proofs](docs/verification.md) without Docker. It checks a completed, exact Blood proof against every inventoried rule. This measures coverage of finite models, not line coverage or proof of the deployed implementation.

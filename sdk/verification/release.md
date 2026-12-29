@@ -17,7 +17,9 @@ parsers, arbitrary inputs, timings or workloads. SDK profile, workload packaging
 broker and storage primitives have separate inventories; this one covers their release wiring.
 
 The model calls Senketsu’s target and security validation, database URL parser, secret lookup,
-catalog validation and workload loader on overlapping cases. The remaining decisions are explicit
+catalog validation, workload loader and the ACME fixture’s evidence checks on overlapping cases.
+For ACME it varies the TLS response, issuer availability, issue count, stored and served identities,
+process continuity and issuer and cache events. The remaining decisions are explicit
 Blood abstractions of the cited Bash, SQL, Python, proxy, Compose, Helm and Terraform inputs.
 No model reads this checkout or invokes those interpreters. Their own integration tests are
 still needed to detect drift, including merges of overlays and actual schema validation.
@@ -143,6 +145,9 @@ not automated release gates. A successful preview, startup or smoke run is not t
 | release-acme-exposure | deploy/acme/compose.yaml:11 | Only the opt-in public overlay publishes 80 and 443 for HTTP-01 and HTTPS; the edge remains loopback-published. |
 | release-acme-hops | deploy/acme/Caddyfile:21 | Public forwarding requires a trusted external client and re-encrypts to the authenticated api.internal edge with a separate client identity. |
 | release-acme-state | deploy/acme/compose.yaml:31 | ACME account and certificate state persists through restart in volumes separated by project and issuer mode. |
+| release-acme-refusal | sdk/cmd/acmecheck/main.blood:201 | Only the TLS certificate-required alert counts as anonymous rejection; a successful connection, network error or HTTP failure does not. |
+| release-acme-reuse | sdk/cmd/acmecheck/main.blood:205 | The first authenticated leaf served after restart must match storage and the original nonempty serial while issuance is paused with exactly one certificate issued. |
+| release-acme-rotation | sdk/cmd/acmecheck/main.blood:209 | Rotation requires distinct nonempty serials issued in order by the local CA, successful renewal and subsequent cache replacement in the same running Caddy process. |
 | release-chart-inputs | deploy/chart/values.schema.json:4 | The chart rejects missing required or unknown fields and ill-typed or malformed names, hosts, images and IPv4 CIDRs, including a zero prefix length. |
 | release-chart-platform | deploy/chart/Chart.yaml:6 | The native-sidecar chart requires Kubernetes 1.33 or later and selects Linux amd64 nodes. |
 | release-chart-target | deploy/chart/values.schema.json:141 | Shared Helm self-hosting forbids cloud inputs; cloud targets require bridge and named bindings with AWS role and region or GCP service account and optional signer, never mixed identities. |

@@ -27,4 +27,11 @@ To return to private mode, `stop` with the current settings, remove public DNS/r
 
 ## Offline check
 
-`bash tests/acme.sh` checks both directory selections without network access, then runs Caddy with [Pebble](https://github.com/letsencrypt/pebble), a disposable local ACME server. The test uses a test CA, short validity and faster renewal checks. It verifies HTTP-01, both mTLS hops, anonymous rejection, certificate reuse across restart and automatic replacement without another restart. It does not request a public certificate, validate a site's DNS or exercise the real CA's rate limits.
+From the repository root, run `bin/senketsu setup`, then `blood --frozen run --dev acmecheck.main`. If setup installed Blood outside `PATH`, use `~/.local/share/senketsu/blood-0.0.25/blood` for `blood`. This replaces `bash tests/acme.sh`. The [driver](../../sdk/cmd/acmecheck/main.blood) needs a local Linux Docker Engine with Compose, access to its internal bridge from the host, OpenSSL 3 and curl 7.88+ with OpenSSL.
+
+The driver checks the staging and production launcher offline. It then runs two independent trials with [Pebble](https://github.com/letsencrypt/pebble), disposable identities and no published ports. Both require HTTP-01, both mTLS hops and a TLS certificate-required alert for anonymous requests.
+
+- **Restart:** Caddy uses the normal 10-minute check interval. The fixture’s 20-minute certificate outlasts the test but falls inside CertMagic’s [five-interval renewal threshold](https://github.com/caddyserver/certmagic/blob/v0.25.6/certificates.go#L176-L186) on restart. With Pebble paused, the first authenticated response after restart must match the original serial and the certificate in `/data`. Only then does the driver resume Pebble and require a new certificate without another restart.
+- **Periodic renewal:** a fresh issuer, volume and Caddy process use the original 48-second lifetime and two-second maintenance interval. The process must replace its certificate without a restart. Pebble’s suggested renewal window can span nearly that entire lifetime, so the timing of this rotation cannot decide the restart assertion.
+
+Both trials check the served serials against Pebble issuance and Caddy renewal and cache replacement events. Neither contacts a public CA, validates a site's DNS nor exercises public rate limits or a managed cloud load balancer.
