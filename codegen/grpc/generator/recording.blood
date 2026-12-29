@@ -1,0 +1,186 @@
+namespace rpcgen
+
+priv const ANNOTATIONS: str = "encore/annotations.proto"
+priv const DECLARATION: str = """
+    syntax = "proto3";
+    package encore;
+    import "google/protobuf/descriptor.proto";
+    extend google.protobuf.MethodOptions {
+        optional bool sensitive = 50002;
+    }
+"""
+
+priv fn annotation_declaration(s: Source) -> bool fails { Invalid } {
+    let reference = Source { path: ANNOTATIONS, text: DECLARATION }
+    let i: u64 = 0
+    let j: u64 = 0
+    while true {
+        let at = trivia(s, i)?
+        let expected = trivia(reference, j)?
+        let word = token(s, mut i)?
+        if word != token(reference, mut j)? { return false }
+        if word == "\"" && s.text[at + 1..i - 1] != reference.text[expected + 1..j - 1] { return false }
+        if word.is_empty() { return true }
+    }
+    false
+}
+
+priv fn visible_annotation(schema: proto.gen.Schema, from_file: str) -> bool {
+    let pending: Vec<str> = [from_file.clone()]
+    let visited: Set<str> = Set.new()
+    while !pending.is_empty() {
+        let path = pending.pop() ?? break
+        if !visited.insert(path.clone()) { continue }
+        for file in schema.files {
+            if file.path != path { continue }
+            for dep in file.imports {
+                if path != from_file && !dep.public { continue }
+                if dep.path == ANNOTATIONS { return true }
+                pending.push(dep.path.clone())
+            }
+            break
+        }
+    }
+    false
+}
+
+priv struct Edge {
+    priv tag: u32
+    priv marked: bool
+    priv omit: bool = true
+    priv map: bool = false
+    priv child: str = ""
+}
+
+priv struct Sensitivity {
+    priv methods: Set<str> = Set.new()
+    priv messages: Map<str, Vec<Edge>> = Map.new()
+    priv reaches: Set<str> = Set.new()
+}
+
+priv fn edge(field: proto.gen.Field, marks: Marks, mut seen: u64) -> Edge {
+    let annotation = marks.fields.get_cloned(field.span.offset)
+    if annotation.is_some() { seen += 1 }
+    let step = Edge { tag: field.number, marked: annotation == .Some(true), map: field.typ is .Map }
+    let typ = match field.typ {
+        .Plain { typ } => typ.clone(),
+        .Map { value, .. } => value.clone(),
+    }
+    if typ is .Message { name } { step.child = name.clone() }
+    if !step.map && typ is .Scalar { scalar } { step.omit = !(scalar is .String | .Bytes) }
+    step
+}
+
+priv fn sensitivity(inputs: Inputs, schema: proto.gen.Schema) -> Sensitivity fails { Invalid } {
+    let policy = Sensitivity {}
+    let parents: Map<str, Vec<str>> = Map.new()
+    let pending: Vec<str> = []
+    for file in schema.files {
+        let marks = inputs.marks.get_view(file.path) ?? fail Invalid { reason: "missing option index" }
+        let seen: u64 = 0
+        if !marks.methods.is_empty() {
+            for service in file.services {
+                for method in service.methods {
+                    let .Some(mark) = marks.methods.get_cloned(method.span.offset) else { continue }
+                    if !inputs.annotations || !visible_annotation(schema, file.path) {
+                        let s = inputs.originals.get_view(file.path) ?? fail Invalid { reason: "missing source" }
+                        fail source_error(s, method.span.offset, "encore.sensitive requires an import of $ANNOTATIONS")
+                    }
+                    seen += 1
+                    if mark { let _ = policy.methods.insert("/${service.full_name}/${method.name}") }
+                }
+            }
+        }
+        for msg in file.messages {
+            let edges: Vec<Edge> = []
+            for member in msg.members {
+                match member {
+                    .Field { field } => edges.push(edge(field, marks, mut seen)),
+                    .Oneof { oneof } => for field in oneof.fields { edges.push(edge(field, marks, mut seen)) },
+                }
+            }
+            for e in edges {
+                if e.marked {
+                    if policy.reaches.insert(msg.full_name.clone()) { pending.push(msg.full_name.clone()) }
+                } else if !e.child.is_empty() {
+                    let refs = parents.remove(e.child) ?? []
+                    refs.push(msg.full_name.clone())
+                    parents.insert(e.child.clone(), move refs)
+                }
+            }
+            policy.messages.insert(msg.full_name.clone(), move edges)
+        }
+        if seen != marks.fields.len() + marks.methods.len() {
+            fail Invalid { reason: "${file.path}: sensitivity option outside a field or RPC" }
+        }
+    }
+    while !pending.is_empty() {
+        let name = pending.pop() ?? break
+        let .Some(refs) = parents.get_view(name) else { continue }
+        for ref in refs {
+            if policy.reaches.insert(ref.clone()) { pending.push(ref.clone()) }
+        }
+    }
+    policy
+}
+
+@derive(std.Json)
+priv struct ProtoPath {
+    priv numbers: Vec<u32>
+    priv leaves_out: bool
+}
+
+@derive(std.Json)
+priv struct Rule {
+    priv path: str
+    priv sensitive: bool
+    priv client_streaming: bool
+    priv server_streaming: bool
+    priv request: Vec<ProtoPath> = []
+    priv response: Vec<ProtoPath> = []
+}
+
+priv fn collect_paths(policy: Sensitivity, name: str, mut stack: Vec<str>, mut path: Vec<u32>,
+    mut paths: Vec<ProtoPath>, mut budget: u64) fails { Invalid } {
+    if !policy.reaches.contains(name) { return }
+    let edges = policy.messages.get_view(name) ?? fail Invalid { reason: "missing message in recording index" }
+    stack.push(name.clone())
+    for e in edges {
+        if budget == 0 || path.len() > 256 { fail Invalid { reason: "recording policy exceeds projection limits" } }
+        budget -= 1
+        if !e.marked && !policy.reaches.contains(e.child) { continue }
+        let n = path.len()
+        path.push(e.tag)
+        if e.marked || stack.contains(e.child) {
+            if paths.len() >= 4096 { fail Invalid { reason: "too many sensitive paths" } }
+            paths.push(ProtoPath { numbers: path.clone(), leaves_out: e.omit })
+        } else {
+            if e.map { path.push(2) }
+            collect_paths(policy, e.child, mut stack, mut path, mut paths, mut budget)?
+        }
+        path.truncate(n)
+    }
+    stack.truncate(stack.len() - 1)
+}
+
+priv fn recording_rules(policy: Sensitivity, routes: [Method]) -> Vec<Rule> fails { Invalid } {
+    let rules: Vec<Rule> = []
+    let stack: Vec<str> = []
+    let path: Vec<u32> = []
+    let budget: u64 = 1_048_576
+    let size: u64 = 0
+    for route in routes {
+        let rule = Rule {
+            path: route.path.clone(), sensitive: policy.methods.contains(route.path),
+            client_streaming: route.client_streaming ?? false, server_streaming: route.server_streaming ?? false,
+        }
+        if !rule.sensitive {
+            collect_paths(policy, route.input, mut stack, mut path, mut rule.request, mut budget)?
+            collect_paths(policy, route.output, mut stack, mut path, mut rule.response, mut budget)?
+        }
+        size += std.json.encode(rule).len() + 1
+        if size >= 4_194_304 { fail Invalid { reason: "recording policy exceeds 4 MiB" } }
+        rules.push(move rule)
+    }
+    rules
+}

@@ -1,0 +1,149 @@
+namespace rpcapp
+
+priv fn order() -> audit.v1.Order fails { proto.Error } {
+    let card = audit.v1.Card { card_number: "canary-card", holder: "Ada" }
+    let msg = audit.v1.Order {
+        cards: [card.clone(), card.clone()],
+        by_name: [audit.v1.Order_ByNameEntry { key: "default", value: .Some(card.clone()) }],
+        secrets: [audit.v1.Order_SecretsEntry { key: "canary-key", value: "canary-value" }],
+        api_key: "canary-api-key", payment: .Some(.Voucher("canary-voucher")), primary: .Some(card.clone()),
+        visible: "public-field", codes: [333, 444], pin: 12345, pin64: 67890, private_bytes: std.bytes.of_str("canary-bytes"),
+    }
+    let encoded = msg.encode()
+    encoded.push_bytes(b"\x98\x06\x4d")
+    audit.v1.Order.decode(encoded, proto.Options.standard())?
+}
+
+priv fn mode(name: str) -> rpcchannel.Options { rpcchannel.Options.new().header("x-mode", name) }
+
+priv fn recorded(c: audit.v1.OrdersCalls, pool: rpcchannel.Pool, msg: audit.v1.Order, state: std.sync.Mutex<senketsu.GrpcSession>)
+    needs { rpcchannel.Transport, std.sys.Clock } fails { rpcchannel.CallError } {
+    provide { rpcchannel.Recording.Sdk(state) } { calls(c, pool, msg, state)? }
+}
+
+priv fn calls(c: audit.v1.OrdersCalls, pool: rpcchannel.Pool, msg: audit.v1.Order, state: std.sync.Mutex<senketsu.GrpcSession>)
+    needs { rpcchannel.Transport, std.sys.Clock } fails { rpcchannel.CallError } {
+    let one = c.buy(pool, msg, mode("buy").header("X-Hide", "canary-request"))?
+    assert one.value.encode() == msg.encode()
+    assert one.info.headers.get("x-hide") == .Some("canary-headers")
+    assert one.info.trailers.get_bin("x-secret-bin") == .Some(std.bytes.of_str("canary-binary"))
+    assert c.login(pool, msg, mode("login"))?.value.encode() == msg.encode()
+    let .Err(denied) = (try c.buy(pool, msg, mode("denied"))) else { assert false; return }
+    assert denied.code is .PermissionDenied && denied.status == 403 && !denied.message.contains("canary")
+    assert denied.info.headers.fields.is_empty() && denied.info.trailers.fields.is_empty() && denied.grpc_details.is_empty()
+    for failure in ["malformed", "multiple", "missing", "invalid", "duplicate", "nonterminal", "proxy", "reset"] {
+        let .Err(err) = (try c.buy(pool, msg, mode(failure))) else { assert false; return }
+        assert !err.message.contains("canary") && err.grpc_details.is_empty()
+        assert err.info.headers.fields.is_empty() && err.info.trailers.fields.is_empty()
+    }
+    assert c.buy(pool, msg, mode("retry"))?.value.encode() == msg.encode()
+    let late = c.list(pool, msg, mode("late"))?
+    defer late.close()
+    assert late.message()? == .Some(msg.clone())
+    assert state.with({ s => s.active() }) == 1
+    assert late.next() is .Some(.Err(rpcchannel.CallError { code: .Unavailable, .. }))
+    assert late.message()? is .None && state.with({ s => s.active() }) == 0
+    let list = c.list(pool, msg, mode("list"))?
+    defer list.close()
+    assert list.message()? == .Some(msg.clone())
+    let upload = c.count(pool, mode("count"))?
+    defer upload.close()
+    upload.send(msg)?
+    upload.send(msg)?
+    upload.finish()?
+    assert upload.recv()?.value.encode() == msg.encode()
+    assert state.with({ s => s.active() }) == 1
+    assert list.message()? == .Some(msg.clone()) && list.message()? is .None
+    let chat = c.chat(pool, mode("chat"))?
+    defer chat.close()
+    chat.send(msg)?
+    chat.finish()?
+    assert chat.message()? == .Some(msg.clone()) && chat.message()? is .None
+    for expired in [false, true] {
+        let stream = c.list(pool, msg, mode("held").timeout_ms(if expired { 200 } else { 5_000 }))?
+        defer stream.close()
+        assert stream.message()? == .Some(msg.clone())
+        if expired { std.sys.Clock.sleep(std.time.millis(250)) }
+        assert state.with({ s => s.active() }) == 1
+    }
+    let polled = c.list(pool, msg, mode("held").timeout_ms(200))?
+    defer polled.close()
+    assert polled.message()? == .Some(msg.clone())
+    assert (try polled.message()) is .Err(rpcchannel.CallError { code: .DeadlineExceeded, .. })
+    assert polled.message()? is .None
+    assert c.buy(pool, msg, mode("recovery"))?.value.encode() == msg.encode()
+    let explicit = mode("explicit").header("traceparent", "00-33333333333333333333333333333333-4444444444444444-01")
+    assert c.buy(pool, msg, explicit)?.value.encode() == msg.encode()
+    assert state.with({ s => s.active() }) == 0
+}
+
+priv fn exercise(port: u16, otlp: u16, inventory: str) -> bool
+    needs { std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Fs, rpcchannel.Transport,
+        senketsu.Telemetry, senketsu.TraceExport, http.Client, Capture }
+    fails { senketsu.redaction.InvalidGrpc, senketsu.CallError, std.os.Errno, senketsu.FieldError,
+        proto.Error, rpcchannel.CallError, otel.Error, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let plan = senketsu.Catalog { app: "shop", services: [
+        senketsu.Service { name: "portal", calls: ["orders"] }, senketsu.Service { name: "orders" },
+    ] }
+    let peer = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_ORDERS", "http://127.0.0.1:$port")
+        plan.resolve("portal", "orders")?
+    }
+    let ctx = senketsu.Context.start(senketsu.RequestInfo { service: "portal", method: "POST", pattern: "/checkout" })?
+    let field: senketsu.RequestField<str> = senketsu.RequestField { name: "tenant" }
+    field.set(mut ctx, "canary-tenant")?
+    let redact = senketsu.redaction.Redactor.from_grpc(inventory, senketsu.redaction.GrpcOptions {
+        request_headers: ["X-HIDE"], response_headers: ["x-hide"], redacted_headers: ["x-secret-BIN"],
+    })?
+    let msg = order()?
+    let state = std.sync.Mutex.new(senketsu.GrpcSession.new(move ctx, peer, move redact))
+    let pool = rpcchannel.Pool.new(rpcchannel.Policy { allow_http: true, allow_private: true })
+    defer pool.close()
+    let client = rpcchannel.Client.new(peer.grpc_base()).header("authorization", "canary-auth")
+        .header("x-secret-bin", std.enc.base64_str("canary-binary", .Standard)).header("x-hide", "canary-request")
+        .header("x-open", "visible").header("x-senketsu-meta-ctx-tenant", "forged")
+    let c = audit.v1.OrdersCalls { client }
+    let result = try recorded(c, pool, msg, state)
+    let completed = state.into_inner().context()
+    result?
+    senketsu.Telemetry.record(completed.finish(200))
+    let journal = senketsu.Telemetry.recent()
+    std.sys.write_text("saved.json", journal)?
+    let disk = std.sys.Fs.read_text("saved.json")?
+    assert disk == journal && !disk.contains("canary") && !disk.contains(std.enc.base64_str("canary-binary", .StandardNoPad))
+    let rows = std.json.decode<Vec<senketsu.Trace>>(disk)?
+    assert rows.len() == 1
+    let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig {
+        endpoint: "http://127.0.0.1:$otlp/v1/traces", max_retries: 0,
+    })
+    let stats = senketsu.TraceExport.flush(mut exporter)?
+    assert stats.exported == rows[0].spans.len()
+    verify(rows[0], msg, Capture.seen(), Capture.batches())?
+    std.sys.Stdio.write_out("Verified ${rows[0].spans.len() - 1} RPC spans, ${Capture.seen().len()} calls, one h2c session, journal and live OTLP\n")?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, rpcchannel.Transport, CaptureLocal, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        senketsu.Telemetry.Local, senketsu.Telemetry.Otlp(otel.Resource.empty(), otel.BatchConfig.default()) } {
+        let inventory = std.sys.Fs.read_text(std.sys.Env.arg(0) ?? "") ?? return 2
+        let listener = http.listen_on(http.LOOPBACK, 0) ?? return 3
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) ?? return 3
+        let target = http.listen_on(http.LOOPBACK, 0) ?? return 4
+        defer std.sys.Net.close_quiet(move target)
+        let otlp = std.sys.Net.local_port(target) ?? return 4
+        let stop = std.sync.Atomic.new(false)
+        let ok = scope {
+            let receiver = fork { provide { Receiver } { collector(target, stop) } }
+            let server = fork { peer(listener) ?? false }
+            let passed = exercise(port, otlp, inventory) ?? false
+            stop.store(true, .Release)
+            let exported = receiver.join_ok()
+            let served = server.join_ok()
+            passed && exported && served
+        }
+        if ok { 0 } else { 1 }
+    }
+}

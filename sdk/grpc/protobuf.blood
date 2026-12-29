@@ -1,0 +1,110 @@
+namespace senketsu.redaction
+
+priv const MAX_MESSAGE: u64 = 65_536
+
+@derive(std.Json)
+priv struct ProtoPath {
+    priv numbers: Vec<u32>
+    priv leaves_out: bool
+}
+
+priv struct Node {
+    priv children: Map<u32, u64> = Map.new()
+    priv terminal: Option<bool> = .None
+}
+
+priv fn compile_paths(paths: [ProtoPath]) -> Vec<Node> fails { InvalidGrpc } {
+    if paths.len > 4096 { fail .Policy }
+    let nodes: Vec<Node> = [Node {}]
+    for path in paths {
+        if path.numbers.len() > 257 { fail .Policy }
+        let at: u64 = 0
+        for tag in path.numbers {
+            if tag == 0 || tag > 536_870_911 { fail .Policy }
+            if nodes[at].children.get_cloned(tag) is .Some(child) {
+                at = child
+            } else {
+                let next = nodes.len()
+                if next >= 65_536 { fail .Policy }
+                nodes[at].children.insert(tag, next)
+                nodes.push(Node {})
+                at = next
+            }
+        }
+        nodes[at].terminal = .Some(path.leaves_out || nodes[at].terminal == .Some(true))
+    }
+    nodes
+}
+
+@derive(Copy, Eq, Show)
+pub enum WithholdReason { Compressed, Malformed, Unrecognized, TooLarge, Streaming }
+
+pub fn WithholdReason.as_str(why: WithholdReason) -> str {
+    match why {
+        .Compressed => "compressed",
+        .Malformed => "malformed",
+        .Unrecognized => "unrecognized",
+        .TooLarge => "too_large",
+        .Streaming => "streaming",
+    }
+}
+
+@derive(Eq)
+pub enum Payload {
+    Nothing,
+    Content { body: Vec<u8>, truncated: bool },
+    Withheld(WithholdReason),
+}
+
+priv fn project(nodes: [Node], at: u64, data: [u8], depth: u64) -> Vec<u8> fails { WithholdReason } {
+    if depth > 256 { fail .Malformed }
+    let whole = nodes[at].terminal.is_some()
+    let out = proto.Writer.new()
+    if whole { out.raw(b"[REDACTED]") }
+    let reader = proto.Reader.new(data, proto.Options.standard()) ?? fail .Malformed
+    while (reader.next(data) ?? fail .Malformed) is .Some(field) {
+        let wire = field.wire()
+        if wire is .StartGroup | .EndGroup { fail .Malformed }
+        if whole { continue }
+        let raw = field.raw(data)
+        let .Some(child) = nodes[at].children.get_cloned(field.number()) else {
+            out.raw(raw)
+            continue
+        }
+        let key_end: u64 = 1
+        while raw[key_end - 1] >= 128 { key_end += 1 }
+        if nodes[child].terminal is .Some(omit) {
+            if wire is .LengthDelimited && omit { continue }
+            out.raw(raw[..key_end])
+            match wire {
+                .Varint => out.raw(b"\x00"),
+                .Fixed32 => out.raw(b"\x00\x00\x00\x00"),
+                .Fixed64 => out.raw(b"\x00\x00\x00\x00\x00\x00\x00\x00"),
+                .LengthDelimited => out.raw(b"\x0a[REDACTED]"),
+                _ => fail .Malformed,
+            }
+        } else {
+            if !(wire is .LengthDelimited) { fail .Malformed }
+            let bytes = field.payload(data)
+            let nested = project(nodes, child, bytes, depth + 1)?
+            if nested.len() == bytes.len {
+                out.raw(raw[..raw.len - bytes.len])
+            } else {
+                out.raw(raw[..key_end])
+                out.raw_varint(nested.len())
+            }
+            out.raw(nested)
+        }
+        if out.len() > MAX_MESSAGE { fail .TooLarge }
+    }
+    if out.len() > MAX_MESSAGE { fail .TooLarge }
+    out.finish()
+}
+
+priv fn binary(nodes: [Node], streaming: bool, data: [u8]) -> Payload {
+    if nodes.is_empty() { return .Nothing }
+    if streaming { return .Withheld(.Streaming) }
+    if data.len > MAX_MESSAGE { return .Withheld(.TooLarge) }
+    let body = project(nodes, 0, data, 0) catch { why => return .Withheld(why) }
+    .Content { body, truncated: false }
+}

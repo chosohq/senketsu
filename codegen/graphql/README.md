@@ -13,9 +13,11 @@ Arguments: `SCHEMA OPERATIONS NAMESPACE OUTPUT.blood [PATH]`. Pick a distinct
 namespace inside the caller's package and a dedicated output file in an
 existing directory. The optional last argument is a fixed path such as
 `/internal/graphql` (default `/graphql`), never an origin. Generation replaces
-the output atomically after validation. It uses Bun 1.5.0 to install the locked
-GraphQL.js parser with lifecycle scripts disabled, then runs the generator
-without auto-install. Neither Bun nor GraphQL.js ships with the client.
+the output atomically after validation. The Blood generator calls the existing
+locked GraphQL.js validator and type emitter under Bun 1.5.0 (no lifecycle
+scripts or auto-install), then compiles the recording schema. Neither Bun nor
+GraphQL.js ships with the client. [Recording](recording.md) is opt-in and
+never changes the request or the result.
 
 Use [manifest selection](sources.md) for caller-relative files, directories,
 globs, arrays or maps by GraphQL API name. For example,

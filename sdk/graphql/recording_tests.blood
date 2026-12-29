@@ -1,0 +1,145 @@
+namespace senketsu
+
+priv const GQL_GOOD: str = r#"{"data":{"result":{"title":"visible-result","hidden":"canary-response","children":[null,{"title":"visible-child","hidden":"canary-child"}]}}}"#
+priv const GQL_PARTIAL: str = r#"{"data":{"edited":{"title":"visible-edit","hidden":"canary-edit"}},"errors":[{"message":"canary-error","extensions":{"code":"NOT_FOUND","context":"canary-context"}}],"extensions":{"debug":"canary-debug"}}"#
+
+priv fn gql_catalog() -> Catalog {
+    let policy = senketsu.graphql_probe.recording().policy("catalog")
+    policy.endpoints.append_cloned(senketsu.graphql_admin.recording().policy("catalog").endpoints)
+    Catalog { app: "shop", services: [
+        Service { name: "portal", calls: ["catalog"] },
+        Service { name: "catalog", recording: .Some(move policy), routes: [
+            Route { method: "POST", path: "/graphql", public: true },
+            Route { method: "POST", path: "/admin", public: true },
+        ] },
+    ] }
+}
+
+priv fn gql_input(note: str) -> senketsu.graphql_probe.InputSearch {
+    senketsu.graphql_probe.InputSearch { note: note.clone(), pin: "canary-pin",
+        more: .Some([senketsu.graphql_probe.InputSearch { note: "visible-more", pin: "canary-nested" }]) }
+}
+
+priv fn gql_variables(note: str) -> senketsu.graphql_probe.FindVariables {
+    senketsu.graphql_probe.FindVariables { needle: "canary-token", filter: gql_input(note) }
+}
+
+priv fn gql_reply(request: str) -> str {
+    if request.contains("admin-wire") { return r#"{"data":{"private":"canary-admin","title":"admin-visible"}}"# }
+    if !request.contains("canary-pin") || !request.contains("canary-nested") { return "" }
+    if request.contains("canary-literal") && request.contains("mutation Edit") { return GQL_PARTIAL }
+    if !request.contains("canary-token") || !request.contains("fragment Fields") { return "" }
+    if request.contains("broken") { return r#"{"data": "canary-malformed""# }
+    if request.contains("duplicate") {
+        return r#"{"data":{"result":{"title":"canary-duplicate","ti\u0074le":"second","hidden":"canary-secret"}}}"#
+    }
+    GQL_GOOD
+}
+
+priv layer GraphqlRecordingServer: Application needs { std.sys.Clock } {
+    fn handle(service: str, req: http.Request, mut ctx: Context) -> http.Response {
+        let config = if std.bytes.eq(req.path(), "/admin") { senketsu.graphql_admin.recording() }
+            else { senketsu.graphql_probe.recording() }
+        let input = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+        let exchange = config.request(mut ctx, req.body_bytes())
+        ctx.log(service, "canary-log")
+        let reply = gql_reply(input)
+        exchange.response(mut ctx, reply)
+        http.Response.ok(move reply)
+    }
+}
+
+priv layer GraphqlCollector: http.App {
+    fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.add(.Post, "/traces", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let body = req.body_bytes()
+        if req.route_id != 1 || std.bytes.rfind(body, "canary").is_some() || std.bytes.rfind(body, "visible").is_some()
+            || (try otel.decode_export_trace_request(body)).is_err() { return http.Response.status(400) }
+        http.Response.ok("")
+    }
+}
+
+priv fn gql_serve(listener: std.os.Fd, stop: std.sync.Atomic<bool>) -> bool
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    http.serve_on(listener, tick_ms: .Some(5), drain_ms: 100) { _ =>
+        if stop.load(.Acquire) { .Stop } else { .Continue }
+    } ?? return false
+    true
+}
+
+priv fn gql_http(peer: Client, mut ctx: Context)
+    needs { http.Client, std.sys.Clock, std.r#test.Asserts } fails { GraphqlCallError, CallError } {
+    let call = GraphqlCall {}
+    let first = senketsu.graphql_probe.execute_find(peer, mut ctx, mut call, gql_variables("visible-input"))?
+    assert first.result.hidden == "canary-response" && first.result.children is .Some(rows)
+        && rows.len() == 2 && rows[0].is_none() && rows[1] is .Some(item) && item.hidden == "canary-child"
+    let vars = senketsu.graphql_probe.EditVariables { form: gql_input("visible-form") }
+    let partial = senketsu.graphql_probe.call_edit(peer, mut ctx, vars.clone())?
+    assert partial.data is .Some(body) && body.edited.hidden == "canary-edit"
+        && partial.errors[0].message == "canary-error" && partial.extensions.contains("canary-debug")
+    let strict = try senketsu.graphql_probe.execute_edit(peer, mut ctx, mut call, move vars)
+    assert strict is .Err(err) && err.code == .NotFound && err.partial_data.encode().contains("canary-edit")
+        && err.graphql_errors[0].encode().contains("canary-context")
+    let broken = try senketsu.graphql_probe.execute_find(peer, mut ctx, mut call, gql_variables("broken"))
+    assert broken is .Err(_) && call.response.status == 200
+    let _ = try senketsu.graphql_probe.execute_find(peer, mut ctx, mut call, gql_variables("duplicate"))
+    let admin = senketsu.graphql_admin.execute<std.json.Value>(peer, mut ctx, mut call,
+        GraphqlDocument { query: "query Private { lookup(token:\"admin-wire\",filter:{pin:\"p\",note:\"n\"}) { title } }" })?
+    assert admin.encode().contains("canary-admin")
+    let last = senketsu.graphql_probe.call_find(peer, mut ctx, gql_variables("visible-recovered"))?
+    assert last.data is .Some(data) && data.result.hidden == "canary-response"
+}
+
+test "GraphQL recordings on generated clients and gateway retain masked copies through failure and recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        Telemetry.Local, Telemetry.Otlp(otel.Resource.empty(), otel.BatchConfig.default()) } {
+        let plan = gql_catalog()
+        plan.validate()?
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let sink = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move sink)
+        let peer = plan.client("portal", "catalog", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+        let endpoint = "http://127.0.0.1:${std.sys.Net.local_port(sink)?}/traces"
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server = fork { provide { GraphqlRecordingServer, Gateway(plan.clone()) } { gql_serve(listener, stop) } }
+            let receiver = fork { provide { GraphqlCollector } { gql_serve(sink, stop) } }
+            defer { assert receiver.join_ok(); assert server.join_ok() }
+            defer stop.store(true, .Release)
+            let ctx = Context.start(RequestInfo { service: "portal", method: "GET", pattern: "/" })?
+            ctx.record_graphql { mut active => gql_http(peer, mut active)? }?
+            ctx.log("portal", "restored")
+            let trace = ctx.finish(200)
+            let client = std.json.encode(trace)
+            assert !client.contains("canary") && !client.contains("admin-visible") && !client.contains("Private")
+            assert client.contains("visible-result") && client.contains("visible-child") && client.contains("visible-input")
+            assert client.contains("visible-edit") && client.contains("visible-more") && client.contains("visible-recovered")
+            assert trace.spans.len() == 21 && trace.spans[20].detail == "restored"
+            assert trace.spans[2].detail.contains("[REDACTED]") && trace.spans[2].parent == trace.spans[1].id
+            assert trace.spans[5].detail.contains("/edited:key") && trace.spans[6].detail.contains("\"errorCount\":1")
+            assert trace.spans[12].detail == "[WITHHELD]" && trace.spans[15].detail == "[WITHHELD]"
+            assert trace.spans[16].kind == "client" && trace.spans[17].kind == "client"
+            Telemetry.record(move trace)
+            let journal = Telemetry.recent()
+            let saved = std.json.decode<Vec<Trace>>(journal)?
+            assert saved.len() == 8 && !journal.contains("canary") && !journal.contains("admin-visible")
+            assert saved[1].spans[1].detail.contains("visible-recovered") && saved[1].spans[3].detail.contains("visible-child")
+            assert saved[2].path == "/admin" && saved[2].spans.len() == 2 && saved[2].spans[0].name == "admin"
+                && saved[2].status == 200 && saved[2].spans[1].detail.is_empty()
+            assert saved[3].spans[3].detail == "[WITHHELD]" && saved[4].spans[3].detail == "[WITHHELD]"
+            assert !Telemetry.metrics().contains("canary")
+            provide { std.sys.Stdio.Capture, Telemetry.Structural } {
+                for row in saved { Telemetry.record(row.clone()) }
+                let lines = std.sys.Stdio.Capture.stdout_text()?
+                assert lines.lines().len() == 8 && !lines.contains("canary") && !lines.contains("visible")
+            }
+            let exporter = otel.OtlpHttpExporter.new(otel.OtlpHttpConfig { endpoint, max_retries: 0 })
+            let stats = TraceExport.flush(mut exporter)?
+            assert stats.exported == 47 && stats.dropped == 0
+        }
+    }
+}
