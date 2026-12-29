@@ -33,7 +33,7 @@ Call the same methods on a direct `CacheConnection` or `lease.conn`. These are B
 | [Sorted sets](cache_sorted_sets.blood) | `zadd(key, member, score)`; `zadd_multiple` takes `(score, member)` pairs. `zincr`, `zscore`, `zrank`, `zrevrank`, `zcard`, `zcount`, `zrandmember`, `zrange`, `zrevrange`, `zrangebyscore` (inclusive numeric bounds), `zrem`, `zrembyscore`, `zremrangebyrank`, `zinterstore`, `zunionstore`. Range `_withscores` variants, `zpopmin` and `zpopmax` return `redis.ScoredMember` values with `member` and `score`. |
 | [Bitmaps and HyperLogLog](cache_bits.blood) | `getbit`, `setbit` (returns previous bit), `bitpos`, `bitcount`, `bitcount_range` (byte indices), `bit_and`, `bit_or`, `bit_xor`, `bit_not`. `pfadd`, `pfcount` and `pfmerge` use Redis's **approximate** cardinality estimator. |
 | [GEO](cache_geo.blood) | `geo_add`, `geo_pos` (longitude, latitude), `geo_hash`, `geo_dist`, `geo_radius`, `geo_radius_by_member`. Radius queries use read-only `GEOSEARCH`, nearest first, with an explicit positive result count. Units: `.Meters`, `.Kilometers`, `.Miles`, `.Feet`. |
-| [Streams](cache_streams.blood) | `xadd(key, "*", [("field", "value")])` returns the generated ID; pass an explicit stream ID instead of `"*"` or a fourth argument `.Some(maxlen)` for exact trimming. `xrange` and `xrevrange` take Redis ID bounds and an optional `.Some(count)`. Replies preserve field order and duplicate field names. Also `xlen`, `xdel` and `xtrim`. |
+| [Streams](cache_streams.blood) | `xadd(key, "*", [("field", "value")])` returns the generated ID; pass an explicit stream ID instead of `"*"` or a fourth argument `.Some(maxlen)` for exact trimming. `xrange` and `xrevrange` take Redis ID bounds and an optional `.Some(count)`. Replies preserve field order and duplicate field names. Also `xlen`, `xdel`, `xtrim`, `xinfo_stream` and [consumer groups](#stream-consumer-groups). |
 
 Keys, fields, members and values use UTF-8 strings unless noted. A missing single value is `.None`, not `""`. Do not read arbitrary bitmap data or byte edits as UTF-8. Empty key/value slices for variadic commands fail with `InvalidCommand`; stored values of the wrong Redis type normally fail with `WrongType` (`MGET` returns `.None` for non-string keys per Redis). Invalid numeric contents and integer overflow fail with `Server`. Use bounded ranges and trusted sizes for offsets, result counts and writes; the SDK does not paginate whole-collection reads.
 
@@ -118,7 +118,7 @@ while keys.next() is .Some(item) {
 }
 ```
 
-Here `sessions()` is a binding returning `senketsu.Cache { name: "sessions" }`. The [source analyzer](../../codegen/discovery/README.md) grants `read` for `.read()` and `.read_primary()`. Both return a scan-only `CacheScanReader` with a bounded pool (default one slot, override with e.g. `.read(4)`). `.read()` prefers `SENKETSU_CACHE__READ_SESSIONS` if present. It must use the same database number and security profile. A malformed or unavailable reader is an error, not permission to retry elsewhere. `.read_primary()` always targets the primary. Use the latter for read-after-write; replicas may lag.
+Here `sessions()` is a binding returning `senketsu.Cache { name: "sessions" }`. The [source analyzer](../../codegen/discovery/README.md) grants `read` for `.read()` and `.read_primary()`. Both return a read-only `CacheScanReader` supporting scans and stream reads with a bounded pool (default one slot, override with e.g. `.read(4)`). `.read()` prefers `SENKETSU_CACHE__READ_SESSIONS` if present. It must use the same database number and security profile. A malformed or unavailable reader is an error, not permission to retry elsewhere. `.read_primary()` always targets the primary. Use the latter for read-after-write; replicas may lag.
 
 On a read/write `CachePool`, `pool.scans()` uses the primary pool. Each fetch borrows one lease and releases it **before** yielding. `conn.scans()`, `lease.conn.scans()` and `read.scans()` inside WATCH use the existing connection, including a test fixture's private prefix. The connection serializes wire requests but does not hold a lock while application code handles a result. Queues have no scan methods. The raw APIs still refuse all four verbs; none of these paths permits `KEYS` or unscoped `SCAN`.
 
@@ -139,13 +139,37 @@ Dropping the iterator or calling `cancel()` between calls needs no server cleanu
 
 Stable matching entries are returned at least once, possibly repeatedly. Entries added or removed during a scan may or may not be returned. There is no snapshot, deduplication, sorting or database-sized client collection. Make repeated work safe. See [Encore's cursor implementation](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/sdk/rs/encore/src/storage/redis/commands.rs#L966-L1201) and the [real Redis tests](cache_scan_tests.blood).
 
+## Stream consumer groups
+
+Use a [Redis stream](https://encore.dev/docs/rs/runtime/storage-redis-stream) when the application manages its own delivery cursor and pending entries. This is not a Redis channel or a Senketsu Pub/Sub subscription. In this example the stream and group are new:
+
+```blood
+let clients = sessions().pool(1)?
+defer clients.close()
+let lease = clients.acquire()?
+defer lease.release()
+lease.conn.xgroup_create_mkstream("orders", "workers", "0")?
+let id = lease.conn.xadd("orders", "*", [("order", "42")])?
+let waits = clients.blocking()
+let deliveries = waits.xread_group_block("workers", "worker-1", ["orders"], [">"], std.time.millis(500), .Some(1))?
+```
+
+* Use `xgroup_create` for an existing stream or `xgroup_create_mkstream` to create a missing one. The group starts **after** the supplied ID. `"0"` includes all entries; `"$$"` in a Blood string sends Redis `$` (future entries only). Each stream has its own groups. Duplicate creation is a server error. `xgroup_setid` changes the cursor, not pending ownership. `xgroup_destroy` returns whether the group existed. `xgroup_createconsumer` reports whether the consumer was new.
+* `xread(keys, ids, count)` returns immediately, strictly after the corresponding IDs, as `Vec<CacheStreamKey>`. Each `key` is logical, and `ids` holds the stream entries. `xread_group(group, consumer, keys, ids, count)` records delivery, so **requires write access**. Use `">"` for new deliveries or a numeric ID to revisit that consumer's pending history. A deleted or trimmed pending entry has `deleted = true` and no fields. Both reads accept an optional positive per-stream count; no new data yields an empty vector. Match keys to IDs one-for-one.
+* `clients.blocking()` is a shareable target for scoped tasks. `xread_block(keys, ids, duration, count)` and `xread_group_block(group, consumer, keys, ids, duration, count)` open a **dedicated socket per call**, never a lease. Timeout returns `.None`; zero waits indefinitely, positive sub-millisecond waits use one millisecond. Cancel the task or use `with_timeout` to end the wait. The socket closes on every exit. A lost reply does not imply the group delivery failed: inspect pending entries first. The read-only handle from `.read()` or `.read_primary()` supports `xread`, `xpending`, `xpending_range`, `xinfo_stream`, length, ranges and `.blocking().xread_block(...)` but not group delivery or mutation.
+* `xpending(key, group)` returns the count, optional first and last IDs and `(consumer, count)` pairs. `xpending_range(key, group, "-", "+", limit, consumer, min_idle_ms)` returns IDs, owners, idle milliseconds and delivery counts. The last two filters are optional. Use `"(ID"` for an exclusive start.
+* If a consumer disappears, **claim before deleting it**. `xclaim(key, group, new_owner, min_idle_ms, ids)` returns only entries Redis transferred. For a sweep use `xautoclaim(key, group, new_owner, min_idle_ms, "0-0", count)` and continue from `next_stream_id` **even on an empty page** until `"0-0"`. Process `claimed` and account for `deleted_ids` (Redis 7); `invalid_entries` marks skipped nulls from older two-element replies. `xgroup_delconsumer` drops that consumer's remaining pending records and returns their number: they cannot then be claimed.
+* After your effect succeeds, `xack(key, group, [id])` returns the number removed from pending. Repeating the ACK returns zero. It doesn't delete the entry or check the current owner. Make effects idempotent and set idle thresholds longer than normal processing time. Redis persistence and eviction settings still determine durability.
+* `CacheBatch` and WATCH's `CacheTransaction` accept the [typed stream queue](cache_stream_queue.blood) and validated nonblocking `command` forms. Queued counts and maximum lengths use explicit options, e.g. `batch.xread_group("workers", "a", ["orders"], [">"], .Some(1))?`. Results are raw RESP values with stream names unprefixed. Do not queue a blocking read or try one on a lease.
+
 ## Limits and testing
 
-Typed operations prefix **every** source and destination, including logical keys already resembling physical keys. `copy_key` does not accept Redis `DB` options; raw `COPY` remains disabled. The sorted-set stores accept only the exact source count, without trailing options. This is not full Encore parity: no typed blocking pops, stream consumers, scripts, cluster routing, general key-command replica selection or automatic call-site permission tracking.
+Typed operations prefix **every** source and destination, including logical keys already resembling physical keys. `copy_key` does not accept Redis `DB` options; raw `COPY` remains disabled. The sorted-set stores accept only the exact source count, without trailing options. This is not full Encore parity: no typed blocking pops, scripts, cluster routing, general key-command replica selection or automatic call-site permission tracking.
 
 Run `bin/senketsu test` for disposable Redis and PostgreSQL integration tests. To run only the cache tests after `bin/senketsu setup`, use Blood 0.0.25 and point `SENKETSU_CACHE_TEST_REDIS` at a disposable Redis 7 URL (`redis://127.0.0.1:PORT/0`, optionally `?protocol=2` for RESP2):
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood --frozen test --engine native \
-  sdk/jobs/cache_tests.blood sdk/jobs/cache_typed_tests.blood sdk/jobs/cache_pubsub_tests.blood sdk/jobs/cache_scan_tests.blood
+  sdk/jobs/cache_tests.blood sdk/jobs/cache_typed_tests.blood sdk/jobs/cache_pubsub_tests.blood sdk/jobs/cache_scan_tests.blood \
+  sdk/jobs/cache_stream*tests.blood
 ```

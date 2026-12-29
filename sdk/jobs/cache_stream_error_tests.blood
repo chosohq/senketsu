@@ -1,0 +1,123 @@
+namespace senketsu
+
+test "Redis streams: malformed layouts, reserved words and mixed batches cannot bypass key scope or block" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let conn = cache.connect()?
+        defer conn.close()
+        let keys = [key.clone()]
+        let read: Vec<str> = ["xread", "streams", key.clone(), "0"]
+        let group: Vec<str> = ["XREADGROUP", "group", "BLOCK", "STREAMS", "COUNT", "1", "STREAMS", key.clone(), ">"]
+        let physical = "${cache_prefix(cache)}$key"
+        assert conn.xadd(key, "1-0", [("field", physical.clone())])? == "1-0"
+        conn.xgroup_create(key, "BLOCK", "0")?
+        assert (try conn.xread([], [])) == .Err(.InvalidCommand)
+        assert (try conn.xread(keys, ["foreign", "0", "0"])) == .Err(.InvalidCommand)
+        assert (try conn.xread_group("BLOCK", "a", keys, [])) == .Err(.InvalidCommand)
+        assert (try conn.xread_group("BLOCK", "a", keys, [">"], .Some(0))) == .Err(.InvalidCommand)
+        assert (try conn.xpending_range(key, "BLOCK", "-", "+", 0)) == .Err(.InvalidCommand)
+        assert (try conn.xack(key, "BLOCK", [])) == .Err(.InvalidCommand)
+        assert (try conn.xclaim(key, "BLOCK", "a", 0, [])) == .Err(.InvalidCommand)
+        assert (try conn.xclaim(key, "BLOCK", "a", 0, ["1-0", "FORCE"])) == .Err(.InvalidCommand)
+        assert (try conn.xautoclaim(key, "BLOCK", "a", 0, "0", .Some(0))) == .Err(.InvalidCommand)
+        let rejected: Vec<Vec<str>> = [
+            ["XREAD", "STREAMS"], ["XREAD", "STREAMS", "x", "y", "0"],
+            ["XREADGROUP", "GROUP", "g", "a", "BLOCK", "0", "STREAMS", "x", ">"],
+            ["XREADGROUP", "GROUP", "STREAMS", "c", "COUNT", "1", "bLoCk", "0", "STREAMS", "x", ">"],
+            ["XREAD", "COUNT", "3", "bLoCk", "0", "STREAMS", "x", "0"],
+            ["XREAD", "STREAMS", "x"], ["XGROUP", "HELP"], ["XGROUP", "CREATE", "s"], ["XINFO", "HELP"]
+        ]
+        for bad in rejected {
+            assert (try conn.command(bad)) == .Err(.InvalidCommand)
+            assert (try conn.pipeline_exec([group.clone(), bad.clone()])) == .Err(.Rejected { index: 1, error: .InvalidCommand })
+            assert (try conn.transaction([group.clone(), bad.clone()])) == .Err(.InvalidCommand)
+            let batch = CacheBatch.new()
+            batch.command(group)
+            batch.command(bad)
+            assert (try batch.transaction(mut conn)) == .Err(.InvalidCommand)
+        }
+        assert conn.xpending(key, "BLOCK")?.count == 0
+        let raw = conn.command(read)?
+        let logical = stream_keys(raw.clone(), keys, ["0"], false)?
+        assert logical[0].key == key && logical[0].ids[0].fields == [("field", physical.clone())]
+        let echo: Vec<str> = ["ECHO", physical.clone()]
+        let echo_reply = redis.Value.Bulk(std.bytes.of_str(physical))
+        assert conn.pipeline([rejected[0].clone(), read.clone(), echo.clone()])? ==
+            [.Err(.InvalidCommand), .Ok(raw.clone()), .Ok(echo_reply.clone())]
+        assert conn.pipeline_exec([echo.clone(), read.clone()])? == [echo_reply.clone(), raw.clone()]
+        let batch = CacheBatch.new()
+        batch.xread_group("BLOCK", "STREAMS", keys, [">"], .Some(1))?
+        batch.xread(keys, ["0"])?
+        assert batch.pipeline_exec(mut conn)? == [raw.clone(), raw.clone()]
+        assert conn.xpending(key, "BLOCK")?.consumers == [("STREAMS", 1)]
+        let tx = CacheBatch.new()
+        tx.command(["GET", key.clone()])
+        tx.command(read)
+        tx.command(echo)
+        tx.xack(key, "BLOCK", ["1-0"])?
+        assert tx.transaction(mut conn)? == [.Err(.WrongType), .Ok(raw.clone()), .Ok(echo_reply), .Ok(.Int(1))]
+        let seen = conn.watch(keys) { mut reader, mut queue =>
+            let current = reader.xread(keys, ["0"])?
+            assert reader.xpending(key, "BLOCK")?.count == 0
+            queue.xread(keys, ["0"])?
+            queue.set("$key:flag", "done", 60)
+            current
+        }?
+        assert seen == logical && conn.get_del("$key:flag")? == .Some("done")
+        assert conn.del(key)?
+    }
+}
+
+test "Redis streams: WRONGTYPE, missing group, remote denial and repair do not poison healthy sockets" {
+    provide { std.sys.Host } {
+        let (cache, key) = test_cache()
+        let keys = [key.clone()]
+        let conn = cache.connect()?
+        defer conn.close()
+        let pool = cache.pool(1)?
+        defer pool.close()
+        conn.set(key, "wrong", 60)?
+        assert (try conn.xread(keys, ["0"])) == .Err(.WrongType)
+        assert (try conn.xgroup_create(key, "g", "0")) == .Err(.WrongType)
+        assert (try conn.xpending(key, "g")) == .Err(.WrongType)
+        assert (try conn.xread_group("g", "a", keys, [">"])) == .Err(.WrongType)
+        assert (try conn.xclaim(key, "g", "a", 0, ["1-0"])) == .Err(.WrongType)
+        assert (try conn.xautoclaim(key, "g", "a", 0, "0")) == .Err(.WrongType)
+        assert (try conn.xack(key, "g", ["1-0"])) == .Err(.WrongType)
+        assert (try pool.blocking().xread_block(keys, ["0"], std.time.millis(5))) == .Err(.WrongType)
+        assert conn.get_del(key)? == .Some("wrong")
+        assert (try conn.xread_group("g", "a", keys, [">"])) == .Err(.Server)
+        conn.xgroup_create_mkstream(key, "g", "0")?
+        let _ = conn.xadd(key, "1-0", [("v", "data")])?
+        let user = "stream-${std.sys.Clock.wall().ns}"
+        let admin = redis.Client.connect(cache_config(cache)?)?
+        defer admin.close()
+        let _ = admin.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", "nopass",
+            "~${cache_prefix(cache)}$key", "+xread", "+xpending", "+ping", "+select"])?
+        defer { let _ = try admin.cmd_strs(["ACL", "DELUSER", user.clone()]) }
+        let target = cache_target(cache)?
+        target.config.username = user.clone()
+        target.config.password = "unused"
+        let restricted = cache_pool(cache, move target, 1)?
+        defer restricted.close()
+        let lease = restricted.acquire()?
+        defer lease.release()
+        let waits = restricted.blocking()
+        assert lease.conn.xread(keys, ["0"])?[0].ids[0].id == "1-0"
+        assert (try lease.conn.xread([key.clone(), "$key:other"], ["0", "0"])) == .Err(.Unauthorized)
+        assert (try lease.conn.xread_group("g", "a", keys, [">"])) == .Err(.Unauthorized)
+        assert (try waits.xread_group_block("g", "a", keys, [">"], std.time.millis(10))) == .Err(.Unauthorized)
+        assert (try lease.conn.xgroup_destroy(key, "g")) == .Err(.Unauthorized)
+        assert lease.conn.xpending(key, "g")?.count == 0
+        let _ = admin.cmd_strs(["ACL", "SETUSER", user.clone(), "+xreadgroup"])?
+        assert lease.conn.xread_group("g", "a", keys, [">"])?[0].ids[0].id == "1-0"
+        assert (try lease.conn.xack(key, "g", ["1-0"])) == .Err(.Unauthorized)
+        assert (try lease.conn.xclaim(key, "g", "b", 0, ["1-0"])) == .Err(.Unauthorized)
+        assert (try lease.conn.xautoclaim(key, "g", "b", 0, "0")) == .Err(.Unauthorized)
+        assert lease.conn.xpending(key, "g")?.consumers == [("a", 1)]
+        let _ = admin.cmd_strs(["ACL", "SETUSER", user.clone(), "+xack"])?
+        assert lease.conn.xack(key, "g", ["1-0"])? == 1 && lease.conn.xpending(key, "g")?.count == 0
+        assert lease.conn.command(["PING"])? == .SimpleString("PONG")
+        assert conn.del(key)?
+    }
+}

@@ -4,6 +4,7 @@ pub linear struct CacheTransaction {
     priv prefix: str,
     priv pipe: redis.Pipeline,
     priv channel_prefix: Result<str, CacheError> = .Err(.MissingConfig),
+    priv stream_reads: Vec<u64> = [],
 }
 
 pub fn CacheTransaction.set(mut tx: CacheTransaction, key: str, value: str, ttl_seconds: u64) {
@@ -66,7 +67,9 @@ pub fn CacheTransaction.del(mut tx: CacheTransaction, key: str) {
 }
 
 pub fn CacheTransaction.command(mut tx: CacheTransaction, args: [str]) fails { CacheError } {
-    tx.pipe.cmd_strs(cache_command(tx.prefix, args)?)
+    let command = cache_command(tx.prefix, args)?
+    if stream_read_command(args) { tx.stream_reads.push(tx.pipe.len()) }
+    tx.pipe.cmd_strs(command)
 }
 
 priv fn discard_cache_queue(move tx: CacheTransaction) {
@@ -89,14 +92,19 @@ priv fn CacheConnection.exec(mut conn: CacheConnection, move tx: CacheTransactio
         discard_cache_queue(move tx)
         fail e
     } }
-    errdefer conn.abort()
-    let CacheTransaction { pipe, .. } = move tx
-    let queued = conn.reader.client.pipeline(move pipe)?
-    for reply in queued {
-        if reply is .Err(e) { fail cache_server_error(e) }
-        if !(reply is .Ok(.SimpleString("QUEUED"))) { fail .TransactionAborted }
+    let CacheTransaction { pipe, stream_reads, .. } = move tx
+    let result = {
+        errdefer conn.abort()
+        let queued = conn.reader.client.pipeline(move pipe)?
+        for reply in queued {
+            if reply is .Err(e) { fail cache_server_error(e) }
+            if !(reply is .Ok(.SimpleString("QUEUED"))) { fail .TransactionAborted }
+        }
+        conn.reader.client.request() { mut c => try c.exec() }?
     }
-    conn.reader.client.request() { mut c => try c.exec() }?
+    let .Some(values) = move result else { return .None }
+    stream_batch_keys(conn.reader.prefix, stream_reads, mut values)?
+    .Some(move values)
 }
 
 pub fn CacheConnection.transaction(mut conn: CacheConnection, commands: Vec<Vec<str>>) -> Vec<Result<redis.Value, CacheError>>

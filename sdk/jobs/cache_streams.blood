@@ -4,14 +4,19 @@ namespace senketsu
 pub struct CacheStreamEntry {
     pub id: str,
     pub fields: Vec<(str, str)>,
+    pub deleted: bool = false,
 }
 
-priv fn cache_stream_entries(move reply: redis.Value) -> Vec<CacheStreamEntry> fails { CacheError } {
+priv fn cache_stream_entries(move reply: redis.Value, history: bool = false) -> Vec<CacheStreamEntry> fails { CacheError } {
     let .Array(entries) = move reply else { fail .WrongType }
     let out: Vec<CacheStreamEntry> = Vec.with_capacity(entries.len())
     for entry in move entries {
         let (raw_id, values) = cache_pair(move entry)?
         let id = raw_id.into_str() catch { e => fail cache_error(e) }
+        if history && values.is_null() {
+            out.push(CacheStreamEntry { id, fields: [], deleted: true })
+            continue
+        }
         let pairs = values.into_map() catch { e => fail cache_error(e) }
         if pairs.is_empty() { fail .WrongType }
         let fields: Vec<(str, str)> = Vec.with_capacity(pairs.len())
@@ -26,16 +31,20 @@ priv fn cache_stream_entries(move reply: redis.Value) -> Vec<CacheStreamEntry> f
     out
 }
 
-pub fn CacheConnection.xadd(
-    mut conn: CacheConnection, key: str, id: str, fields: [(str, str)], maxlen: Option<u64> = .None
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+priv fn stream_add_args(key: str, id: str, fields: [(str, str)], maxlen: Option<u64>) -> Vec<str> fails { CacheError } {
     let args: Vec<str> = ["XADD", key.clone()]
     if maxlen is .Some(n) {
         args.push("MAXLEN")
         args.push("$n")
     }
     args.push(id.clone())
-    let reply = conn.command(cache_pairs(move args, fields)?)?
+    cache_pairs(move args, fields)?
+}
+
+pub fn CacheConnection.xadd(
+    mut conn: CacheConnection, key: str, id: str, fields: [(str, str)], maxlen: Option<u64> = .None
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    let reply = conn.command(stream_add_args(key, id, fields, maxlen)?)?
     reply.into_str() catch { e => fail cache_error(e) }
 }
 
@@ -45,27 +54,26 @@ pub fn CacheConnection.xlen(mut conn: CacheConnection, key: str) -> u64
     cache_size(mut conn, ["XLEN", key.clone()])?
 }
 
-priv fn cache_stream_range(mut conn: CacheConnection, move args: Vec<str>, count: Option<u64>) -> Vec<CacheStreamEntry>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError }
-{
+priv fn stream_range_args(verb: str, key: str, first: str, last: str, count: Option<u64>) -> Vec<str> fails { CacheError } {
+    let args: Vec<str> = [verb.clone(), key.clone(), first.clone(), last.clone()]
     if count is .Some(n) {
         if n == 0 { fail .InvalidCommand }
         args.push("COUNT")
         args.push("$n")
     }
-    cache_stream_entries(conn.command(args)?)?
+    args
 }
 
 pub fn CacheConnection.xrange(
     mut conn: CacheConnection, key: str, start: str, end: str, count: Option<u64> = .None
 ) -> Vec<CacheStreamEntry> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
-    cache_stream_range(mut conn, ["XRANGE", key.clone(), start.clone(), end.clone()], count)?
+    cache_stream_entries(conn.command(stream_range_args("XRANGE", key, start, end, count)?)?)?
 }
 
 pub fn CacheConnection.xrevrange(
     mut conn: CacheConnection, key: str, end: str, start: str, count: Option<u64> = .None
 ) -> Vec<CacheStreamEntry> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
-    cache_stream_range(mut conn, ["XREVRANGE", key.clone(), end.clone(), start.clone()], count)?
+    cache_stream_entries(conn.command(stream_range_args("XREVRANGE", key, end, start, count)?)?)?
 }
 
 pub fn CacheConnection.xtrim(mut conn: CacheConnection, key: str, maxlen: u64) -> u64
@@ -79,4 +87,60 @@ pub fn CacheConnection.xdel(mut conn: CacheConnection, key: str, ids: [str]) -> 
 {
     let args = cache_args(["XDEL", key.clone()], ids)?
     cache_size(mut conn, args)?
+}
+
+pub fn CacheConnection.xgroup_create(mut conn: CacheConnection, key: str, group: str, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    cache_ok(mut conn, ["XGROUP", "CREATE", key.clone(), group.clone(), id.clone()])?
+}
+
+pub fn CacheConnection.xgroup_create_mkstream(mut conn: CacheConnection, key: str, group: str, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    cache_ok(mut conn, ["XGROUP", "CREATE", key.clone(), group.clone(), id.clone(), "MKSTREAM"])?
+}
+
+pub fn CacheConnection.xgroup_destroy(mut conn: CacheConnection, key: str, group: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    cache_bool(conn.command(["XGROUP", "DESTROY", key.clone(), group.clone()])?)?
+}
+
+pub fn CacheConnection.xgroup_setid(mut conn: CacheConnection, key: str, group: str, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    cache_ok(mut conn, ["XGROUP", "SETID", key.clone(), group.clone(), id.clone()])?
+}
+
+pub fn CacheConnection.xgroup_createconsumer(mut conn: CacheConnection, key: str, group: str, consumer: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    cache_bool(conn.command(["XGROUP", "CREATECONSUMER", key.clone(), group.clone(), consumer.clone()])?)?
+}
+
+pub fn CacheConnection.xgroup_delconsumer(mut conn: CacheConnection, key: str, group: str, consumer: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    cache_size(mut conn, ["XGROUP", "DELCONSUMER", key.clone(), group.clone(), consumer.clone()])?
+}
+
+pub fn CacheConnection.xread_group(
+    mut conn: CacheConnection, group: str, consumer: str, keys: [str], ids: [str], count: Option<u64> = .None
+) -> Vec<CacheStreamKey> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    let args = stream_read_args(stream_group(group, consumer), keys, ids, count)?
+    stream_keys(conn.command(args)?, keys, ids, true)?
+}
+
+pub fn CacheConnection.xack(mut conn: CacheConnection, key: str, group: str, ids: [str]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    cache_size(mut conn, cache_args(["XACK", key.clone(), group.clone()], ids)?)?
+}
+
+pub fn CacheConnection.xclaim(
+    mut conn: CacheConnection, key: str, group: str, consumer: str, min_idle_ms: u64, ids: [str]
+) -> Vec<CacheStreamEntry> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    let args = stream_claim_args(key, group, consumer, min_idle_ms, ids)?
+    cache_stream_entries(conn.command(args)?)?
+}
+
+pub fn CacheConnection.xautoclaim(
+    mut conn: CacheConnection, key: str, group: str, consumer: str, min_idle_ms: u64, start: str, count: Option<u64> = .None
+) -> CacheStreamAutoClaim needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CacheError } {
+    let args = stream_auto_args(key, group, consumer, min_idle_ms, start, count)?
+    stream_auto_claim(conn.command(args)?)?
 }

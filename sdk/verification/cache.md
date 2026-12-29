@@ -29,8 +29,8 @@ Fixtures assume trusted tests, disposable services, fresh random IDs and private
 | cache-error-classes | sdk/jobs/cache.blood:37 | Map Redis authentication, wrong type, aborted execution, ordinary server, timeout, closed and connection failures to distinct value-free SDK errors, never misses. |
 | cache-namespace | sdk/jobs/REDIS.md:3 | Direct and pooled commands, including WATCH, address only senketsu:NAME:KEY even for physical-looking logical keys, never another cache or an unprefixed alias. |
 | cache-allowlist | sdk/jobs/REDIS.md:57 | All raw command entry points refuse unlisted, blocking, administrative, discovery, scripting and session commands, allowing only the exact ID form of CLIENT. |
-| cache-key-layout | sdk/jobs/cache_commands.blood:37 | Refuse missing required key positions, incomplete alternating pairs, short BITOP and sorted stores without an exact positive source count or with trailing options. |
-| cache-key-translation | sdk/jobs/cache_commands.blood:43 | Scope every source and destination exactly once per logical argument while preserving command, fields, values, counts, operators and argument boundaries. |
+| cache-key-layout | sdk/jobs/cache_commands.blood:40 | Refuse missing required key positions, incomplete alternating pairs, short BITOP and sorted stores without an exact positive source count or with trailing options. |
+| cache-key-translation | sdk/jobs/cache_commands.blood:46 | Scope every source and destination exactly once per logical argument while preserving command, fields, values, counts, operators and argument boundaries. |
 | cache-pool-admission | sdk/jobs/cache_tests.blood:51 | Reject zero capacity, dial lazily, and immediately refuse a concurrent acquisition when all slots are reserved or leased. |
 | cache-pool-reservation | sdk/jobs/cache_pool.blood:61 | A failed dial releases its reserved slot without publishing a lease or idle connection. |
 | cache-pool-reuse | sdk/jobs/cache_pool.blood:77 | Only healthy released connections can be reused, with occupancy, reuse and rejection statistics reflecting actual acquisition outcomes. |
@@ -62,13 +62,13 @@ Fixtures assume trusted tests, disposable services, fresh random IDs and private
 | cache-estimators | sdk/jobs/cache_typed_tests.blood:252 | HyperLogLog operations distinguish elements from source keys, report register changes or estimates and merge only into the named destination. |
 | cache-geo | sdk/jobs/cache_geo.blood:37 | Preserve longitude before latitude, requested distance units, per-member position or hash misses and absent distances. |
 | cache-geo-bounds | sdk/jobs/cache_geo.blood:54 | Radius searches require finite nonnegative radius and positive count, use read-only GEOSEARCH and request nearest results first. |
-| cache-stream-range | sdk/jobs/cache_streams.blood:48 | Stream reads preserve direction and ID bounds and reject a supplied zero count. |
-| cache-stream-write | sdk/jobs/cache_streams.blood:29 | XADD carries explicit or generated ID selection, returns the server ID and uses exact rather than approximate MAXLEN when trimming. |
-| cache-stream-fields | sdk/jobs/cache_streams.blood:9 | Preserve ordered duplicate stream fields and reject malformed entries or empty field lists. |
-| cache-pipeline | sdk/jobs/cache_commands.blood:70 | The compatibility pipeline sends only locally accepted commands in order and returns one result per original slot, preserving both local and server errors around successful neighbors. |
-| cache-pipeline-preflight | sdk/jobs/cache_commands.blood:118 | pipeline_exec rejects the first invalid slot with its zero-based index and sends no commands from that batch. An empty batch succeeds without output. |
-| cache-pipeline-exec | sdk/jobs/cache_commands.blood:130 | A valid pipeline_exec sends one ordered namespaced batch without MULTI and drains all replies. It returns ordered values or one failure containing every server error by slot, leaving the connection synchronized. |
-| cache-pipeline-transport | sdk/jobs/cache_commands.blood:113 | An interrupted pipeline_exec fails as a transport error even after partial server replies, closes the connection and never replays a write. A closed connection sends nothing. |
+| cache-stream-range | sdk/jobs/cache_streams.blood:57 | Stream reads preserve direction and ID bounds and reject a supplied zero count. |
+| cache-stream-write | sdk/jobs/cache_streams.blood:34 | XADD carries explicit or generated ID selection, returns the server ID and uses exact rather than approximate MAXLEN when trimming. |
+| cache-stream-fields | sdk/jobs/cache_streams.blood:10 | Preserve ordered duplicate stream fields and reject malformed entries or empty field lists. |
+| cache-pipeline | sdk/jobs/cache_commands.blood:83 | The compatibility pipeline sends only locally accepted commands in order and returns one result per original slot, preserving both local and server errors around successful neighbors. |
+| cache-pipeline-preflight | sdk/jobs/cache_commands.blood:135 | pipeline_exec rejects the first invalid slot with its zero-based index and sends no commands from that batch. An empty batch succeeds without output. |
+| cache-pipeline-exec | sdk/jobs/cache_commands.blood:147 | A valid pipeline_exec sends one ordered namespaced batch without MULTI and drains all replies. It returns ordered values or one failure containing every server error by slot, leaving the connection synchronized. |
+| cache-pipeline-transport | sdk/jobs/cache_commands.blood:130 | An interrupted pipeline_exec fails as a transport error even after partial server replies, closes the connection and never replays a write. A closed connection sends nothing. |
 | cache-scan-access | sdk/jobs/cache_scan.blood:40 | A read-only scan handle uses the configured same-DB reader or the primary when absent. Reject invalid readers; primary-only access always uses the primary. |
 | cache-scan-raw | sdk/jobs/cache_commands.blood:6 | Reject all four raw scan verbs even in a batch or transaction. Never queue a typed cursor. |
 | cache-scan-options | sdk/jobs/cache_scan.blood:11 | Builder overrides are independent of the original options. Preserve literal patterns, empty patterns and explicit count hints including zero; absence is not zero. |
@@ -94,15 +94,15 @@ Fixtures assume trusted tests, disposable services, fresh random IDs and private
 | cache-channel-encoding | sdk/jobs/cache_message.blood:3 | Serialize exactly one scalar, binary or JSON argument. Decode narrow numbers only within their bounds; wrap only successful payloads in Some. |
 | cache-channel-payload | sdk/jobs/cache_message.blood:177 | Preserve bytes across copying and typed, fallible conversions including non-UTF-8, numeric boundaries, booleans and structured payloads. |
 | cache-channel-close | sdk/jobs/cache_subscribe.blood:134 | End a dedicated stream on cancellation, peer loss or invalid data. Release it once, return None thereafter and leave no buffered delivery for a fresh subscriber. |
-| cache-transaction-validation | sdk/jobs/cache_transactions.blood:106 | An invalid local transaction command rejects the entire batch before MULTI or any queued write reaches Redis. |
-| cache-transaction-queue | sdk/jobs/cache_transactions.blood:92 | After MULTI, any queue error or non-QUEUED reply prevents EXEC and triggers DISCARD. |
-| cache-transaction-exec | sdk/jobs/cache_transactions.blood:117 | EXEC returns ordered per-command successes and errors without rolling back neighbors, and a null unwatched EXEC fails as TransactionAborted. |
-| cache-watch-affinity | sdk/jobs/cache_transactions.blood:134 | WATCH requires a nonempty key set and pins immediate reads and all transaction phases to one connection while callback writes stay local. |
+| cache-transaction-validation | sdk/jobs/cache_transactions.blood:114 | An invalid local transaction command rejects the entire batch before MULTI or any queued write reaches Redis. |
+| cache-transaction-queue | sdk/jobs/cache_transactions.blood:98 | After MULTI, any queue error or non-QUEUED reply prevents EXEC and triggers DISCARD. |
+| cache-transaction-exec | sdk/jobs/cache_transactions.blood:124 | EXEC returns ordered per-command successes and errors without rolling back neighbors, and a null unwatched EXEC fails as TransactionAborted. |
+| cache-watch-affinity | sdk/jobs/cache_transactions.blood:142 | WATCH requires a nonempty key set and pins immediate reads and all transaction phases to one connection while callback writes stay local. |
 | cache-watch-conflict | sdk/jobs/cache_tests.blood:151 | A change to any watched physical key invalidates that attempt and forces fresh reads and a fresh queue, without committing stale work. |
 | cache-watch-limit | sdk/jobs/cache_tests.blood:177 | Only conflicts are retried and the 64th consecutive conflict aborts without a 65th callback. |
 | cache-watch-callback | sdk/jobs/cache_tests.blood:210 | A callback failure discards its local queue, attempts UNWATCH and propagates the original error without retrying. |
-| cache-watch-result | sdk/jobs/cache_transactions.blood:150 | Return only the winning callback result after successful EXEC, otherwise report the first execution error without replaying successful neighbors. |
-| cache-session-cleanup | sdk/jobs/cache_transactions.blood:77 | Failed DISCARD or UNWATCH poisons the connection so a later borrower cannot inherit uncertain session state. |
+| cache-watch-result | sdk/jobs/cache_transactions.blood:158 | Return only the winning callback result after successful EXEC, otherwise report the first execution error without replaying successful neighbors. |
+| cache-session-cleanup | sdk/jobs/cache_transactions.blood:80 | Failed DISCARD or UNWATCH poisons the connection so a later borrower cannot inherit uncertain session state. |
 | cache-fixture-settings | sdk/testing/scope.blood:32 | Before connecting, require local runner bindings on unprivileged loopback ports with the expected disposable database, role, password shape, no SQL options, no TLS and credential-free Redis DB zero. |
 | cache-fixture-create | sdk/testing/scope.blood:49 | Expose only a newly created random template0 database after migrations, broker and tracking setup; on failure attempt cleanup only of resources acquired by this scope. |
 | cache-fixture-environment | sdk/testing/scope.blood:55 | The fixed fixture environment contains only the logical database URL and a private temporary bucket root, shared by copies but isolated across owners. |
