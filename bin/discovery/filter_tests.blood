@@ -1,0 +1,71 @@
+namespace discovery
+
+priv fn with_filter(option: str) -> Map<str, Definition> {
+    let defs = signup_defs()
+    let text = "fn welcome() -> senketsu.pubsub.Subscription<SignupEvent> {\n    senketsu.pubsub.Subscription.new(signups(), \"send-welcome\")\n        $option\n}"
+    define(mut defs, "welcome", 12, text,
+        ["senketsu.pubsub.Subscription", "senketsu.pubsub.Subscription.new", "signups.signups",
+         "senketsu.pubsub.Subscription.filter", "senketsu.pubsub.Subscription.tag"])
+    defs
+}
+
+test "checked filters retain the literal range separately from the grant and registration" {
+    let original = analyze(app_fixture(), signup_defs(), true)?
+    let options = [r#".filter("attrs.region == 'eu'").tag("zone", "west")"#,
+        r##".tag("zone", "west").filter(r#"attrs.region == 'eu'"#,)"##]
+    for option in options {
+        let report = analyze(app_fixture(), with_filter(option), true)?
+        assert std.json.encode(report.uses) == std.json.encode(original.uses)
+        assert std.json.encode(report.sites) == std.json.encode(original.sites)
+        let r = report.source.registrations[0]
+        let .Some(f) = r.filter else { assert false; return }
+        assert f.source == "attrs.region == 'eu'" && f.canonical() == "attrs.region == \"eu\""
+        let pos = r.filter_at ?? fail problem("filter", "missing range")
+        assert pos.file == "users/events.blood" && pos.line == 14 && pos.end_line == 14
+        assert pos.column == (if option.starts_with(".filter") { 17 } else { 37 })
+        assert pos.end_column - pos.column == (if option.starts_with(".filter") { 22 } else { 25 })
+        let raw = std.json.encode(report)
+        check_model(raw, raw, "examples/signups")?
+        for changed in [raw.replace("'eu'", "'us'"), raw.replace("region", "kind"),
+            raw.replace("\"end_column\":", "\"end_column\":0,\"drop\":"),
+            raw.replace("\"filter\":", "\"filter\":null,\"stale\":")] {
+            assert changed != raw && (try check_model(raw, changed, "examples/signups")).is_err()
+        }
+    }
+}
+
+test "option, argument and CEL diagnostic sites fail without a partial plan, then recover" {
+    for (option, code, col) in [
+        (".filter()", "ENC0051", 10u64), (".filter(\"true\", \"false\")", "ENC0051", 10),
+        (".filter(dynamic)", "ENC0051", 17), (".filter(\"   \")", "ENC0051", 17),
+        (".filter(\"attrs.k == 2\")", "ENC0051", 17),
+        (".filter(\"has(attrs.k)\").filter(\"has(attrs.x)\")", "ENC0003", 33),
+    ] {
+        let .Err(e) = try analyze(app_fixture(), with_filter(option), true) else { assert false; return }
+        assert e.message.contains(code) && e.message.contains("users/events.blood:14:$col")
+    }
+    let fixed = analyze(app_fixture(), with_filter(".filter(\"has(attrs.k)\")"), true)?
+    assert fixed.source.registrations.len() == 1 && fixed.source.registrations[0].filter.is_some()
+}
+
+test "filter literal decoding follows native escapes and block indentation without accepting interpolation" {
+    let cases = [
+        (r#""attrs.k == '\x41\u{e9}'""#, "attrs.k == 'Aé'"),
+        (r#""attrs.k == '$$cost $5'""#, r"attrs.k == '$cost $5'"),
+        (r#""""
+            attrs.k == "v" &&
+              attrs.x == 'abc'
+            """"#, "attrs.k == \"v\" &&\n  attrs.x == 'abc'"),
+    ]
+    for (literal, expected) in cases {
+        let model = analyze(app_fixture(), with_filter(".filter($literal)"), true)?
+        let r = model.source.registrations[0]
+        assert r.filter is .Some(f) && f.source == expected
+        if expected.contains("\n") {
+            assert r.filter_at is .Some(at) && at.line == 14 && at.end_line == 17 && at.end_column == 16
+        }
+    }
+    for literal in [r#""has(attrs.$name)""#, r#""attrs.k == '${name}'""#] {
+        assert (try analyze(app_fixture(), with_filter(".filter($literal)"), true)).is_err()
+    }
+}

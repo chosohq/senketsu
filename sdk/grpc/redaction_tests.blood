@@ -1,0 +1,54 @@
+namespace senketsu.redaction
+
+priv fn probe_rule() -> Rule {
+    Rule {
+        path: "/shop.Probe/Run", sensitive: false, client_streaming: false, server_streaming: false,
+        request: [ProtoPath { numbers: [1], leaves_out: false }],
+        response: [ProtoPath { numbers: [2], leaves_out: false }],
+    }
+}
+
+test "grpc copies preserve metadata order, optional payloads and trailer policy independently" {
+    let rule = probe_rule()
+    let policy = Redactor.from_grpc(std.json.encode<Vec<Rule>>([rule.clone()]), GrpcOptions {
+        request_headers: ["x-a-bin"], response_headers: ["x-b-bin"],
+    })?
+    let rpc = policy.grpc(rule.path)
+    let headers: Vec<Header> = [
+        Header { name: "x-a-bin", value: "cHVibGlj" }, Header { name: "X-B-bin", value: "YQ==" },
+        Header { name: "x-b-bin", value: "Yg" },
+    ]
+    let req = GrpcInput { metadata: headers.clone(), message: .Some(b"\x0a\x06canary\x12\x02ok") }
+    let safe = rpc.request(req)?
+    assert safe.metadata[0].value == "[REDACTED]" && safe.metadata[1].value == "YQ==" && safe.metadata[2].value == "Yg"
+    assert safe.message == .Some(.Content { body: b"\x0a\x0a[REDACTED]\x12\x02ok", truncated: false })
+    assert req.message == .Some(std.bytes.of_str("\x0a\x06canary\x12\x02ok")) && req.metadata == headers
+    let trailers = rpc.response(GrpcResponseInput { trailers: .Some(headers.clone()) })?
+    assert trailers.metadata.is_empty() && trailers.message.is_none()
+    assert trailers.trailers[0].value == "cHVibGlj" && trailers.trailers[1].value == "[REDACTED]"
+    assert trailers.trailers[2].value == "[REDACTED]"
+    let reply = rpc.response(GrpcResponseInput {
+        metadata: headers.clone(), trailers: .Some(headers.clone()), message: .Some(b"\x0a\x02ok\x12\x06canary"),
+    })?
+    assert reply.metadata == trailers.trailers && reply.trailers == trailers.trailers
+    assert reply.message == .Some(.Content { body: b"\x0a\x02ok\x12\x0a[REDACTED]", truncated: false })
+    assert (try rpc.response(.{ trailers: .Some([Header { name: "x", value: "canary\n" }]) })) is .Err(.HeaderValue)
+    assert (try rpc.request(.{ metadata: [Header { name: "canary space", value: "x" }] })) is .Err(.HeaderName)
+}
+
+test "grpc rules fail closed on a wrong descriptor, disallow ambiguous paths and prioritize ancestors" {
+    let rule = probe_rule()
+    rule.request.push(ProtoPath { numbers: [1, 1], leaves_out: false })
+    rule.request.push(ProtoPath { numbers: [1], leaves_out: true })
+    let policy = Redactor.from_grpc(std.json.encode<Vec<Rule>>([rule.clone()]))?
+    let rpc = policy.grpc(rule.path)
+    assert rpc.message(.Request, b"\x0a\x08\x0a\x06canary\x10\x02") == .Content { body: b"\x10\x02", truncated: false }
+    assert rpc.message(.Request, b"\x10\x02\x0a\x08\x0a\x06can") == .Withheld(.Malformed)
+    assert policy.grpc(rule.path, .Some("old")).message(.Response, b"\x0a\x06canary") == .Nothing
+    assert policy.grpc("/other.Probe/Run").message(.Response, b"\x0a\x06canary") == .Nothing
+    assert (try Redactor.from_grpc(std.json.encode<Vec<Rule>>([rule.clone(), rule.clone()]))) is .Err(.Policy)
+    rule.request = [ProtoPath { numbers: [], leaves_out: false }]
+    let root = Redactor.from_grpc(std.json.encode<Vec<Rule>>([rule.clone()]))?.grpc(rule.path)
+    assert root.message(.Request, b"\x0a\x06canary") == .Content { body: b"[REDACTED]", truncated: false }
+    assert root.message(.Request, b"\x0a\x08canary") == .Withheld(.Malformed)
+}

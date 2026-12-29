@@ -1,0 +1,83 @@
+namespace senketsu
+
+priv fn pg_test_projection(name: str, action: str, process_id: str = "catalog-1") -> str {
+    std.json.encode(PostgresBinding {
+        app: "library", service: "catalog", process_id: process_id.clone(), worker: "",
+        grants: [PostgresGrant { kind: "database", name: name.clone(), action: action.clone() }],
+    })
+}
+
+priv fn pg_test_identity() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("SENKETSU_APP", "library")
+    std.sys.Env.Test.set("SENKETSU_SERVICE", "catalog")
+    std.sys.Env.Test.set("SENKETSU_SERVICE_INSTANCE_ID", "catalog-1")
+}
+
+test "postgres executor requires exact grants across managed identities and projected endpoint names" {
+    provide { std.sys.Host } {
+        let url = reader_test_url() ?? return
+        let observer = Database.named("sdk_test").open()?
+        defer observer.close()
+        let pid = observer.backend_pid()
+        let cfg = pg.Config.from_url(url)?
+        let role = "senk_exec_$pid"
+        let table = "public.senk_exec_$pid"
+        let token = std.enc.hex_str(std.sys.Random.bytes(24)?)
+        let _ = observer.simple_query("CREATE TABLE $table(n int); CREATE ROLE $role LOGIN PASSWORD '$token';
+            ALTER ROLE $role SET default_transaction_read_only=on; GRANT SELECT ON $table TO $role")?
+        defer { let _ = observer.simple_query("DROP TABLE $table; DROP ROLE $role")? }
+        let read_url = "postgres://$role:$token@${cfg.host}:${cfg.port}/${cfg.database}?sslmode=disable"
+        provide { std.sys.Env.Test } {
+            pg_test_identity()
+            let db = Database.named("book-store")
+            let alias = Database.named("book_store")
+            let key = "SENKETSU_POSTGRES_BINDING"
+            assert db.env_key(true)? == alias.env_key()? && alias.env_key()? == "SENKETSU_DB_BOOK_STORE"
+            std.sys.Env.Test.set(db.env_key(true)?, url)
+            std.sys.Env.Test.set(db.read().env_key(true)?, read_url)
+            std.sys.Env.Test.set(db.read_primary().env_key(true)?, read_url)
+            for raw in ["", "{}", pg_test_projection("book_store", "write"), pg_test_projection("book-store", "read")] {
+                std.sys.Env.Test.set(key, raw)
+                match try db.executor(1) {
+                    .Ok(pool) => { pool.close(); assert false },
+                    .Err(e) => assert e is .Other(_),
+                }
+                match try db.open() {
+                    .Ok(conn) => { conn.close(); assert false },
+                    .Err(e) => assert e is .Config(_),
+                }
+            }
+            std.sys.Env.Test.set(key, pg_test_projection("book-store", "write"))
+            let writer = db.executor(1)?
+            defer writer.close()
+            assert writer.execute("INSERT INTO $table VALUES(1)", [])? == 1
+            match try db.read().executor(1) {
+                .Ok(read) => { read.close(); assert false },
+                .Err(e) => assert e is .Other(_),
+            }
+            {
+                let tx = writer.transaction()?
+                {
+                    errdefer tx.close()
+                    assert tx.execute("INSERT INTO $table VALUES(2)", [])? == 1
+                    std.sys.Env.Test.set("SENKETSU_SERVICE_INSTANCE_ID", "catalog-2")
+                    std.sys.Env.Test.set(key, pg_test_projection("book-store", "write", "catalog-2"))
+                    assert (try tx.execute("INSERT INTO $table VALUES(3)", [])) is .Err(.Other(_))
+                }
+                assert (try tx.commit()) is .Err(.Other(_))
+            }
+            assert (try writer.execute("INSERT INTO $table VALUES(4)", [])) is .Err(.Other(_))
+            pg_test_identity()
+            std.sys.Env.Test.set(key, pg_test_projection("book-store", "read"))
+            for reader in [db.read(), db.read_primary()] {
+                let granted = reader.executor(1)?
+                defer granted.close()
+                assert granted.query_one("SELECT sum(n) FROM $table", [])?.try_get_at<i64>(0)? == 1
+                assert (try granted.execute("UPDATE $table SET n=2", [])) is .Err(.Database(e)) && e.code == .ReadOnlyTransaction
+                std.sys.Env.Test.set(key, pg_test_projection("book_store", "read"))
+                assert (try granted.query("SELECT 1", [])) is .Err(.Other(_))
+                std.sys.Env.Test.set(key, pg_test_projection("book-store", "read"))
+            }
+        }
+    }
+}

@@ -1,0 +1,196 @@
+namespace senketsu.pubsub
+
+priv fn region_attrs(value: str) -> Map<str, str> {
+    let attrs = Map.new<str, str>()
+    attrs.insert("region", value.clone())
+    attrs
+}
+
+test "service cursors are filtered before decoding, independently and without removing publications" {
+    let topic = Topic.new<str>("orders.created")
+    let west = Subscription.new(topic, "notify").tag("zone", "west").filter("attrs.region == 'eu'").worker("mail")
+    let any = Subscription.new(topic, "other").worker("logs").filter("has(attrs.region)").tag("zone", "any")
+    assert west.assignment == "mail" && any.assignment == "logs"
+    provide { std.sys.Host, Runtime.ServiceTest(TestScope {}) } {
+        let reference = topic.reference(perms.Publisher {})
+        let ids = reference.publish_batch([
+            BatchMessage<str> { data: "other", attributes: region_attrs("us") },
+            BatchMessage<str> { data: "ada", attributes: region_attrs("eu") },
+            BatchMessage<str> { data: "missing" },
+            BatchMessage<str> { data: "blank", attributes: region_attrs("") },
+        ])?
+        let unrelated = Topic.new<str>("orders")
+        let _ = unrelated.publish("independent")?
+        let snapshot = senketsu.testing.published(topic)?
+        assert snapshot.len() == 4 && snapshot[1].id == ids[1] && snapshot[3].attributes.get("region")? == ""
+        assert (try west.deliver { msg =>
+            assert msg.id == ids[1] && msg.delivery_attempt == 1
+            let _ = topic.publish_with("grace", region_attrs("eu")) ?? return .Err(.Handler("feedback"))
+            .Err(.Handler("failed match"))
+        }) is .Err(.Handler("failed match"))
+        let seen: Vec<str> = []
+        assert any.deliver({ msg =>
+            seen.push(msg.data.clone())
+            assert msg.delivery_attempt == 1
+            .Ok(())
+        })? == 4
+        assert seen == ["other", "ada", "blank", "grace"]
+        let retries: Vec<u32> = []
+        assert senketsu.testing.deliver(west, { msg =>
+            if retries.is_empty() {
+                assert msg.id == ids[1] && msg.raw_data == snapshot[1].raw_data && msg.published_ns == snapshot[1].published_ns
+            } else { assert msg.data == "grace" }
+            retries.push(msg.delivery_attempt)
+            .Ok(())
+        })? == 2
+        assert retries == [2, 1] && topic.published()?.len() == 5
+        assert topic.published()?[1].delivery_attempt == 1 && topic.published()?[0].id == ids[0]
+        assert Subscription.new(unrelated, "notify").deliver({ _ => .Ok(()) })? == 1
+        let incompatible = Topic.named<u64>(topic.name)
+        let _ = incompatible.publish_with(42, region_attrs("us"))?
+        assert west.deliver({ _ => .Err(.Handler("miss")) })? == 0
+        assert (try topic.published()) is .Err(.Decode(_))
+        let head = incompatible.publish_with(43, region_attrs("eu"))?
+        assert (try west.deliver({ _ => .Err(.Handler("unexpected")) })) is .Err(.Decode(_))
+        let repaired = Subscription.new(incompatible, "notify")
+        assert repaired.deliver({ msg =>
+            assert msg.id == head && msg.data == 43 && msg.delivery_attempt == 2
+            .Ok(())
+        })? == 1
+    }
+}
+
+test "filtered service feedback charges only matches and refuses an untouched next match" {
+    provide { std.sys.Host, Runtime.ServiceTest(TestScope {}) } {
+        let topic = Topic.new<str>("feedback")
+        let sub = Subscription.new(topic, "eu").filter("attrs.region == 'eu'")
+        let second = Subscription.new(topic, "again").filter("attrs.region == 'eu'")
+        let first = topic.publish_with("start", region_attrs("eu"))?
+        let sent = 0u64
+        assert sub.deliver({ msg =>
+            if sent == 0 { assert msg.id == first }
+            assert msg.delivery_attempt == 1
+            sent += 1
+            let _ = topic.publish("miss") ?? return .Err(.Handler("miss"))
+            if sent < 10000 {
+                let _ = topic.publish_with("next", region_attrs("eu")) ?? return .Err(.Handler("match"))
+            }
+            .Ok(())
+        })? == 10000
+        assert sub.deliver({ _ => .Err(.Handler("unexpected")) })? == 0
+        let tail = topic.publish_with("tail", region_attrs("eu"))?
+        let _ = topic.publish("suffix")?
+        let calls = 0u64
+        assert (try second.deliver({ msg =>
+            calls += 1
+            assert msg.id != tail && msg.data != "miss"
+            .Ok(())
+        })) is .Err(.ResourceExhausted(_))
+        assert calls == 10000
+        assert (try second.deliver({ msg =>
+            assert msg.id == tail && msg.delivery_attempt == 1
+            .Err(.Handler("tail failed"))
+        })) is .Err(.Handler("tail failed"))
+        assert second.deliver({ msg =>
+            assert msg.id == tail && msg.delivery_attempt == 2
+            .Ok(())
+        })? == 1
+        assert sub.deliver({ msg =>
+            assert msg.id == tail && msg.delivery_attempt == 1
+            .Ok(())
+        })? == 1
+        assert topic.published()?.len() == 20002
+    }
+}
+
+test "cancelled service delivery releases the busy cursor without settling a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Runtime.ServiceTest(TestScope {}) } {
+        let topic = Topic.new<str>("cancel")
+        let sub = Subscription.new(topic, "notify").filter("attrs.region == 'eu'")
+        let _ = topic.publish("miss")?
+        let id = topic.publish_with("ada", region_attrs("eu"))?
+        let entered = std.sync.Latch.new(1)
+        let release = std.sync.Latch.new(1)
+        scope {
+            let held = fork {
+                try sub.deliver { msg =>
+                    assert msg.id == id && msg.delivery_attempt == 1
+                    entered.count_down()
+                    let _ = release.wait_timeout(std.time.seconds(5))
+                    assert std.tasks.scope_cancelled()
+                    .Err(.Handler("cancelled"))
+                }
+            }
+            assert entered.wait_timeout(std.time.seconds(5))
+            assert (try sub.deliver({ _ => .Err(.Handler("reentered")) })) is .Err(.FailedPrecondition(_))
+            held.cancel()
+            release.count_down()
+        }
+        assert sub.deliver({ msg =>
+            assert msg.id == id && msg.delivery_attempt == 1
+            .Ok(())
+        })? == 1
+    }
+}
+
+test "service and system misuse do not turn absent or broken metadata into live access" {
+    let topic = Topic.new<str>("orders")
+    let sub = Subscription.new(topic, "notify")
+    for system in [true, false] {
+        let binding = Binding { service: "mailer", topic: topic.name.clone(), subscription: sub.name.clone(),
+            endpoint: "127.0.0.1:4150", system }
+        provide { std.sys.Host, Runtime.Local(binding) } {
+            if system { assert (try topic.published()) is .Err(.Unimplemented(_)) }
+            else { assert (try topic.published()) is .Err(.FailedPrecondition(_)) }
+            assert (try sub.deliver({ _ => .Ok(()) })) is .Err(.FailedPrecondition(_))
+        }
+    }
+    for malformed in ["", "null", "[{}]", r#"[{"topic":"orders","subscription":"notify","filter":null}]"#,
+        r#"[{"topic":"orders","subscription":"notify","filter":{"source":"bad","expr":[]}}]"#] {
+        assert (try journal_from(malformed)).is_err()
+    }
+    provide { std.sys.Host, Runtime.ServiceTest(TestScope {}) } {
+        let _ = topic.publish("no region")?
+        assert (try sub.filter("  ").deliver({ _ => .Ok(()) })) is .Err(.Invalid(_))
+        assert sub.filter("!has(attrs.region)").deliver({ _ => .Ok(()) })? == 1
+        assert (try sub.filter("has(attrs.region)").deliver({ _ => .Ok(()) })) is .Err(.Invalid(_))
+    }
+}
+
+priv fn checked_scope(zone: str) -> TestScope needs { std.sys.Env, std.sys.Env.TestControl }
+    fails { std.sys.IoError, Error } {
+    let rule = pubsubfilter.parse("attrs.region == '$zone'")?
+    let entry = pubsubfilter.Entry { topic: "news.created", subscription: "chosen", filter: rule }
+    let entries: Vec<pubsubfilter.Entry> = [entry]
+    let raw = std.json.encode(entries)
+    std.sys.Env.Test.set("SENKETSU_TEST_SUBSCRIPTION_FILTERS", raw.replace("'$zone'", "'other'"))
+    if (try TestScope.load()).is_ok() { fail Error.Handler("stale expression") }
+    std.sys.Env.Test.set("SENKETSU_TEST_SUBSCRIPTION_FILTERS", raw)
+    TestScope.load()?
+}
+
+priv fn isolated_selection(zone: str) -> bool needs { Runtime } fails { Error } {
+    let t = Topic.named<str>("news.created")
+    let sub = Subscription.new(t, "chosen")
+    let local = t.publish_with(zone, region_attrs(zone))?
+    let _ = t.publish_with("miss", region_attrs("elsewhere"))?
+    let n = sub.deliver { msg =>
+        if msg.id != local || msg.data != zone { return .Err(.Handler("scope leak")) }
+        .Ok(())
+    }?
+    n == 1 && t.published()?.len() == 2 && sub.deliver({ _ => .Ok(()) })? == 0
+}
+
+test "independent checked scopes cross tasks without sharing publications, cursors or filters" {
+    let (a, b) = provide { std.sys.Env.Test } { (checked_scope("eu")?, checked_scope("us")?) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let parallel = fork {
+                provide { Runtime.ServiceTest(a.clone()) } { isolated_selection("eu")? }
+            }
+            let local = provide { Runtime.ServiceTest(move b) } { try isolated_selection("us") }
+            assert parallel.join()?
+            assert local?
+        }
+    }
+}

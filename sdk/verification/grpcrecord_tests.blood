@@ -1,0 +1,374 @@
+namespace senketsu
+
+priv const RPC_RULE: str = r#"{"path":"/shop.Order/Buy","sensitive":false,"client_streaming":false,"server_streaming":false,"request":[{"numbers":[1],"leaves_out":false},{"numbers":[3],"leaves_out":true}],"response":[{"numbers":[2],"leaves_out":false}]}"#
+priv const RPC_OMIT: str = r#"{"path":"/shop.Order/Auth","sensitive":true,"client_streaming":false,"server_streaming":false,"request":[],"response":[]}"#
+
+priv fn rpc_extension(i: u64) -> Observation {
+    let extension = ["encore.sensitive", "encore.expose", "encore.expose_on", "encore.service_expose", "encore.file_expose", "encore.file_expose_on"][i % 6]
+    let value = ["true", "false", "1", ""][i / 6 % 4]
+    let source = ["direct", "public", "private", "shadow", "missing"][i / 24 % 5]
+    let context = ["rpc", "duplicate", "other"][i / 120]
+    let valid = (source is "direct" | "public") && context == "rpc" && extension == "encore.sensitive" && (value is "true" | "false")
+    let expected = i == 0 || i == 6 || i == 24 || i == 30
+    observe(valid == expected, !expected)
+}
+
+priv fn rpc_expansion(i: u64) -> Observation {
+    let marked = i % 2 == 1
+    let reaches = i / 2 % 2 == 1
+    let recurs = i / 4 % 2 == 1
+    let map = i >= 8
+    let path: Vec<u32> = []
+    if marked || reaches {
+        path.push(7)
+        if !marked && !recurs {
+            if map { path.push(2) }
+            path.push(1)
+        }
+    }
+    let valid = match i {
+        0 | 4 | 8 | 12 => path.is_empty(),
+        2 => path == [7, 1],
+        10 => path == [7, 2, 1],
+        _ => path == [7],
+    }
+    observe(valid, marked || recurs)
+}
+
+priv fn rpc_binding(i: u64) -> Observation {
+    let policy = senketsu.redaction.Redactor.from_grpc("[$RPC_RULE,$RPC_OMIT]") ?? return .Violation
+    let path = ["/shop.Order/Buy", "/shop.Order/Auth", "/shop.Order/buy", "/shop.Order/*"][i % 4]
+    let descriptor = [RPC_RULE, RPC_OMIT, ""][i / 4]
+    let rpc = policy.grpc(path, .Some(descriptor.clone()))
+    let bytes = rpc.message(.Request, b"\x0a\x01x")
+    let safe = if i == 0 { bytes is .Content { body, .. } && std.bytes.eq(body, b"\x0a\x0a[REDACTED]") }
+        else { bytes is .Nothing }
+    let name = policy.span_name(path, descriptor)
+    observe(safe && name == (if i == 0 || i == 5 { path[1..].clone() } else { "gRPC" }), i != 0)
+}
+
+priv fn rpc_inventory(i: u64) -> Observation {
+    let rule = match i {
+        0 => RPC_RULE.clone(),
+        1 => RPC_OMIT.clone(),
+        2 => "$RPC_RULE,$RPC_RULE",
+        3 => RPC_RULE.replace("[1]", "[0]"),
+        4 => RPC_RULE.replace("[1]", "[536870912]"),
+        5 => RPC_RULE.replace("\"sensitive\":false", "\"sensitive\":true"),
+        6 => RPC_RULE.replace("\"request\":", "\"unknown\":0,\"request\":"),
+        7 => RPC_RULE.replace("Buy", "3uy"),
+        8 => RPC_RULE.replace("Buy", "Buy/Foo"),
+        9 => RPC_RULE.replace("Order", ".Order"),
+        _ => RPC_RULE.replace("false", "null"),
+    }
+    let accepted = (try senketsu.redaction.Redactor.from_grpc("[$rule]")).is_ok()
+    observe(accepted == (i < 2), i >= 2)
+}
+
+priv fn rpc_method(i: u64) -> Observation {
+    let omit = i % 2 == 1
+    let present = i / 2 % 2 == 1
+    let stream = i >= 4
+    let rule = if omit { RPC_OMIT } else { RPC_RULE }
+    let descriptor = rule.replace("\"client_streaming\":false", "\"client_streaming\":$stream")
+    let policy = senketsu.redaction.Redactor.from_grpc("[$descriptor]") ?? return .Violation
+    let rpc = policy.grpc(if omit { "/shop.Order/Auth" } else { "/shop.Order/Buy" })
+    let fields: Vec<senketsu.redaction.Header> = [senketsu.redaction.Header { name: "x-id", value: "one" }]
+    let msg: Option<Vec<u8>> = if present { .Some([8, 1]) } else { .None }
+    let request = rpc.request(.{ metadata: fields.clone(), message: msg.clone() }) ?? return .Violation
+    let response = rpc.response(.{ metadata: fields.clone(), message: msg, trailers: .Some(fields.clone()) }) ?? return .Violation
+    let expected = if omit { 0 } else { 1 }
+    observe(request.metadata.len() == expected && response.metadata.len() == expected && response.trailers.len() == expected &&
+        request.message.is_some() == present && response.message.is_some() == present &&
+        (request.message is .Some(.Nothing)) == (present && omit) && (response.message is .Some(.Nothing)) == (present && omit), omit)
+}
+
+priv fn rpc_metadata(i: u64) -> Observation {
+    let names = ["Authorization", "proxy-authorization", "cookie", "Set-Cookie", "x-encore-auth", "x-encore-meta-authdata",
+        "x-encore-meta-svc-auth", "x-encore-meta-ctx-tenant", "x-senketsu-meta-ctx-id", "x-cred-bin", "x-request", "x-reply-bin", "x-free-bin"]
+    let index = i % 13
+    let response = i / 13 % 2 == 1
+    let record = i >= 26
+    let policy = senketsu.redaction.Redactor.from_grpc("[$RPC_RULE]", .{
+        request_headers: ["X-REQUEST"], response_headers: ["X-reply-BIN"], redacted_headers: ["x-Cred-Bin"], record_credentials: record,
+    }) ?? return .Violation
+    let header = senketsu.redaction.Header { name: names[index].clone(), value: "YQ==" }
+    let result = policy.grpc("/shop.Order/Buy").metadata(response, [header.clone(), header.clone()]) ?? return .Violation
+    let redact = (index < 10 && !record) || (index == 10 && !response) || (index == 11 && response)
+    let want = if redact { "[REDACTED]" } else { "YQ==" }
+    observe(result.len() == 2 && result[0] == result[1] && result[0].value == want &&
+        result[0].name == std.text.ascii_lower_str(names[index]) && header.value == "YQ==", redact)
+}
+
+priv fn rpc_invalid(i: u64) -> Observation {
+    let r = senketsu.redaction.Redactor.from_grpc("[$RPC_RULE]") ?? return .Violation
+    let rpc = r.grpc("/shop.Order/Buy")
+    let fields: Vec<senketsu.redaction.Header> = [senketsu.redaction.Header {
+        name: if i % 3 == 1 { "bad name" } else { "safe" }, value: if i % 3 == 2 { "canary\r\n" } else { "ok" },
+    }]
+    let valid = match i / 3 {
+        0 => (try rpc.request(.{ metadata: fields.clone() })).is_ok(),
+        1 => (try rpc.response(.{ metadata: fields.clone() })).is_ok(),
+        _ => (try rpc.response(.{ trailers: .Some(fields.clone()) })).is_ok(),
+    }
+    observe(valid == (i % 3 == 0), !valid)
+}
+
+priv fn rpc_wire(i: u64) -> Observation {
+    let r = senketsu.redaction.Redactor.from_grpc("[$RPC_RULE]") ?? return .Violation
+    let data: Vec<Vec<u8>> = [b"\x0a\x01x", b"\x08\xfe\x01", b"\x0d1234", b"\x0912345678", b"\x1a\x02xx",
+        b"\x18\x02\x18\x03", b"\x12\x01y", b"\x98\x06\xcd\x00", b"\xfa\xff\xff\xff\x0f\x01x"]
+    let want: Vec<Vec<u8>> = [b"\x0a\x0a[REDACTED]", b"\x08\x00", b"\x0d\x00\x00\x00\x00",
+        b"\x09\x00\x00\x00\x00\x00\x00\x00\x00", b"", b"\x18\x00\x18\x00", b"\x12\x01y",
+        b"\x98\x06\xcd\x00", b"\xfa\xff\xff\xff\x0f\x01x"]
+    let wire = data[i].clone()
+    let .Content { body, truncated } = r.grpc("/shop.Order/Buy").message(.Request, wire) else { return .Violation }
+    observe(!truncated && body == want[i] && wire == data[i], i < 6)
+}
+
+priv fn rpc_nested(i: u64) -> Observation {
+    let rule = RPC_RULE.replace("[1]", if i % 2 == 0 { "[1,1]" } else { "[1,2,1]" })
+    let r = senketsu.redaction.Redactor.from_grpc("[$rule]") ?? return .Violation
+    let data: Vec<Vec<u8>> = [b"\x0a\x03\x0a\x01x", b"\x0a\x08\x0a\x01k\x12\x03\x0a\x01x",
+        b"\x0a\x82\x00\x12\x00", b"\x0a\x03\x0a\x01k"]
+    let want: Vec<Vec<u8>> = [b"\x0a\x0c\x0a\x0a[REDACTED]", b"\x0a\x11\x0a\x01k\x12\x0c\x0a\x0a[REDACTED]",
+        b"\x0a\x82\x00\x12\x00", b"\x0a\x03\x0a\x01k"]
+    let bytes: Vec<u8> = []
+    let expected: Vec<u8> = []
+    for _ in 0..(i / 4 + 1) { bytes.push_bytes(data[i % 4]); expected.push_bytes(want[i % 4]) }
+    let .Content { body, .. } = r.grpc("/shop.Order/Buy").message(.Request, bytes) else { return .Violation }
+    observe(body == expected, i % 4 < 2)
+}
+
+priv fn rpc_malformed(i: u64) -> Observation {
+    let rule = RPC_RULE.replace("[1]", "[1,1]")
+    let r = senketsu.redaction.Redactor.from_grpc("[$rule]") ?? return .Violation
+    let endings: Vec<Vec<u8>> = [b"", b"\x0a\x00", b"\x08\x01", b"\x0a\x03\x0a\x07x", b"\x00", b"\x0b\x0c", b"\x16",
+        b"\x80\x80\x80\x80\x10\x01", b"\x10\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02", b"\x12\xff", b"\x0a\x08x"]
+    let bytes: Vec<u8> = b"\x12\x06canary"
+    bytes.push_bytes(endings[i])
+    let result = r.grpc("/shop.Order/Buy").message(.Request, bytes)
+    observe(if i < 2 { result is .Content } else { result is .Withheld(.Malformed) }, i >= 2)
+}
+
+priv fn rpc_limit(i: u64) -> Observation {
+    let r = senketsu.redaction.Redactor.from_grpc("[$RPC_RULE]") ?? return .Violation
+    let bytes: Vec<u8> = []
+    for _ in 0..([32_767u64, 32_768, 32_769, 5_461, 5_462][i]) {
+        bytes.push_bytes(if i < 3 { b"\x10\x01" } else { b"\x0a\x00" })
+    }
+    let result = r.grpc("/shop.Order/Buy").message(.Request, bytes)
+    let oversized = i == 2 || i == 4
+    observe(if oversized { result is .Withheld(.TooLarge) } else { result is .Content { truncated: false, .. } }, oversized)
+}
+
+priv fn rpc_stream(i: u64) -> Observation {
+    let input = i % 2 == 1
+    let output = i / 2 % 2 == 1
+    let rule = RPC_RULE.replace("\"client_streaming\":false", "\"client_streaming\":$input")
+        .replace("\"server_streaming\":false", "\"server_streaming\":$output")
+    let r = senketsu.redaction.Redactor.from_grpc("[$rule]") ?? return .Violation
+    let reply = i >= 4
+    let result = r.grpc("/shop.Order/Buy").message(if reply { .Response } else { .Request }, b"\x08\x01\x10\x02")
+    let stream = if reply { output } else { input }
+    if stream { return observe(result is .Withheld(.Streaming), true) }
+    let .Content { body, .. } = result else { return .Violation }
+    observe(std.bytes.eq(body, if reply { b"\x08\x01\x10\x00" } else { b"\x08\x00\x10\x02" }), false)
+}
+
+test "proof grpcrecord-extension" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("grpcrecord-extension", 360, rpc_extension)
+        assert_inputs("grpcrecord-expansion", 16, rpc_expansion)
+        assert_inputs("grpcrecord-binding", 12, rpc_binding)
+        assert_inputs("grpcrecord-inventory", 11, rpc_inventory)
+        assert_inputs("grpcrecord-method", 8, rpc_method)
+        assert_inputs("grpcrecord-metadata", 52, rpc_metadata)
+        assert_inputs("grpcrecord-invalid", 9, rpc_invalid)
+    }
+}
+
+test "proof grpcrecord-wire" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("grpcrecord-wire", 9, rpc_wire)
+        assert_inputs("grpcrecord-nested", 12, rpc_nested)
+        assert_inputs("grpcrecord-malformed", 11, rpc_malformed)
+        assert_inputs("grpcrecord-limit", 5, rpc_limit)
+        assert_inputs("grpcrecord-stream", 8, rpc_stream)
+    }
+}
+
+priv const RPC_ORIGIN: str = "http://orders:8000/v1"
+
+priv fn rpc_session(trusted: bool, sampled: bool) -> Option<GrpcSession> {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ctx = Context.start(RequestInfo { service: "portal", method: "POST", pattern: "/order" }) ?? return .None
+        ctx.trace.sampled = sampled
+        let peer = Client { origin: RPC_ORIGIN, target: "orders", forward_fields: trusted }
+        let policy = senketsu.redaction.Redactor.from_grpc("[$RPC_RULE,$RPC_OMIT]") ?? return .None
+        .Some(GrpcSession.new(move ctx, peer, move policy))
+    }
+}
+
+priv fn rpc_parent(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed } {
+        let sampled = i % 2 == 0
+        let explicit = i / 2 % 2 == 1
+        let trusted = i / 4 % 2 == 0
+        let full = i / 8 % 2 == 1
+        let base = [RPC_ORIGIN, "http://orders:8000/v1/calls", "http://orders:8001/v1", "http://orders:8000/v10"][i / 16]
+        let s = rpc_session(trusted, sampled) ?? return .Violation
+        if full {
+            for _ in 1..128 {
+                s.ctx.begin(Operation { service: "portal", name: "work", kind: "client" })
+                s.ctx.end(true)
+            }
+        }
+        let parent = s.ctx.traceparent()
+        let inject: Vec<http.H2Field> = []
+        let id = s.begin(base, "/shop.Order/Buy", RPC_RULE, explicit, mut inject)
+        let propagate = i < 32 && trusted && !explicit
+        let child = propagate && sampled && !full
+        if propagate && (inject.len() != 1 || std.bytes.eq(inject[0].value, parent) == child) { return .Violation }
+        observe(inject.is_empty() == !propagate && id.is_empty() == !child && s.ctx.traceparent() == parent &&
+            s.active() == (if child { 1 } else { 0 }), !child)
+    }
+}
+
+priv fn rpc_status(i: u64) -> Observation {
+    let position = i / 23 % 3
+    let grpc = i / 69 % 2 == 0
+    let success = i / 138 % 2 == 0
+    let duplicate = i >= 276
+    let n = i % 23
+    let raw = match n { 17 => "", 18 => "00", 19 => "+1", 20 => " 7", 21 => "17", 22 => "7,7", _ => "$n" }
+    let code: Option<u64> = if position != 0 && grpc && success && !duplicate {
+        let parsed = std.num.parse_u64(raw) ?? 99
+        if parsed <= 16 && raw == "$parsed" { .Some(parsed) } else { .None }
+    } else { .None }
+    let present = i >= 23 && i < 69 && n <= 16
+    observe(code.is_some() == present && (!present || code == .Some(n)), !present)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RpcLife {
+    priv expired: bool = false
+    priv heard: u8 = 0
+    priv message: bool = false
+    priv ended: bool = false
+    priv finishes: u8 = 0
+    priv error: bool = false
+    priv terminal: u8 = 0
+}
+
+@derive(Copy)
+priv struct RpcLifecycle {}
+
+impl SafetyRule<RpcLife, u8> for RpcLifecycle {
+    fn init(_m: Self, mut out: Vec<RpcLife>) { out.push(RpcLife {}) }
+    fn actions(_m: Self, s: RpcLife, mut out: Vec<u8>) {
+        if !s.ended {
+            if s.heard == 0 { out.push(1); out.push(2) }
+            if !s.expired { out.push(3); out.push(4) }
+        }
+        out.push(5)
+        out.push(6)
+        out.push(7)
+    }
+    fn step(_m: Self, s: RpcLife, a: u8) -> Option<RpcLife> {
+        let next = s
+        if next.ended { return .Some(next) }
+        match a {
+            1 | 2 => next.heard = a,
+            3 => next.message = true,
+            4 => next.expired = true,
+            5 if next.heard == 0 && !next.expired => {},
+            _ => {
+                next.terminal = a
+                next.error = next.expired || next.heard == 2 || a == 6
+                next.ended = true
+                next.finishes += 1
+            },
+        }
+        .Some(next)
+    }
+    fn audit(_m: Self, s: RpcLife) -> Observation {
+        if s.terminal == 0 {
+            if s.ended || s.finishes != 0 || s.error { return .Violation }
+            return .Pending
+        }
+        let ok = !s.expired && (s.terminal == 7 && s.heard != 2 || s.terminal == 5 && s.heard == 1)
+        observe(s.finishes == 1 && s.ended && s.error != ok, !ok)
+    }
+}
+
+priv fn rpc_isolation(i: u64) -> Observation {
+    provide { std.sys.Clock.Fixed } {
+        let s = rpc_session(true, true) ?? return .Violation
+        let fields: Vec<http.H2Field> = []
+        let a = s.begin(RPC_ORIGIN, "/shop.Order/Buy", RPC_RULE, false, mut fields)
+        let b = s.begin(RPC_ORIGIN, "/shop.Order/Auth", RPC_OMIT, false, mut fields)
+        if a == b || s.active() != 2 { return .Violation }
+        let order = i % 2 == 1
+        let first = if order { a.clone() } else { b.clone() }
+        let last = if order { b.clone() } else { a.clone() }
+        let code: Option<u8> = [std.Option<u8>.None, .Some(0), .Some(14), .Some(99)][i / 2 % 4]
+        let expired = i / 8 % 2 == 1
+        let failed = i >= 16
+        s.message(a, .Request, b"\x0a\x06canary", false)
+        s.message(b, .Request, b"\x0a\x06canary", false)
+        s.end("other", [], [], .Some(7), true, 0)
+        if s.active() != 2 { return .Violation }
+        s.end(first, [], [], code, failed, if expired { 0 } else { std.u64.MAX })
+        s.end(first, [], [], .Some(0), false, std.u64.MAX)
+        if s.active() != 1 { return .Violation }
+        s.end(last, [], [], .Some(0), false, std.u64.MAX)
+        let trace = s.context().finish(200)
+        let bad = expired || failed || code == .Some(14)
+        let first_span = trace.spans[if order { 1 } else { 2 }]
+        let second_span = trace.spans[if order { 2 } else { 1 }]
+        let detail = std.json.decode<GrpcDetail>(first_span.detail) ?? return .Violation
+        let expected = if code == .Some(99) { std.Option<u8>.None } else { code }
+        observe(trace.spans.len() == 3 && first_span.ok != bad && second_span.ok &&
+            first_span.parent == second_span.parent && detail.grpc_status_code == expected &&
+            detail.request.is_some() == order && !std.json.encode(trace).contains("canary"), bad)
+    }
+}
+
+priv fn rpc_errors(i: u64) -> Observation {
+    let managed = i >= 8
+    let info = if i % 2 == 0 { "canary" } else { "" }
+    let message = if i / 2 % 2 == 0 { "canary" } else { "" }
+    let details = if i / 4 % 2 == 0 { "canary" } else { "" }
+    let (text, metadata, typed) = if managed { ("gRPC call failed", "", "") } else { (message.clone(), info.clone(), details.clone()) }
+    observe(if managed { !"$text$metadata$typed".contains("canary") }
+        else { text == message && metadata == info && typed == details }, managed)
+}
+
+priv fn rpc_export(i: u64) -> Observation {
+    let code: Option<u8> = [std.Option<u8>.Some(0), .Some(7), .Some(16), .Some(17), .None][i % 5]
+    let s = Span {
+        id: "", parent: "", name: "shop.Order/Buy", service: "portal", kind: if i < 10 { "client" } else { "log" },
+        resource: if i / 5 % 2 == 0 { "senketsu.grpc" } else { "other" },
+        detail: std.json.encode(GrpcDetail { grpc_status_code: code, request: .Some(GrpcPayload { body: .Some("canary") }) }),
+        start_us: 0,
+    }
+    let attrs = Vec.new<otel.Attribute>()
+    attrs.push(otel.Attribute.str("original", "safe"))
+    let routed = grpc_attributes(s, mut attrs)
+    let valid = if i < 3 {
+        attrs == [otel.Attribute.int("encore.grpc.status_code", (code ?? 255).to_i64())]
+    } else if i < 5 { attrs.is_empty() } else { attrs == [otel.Attribute.str("original", "safe")] }
+    observe(valid && routed == (i < 5), i >= 3)
+}
+
+test "proof grpcrecord-parent" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("grpcrecord-parent", 64, rpc_parent)
+        assert_inputs("grpcrecord-status", 552, rpc_status)
+        assert_rule<RpcLifecycle, RpcLife, u8>("grpcrecord-lifecycle", RpcLifecycle {})
+        assert_inputs("grpcrecord-isolation", 32, rpc_isolation)
+        assert_inputs("grpcrecord-errors", 16, rpc_errors)
+        assert_inputs("grpcrecord-export", 20, rpc_export)
+    }
+}

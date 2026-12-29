@@ -1,0 +1,78 @@
+namespace senketsu
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PostgresGrant {
+    kind: str,
+    name: str,
+    action: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PostgresBinding {
+    app: str,
+    service: str,
+    process_id: str,
+    worker: str,
+    grants: Vec<PostgresGrant>,
+}
+
+priv fn postgres_denied() -> pg.Error { .Config("PostgreSQL access not granted to this service") }
+
+priv fn postgres_key_part(name: str) -> str fails { pg.Error } {
+    let part = name.replace("-", "_")
+    if !valid_name(part, "database") || part.starts_with("encore_") {
+        fail .Config("Invalid PostgreSQL resource name")
+    }
+    std.text.ascii_upper_str(part)
+}
+
+priv fn postgres_access(name: str, write: bool) -> Option<(str, str, str)> needs { std.sys.Env } fails { pg.Error } {
+    let action = if write { "write" } else { "read" }
+    let local = std.sys.Env.var_bytes("SENKETSU_POSTGRES_BINDING").is_some() ||
+        std.sys.Env.var_bytes("SENKETSU_SERVICE").is_some() || std.sys.Env.var_bytes("SENKETSU_SERVICE_INSTANCE_ID").is_some() ||
+        std.sys.Env.var_bytes("SENKETSU_APP").is_some() || std.sys.Env.var_bytes("SENKETSU_WORKER").is_some()
+    let scope = std.sys.Env.var_strict("SENKETSU_RUNTIME_SCOPE") ?? fail postgres_denied()
+    if !local && scope.is_none() { return .None }
+    let identity: Option<(str, str, str)> = .None
+    if local {
+        let meta = senketsu.env.app_meta() ?? fail postgres_denied()
+        let raw = std.sys.Env.var("SENKETSU_POSTGRES_BINDING") ?? fail postgres_denied()
+        if raw.len() > 126976 { fail postgres_denied() }
+        let b = std.json.decode<PostgresBinding>(raw) ?? fail postgres_denied()
+        let worker = std.sys.Env.var_strict("SENKETSU_WORKER") ?? fail postgres_denied()
+        if b.app != meta.app || b.service != meta.deploy.service || b.process_id != meta.deploy.instance ||
+            b.worker != (worker ?? "") || !valid_name(b.app, "app") || !valid_name(b.service, "service") ||
+            b.service == "all" || b.service == "shared" || (!b.worker.is_empty() && !valid_name(b.worker, "service")) {
+            fail postgres_denied()
+        }
+        let seen = Set.new<str>()
+        let endpoints = Map.new<str, str>()
+        for grant in b.grants {
+            let key = postgres_key_part(grant.name) ?? fail postgres_denied()
+            if endpoints.get_view(key) is .Some(logical) && logical != grant.name { fail postgres_denied() }
+            endpoints.insert(key, grant.name.clone())
+            if grant.kind != "database" ||
+                (grant.action != "read" && grant.action != "write") || !seen.insert("${grant.name}:${grant.action}") {
+                fail postgres_denied()
+            }
+        }
+        if !seen.contains("$name:$action") { fail postgres_denied() }
+        identity = .Some((b.app, b.service, b.process_id))
+    }
+    if scope is .Some(text) {
+        let workload = std.json.decode<Workload>(text) ?? fail postgres_denied()
+        if identity is .Some((app, service, _)) {
+            let use = ResourceUse { service: service.clone(), kind: "database", name: name.clone(), action }
+            if workload.metadata.app != app || !workload.allows(use) { fail postgres_denied() }
+        } else {
+            let allowed = workload.hosted_services.any { service =>
+                workload.allows(ResourceUse { service: service.clone(), kind: "database", name: name.clone(), action: action.clone() })
+            }
+            if !allowed { fail postgres_denied() }
+            identity = .Some((workload.metadata.app, "", workload.metadata.workload))
+        }
+    }
+    move identity
+}

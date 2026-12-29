@@ -1,0 +1,161 @@
+namespace senketsu
+
+@derive(Eq, Show)
+pub struct CacheStreamKey {
+    pub key: str,
+    pub ids: Vec<CacheStreamEntry>,
+}
+
+@derive(Eq, Show)
+pub struct CacheStreamPending {
+    pub count: u64,
+    pub start_id: Option<str>,
+    pub end_id: Option<str>,
+    pub consumers: Vec<(str, u64)>,
+}
+
+@derive(Eq, Show)
+pub struct CachePendingEntry {
+    pub id: str,
+    pub consumer: str,
+    pub idle_ms: u64,
+    pub deliveries: u64,
+}
+
+@derive(Eq, Show)
+pub struct CacheStreamAutoClaim {
+    pub next_stream_id: str,
+    pub claimed: Vec<CacheStreamEntry>,
+    pub deleted_ids: Vec<str>,
+    pub invalid_entries: bool,
+}
+
+@derive(Eq, Show)
+pub struct CacheStreamInfo {
+    pub length: u64,
+    pub groups: u64,
+    pub radix_tree_keys: u64,
+    pub last_generated_id: str,
+    pub first_entry: Option<CacheStreamEntry>,
+    pub last_entry: Option<CacheStreamEntry>,
+}
+
+priv fn stream_text(move value: redis.Value) -> str fails { CacheError } {
+    let .Bulk(bytes) = move value else { fail .WrongType }
+    std.text.from_utf8(bytes) ?? fail .WrongType
+}
+
+priv fn stream_number(move value: redis.Value) -> u64 fails { CacheError } {
+    let .Int(n) = value else { fail .WrongType }
+    cache_count(n)?
+}
+
+priv fn stream_keys(move reply: redis.Value, keys: [str], ids: [str], grouped: bool)
+    -> Vec<CacheStreamKey> fails { CacheError } {
+    let pairs = match move reply {
+        .Null => return [],
+        .Map(items) => items,
+        .Array(items) => {
+            let streams: Vec<redis.MapEntry> = Vec.with_capacity(items.len())
+            for item in move items {
+                let (key, value) = cache_pair(move item)?
+                streams.push(redis.MapEntry { key, value })
+            }
+            streams
+        }
+        _ => fail .WrongType,
+    }
+    let out: Vec<CacheStreamKey> = Vec.with_capacity(pairs.len())
+    let index: u64 = 0
+    for item in move pairs {
+        let redis.MapEntry { key: raw, value } = move item
+        let key = stream_text(move raw)?
+        while index < keys.len() && keys[index] != key { index += 1 }
+        if index == keys.len() { fail .WrongType }
+        let history = grouped && ids[index] != ">"
+        out.push(CacheStreamKey { key, ids: cache_stream_entries(move value, history)? })
+        index += 1
+    }
+    out
+}
+
+priv fn stream_pending(move reply: redis.Value) -> CacheStreamPending fails { CacheError } {
+    let .Array(parts) = move reply else { fail .WrongType }
+    if parts.len() != 4 { fail .WrongType }
+    let owners = parts.pop() ?? fail .WrongType
+    let last = parts.pop() ?? fail .WrongType
+    let first = parts.pop() ?? fail .WrongType
+    let count = stream_number(parts.pop() ?? fail .WrongType)?
+    if count == 0 {
+        if !first.is_null() || !last.is_null() || (!owners.is_null() && owners != .Array([])) { fail .WrongType }
+        return CacheStreamPending { count, start_id: .None, end_id: .None, consumers: [] }
+    }
+    let .Array(items) = move owners else { fail .WrongType }
+    let consumers: Vec<(str, u64)> = Vec.with_capacity(items.len())
+    let remaining = count
+    for item in move items {
+        let (name, raw) = cache_pair(move item)?
+        let n = cache_count(raw.into_i64() ?? fail .WrongType)?
+        if n == 0 || n > remaining { fail .WrongType }
+        remaining -= n
+        consumers.push((stream_text(move name)?, n))
+    }
+    if remaining != 0 { fail .WrongType }
+    CacheStreamPending { count, start_id: .Some(stream_text(move first)?), end_id: .Some(stream_text(move last)?), consumers }
+}
+
+priv fn stream_pending_entries(move reply: redis.Value) -> Vec<CachePendingEntry> fails { CacheError } {
+    let .Array(items) = move reply else { fail .WrongType }
+    let out: Vec<CachePendingEntry> = Vec.with_capacity(items.len())
+    for item in move items {
+        let .Array(parts) = move item else { fail .WrongType }
+        if parts.len() != 4 { fail .WrongType }
+        let deliveries = stream_number(parts.pop() ?? fail .WrongType)?
+        let idle_ms = stream_number(parts.pop() ?? fail .WrongType)?
+        let consumer = stream_text(parts.pop() ?? fail .WrongType)?
+        let id = stream_text(parts.pop() ?? fail .WrongType)?
+        out.push(CachePendingEntry { id, consumer, idle_ms, deliveries })
+    }
+    out
+}
+
+priv fn stream_auto_claim(move reply: redis.Value) -> CacheStreamAutoClaim fails { CacheError } {
+    let .Array(parts) = move reply else { fail .WrongType }
+    let legacy = parts.len() == 2
+    let deleted_ids: Vec<str> = []
+    if !legacy {
+        if parts.len() != 3 { fail .WrongType }
+        let .Array(ids) = parts.pop() ?? fail .WrongType else { fail .WrongType }
+        for id in move ids { deleted_ids.push(stream_text(move id)?) }
+    }
+    let .Array(entries) = parts.pop() ?? fail .WrongType else { fail .WrongType }
+    let next_stream_id = stream_text(parts.pop() ?? fail .WrongType)?
+    let before = entries.len()
+    if legacy { entries.retain { entry => !entry.is_null() } }
+    let invalid_entries = entries.len() != before
+    let claimed = cache_stream_entries(.Array(move entries))?
+    CacheStreamAutoClaim { next_stream_id, claimed, deleted_ids, invalid_entries }
+}
+
+priv fn stream_endpoint(move raw: redis.Value) -> Option<CacheStreamEntry> fails { CacheError } {
+    if raw.is_null() { return .None }
+    let entries = cache_stream_entries(.Array([move raw]))?
+    entries.try_pop()
+}
+
+priv fn stream_info(move reply: redis.Value) -> CacheStreamInfo fails { CacheError } {
+    let pairs = reply.into_map() ?? fail .WrongType
+    let attributes = Map.new<str, redis.Value>()
+    for pair in move pairs {
+        let redis.MapEntry { key, value } = move pair
+        attributes.insert(stream_text(move key)?, move value)
+    }
+    let length = stream_number(attributes.remove("length") ?? fail .WrongType)?
+    let groups = stream_number(attributes.remove("groups") ?? fail .WrongType)?
+    let radix_tree_keys = stream_number(attributes.remove("radix-tree-keys") ?? fail .WrongType)?
+    let last_generated_id = stream_text(attributes.remove("last-generated-id") ?? fail .WrongType)?
+    let first_entry = stream_endpoint(attributes.remove("first-entry") ?? fail .WrongType)?
+    let last_entry = stream_endpoint(attributes.remove("last-entry") ?? fail .WrongType)?
+    if (length == 0) != first_entry.is_none() || first_entry.is_none() != last_entry.is_none() { fail .WrongType }
+    CacheStreamInfo { length, groups, radix_tree_keys, last_generated_id, first_entry, last_entry }
+}

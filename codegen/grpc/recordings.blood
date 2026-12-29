@@ -1,0 +1,67 @@
+priv fn copy_tree(source: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(target)?
+    for entry in std.sys.Fs.list(source)? {
+        if entry.name.starts_with(".") { continue }
+        let from_file = "$source/${entry.name}"
+        let to_file = "$target/${entry.name}"
+        if entry.kind is .Dir { copy_tree(from_file, to_file)? }
+        else if entry.kind is .File { let _ = std.sys.Fs.copy_file(from_file, to_file)? }
+    }
+}
+
+priv fn run(tool: str, cwd: str, args: Vec<str>, reject: bool = false)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(tool)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 600_000_000_000
+    let out = std.sys.Process.run_status(cmd)?
+    if reject && out.status is .Code { code: 1 } { return }
+    if reject || !(out.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, "unexpected exit: $tool ${args[0]}") }
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    provide { std.sys.Host } {
+        let tmp = "/tmp/grpc-recording-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+        std.sys.Fs.create_dir_mode(tmp, 0o700)?
+        defer std.sys.Fs.remove_tree(tmp)?
+        let root = std.sys.Fs.resolve(".")?
+        let compiler = std.sys.which("blood", .BinaryOnly) ?? fail std.sys.io(.Invalid, "put Blood on PATH")
+        let tool = "$root/codegen/grpc"
+        let fixture = "$tool/fixtures/recording"
+        let consumer = "$tmp/examples/rpcapp"
+        for dir in ["sdk", "bin", "cli/pubsub", "cli/release", "codegen/openapi"] {
+            copy_tree("$root/$dir", "$tmp/$dir")?
+        }
+        for file in ["workspace.blood", "package.lock"] { let _ = std.sys.Fs.copy_file("$root/$file", "$tmp/$file")? }
+        copy_tree("$tool/consumer", consumer)?
+        copy_tree("$tool/sdk", "$consumer/runtime")?
+        copy_tree("$fixture/caller", "$consumer/caller")?
+        copy_tree("$fixture/protos", "$tmp/protos")?
+        let manifest = std.sys.Fs.read_text("$consumer/package.blood")?
+        let deps = """
+            deps: [
+            Dep { name: "senketsu", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+            Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        """
+        std.sys.write_text("$consumer/package.blood", manifest.replace("deps: [", deps))?
+        let args: Vec<str> = ["generate", "grpc", "--protos", "$tmp/protos", "--include", "$fixture/shared",
+            "--streaming", "--pooled", "--out", "$consumer/generated"]
+        run("$root/bin/senketsu", root, args)?
+        let before = std.sys.Fs.read_text("$consumer/generated/recording.json")?
+        let source = std.sys.Fs.read_text("$tmp/protos/audit.proto")?
+        for retired in ["expose", "expose_on"] {
+            std.sys.write_text("$tmp/protos/audit.proto", source.replace("encore.sensitive", "encore.$retired"))?
+            run("$root/bin/senketsu", root, args, true)?
+            assert std.sys.Fs.read_text("$consumer/generated/recording.json")? == before
+        }
+        std.sys.write_text("$tmp/protos/audit.proto", source)?
+        run("$root/bin/senketsu", root, args)?
+        assert std.sys.Fs.read_text("$consumer/generated/recording.json")? == before
+        run(compiler, tmp, ["pkg", "lock", "--offline"])?
+        run(compiler, tmp, ["--frozen", "--all-errors", "build", "--dev", "rpcapp.main", "-o", "$tmp/caller"])?
+        run("$tmp/caller", tmp, ["$consumer/generated/recording.json"])?
+    }
+}

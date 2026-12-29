@@ -1,0 +1,160 @@
+namespace senketsu.storage.postgres
+
+pub linear struct RowStream {
+    priv loan: Option<Loan>,
+    priv fields: Vec<pg.FieldDesc>,
+    priv affected: Option<u64> = .None,
+}
+
+pub fn RowStream.columns(rows: RowStream) -> [pg.FieldDesc] from { rows } { rows.fields.view_of() }
+pub fn RowStream.rows_affected(rows: RowStream) -> Option<u64> { rows.affected }
+
+pub fn RowStream.next(mut rows: RowStream) -> Option<Row> needs { IO } fails { Error } {
+    let .Some(loan) = std.mem.replace(mut rows.loan, .None) else { return .None }
+    let step = read_step(mut loan.lease.session, rows.fields.len()) catch { e => {
+        finish(move loan)
+        fail e
+    } }
+    match move step {
+        .Data(cells) => {
+            let previous = std.mem.replace(mut rows.loan, .Some(move loan))
+            if move previous is .Some(active) { finish(move active) }
+            .Some(Row { fields: rows.fields.clone(), cells: move cells })
+        },
+        .Done(count) => {
+            finish(move loan)
+            rows.affected = count
+            .None
+        },
+    }
+}
+
+pub fn RowStream.cancel(mut rows: RowStream) needs { IO, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let .Some(loan) = std.mem.replace(mut rows.loan, .None) else { return }
+    defer finish(move loan)
+    cancel_request(loan.lease.session)?
+}
+
+pub fn RowStream.close(move rows: RowStream) needs { IO, std.sys.Random, std.sys.TlsRoots } {
+    let RowStream { loan, .. } = move rows
+    if move loan is .Some(active) {
+        cancel_request(active.lease.session) ?? ()
+        finish(move active)
+    }
+}
+
+@inline
+pub fn RowStream.for_each(mut rows: RowStream, visit: |Row| -> bool from { visit } fails E)
+    needs { IO } fails { Error, E } {
+    while rows.next()? is .Some(row) {
+        if !visit(row)? { return }
+    }
+}
+
+priv fn stream<T>(db: Executor<T>, move stmt: StatementRef, params: [pg.Param], typed: bool)
+    -> RowStream needs { Connect } fails { Error } {
+    let loan = borrow_session(db)?
+    errdefer finish(move loan)
+    let fields = start_query(mut loan.lease.session, db.owner, move stmt, params, typed)?
+    RowStream { loan: .Some(move loan), fields: move fields }
+}
+
+pub fn Executor.query_raw<T, S: ToStatement>(db: Executor<T>, statement: S, params: [pg.Param])
+    -> RowStream needs { Connect } fails { Error } {
+    stream(db, S.as_statement(statement), params, false)?
+}
+
+pub fn Executor.query_typed_raw<T>(db: Executor<T>, statement: str, params: [pg.Param])
+    -> RowStream needs { Connect } fails { Error } {
+    stream(db, .Query(statement.clone()), params, true)?
+}
+
+@inline
+pub fn Executor.query_typed_iter<T>(db: Executor<T>, statement: str, next: || -> Option<pg.Param> from { next } fails E)
+    -> RowStream needs { Connect } fails { Error, E } {
+    let params: Vec<pg.Param> = []
+    while next()? is .Some(param) {
+        if params.len() == 32767 { fail Error.Other("too many PostgreSQL parameters") }
+        params.push(move param)
+    }
+    db.query_typed_raw(statement, params)?
+}
+
+priv fn collect(move stream: RowStream) -> Vec<Row> needs { IO, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    defer stream.close()
+    let rows: Vec<Row> = []
+    while stream.next()? is .Some(row) { rows.push(move row) }
+    move rows
+}
+
+pub fn Executor.query<T, S: ToStatement>(db: Executor<T>, statement: S, params: [pg.Param])
+    -> Vec<Row> needs { Connect } fails { Error } {
+    collect(db.query_raw(statement, params)?)?
+}
+
+pub fn Executor.query_typed<T>(db: Executor<T>, statement: str, params: [pg.Param])
+    -> Vec<Row> needs { Connect } fails { Error } {
+    collect(db.query_typed_raw(statement, params)?)?
+}
+
+pub fn Executor.query_opt<T, S: ToStatement>(db: Executor<T>, statement: S, params: [pg.Param])
+    -> Option<Row> needs { Connect } fails { Error } {
+    let loan = borrow_session(db)?
+    defer finish(move loan)
+    let fields = start_query(mut loan.lease.session, db.owner, S.as_statement(statement), params, false, 2)?
+    let .Data(cells) = read_step(mut loan.lease.session, fields.len())? else { return .None }
+    if read_step(mut loan.lease.session, fields.len())? is .Data(_) {
+        let end = try response(mut loan.lease.session)
+        if end is .Ok(.Backend(.PortalSuspended | .CommandComplete { .. })) {
+            let sync = try response(mut loan.lease.session)
+            if !(sync is .Ok(.Backend(.ReadyForQuery { .. }))) { loan.lease.session.ready = false }
+        }
+        fail .TooManyRows
+    }
+    .Some(Row { fields: move fields, cells: move cells })
+}
+
+pub fn Executor.query_one<T, S: ToStatement>(db: Executor<T>, statement: S, params: [pg.Param])
+    -> Row needs { Connect } fails { Error } {
+    db.query_opt(statement, params)? ?? fail .NoRows
+}
+
+pub fn Executor.execute_raw<T, S: ToStatement>(db: Executor<T>, statement: S, params: [pg.Param])
+    -> u64 needs { Connect } fails { Error } {
+    let loan = borrow_session(db)?
+    defer finish(move loan)
+    let fields = start_query(mut loan.lease.session, db.owner, S.as_statement(statement), params, false)?
+    while true {
+        if read_step(mut loan.lease.session, fields.len())? is .Done(count) { return count ?? 0 }
+    }
+    fail unexpected()
+}
+
+pub fn Executor.execute<T, S: ToStatement>(db: Executor<T>, statement: S, params: [pg.Param])
+    -> u64 needs { Connect } fails { Error } {
+    db.execute_raw(statement, params)?
+}
+
+pub fn Executor.prepare_typed<T: Preparable>(db: Executor<T>, statement: str, types: [u32])
+    -> Statement needs { Connect } fails { Error } {
+    let loan = borrow_session(db)?
+    defer finish(move loan)
+    prepare_statement(mut loan.lease.session, db.owner, statement, types)?
+}
+
+pub fn Executor.prepare<T: Preparable>(db: Executor<T>, statement: str)
+    -> Statement needs { Connect } fails { Error } {
+    db.prepare_typed(statement, [])?
+}
+
+pub fn Executor.simple_query<T>(db: Executor<T>, statement: str) -> Vec<pg.QueryResult> needs { Connect } fails { Error } {
+    let loan = borrow_session(db)?
+    defer finish(move loan)
+    simple(mut loan.lease.session, statement, true)?
+}
+
+pub fn Executor.batch_execute<T>(db: Executor<T>, statement: str) needs { Connect } fails { Error } {
+    let loan = borrow_session(db)?
+    defer finish(move loan)
+    let _ = simple(mut loan.lease.session, statement, false)?
+}

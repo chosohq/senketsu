@@ -1,0 +1,167 @@
+namespace senketsu.redaction
+
+@derive(Copy, Eq, Show)
+pub enum InvalidGrpc { Policy, HeaderName, HeaderValue }
+
+@derive(std.Json)
+priv struct Rule {
+    priv path: str
+    priv sensitive: bool
+    priv client_streaming: bool
+    priv server_streaming: bool
+    priv request: Vec<ProtoPath>
+    priv response: Vec<ProtoPath>
+}
+
+pub struct GrpcOptions {
+    pub redacted_headers: Vec<str> = []
+    pub request_headers: Vec<str> = []
+    pub response_headers: Vec<str> = []
+    pub record_credentials: bool = false
+}
+
+priv struct Compiled {
+    priv descriptor: str
+    priv request: Vec<Node>
+    priv response: Vec<Node>
+    priv stream_in: bool
+    priv stream_out: bool
+}
+
+pub struct Redactor {
+    priv options: GrpcOptions
+    priv rules: Map<str, Compiled> = Map.new()
+}
+
+priv fn identifier(word: str) -> bool {
+    if word.is_empty() || std.text.is_ascii_digit(word.byte(0)) { return false }
+    for i in 0..word.len() {
+        if word.byte(i) != '_' && !std.text.is_ascii_alnum(word.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn method_name(path: str) -> Option<str> {
+    let parts = path.split("/")
+    if parts.len() != 3 || !parts[0].is_empty() || !identifier(parts[2]) { return .None }
+    for segment in parts[1].split(".") { if !identifier(segment) { return .None } }
+    if parts[1].len() > 128 || parts[2].len() > 128 { return .Some("gRPC") }
+    .Some(path[1..].clone())
+}
+
+pub fn Redactor.from_grpc(inventory: str, options: GrpcOptions = GrpcOptions {}) -> Redactor fails { InvalidGrpc } {
+    if inventory.len() > 4_194_304 { fail .Policy }
+    let rules = std.json.decode<Vec<Rule>>(inventory) ?? fail .Policy
+    if rules.len() > 256 || std.json.encode(rules) != inventory { fail .Policy }
+    for name in options.request_headers { http.validate_header_name(name) ?? fail .HeaderName }
+    for name in options.response_headers { http.validate_header_name(name) ?? fail .HeaderName }
+    for name in options.redacted_headers { http.validate_header_name(name) ?? fail .HeaderName }
+    let out = Redactor { options: options.clone() }
+    for rule in rules {
+        if method_name(rule.path).is_none() || out.rules.contains(rule.path) { fail .Policy }
+        if rule.sensitive && (!rule.request.is_empty() || !rule.response.is_empty()) { fail .Policy }
+        let entry = Compiled {
+            descriptor: std.json.encode(rule),
+            request: if rule.sensitive { [] } else { compile_paths(rule.request)? },
+            response: if rule.sensitive { [] } else { compile_paths(rule.response)? },
+            stream_in: rule.client_streaming, stream_out: rule.server_streaming,
+        }
+        out.rules.insert(rule.path.clone(), move entry)
+    }
+    out
+}
+
+@derive(std.Json, Eq)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub struct GrpcInput {
+    pub metadata: Vec<Header> = []
+    pub message: Option<Vec<u8>> = .None
+}
+
+pub struct GrpcResponseInput {
+    pub metadata: Vec<Header> = []
+    pub message: Option<Vec<u8>> = .None
+    pub trailers: Option<Vec<Header>> = .None
+}
+
+pub struct GrpcOutput {
+    pub metadata: Vec<Header>
+    pub message: Option<Payload>
+}
+
+pub struct GrpcResponse {
+    pub metadata: Vec<Header>
+    pub message: Option<Payload>
+    pub trailers: Vec<Header>
+}
+
+pub struct GrpcRedactor {
+    priv rule: Option<Compiled> = .None
+    priv options: GrpcOptions = GrpcOptions {}
+}
+
+pub fn Redactor.grpc(r: Redactor, path: str, descriptor: Option<str> = .None) -> GrpcRedactor {
+    let .Some(rule) = r.rules.get_view(path) else { return GrpcRedactor {} }
+    if rule.request.is_empty() || (descriptor is .Some(d) && d != rule.descriptor) { return GrpcRedactor {} }
+    GrpcRedactor { rule: .Some(rule.to_owned()), options: r.options.clone() }
+}
+
+pub fn Redactor.span_name(r: Redactor, path: str, descriptor: str) -> str {
+    let .Some(rule) = r.rules.get_view(path) else { return "gRPC" }
+    if rule.descriptor != descriptor { return "gRPC" }
+    method_name(path) ?? "gRPC"
+}
+
+priv fn credential(name: str) -> bool {
+    let n = name.replace("_", "-")
+    n.starts_with("x-encore-meta-ctx-") || n.starts_with("x-senketsu-meta-ctx-") ||
+        (n is "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-encore-auth" |
+            "x-encore-meta-svc-auth" | "x-encore-meta-authdata" | "x-senketsu-auth" | "x-senketsu-meta-svc-auth" |
+            "x-senketsu-meta-authdata" | "x-senketsu-peer-sha256")
+}
+
+priv fn named(names: [str], name: str) -> bool {
+    for item in names { if item.eq_ignore_ascii_case(name) { return true } }
+    false
+}
+
+pub fn GrpcRedactor.metadata(r: GrpcRedactor, response: bool, fields: [Header]) -> Vec<Header> fails { InvalidGrpc } {
+    let out: Vec<Header> = []
+    for field in fields {
+        http.validate_header_name(field.name) ?? fail .HeaderName
+        http.validate_header_value(field.name, field.value) ?? fail .HeaderValue
+        if r.rule.is_none() { continue }
+        let name = std.text.ascii_lower_str(field.name)
+        let declared = if response { named(r.options.response_headers, name) } else { named(r.options.request_headers, name) }
+        let protect = declared || (!r.options.record_credentials && (credential(name) || named(r.options.redacted_headers, name)))
+        let value = if protect { "[REDACTED]" } else { field.value.clone() }
+        out.push(Header { name, value })
+    }
+    out
+}
+
+pub fn GrpcRedactor.message(r: GrpcRedactor, side: senketsu.PayloadSide, data: [u8], malformed: bool = false) -> Payload {
+    let .Some(rule) = r.rule else { return .Nothing }
+    if malformed { return .Withheld(.Malformed) }
+    if side is .Response { return binary(rule.response, rule.stream_out, data) }
+    binary(rule.request, rule.stream_in, data)
+}
+
+pub fn GrpcRedactor.request(r: GrpcRedactor, input: GrpcInput) -> GrpcOutput fails { InvalidGrpc } {
+    GrpcOutput {
+        metadata: r.metadata(false, input.metadata)?,
+        message: if input.message is .Some(bytes) { .Some(r.message(.Request, bytes)) } else { .None },
+    }
+}
+
+pub fn GrpcRedactor.response(r: GrpcRedactor, input: GrpcResponseInput) -> GrpcResponse fails { InvalidGrpc } {
+    GrpcResponse {
+        metadata: r.metadata(true, input.metadata)?,
+        message: if input.message is .Some(bytes) { .Some(r.message(.Response, bytes)) } else { .None },
+        trailers: if input.trailers is .Some(trailers) { r.metadata(true, trailers)? } else { [] },
+    }
+}

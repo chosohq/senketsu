@@ -1,0 +1,74 @@
+namespace graphqlgen
+
+@derive(Copy)
+priv struct Invalid {}
+
+priv fn text(node: std.json.DocNode, key: str, fallback: str = "") -> str fails { Invalid } {
+    let field = node.get(key) ?? return fallback.clone()
+    field.as_str() ?? fail Invalid {}
+}
+
+priv fn unique(node: std.json.DocNode) fails { Invalid } {
+    let keys = Set.new<str>()
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        if !keys.insert(f.key_str()) { fail Invalid {} }
+    }
+}
+
+priv fn selected(file: str, api: str) -> (str, bool) needs { std.sys.Fs } fails { Invalid } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 1048576) ?? fail Invalid {}
+    let doc = std.json.Doc.parse_bytes_with(bytes, max_depth: 128, surrogates: .Reject) ?? fail Invalid {}
+    let root = doc.root()
+    unique(root)?
+    let config = root.get("api") ?? fail Invalid {}
+    unique(config)?
+    let specs = config.get("specs") ?? fail Invalid {}
+    let list = specs.elems()
+    let base = std.path.parent(std.sys.Fs.resolve(file) ?? fail Invalid {}) ?? fail Invalid {}
+    while list.next(specs) is .Some(spec) {
+        unique(spec)?
+        if text(spec, "type")? != "graphql" || text(spec, "name", "graphql")? != api { continue }
+        let relative = text(spec, "schema")?.replace("\\", "/")
+        let path = base.clone()
+        for part in relative.split("/") {
+            if part == ".." { fail Invalid {} }
+            if !part.is_empty() && part != "." { path.push("/"); path.push(part) }
+        }
+        if (std.sys.Fs.resolve(path) ?? fail Invalid {}) != path { fail Invalid {} }
+        let sensitive = if spec.get("sensitive") is .Some(mark) { mark.as_bool() ?? fail Invalid {} } else { false }
+        return (path, sensitive)
+    }
+    fail Invalid {}
+}
+
+priv fn generate(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { Invalid } {
+    if args.len() != 6 || (args[2] != "--files" && args[2] != "--client") { fail Invalid {} }
+    let cmd = std.sys.command(std.sys.which("bun", .BinaryOnly) ?? fail Invalid {})
+    cmd.args = ["--no-env-file", "--no-install", "codegen/graphql/generate.mjs"]
+    cmd.args.append_cloned(args)
+    cmd.stderr = .Inherit
+    let output = std.sys.run_bytes(cmd, 16 * 1024 * 1024) ?? fail Invalid {}
+    if output.truncated || !(output.status is .Code { code: 0 }) || output.stdout.is_empty() { fail Invalid {} }
+    let code = std.text.from_utf8(output.stdout) ?? fail Invalid {}
+    let manifest = args[2] == "--client"
+    let (file, sensitive) = if manifest { selected(args[4], args[5])? } else { (args[3].clone(), false) }
+    let name = if manifest { args[5].clone() } else { "graphql" }
+    let schema = ""
+    if !sensitive {
+        let bytes = std.sys.Fs.read_regular_bounded(file, 1048576) ?? fail Invalid {}
+        let sdl = bytes.to_str() ?? fail Invalid {}
+        schema = senketsu.graphql_recording_schema(sdl) ?? fail Invalid {}
+    }
+    let policy = "\npriv const GRAPHQL_ENDPOINT: str = ${std.json.encode(name)}\npriv const GRAPHQL_SCHEMA: str = ${std.json.encode(schema)}\n"
+    std.sys.Stdio.write_out_no_sigpipe("$code$policy") ?? fail Invalid {}
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        generate(std.os.args()) catch {
+            _ => { std.sys.Stdio.eprintln("senketsu graphql: could not generate client and recording policy"); return 1 },
+        }
+        0
+    }
+}

@@ -1,0 +1,112 @@
+namespace rpcapp
+
+priv fn count(fields: [senketsu.redaction.Header], name: str, value: str) -> u64 {
+    let n: u64 = 0
+    for item in fields {
+        assert !item.value.contains("canary")
+        if item.name == name && item.value == value { n += 1 }
+    }
+    n
+}
+
+priv fn safe_payload(item: Option<senketsu.GrpcPayload>) fails { proto.Error } {
+    let .Some(value) = item else { return }
+    let .Some(body) = value.body else { assert value.withheld.is_some(); return }
+    let raw = std.enc.base64_decode_vec(body, .Standard) ?? { assert false; return }
+    assert std.bytes.rfind(raw, "canary").is_none()
+    let order = audit.v1.Order.decode(raw, proto.Options.standard())?
+    assert order.visible == "public-field" && order.api_key == "[REDACTED]"
+    assert order.cards.len() == 2 && order.by_name.len() == 1
+    for card in order.cards { assert card.card_number == "[REDACTED]" && card.holder == "Ada" }
+    assert order.by_name[0].value is .Some(card) && card.card_number == "[REDACTED]" && card.holder == "Ada"
+    assert order.payment is .Some(.Voucher(v)) && v == "[REDACTED]"
+    assert order.primary.is_none() && order.codes.is_empty() && order.secrets.is_empty()
+    assert order.pin == 0 && order.pin64 == 0 && order.private_bytes == std.bytes.of_str("[REDACTED]")
+    assert std.bytes.ends_with(raw, b"\x98\x06\x4d")
+}
+
+priv fn withheld(payload: Option<senketsu.GrpcPayload>, reason: str) -> bool {
+    payload is .Some(body) && body.body.is_none() && body.withheld == .Some(reason.clone())
+}
+
+priv fn verify(trace: senketsu.Trace, msg: audit.v1.Order, wires: Vec<Wire>, batches: Vec<Vec<u8>>)
+    fails { std.json.Bad, proto.Error, otel.Error } {
+    assert wires.len() == 21 && trace.spans.len() == 21
+    for i in 0..wires.len() {
+        let wire = wires[i]
+        assert wire.body == msg.encode() && wire.context == std.enc.base64_str("\"canary-tenant\"", .UrlNoPad)
+        if wire.mode == "explicit" {
+            assert wire.parent == "00-33333333333333333333333333333333-4444444444444444-01"
+            continue
+        }
+        let span = trace.spans[i + 1]
+        assert wire.parent == "00-${trace.id}-${span.id}-01" && span.parent == trace.spans[0].id
+        assert span.kind == "client" && span.name == wire.method[1..] && span.service == "portal"
+        let detail = std.json.decode<senketsu.GrpcDetail>(span.detail)?
+        let code = detail.grpc_status_code
+        match wire.mode {
+            "denied" => {
+                assert !span.ok && code == .Some(7) && detail.response.is_none() && detail.response_metadata.is_empty()
+                assert count(detail.trailers, "x-safe", "only") == 1 && count(detail.trailers, "x-secret-bin", "[REDACTED]") == 1
+            },
+            "malformed" | "multiple" => {
+                assert !span.ok && (code == .Some(0) || code.is_none()) && withheld(detail.response, "malformed")
+            },
+            "invalid" | "duplicate" | "missing" | "proxy" | "nonterminal" | "reset" => assert !span.ok && code.is_none(),
+            "late" => assert !span.ok && code == .Some(14) && withheld(detail.response, "streaming"),
+            "held" => {
+                assert code.is_none() && span.ok == (i == 16)
+                if i == 17 { assert span.duration_us >= 200_000 }
+            },
+            _ => assert span.ok && code == .Some(0),
+        }
+        if wire.mode == "login" {
+            assert detail.request.is_none() && detail.response.is_none()
+            assert detail.request_metadata.is_empty() && detail.response_metadata.is_empty() && detail.trailers.is_empty()
+            continue
+        }
+        assert count(detail.request_metadata, "authorization", "[REDACTED]") == 1
+        assert count(detail.request_metadata, "x-senketsu-meta-ctx-tenant", "[REDACTED]") == 1
+        assert count(detail.request_metadata, "x-open", "visible") == 1 && count(detail.request_metadata, "x-hide", "[REDACTED]") == 1
+        assert count(detail.request_metadata, "x-secret-bin", "[REDACTED]") == 1
+        if wire.mode is "buy" | "retry" | "recovery" {
+            assert detail.request.is_some() && detail.response.is_some()
+            assert count(detail.response_metadata, "x-safe", "headers") == 1 && count(detail.trailers, "x-safe", "trailers") == 1
+            for fields in [detail.response_metadata.clone(), detail.trailers.clone()] {
+                assert count(fields, "x-hide", "[REDACTED]") == 2
+                assert count(fields, "x-visible-bin", "cHVibGlj") == 1 && count(fields, "x-secret-bin", "[REDACTED]") == 1
+            }
+        }
+        if wire.mode is "chat" | "count" { assert withheld(detail.request, "streaming") }
+        if wire.mode is "chat" | "list" | "held" { assert withheld(detail.response, "streaming") }
+        safe_payload(detail.request)?
+        safe_payload(detail.response)?
+    }
+    let exported: Set<str> = Set.new()
+    for bytes in batches {
+        assert std.bytes.rfind(bytes, "canary").is_none() && std.bytes.rfind(bytes, "public-field").is_none()
+        let batch = otel.decode_export_trace_request(bytes)?
+        for resource in batch.resource_spans {
+            for group in resource.scope_spans {
+                for span in group.spans {
+                    if span.kind != .Client { continue }
+                    assert group.scope.name == "encore.sdk" && span.context.span.trace_id.to_hex() == trace.id
+                    let id = span.context.span.span_id.to_hex()
+                    assert exported.insert(id.clone())
+                    let index = for j in 1..trace.spans.len() {
+                        if trace.spans[j].id == id { break j }
+                    } else { 0 }
+                    assert index > 0
+                    let source = trace.spans[index]
+                    assert span.name == source.name && span.parent_span_id == std.log.SpanId.from_hex(source.parent)
+                    assert (span.status.code == .Error) == !source.ok
+                    let detail = std.json.decode<senketsu.GrpcDetail>(source.detail)?
+                    if detail.grpc_status_code is .Some(code) {
+                        assert span.attributes == [otel.Attribute.int("encore.grpc.status_code", code.to_i64())]
+                    } else { assert span.attributes.is_empty() }
+                }
+            }
+        }
+    }
+    assert exported.len() == 20
+}
