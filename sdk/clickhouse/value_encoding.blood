@@ -1,0 +1,151 @@
+namespace senketsu
+
+priv const CH_URL_LIMIT: u64 = 8192
+priv const CH_BATCH_LIMIT: u64 = 16777216
+
+priv fn ch_checked_number(v: ClickHouseValue, text: str) fails { ClickHouseFetchError } {
+    let start: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let dot = false
+    if start == text.len() || (start > 0 && v is .UInt128(_)) { fail .InvalidArgument("invalid number") }
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if c == 46 && v is .Decimal(_) && !dot && i > start && i + 1 < text.len() { dot = true; continue }
+        if c < 48 || c > 57 { fail .InvalidArgument("invalid number") }
+    }
+    if v is .Decimal(_) { return }
+    let digits = text[start..text.len()]
+    let max = match v {
+        .UInt128(_) => "340282366920938463463374607431768211455",
+        .Int128(_) if start == 1 => "170141183460469231731687303715884105728",
+        .Int128(_) => "170141183460469231731687303715884105727",
+        _ if start == 1 => "57896044618658097711785492504343953926634992332820282019728792003956564819968",
+        _ => "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+    }
+    if (digits.len() > 1 && digits.starts_with("0")) || digits.len() > max.len()
+        || (digits.len() == max.len() && digits > max) {
+        fail .InvalidArgument("invalid or out-of-range integer")
+    }
+}
+
+priv fn ch_scalar_literal(v: ClickHouseValue) -> str fails { ClickHouseFetchError } {
+    match v {
+        .Int128(s) | .UInt128(s) | .BigInt(s) | .Decimal(s) => { ch_checked_number(v, s)?; s.clone() },
+        .DateTime { secs, .. } => "$secs",
+        .DateTime64 { ticks, precision, .. } => {
+            let .Some(scale) = ch_tick_scale(precision) else { fail .InvalidArgument("invalid timestamp precision") }
+            if precision == 0 { return "$ticks" }
+            let abs = if ticks < 0 { (-(ticks + 1)).to_u64() + 1 } else { ticks.to_u64() }
+            let sign = if ticks < 0 { "-" } else { "" }
+            "$sign${abs / scale.to_u64()}.${ch_pad(abs % scale.to_u64(), precision.to_u64())}"
+        },
+        .Time64 { precision, .. } if precision > 9 => fail .InvalidArgument("invalid duration precision"),
+        .Null => "NULL",
+        .String(bytes) => std.text.from_utf8_lossy(bytes),
+        _ => ch_text(v)?,
+    }
+}
+
+priv fn ch_escape(mut out: std.bytes.Bytes, data: [u8], nested: bool) fails { ClickHouseFetchError } {
+    if data.len() > CH_URL_LIMIT { fail .TooLarge }
+    if nested { out.push_byte(39) }
+    for c in data {
+        match c {
+            0 => out.push_str("\\0"),
+            8 if !nested => out.push_str("\\b"),
+            9 => out.push_str("\\t"),
+            10 => out.push_str("\\n"),
+            12 if !nested => out.push_str("\\f"),
+            13 => out.push_str("\\r"),
+            39 if nested => out.push_str("\\'"),
+            92 => out.push_str("\\\\"),
+            _ => out.push_byte(c),
+        }
+    }
+    if nested { out.push_byte(39) }
+}
+
+priv fn ch_literal(mut out: std.bytes.Bytes, v: ClickHouseValue, depth: u64) fails { ClickHouseFetchError } {
+    if depth >= 128 || out.len() > CH_URL_LIMIT { fail .TooLarge }
+    let nested = depth > 0
+    match v {
+        .Null => out.push_str(if nested { "NULL" } else { "\\N" }),
+        .String(bytes) => ch_escape(mut out, bytes, nested)?,
+        .Json(s) | .Enum(s) => ch_escape(mut out, s, nested)?,
+        .Array(items) | .Tuple(items) => {
+            out.push_str(if v is .Array(_) { "[" } else { "(" })
+            for i in 0..items.len() {
+                if i != 0 { out.push_byte(44) }
+                ch_literal(mut out, items[i], depth + 1)?
+            }
+            out.push_str(if v is .Array(_) { "]" } else { ")" })
+        },
+        .Map(items) => {
+            out.push_byte(123)
+            for i in 0..items.len() {
+                if i != 0 { out.push_byte(44) }
+                ch_literal(mut out, items[i].0, depth + 1)?
+                out.push_byte(58)
+                ch_literal(mut out, items[i].1, depth + 1)?
+            }
+            out.push_byte(125)
+        },
+        .Uuid(_) | .Date(_) | .DateTime { .. } | .DateTime64 { .. } | .Time(_) | .Time64 { .. }
+            | .Ipv4(_) | .Ipv6(_) => ch_escape(mut out, ch_scalar_literal(v)?, nested)?,
+        _ => out.push_str(ch_scalar_literal(v)?),
+    }
+    if out.len() > CH_URL_LIMIT { fail .TooLarge }
+}
+
+pub fn ClickHouseValue.to_param_text(v: ClickHouseValue) -> Vec<u8> fails { ClickHouseFetchError } {
+    let bytes = std.bytes.Bytes.new()
+    ch_literal(mut bytes, v, 0)?
+    bytes.into_vec()
+}
+
+priv fn ch_json_value(mut out: str, v: ClickHouseValue, depth: u64) fails { ClickHouseFetchError } {
+    if depth >= 128 || out.len() > CH_BATCH_LIMIT { fail .TooLarge }
+    match v {
+        .Null => out.push("null"),
+        .Int(_) | .UInt(_) | .BigInt(_) | .Int128(_) | .UInt128(_) | .Bool(_) => out.push(ch_scalar_literal(v)?),
+        .Float32(_) | .Float64(_) => {
+            let n = ch_float(v)?
+            out.push(if n.is_finite() { ch_float_text(n) } else { std.json.encode(ch_float_text(n)) })
+        },
+        .Json(raw) => {
+            let p = std.json.Pull.new(raw)
+            p.skip_value() ?? fail .InvalidArgument("invalid JSON field")
+            if !p.at_end() { fail .InvalidArgument("trailing JSON field data") }
+            out.push(raw)
+        },
+        .Array(items) | .Tuple(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i != 0 { out.push(",") }
+                ch_json_value(mut out, items[i], depth + 1)?
+            }
+            out.push("]")
+        },
+        .Map(items) => {
+            out.push("{")
+            for i in 0..items.len() {
+                if i != 0 { out.push(",") }
+                out.push(std.json.encode(ch_scalar_literal(items[i].0)?))
+                out.push(":")
+                ch_json_value(mut out, items[i].1, depth + 1)?
+            }
+            out.push("}")
+        },
+        .DateTime { .. } | .DateTime64 { .. } => {
+            let utc = ch_timestamp(v, true) ?? fail .InvalidArgument("invalid timestamp")
+            out.push(std.json.encode("${utc.replace(" ", "T")}Z"))
+        },
+        _ => out.push(std.json.encode(ch_scalar_literal(v)?)),
+    }
+    if out.len() > CH_BATCH_LIMIT { fail .TooLarge }
+}
+
+pub fn ClickHouseValue.write_json(v: ClickHouseValue, mut out: str) fails { ClickHouseFetchError } {
+    let encoded = ""
+    ch_json_value(mut encoded, v, 0)?
+    out.push(encoded)
+}

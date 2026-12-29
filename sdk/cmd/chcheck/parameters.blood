@@ -1,0 +1,129 @@
+namespace chcheck
+
+priv shareable service Capture {
+    fn sent(bytes: [u8])
+    fn wire() -> str
+    fn accepted()
+    fn replies() -> u64
+}
+
+priv layer Record: Capture {
+    let request: Mutex<str> = Mutex.new("")
+    let count: Mutex<u64> = Mutex.new(0)
+    fn sent(bytes: [u8]) { request.with { mut text => text.push(std.text.from_utf8_lossy(bytes)) } }
+    fn wire() -> str { request.with { text => text.clone() } }
+    fn accepted() { count.with { mut n => n += 1 } }
+    fn replies() -> u64 { count.with { n => n } }
+}
+
+priv layer Monitor(drop: bool): std.sys.Net needs { std.sys.Net, Capture } {
+    let prefix: Mutex<str> = Mutex.new("")
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        Capture.sent(tx.view_range(from, from + n))
+        n
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        if !drop { return std.sys.Net.recv_upto(fd, mut into, limit)? }
+        loop {
+            let discarded = std.bytes.Bytes.new()
+            if std.sys.Net.recv_upto(fd, mut discarded, limit)? == 0 { return 0 }
+            let status = prefix.with { mut line =>
+                line.push(std.text.from_utf8_lossy(discarded.view_of()))
+                line.clone()
+            }
+            if status.len() < 13 { continue }
+            if status.starts_with("HTTP/1.1 200 ") { Capture.accepted() }
+            return 0
+        }
+    }
+    ..
+}
+
+fn parameters(db: senketsu.ClickHouse) needs { Client } fails { senketsu.ClickHouseFetchError } {
+    let data: Vec<u8> = []
+    for i in 0..256 { data.push(i.to_u8()) }
+    let text = "'a&readonly=0%?#=+\0b\\c\t\n\r\x08\x0c東京"
+    let items: Vec<str> = [text.clone(), "\\N", ""]
+    let sql = "SELECT {s:String} AS sample, {b:String} AS bytes, {x:Array(String)} AS items"
+    provide { Record, Monitor(false) } {
+        let row = db.prepare(sql).param("s", text).param("b", data.view_of()).param("x", items)
+            .query_id("ch-bound").fetch_one<(str, Vec<u8>, Vec<str>)>()?
+        require(row.0 == text && row.1 == data && row.2 == items, "byte or string escape mismatch")?
+        let wire = Capture.wire()
+        require(wire.ends_with(sql) && wire.contains("&param_s=") && wire.contains("%26readonly%3D0%25")
+            && wire.contains("%5C0b%5C%5Cc%5Ct%5Cn%5Cr%5Cb%5Cf") && !wire.contains("&readonly=0"), "read wire")?
+    }
+    let ordered: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    let hashed: Map<str, i64> = Map.new()
+    for k in ["a'b", "back\\slash", "tab\there"] {
+        ordered.insert(k.clone(), -7)
+        hashed.insert(k.clone(), -7)
+    }
+    let maps = db.prepare("SELECT {a:Map(String, Int64)} AS a, {b:Map(String, Int64)} AS b")
+        .param("a", ordered).param("b", hashed).fetch_one<(Map<str, i64>, Map<str, i64>)>()?
+    for k in hashed.keys_view() {
+        require(maps.0.get_cloned(k) == .Some(-7) && maps.1.get_cloned(k) == .Some(-7), "map key")?
+    }
+    let array: Vec<u16> = [0, 128, 255]
+    let bytes: Vec<u8> = [0, 128, 255]
+    let opts_array: Vec<Option<i32>> = [.Some(3), .None]
+    let arrays = db.prepare("SELECT {a:Array(UInt8)} AS a, {b:Array(UInt8)} AS b, {c:Array(Nullable(Int32))} AS c")
+        .param("a", array).param("b", senketsu.ClickHouseValue.Array([.UInt(0), .UInt(128), .UInt(255)]))
+        .param("c", opts_array).fetch_one<(Vec<u8>, Vec<u8>, Vec<Option<i32>>)>()?
+    require(arrays.0 == bytes && arrays.1 == bytes && arrays.2 == opts_array, "array types")?
+    let absent: Option<i64> = .None
+    let opts = db.prepare("SELECT {a:Nullable(Int64)}, {b:Nullable(Int64)}, {c:Nullable(Int64)}, {s:Nullable(String)}")
+        .param("a", Option.Some(7i64)).param("b", absent).param("c", senketsu.storage.clickhouse.Param.null())
+        .param("s", "\\N").fetch_one<(Option<i64>, Option<i64>, Option<i64>, Option<str>)>()?
+    require(opts == (.Some(7), .None, .None, .Some("\\N")), "nullable bindings")?
+    let int = "-170141183460469231731687303715884105728"
+    let uint = "340282366920938463463374607431768211455"
+    let big = std.bigint.BigInt.parse(int) ?? fail .InvalidArgument("big integer")
+    let limits = db.prepare("SELECT {a:Int128}, {b:UInt128}, {c:Int64}, {d:UInt64}, {e:UInt8}, {f:Decimal(10,3)}, {g:Decimal(10,3)}")
+        .param("a", big).param("b", senketsu.ClickHouseValue.UInt128(uint.clone())).param("c", std.i64.MIN)
+        .param("d", std.u64.MAX).param("e", 255i64).param("f", senketsu.ClickHouseValue.Decimal("-1.250")).param("g", "2.750")
+        .fetch_one<(str, str, i64, u64, u8, str, str)>()?
+    require(limits.0 == int && limits.1 == uint && limits.2 == std.i64.MIN && limits.3 == std.u64.MAX
+        && limits.4 == 255 && limits.5 == "-1.250" && limits.6 == "2.750", "numeric boundaries")?
+    let tuple = senketsu.ClickHouseValue.Tuple([.Int(-8), .String(std.bytes.of_str(text)), .Bool(false)])
+    let mixed = db.prepare("SELECT {x:Tuple(Int64, String, Bool)} AS x, {f:Float32}, {d:Float64}, {b:Bool}")
+        .param("x", tuple).param("f", 1.25f32).param("d", -0.5f64).param("b", true).fetch_one<((i64, str, bool), f32, f64, bool)>()?
+    require(mixed == ((-8, text, false), 1.25, -0.5, true), "tuple and floating point")?
+    let ts = std.time.Timestamp { ns: -1499999999 }
+    let utc = std.time.utc(ts)
+    let leap = std.time.parse_date("2024-02-29") ?? fail .InvalidArgument("leap date")
+    let uuid = std.Uuid.parse("61f0c404-5cb3-11e7-907b-a6006ad3dba0") ?? fail .InvalidArgument("uuid")
+    let ip = std.sys.IpAddr.parse("2001:db8::1") ?? fail .InvalidArgument("ip")
+    let result = db.prepare("""
+        SELECT toUnixTimestamp64Micro({a:DateTime64(6,'UTC')}), toUnixTimestamp64Micro({b:DateTime64(6,'Asia/Tokyo')}),
+            {c:Date}, {u:UUID}, {i:IPv6}, {j:IPv4}, {d:DateTime('UTC')}
+    """).param("a", ts).param("b", utc).param("c", leap).param("u", uuid).param("i", ip)
+        .param("j", "10.0.0.1").param("d", "2024-01-01 00:00:00")
+        .fetch_one<(i64, i64, std.time.Date, std.Uuid, str, str, i64)>()?
+    require(result.0 == -1500000 && result.1 == -1500000 && result.2 == leap && result.3 == uuid
+        && result.4 == "2001:db8::1" && result.5 == "10.0.0.1" && result.6 == 1704067200, "timestamp and address")?
+    std.sys.Stdio.eprintln("verified parameter wire, 256 octets, nullable arrays, maps, wide integers, decimals, instants and UUIDs")
+}
+
+@derive(std.Json, Copy)
+struct Marker { id: u64 }
+
+fn interrupted(db: senketsu.ClickHouse) needs { Client } fails { senketsu.ClickHouseFetchError } {
+    let one = [Marker { id: 1 }]
+    let _ = db.prepare_exec("CREATE TABLE witness (id UInt64) ENGINE = Memory").execute()?
+    let sql = "INSERT INTO witness VALUES ({id:UInt64})"
+    provide { Record, Monitor(true) } {
+        let result = try db.prepare_exec(sql).query_id("ch-dropped-exec").param("id", 2u64).execute()
+        require(result.is_err() && Capture.replies() == 1 && Capture.wire().ends_with(sql)
+            && Capture.wire().contains("&param_id=2"), "lost statement acknowledgement")?
+    }
+    provide { Record, Monitor(true) } {
+        let result = try db.insert("witness", one).query_id("ch-dropped-batch").execute()
+        require(result.is_err() && Capture.replies() == 1 && Capture.wire().ends_with("{\"id\":1}\n")
+            && Capture.wire().contains("&query=INSERT%20INTO%20%60witness%60")
+            && Capture.wire().contains("FORMAT%20JSONEachRow"), "lost batch acknowledgement")?
+    }
+    let _ = db.prepare_exec(sql).param("id", 3u64).execute()?
+    require(db.prepare("SELECT id FROM witness ORDER BY id").fetch_all<u64>()? == [1, 2, 3], "duplicate or lost writes")?
+}

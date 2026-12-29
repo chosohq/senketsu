@@ -1,0 +1,121 @@
+namespace chcheck
+
+@derive(std.Json)
+priv struct Event {
+    id: u64,
+    kind: str,
+    at: senketsu.storage.clickhouse.Field,
+    day: senketsu.storage.clickhouse.Field,
+    actor: senketsu.storage.clickhouse.Field,
+    tags: Vec<str>,
+    score: Option<f64>,
+    price: str,
+    attrs: Map<str, u32>,
+    @std.Json(omit_empty: true) note: Option<str>,
+}
+
+@derive(senketsu.ClickHouseDecode)
+priv struct Stored {
+    id: u64, kind: str, at: std.time.Timestamp, day: std.time.Date, actor: std.Uuid,
+    tags: Vec<str>, score: Option<f64>, price: str, attrs: Map<str, u32>, note: str,
+}
+
+priv fn list(ref: senketsu.storage.clickhouse.DatabaseRef, kind: str) -> Vec<Stored>
+    needs { Client } fails { senketsu.ClickHouseFetchError } {
+    ref.query("SELECT * FROM actions WHERE kind={kind:String} ORDER BY id").param("kind", kind).fetch_all<Stored>()?
+}
+
+fn exercise(db: senketsu.ClickHouse) needs { Client } fails { senketsu.ClickHouseFetchError } {
+    let version = db.prepare("SELECT version()").fetch_one<str>()?
+    std.sys.Stdio.eprintln("ClickHouse $version")
+    parameters(db)?
+    interrupted(db)?
+    let app = senketsu.storage.clickhouse.Database {
+        endpoint: db.clone(), reader: .Some(.{ name: "analytics_reader" }), writer: .Some(.{ name: "analytics_writer" }),
+        administrator: .Some(.{ name: "analytics_admin" }),
+    }
+    for statement in [
+        "CREATE ROLE analytics_view, analytics_append, analytics_manage",
+        "GRANT SELECT, SHOW ON ${db.name}.* TO analytics_view",
+        "GRANT INSERT, ALTER UPDATE, ALTER DELETE ON ${db.name}.* TO analytics_append",
+        "GRANT analytics_view TO analytics_append",
+        "GRANT ALL ON ${db.name}.* TO analytics_manage",
+        "CREATE USER analytics_reader, analytics_writer, analytics_admin NOT IDENTIFIED",
+        "GRANT analytics_view TO analytics_reader",
+        "GRANT analytics_append, analytics_view TO analytics_writer",
+        "GRANT analytics_manage TO analytics_admin",
+    ] { let _ = db.prepare_exec(statement).execute()? }
+    let schema = """
+        CREATE TABLE actions (id UInt64, kind Enum8('click'=1, 'view'=2), at DateTime64(9, 'UTC'), day Date, actor UUID,
+            tags Array(String), score Nullable(Float64), price Decimal(10, 2), attrs Map(String, UInt32),
+            note String DEFAULT 'none') ENGINE=MergeTree ORDER BY id
+    """
+    require((try app.exec(schema).execute()) is .Err(.Server { code: 497, name: "ACCESS_DENIED", .. }), "writer DDL")?
+    let _ = app.admin().exec(schema).execute()?
+    let at = std.time.parse_rfc3339("2024-02-29T23:59:59.123456789Z") ?? fail .InvalidArgument("timestamp")
+    let day = std.time.utc(at).date
+    let actor = std.Uuid.parse("61f0c404-5cb3-11e7-907b-a6006ad3dba0") ?? fail .InvalidArgument("actor")
+    let events: Vec<Event> = []
+    for n in 1..5 {
+        let attrs: Map<str, u32> = Map.new()
+        attrs.insert("n", n.to_u32())
+        events.push(Event {
+            id: n, kind: if n % 2 == 0 { "view" } else { "click" },
+            at: senketsu.storage.clickhouse.Field.new(at)?, day: senketsu.storage.clickhouse.Field.new(day)?,
+            actor: senketsu.storage.clickhouse.Field.new(actor)?, tags: ["t$n"], price: "$n.50", attrs,
+            score: if n % 2 == 0 { .Some(n.to_f64() / 2.0) } else { .None },
+            note: if n == 3 { .Some("custom") } else { .None },
+        })
+    }
+    let _ = app.insert("actions", events).query_id("ch-unexecuted-batch")
+    let _ = app.exec("TRUNCATE TABLE actions").query_id("ch-unexecuted-statement")
+    let empty = app.read().insert("", events[0..0]).query_id("ch-empty").execute()?
+    require(empty == senketsu.storage.clickhouse.ExecResult {}, "empty batch")?
+    let result = app.insert("actions", events).query_id("ch-actions").execute()?
+    require(result.rows_written == 4 && result.query_id == "ch-actions", "insert summary")?
+    let clicks = list(app.read(), "click")?
+    require(clicks.len() == 2 && clicks[0].id == 1 && clicks[1].id == 3 && clicks[0].note == "none" && clicks[1].note == "custom"
+        && clicks[0].at == at && clicks[0].day == day && clicks[1].actor == actor && clicks[1].kind == "click"
+        && clicks[1].price == "3.50" && clicks[0].tags == ["t1"] && clicks[1].score.is_none()
+        && clicks[0].attrs.get_cloned("n") == .Some(1), "typed readback")?
+    std.sys.Stdio.eprintln("events stored and projected")
+    require((try app.read().insert("actions", events[0..1]).execute()) is .Err(.Server { code: 497, .. }), "reader insert")?
+    require((try app.read().exec("ALTER TABLE actions DELETE WHERE 1").execute()) is .Err(.Server { .. }), "reader mutation")?
+    require((try app.write().exec("TRUNCATE TABLE actions").execute()) is .Err(.Server { code: 497, .. }), "writer truncate")?
+    require(app.read().query("SELECT currentUser(), toUInt64(getSetting('readonly'))").fetch_one<(str, u64)>()?
+        == ("analytics_reader", 2), "read identity")?
+    require(app.query("SELECT currentUser()").fetch_one<str>()? == "analytics_writer", "direct identity")?
+    let restricted = app.clone()
+    restricted.reader = .None
+    let read = restricted.read()
+    require(read.query("SELECT currentUser()").fetch_one<str>()? == "analytics_writer", "read fallback")?
+    let change = "ALTER TABLE actions DELETE WHERE id = {id:UInt64}"
+    require((try read.exec(change).param("id", 1u64).setting("readonly", "0").execute()) is .Err(.Server { code: 164, .. }),
+        "fallback read guard")?
+    restricted.role = .Some("analytics_view")
+    require(restricted.query("SELECT currentRoles()").fetch_one<(Vec<str>,)>()?.0 == ["analytics_view"], "forced role")?
+    require((try restricted.exec(change).param("id", 1u64).setting("role", "analytics_append").execute())
+        is .Err(.Server { code: 497, .. }), "role override")?
+    restricted.role = .None
+    restricted.writer = .None
+    require(restricted.query("SELECT currentUser()").fetch_one<str>()? == "analytics_admin", "admin fallback")?
+    let _ = restricted.exec("CREATE VIEW report AS SELECT id FROM actions").execute()?
+    require(app.read().query("SELECT count() FROM report").fetch_one<u64>()? == 4, "view and rejection effects")?
+    let _ = app.admin().exec("DROP VIEW report").execute()?
+    restricted.administrator = .None
+    require((try restricted.exec("SELECT 1").execute()) is .Err(.Unavailable(_)), "no eligible user")?
+    restricted.reader = .Some(.{ name: "absent_user" })
+    require((try restricted.read().query("SELECT 1").fetch_one<u8>()) is .Err(.Server { code: 516, .. }), "unknown user")?
+    let _ = app.write().exec("ALTER TABLE actions UPDATE price = {price:Decimal(10,2)} WHERE id = {id:UInt64}")
+        .param("price", "123.45").param("id", 1u64).setting("mutations_sync", "1").execute()?
+    require(list(app.read(), "click")?[0].price == "123.45", "update")?
+    let deleted = app.exec(change).param("id", 4u64).setting("mutations_sync", "1").execute()?
+    let _ = app.write().exec("DELETE FROM actions WHERE id = {id:UInt64}").param("id", 3u64).execute()?
+    require(!deleted.query_id.is_empty() && app.query("SELECT id FROM actions ORDER BY id").fetch_all<u64>()? == [1, 2], "delete")?
+    let _ = app.admin().exec("OPTIMIZE TABLE actions FINAL").execute()?
+    let _ = app.admin().exec("TRUNCATE TABLE actions").execute()?
+    require(app.read().query("SELECT count() FROM actions").fetch_one<u64>()? == 0, "admin truncate")?
+    std.sys.Stdio.eprintln("verified roles, fallback, override rejection, update, deletes, view, optimize and truncate")
+    batches(db, version)?
+    receipts(db, result)?
+}

@@ -1,0 +1,147 @@
+namespace chcheck
+
+@derive(std.Json)
+priv struct Binary {
+    payload: senketsu.storage.clickhouse.Field,
+    octets: Vec<u8>,
+}
+
+@derive(std.Json)
+priv struct Payload { s: str }
+
+priv fn boundaries(db: senketsu.ClickHouse) needs { Client } fails { senketsu.ClickHouseFetchError } {
+    let _ = db.prepare_exec("CREATE TABLE tall (id UInt64) ENGINE=Memory").execute()?
+    let rows = Vec.filled(65537, Marker { id: 12 })
+    let result = db.insert("tall", rows[0..65536]).execute()?
+    require(result.rows_written == 65536 && (try db.insert("tall", rows).execute()) is .Err(.TooLarge), "batch row boundary")?
+    let wrong = [Payload { s: "not an id" }]
+    require((try db.insert("tall", wrong).execute()) is .Err(.Server { .. }), "unknown column")?
+    require(db.prepare("SELECT count() FROM tall").fetch_one<u64>()? == 65536, "row overflow effect")?
+    let _ = db.prepare_exec("CREATE TABLE wide (s String) ENGINE=Memory").execute()?
+    let exact = 16777216u64 - "{\"s\":\"\"}\n".len()
+    let payload: Vec<Payload> = [Payload { s: "x".repeat(exact) }]
+    require(db.insert("wide", payload).execute()?.rows_written == 1, "batch byte boundary")?
+    payload[0].s.push("y")
+    require((try db.insert("wide", payload).execute()) is .Err(.TooLarge), "oversize batch")?
+    require(db.prepare("SELECT length(s) FROM wide").fetch_one<u64>()? == exact, "byte overflow effect")?
+    std.sys.Stdio.eprintln("verified 65536 rows and 16777216 bytes, refused both one-over batches")
+}
+
+fn batches(db: senketsu.ClickHouse, version: str) needs { Client } fails { senketsu.ClickHouseFetchError } {
+    boundaries(db)?
+    let _ = db.prepare_exec("""
+        CREATE TABLE `odd.table``name` (n UInt8, nullable Nullable(String) DEFAULT 'default',
+            required String DEFAULT 'fallback', `a``b` UInt8 DEFAULT 42) ENGINE=Memory
+    """).execute()?
+    let rows: Vec<Map<str, Option<str>>> = []
+    for i in 1..4 {
+        let row: Map<str, Option<str>> = Map.new()
+        row.insert("n", .Some("$i"))
+        if i > 1 {
+            row.insert("nullable", if i == 2 { .None } else { .Some("set") })
+            row.insert("required", if i == 2 { .None } else { .Some("changed") })
+            row.insert("a`b", .Some("9"))
+        }
+        rows.push(move row)
+    }
+    let inserted = db.insert("${db.name}.odd.table`name", rows).setting("async_insert", "1").execute()?
+    let result = db.prepare("SELECT n, nullable, required, `a``b` FROM `odd.table``name` ORDER BY n")
+        .fetch_all<(u8, Option<str>, str, u8)>()?
+    require(!inserted.query_id.is_empty() && result.len() == 3 && result[0] == (1, .Some("default"), "fallback", 42)
+        && result[1] == (2, .None, "fallback", 9) && result[2] == (3, .Some("set"), "changed", 9), "omitted vs NULL")?
+    let _ = db.prepare_exec("CREATE TABLE samples (payload String, octets Array(UInt8)) ENGINE=Memory").execute()?
+    let bytes: Vec<u8> = [0, 255, 38]
+    let values = [Binary { payload: senketsu.storage.clickhouse.Field.new(bytes)?, octets: bytes.clone() }]
+    let _ = db.insert("samples", values).execute()?
+    let _ = db.prepare_exec("INSERT INTO samples VALUES ({b:String}, {a:Array(UInt8)})")
+        .param("b", bytes).param("a", senketsu.ClickHouseValue.Array([.UInt(0), .UInt(255), .UInt(38)])).execute()?
+    let samples = db.prepare("SELECT hex(payload), octets FROM samples ORDER BY length(payload)").fetch_all<(str, Vec<u8>)>()?
+    require(samples.len() == 2 && samples[0].0 == "00FF26" && samples[1].0 == "00EFBFBD26"
+        && samples[0].1 == bytes && samples[1].1 == bytes, "JSON bytes vs binary parameters")?
+    if version.starts_with("26.") {
+        let _ = db.prepare_exec("CREATE TABLE chrono (duration Time64(3), at DateTime64(3), pair Tuple(x UInt8, y String)) ENGINE=Memory").execute()?
+        let m: Map<str, senketsu.storage.clickhouse.Field> = Map.new()
+        let duration = senketsu.ClickHouseValue.Time64 { ticks: -3601500, precision: 3 }
+        m.insert("duration", senketsu.storage.clickhouse.Field.new(duration)?)
+        m.insert("at", senketsu.storage.clickhouse.Field.new(senketsu.ClickHouseValue.timestamp_micros(-1500000))?)
+        m.insert("pair", senketsu.storage.clickhouse.Field.new(senketsu.ClickHouseValue.Tuple([.UInt(1), .String([112])]))?)
+        let data = [m]
+        let _ = db.insert("chrono", data).execute()?
+        let pair = db.prepare("SELECT duration = {d:Time64(3)}, toUnixTimestamp64Milli(at), pair FROM chrono").param("d", duration)
+            .fetch_one<(bool, i64, (u8, str))>()?
+        require(pair == (true, -1500, (1, "p")), "Time64, negative timestamp and named tuple")?
+    }
+    let markers = [Marker { id: 5 }]
+    let bad = [9u64]
+    require((try db.insert("witness", bad).execute()) is .Err(.InvalidArgument(_)), "scalar row")?
+    require((try db.insert("", markers).execute()) is .Err(.InvalidArgument(_)), "empty table")?
+    require((try db.insert("witness", markers).setting("no_such_setting", "1").execute()) is .Err(.Server { .. }), "insert setting")?
+    require((try db.prepare_exec("SELECT 1").setting("no_such_setting", "1").execute()) is .Err(.Server { .. }), "exec setting")?
+    require((try db.prepare("SELECT 1").setting("no_such_setting", "1").fetch_one<u8>()) is .Err(.Server { .. }), "read setting")?
+    require((try db.prepare_exec("INSERT INTO witness VALUES ({id:UInt64})").param("id", "no").execute()) is .Err(.Server { .. }),
+        "statement parameter type")?
+    require((try db.prepare("SELECT {id:UInt64}").param("id", "no").fetch_one<u64>()) is .Err(.Server { .. }), "read parameter type")?
+    require((try db.insert("does_not_exist", markers).execute()) is .Err(.Server { code: 60, name: "UNKNOWN_TABLE", .. }),
+        "missing insert table")?
+    let setting = "SELECT toUInt64(getSetting('max_execution_time'))"
+    require(db.prepare(setting).setting("max_execution_time", "2").fetch_one<u64>()? == 2, "explicit setting")?
+    let _ = db.prepare_exec("SET max_execution_time=3").execute()?
+    require(db.prepare(setting).fetch_one<u64>()? == 10, "request setting leaked")?
+    let _ = db.prepare_exec("CREATE TEMPORARY TABLE lifetime (id UInt8)").execute()?
+    require((try db.prepare("SELECT * FROM lifetime").fetch_all<u8>()) is .Err(.Server { code: 60, .. }), "temporary table leaked")?
+    let _ = db.prepare_exec("SELECT 1 FORMAT JSON").execute()?
+    let _ = db.prepare_exec("SELECT 'Code: 42' FORMAT TabSeparated").execute()?
+    let late = "SELECT number, repeat('z', 10240) AS pad, throwIf(number={n:UInt64}) FROM numbers(70)"
+    let rows = db.prepare(late).param("n", 60u64).setting("max_block_size", "1").setting("max_threads", "1")
+        .fetch<senketsu.ClickHouseRow>()?
+    defer rows.close()
+    let delivered = 0u64
+    loop {
+        let item = rows.next() catch {
+            error => { require(error.code() == .Some(395) && delivered > 0, "late error")?; break },
+        }
+        if item.is_none() { fail .InvalidArgument("expected late error") }
+        delivered += 1
+    }
+    require(rows.next()?.is_none(), "tail repeated")?
+    require((try db.prepare_exec(late).param("n", 60u64).setting("max_block_size", "1").execute())
+        is .Err(.Server { code: 395, .. }), "statement error")?
+    require(db.prepare("SELECT count() FROM witness").fetch_one<u64>()? == 3, "bad write or recovery")?
+    std.sys.Stdio.eprintln("verified defaults, nulls, bytes, independence, refusals and late error after $delivered rows")
+}
+
+priv fn log_once(db: senketsu.ClickHouse, id: str) -> (u64, u64, u64)
+    needs { Client } fails { senketsu.ClickHouseFetchError } {
+    let audit = db.prepare("""
+        SELECT countIf(type='QueryStart'), countIf(type='QueryFinish'), sum(read_rows), sum(written_rows), sum(written_bytes), count()
+        FROM system.query_log WHERE query_id={id:String} AND is_initial_query
+    """).param("id", id)
+    let timer = std.time.Timer.start()
+    loop {
+        let r = audit.fetch_one<(u64, u64, u64, u64, u64, u64)>()?
+        std.sys.Stdio.eprintln("$id: starts=${r.0} finishes=${r.1} read=${r.2} written=${r.3} bytes=${r.4}")
+        require(r.0 <= 1 && r.1 <= 1 && r.5 == r.0 + r.1, "duplicate or failed query for $id")?
+        if r.0 == 1 && r.1 == 1 { return (r.2, r.3, r.4) }
+        require(timer.elapsed_ms() < 5000, "expected one start and finish for $id")?
+        std.time.sleep(std.time.millis(100))
+        let _ = db.prepare_exec("SYSTEM FLUSH LOGS").execute()?
+    }
+}
+
+fn receipts(db: senketsu.ClickHouse, inserted: senketsu.storage.clickhouse.ExecResult)
+    needs { Client } fails { senketsu.ClickHouseFetchError } {
+    let generated = db.prepare_exec("INSERT INTO witness SELECT number+10 FROM numbers({count:UInt64})").param("count", 4u64).execute()?
+    let selected = db.prepare_exec("SELECT * FROM witness").query_id("ch-selected").execute()?
+    let batch = db.insert("witness", [Marker { id: 9 }]).execute()?
+    require(generated.rows_written == 4 && generated.rows_read == 4 && selected.rows_read == 7 && batch.rows_written == 1, "counters")?
+    let _ = db.prepare_exec("SYSTEM FLUSH LOGS").execute()?
+    for result in [inserted.clone(), generated, selected, batch] {
+        let counters = log_once(db, result.query_id)?
+        require(counters == (result.rows_read, result.rows_written, result.bytes_written),
+            "summary disagrees with query log: read=${result.rows_read} written=${result.rows_written} bytes=${result.bytes_written}")?
+    }
+    for id in ["ch-bound", "ch-dropped-exec", "ch-dropped-batch"] { let _ = log_once(db, id)? }
+    let unused = db.prepare("SELECT count() FROM system.query_log WHERE query_id IN ('ch-unexecuted-batch','ch-unexecuted-statement','ch-empty')")
+        .fetch_one<u64>()?
+    require(unused == 0, "unexpected lazy execution")?
+}
