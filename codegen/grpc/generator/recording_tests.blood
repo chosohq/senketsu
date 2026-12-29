@@ -1,0 +1,81 @@
+namespace rpcgen
+
+priv fn selected(spec: Selection) -> Vec<Rule> needs { std.sys.Fs } fails { Invalid } {
+    let (schema, policy) = resolve_sources(spec)?
+    let routes = select_methods(mut schema, spec)?
+    recording_rules(policy, routes)?
+}
+
+test "imported options follow source offsets and resolved tags through nested types, oneofs and recursion" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("schemas/encore")?
+        let spec = source_spec()
+        std.sys.write_text("schemas/main.proto", """
+            syntax = "proto" "3";
+            package auth.v1;
+            import "shared.proto";
+            message Secret {
+              message Credential { bytes token = 0x1 [debug_redact = true]; }
+              repeated Credential cards = 1;
+              map<string, Credential> by_name = 2;
+              repeated Secret children = 3;
+              map<string, Secret> recursive = 4;
+              map<string, string> secrets = 5 [debug_redact = true];
+              oneof payment { int64 key = 6 [debug_redact = true]; string other = 7; }
+              optional string first = 8 [json_name="joined" "Value", debug_redact=true];
+            }
+            message Empty { string value = 1 [debug_redact=false]; }
+            service Auth {
+              rpc Login(Secret) returns (Empty) { option (encore.sensitive) = true; }
+              rpc List(Secret) returns (Empty);
+              rpc Health(Empty) returns (Secret) { option (.encore.sensitive) = false; }
+            }
+        """)?
+        std.sys.write_text("schemas/shared.proto", r#"syntax="proto3"; import public "encore/" "annotations.proto";"#)?
+        let rules = selected(spec)?
+        assert rules.len() == 3 && rules[0].sensitive && rules[0].request.is_empty() && rules[0].response.is_empty()
+        let paths = rules[1].request
+        assert paths.len() == 7 && rules[1].response.is_empty()
+        assert paths[0].numbers == [1, 1] && !paths[0].leaves_out
+        assert paths[1].numbers == [2, 2, 1] && !paths[1].leaves_out
+        for i in 2..6 { assert paths[i].numbers == [(i + 1).to_u32()] && paths[i].leaves_out }
+        assert paths[6].numbers == [8] && !paths[6].leaves_out
+        assert !rules[2].sensitive && rules[2].request.is_empty() && std.json.encode(rules[2].response) == std.json.encode(paths)
+        std.sys.write_text("schemas/shared.proto", r#"syntax="proto3"; import "encore/annotations.proto";"#)?
+        assert (try selected(spec)) is .Err
+        std.sys.write_text("schemas/shared.proto", r#"syntax="proto3"; import public "encore/annotations.proto";"#)?
+        spec.shared.push(ANNOTATIONS.clone())
+        std.sys.write_text("schemas/$ANNOTATIONS", r#"syntax="proto3"; package encore; message Marker {}"#)?
+        assert (try selected(spec)) is .Err
+        std.sys.write_text("schemas/$ANNOTATIONS", DECLARATION)?
+        assert selected(spec)?[0].sensitive
+        spec.gateway = true
+        spec.expose = ["auth.v1.Auth.Health"]
+        let filtered = selected(spec)?
+        assert filtered.len() == 1 && filtered[0].path == "/auth.v1.Auth/Health"
+    }
+}
+
+test "unsupported exposure, unimported, duplicate and malformed options cannot produce policies" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("schemas")?
+        for (imported, option) in [
+            (false, "(encore.sensitive)=false"), (true, "(encore.expose)=true"), (true, "(encore.expose_on)='g'"),
+            (true, "(encore.sensitive)=1"), (true, "(encore.sensitive)=true; option (encore.sensitive)=false"),
+            (true, "(foreign.sensitive)=true"), (true, "debug_redact=true"),
+        ] {
+            let dep = if imported { "import 'encore/annotations.proto';" } else { "" }
+            let body = "service S { rpc Call(M) returns (M) { option $option; } }"
+            std.sys.write_text("schemas/main.proto", "syntax='proto3'; package p; $dep message M {} $body")?
+            assert (try selected(source_spec())) is .Err
+        }
+        let imports = "syntax = 'proto3'; package p; import 'encore/annotations.proto';"
+        for (file, service) in [
+            ("option (encore.file_expose) = true;", ""), ("option (encore.file_expose_on) = 'g';", ""),
+            ("", "option (encore.service_expose) = true;"), ("", "option (encore.sensitive) = true;"),
+        ] {
+            std.sys.write_text("schemas/main.proto", "$imports $file message M {} service S { $service rpc Call(M) returns (M); }")?
+            assert (try selected(source_spec())) is .Err
+        }
+    }
+}

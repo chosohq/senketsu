@@ -144,7 +144,7 @@ declaration order. A comment, BOM or equivalent spelling of a literal doesn't ch
 
 Use packaged proto3 services and the [pinned generator's](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/proto/gen)
 supported types. This isn't an arbitrary `protoc` frontend: no proto2, editions or custom
-extensions (including `encore/annotations.proto`), and no telemetry redaction from options.
+extensions beyond the [sensitive RPC option](#sensitive-values-and-rpc-spans).
 Language-specific options don't change Blood bindings. Packages rooted at `grpc`, `proto`, `std`
 or `http` use the Blood prefix `rpcschema` (append `_` until unused), retaining wire names and
 RPC paths. Other generated collisions are errors. Compare the [Rust declarations](https://encore.dev/docs/rs/primitives/apis#grpc),
@@ -336,5 +336,85 @@ late errors, deadline overrides, cancellation, concurrent calls, eviction and re
 Compare [the Rust reference](https://encore.dev/docs/rs/runtime/clients#generated-clients),
 [pinned client](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/sdk/rs/encore/src/clients/generated/grpc.rs)
 and [caller tests](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/tests/rs/clients/tests/calls.rs#L717-L988).
-This is explicit Blood ownership, not a process-global runtime or Rust futures. It does not
-add automatic service discovery, context injection, signing, tracing, a gateway, or a TLS server.
+This is explicit Blood ownership, not a process-global runtime or Rust futures. Transport
+alone does not enable recording, grant discovery, sign requests or start a gateway or TLS server.
+
+## Sensitive values and RPC spans
+
+The generator accepts `import "encore/annotations.proto";` in both input modes.
+`option (encore.sensitive) = true;` on an RPC suppresses all recorded metadata, trailers
+and messages. Unmarked and explicit `false` methods use their message types' individual
+`[debug_redact = true]` fields, independently for each direction. See the
+[schema](../../codegen/grpc/fixtures/recording/protos/audit.proto). A direct import or
+public re-export is required even for `false`. A user copy shadows the built-in;
+the standard `encore.sensitive` declaration is `optional bool` on `MethodOptions`,
+number 50002. Unknown extensions and the retired `expose`, `expose_on`, `service_expose`,
+`file_expose` and `file_expose_on` options fail. Select exposure separately.
+
+`recording.json` contains the selected paths, stream flags, method sensitivity and
+numeric field paths, including map-entry value steps. Keep this private generated file
+with its bindings. It is the source of recording rules, **not** `methods.json` or the
+codec's descriptor hash. Pinned `proto.gen` parses but discards those options;
+Senketsu binds them by file and declaration offset before resolving the field graph.
+[blood#10270](https://github.com/anomalyco/blood/pull/10270) addresses the separate
+literal/BOM problems after the pin. Neither it nor `protoc` is required.
+
+For SDK calls, generate with `--pooled`, include the [SDK layer](../../codegen/grpc/sdk/recording.blood)
+alongside the optional runtime, and grant the app's existing `senketsu` dependency.
+Use `plan.resolve(caller, target)` for the peer, `rpcchannel.Client.new(peer.grpc_base())`
+for the generated `ServiceCalls`, and a request-owned `GrpcSession`, **not** a session
+per pool. The default provider records nothing. For example, after resolving the peer
+and starting an SDK request context:
+
+```blood
+let rules = senketsu.redaction.Redactor.from_grpc(inventory, senketsu.redaction.GrpcOptions {
+    redacted_headers: ["x-key-bin"], request_headers: ["x-id"], response_headers: ["x-secret"],
+})?
+let state = std.sync.Mutex.new(senketsu.GrpcSession.new(move ctx, peer, move rules))
+let result = try recorded(client, pool, msg, state)
+let completed = state.into_inner().context()
+senketsu.Telemetry.record(completed.finish(if result.is_ok() { 200 } else { 502 }))
+result?
+```
+
+As in the [compiled consumer](../../codegen/grpc/fixtures/recording/caller/main.blood),
+`recorded` borrows the mutex and provides `rpcchannel.Recording.Sdk(state)` around the
+calls **inside** `rpcchannel.Transport`. Keep that scope through every handle's final
+poll and `close`; do not transfer handles between request contexts. Export once when
+all sibling calls have settled. A sampled, discovered call without explicit `traceparent`
+gets a child span. Metadata forwarding is restricted to the peer's trusted base. A
+different origin or a sibling path outside that base receives no injected context.
+The optional runtime does not change Blood's raw `grpc.Channel` / `ServiceClient`
+or automatically instrument unrelated transports.
+
+The local `GrpcDetail` in each client span contains only the redacted copies. The
+deployed rule must equal the generated method descriptor; stale or missing rules
+record no values. A valid terminal `grpc-status` (exactly one `0`–`16` on a gRPC
+HTTP 200 response) is exported as `encore.grpc.status_code` in the `encore.sdk`
+scope. No payloads, header values, peer service or synthesized code go to OTLP.
+Early release is distinct from failure; release after the deadline is an error.
+While the SDK recorder is installed, a failed call retains its numeric codes and
+HTTP status but not untrusted error text, details or metadata. Successful replies
+and live response snapshots still expose original bytes: never log them directly.
+
+Use `rules.grpc(path).request(...)` / `.response(...)` for a separate adapter
+with a complete unframed protobuf message and wire metadata. `-bin` values use
+base64. Duplicate metadata stays ordered; trailers use the response rules, including
+trailers-only responses. Credentials and context keys are masked by default.
+`record_credentials` opts into the credential and global header values, not
+direction-specific marks. Invalid headers return static errors. Marked strings
+and bytes become `[REDACTED]`; numbers become zero. Whole messages, packed values,
+maps and recursive back-edges reaching a mark are removed. Unmarked fields, including
+unknown valid wire tags, pass through as in the pinned runtime. Keep both schema
+versions current: annotations cannot cover a field not in the policy.
+Streaming directions record no individual message bytes. Malformed traversals
+and messages above 64 KiB before or after projection are withheld, not truncated.
+The journal stores safe messages as base64 with a 176 KiB aggregate gRPC detail
+budget per session, retaining status only if a copy no longer fits.
+
+Run `blood codegen/grpc/recordings.blood` after setup (Blood 0.0.25 on `PATH`).
+It generates the consumer and compiles it with the SDK in a temporary checkout,
+compares RPC bytes with a loopback HTTP/2 peer, reopens the saved journal and
+checks exported spans at a real local OTLP receiver. No `protoc`, cloud provider
+or external listener. See [Rust redaction](https://encore.dev/docs/rs/runtime/redaction)
+and [client span tests](https://github.com/encoredev/encore/blob/31b2a0f537f8e9f6ff5349627692371ae14608b8/sdk/rs/encore/tests/client_spans.rs).

@@ -1,0 +1,155 @@
+namespace senketsu
+
+@derive(std.Json)
+pub struct GrpcPayload {
+    pub body: Option<str> = .None
+    pub withheld: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct GrpcDetail {
+    pub request_metadata: Vec<senketsu.redaction.Header> = []
+    pub request: Option<GrpcPayload> = .None
+    pub response_metadata: Vec<senketsu.redaction.Header> = []
+    pub response: Option<GrpcPayload> = .None
+    pub trailers: Vec<senketsu.redaction.Header> = []
+    pub grpc_status_code: Option<u8> = .None
+}
+
+priv struct PendingGrpc {
+    priv index: u64
+    priv id: str
+    priv redact: senketsu.redaction.GrpcRedactor
+    priv detail: GrpcDetail = GrpcDetail {}
+}
+
+pub struct GrpcSession {
+    priv ctx: Context
+    priv peer: Client
+    priv policy: senketsu.redaction.Redactor
+    priv pending: Vec<PendingGrpc> = []
+    priv recorded: u64 = 0
+}
+
+pub fn GrpcSession.new(move ctx: Context, peer: Client, move policy: senketsu.redaction.Redactor) -> GrpcSession {
+    GrpcSession { ctx, peer: peer.clone(), policy }
+}
+
+pub fn GrpcSession.context(move session: GrpcSession) -> Context {
+    let GrpcSession { ctx, .. } = move session
+    ctx
+}
+
+pub fn GrpcSession.active(session: GrpcSession) -> u64 { session.pending.len() }
+
+pub fn Client.grpc_base(peer: Client) -> str { peer.origin.clone() }
+
+priv fn grpc_header(name: str, value: str) -> http.H2Field {
+    http.H2Field { name: std.bytes.of_str(name), value: std.bytes.of_str(value) }
+}
+
+pub fn GrpcSession.begin(mut s: GrpcSession, base: str, path: str, descriptor: str, explicit: bool,
+    mut inject: Vec<http.H2Field>) -> str needs { std.sys.Clock } {
+    if !s.peer.forward_fields || !at_service(s.peer, base) { return "" }
+    for field in s.ctx.fields { inject.push(grpc_header("x-senketsu-meta-ctx-${field.name}", field.value)) }
+    if explicit { return "" }
+    let parent = s.ctx.traceparent()
+    if parent.is_empty() { return "" }
+    let index = s.ctx.trace.spans.len()
+    if !s.ctx.trace.sampled || index >= 128 || s.ctx.skipped != 0 {
+        inject.push(grpc_header("traceparent", parent))
+        return ""
+    }
+    let name = s.policy.span_name(path, descriptor)
+    s.ctx.begin(Operation { service: s.ctx.trace.service.clone(), kind: "client", name: "gRPC" })
+    inject.push(grpc_header("traceparent", s.ctx.traceparent()))
+    s.ctx.active.truncate(s.ctx.active.len() - 1)
+    s.ctx.trace.spans[index].name = move name
+    s.ctx.trace.spans[index].ok = false
+    s.ctx.trace.spans[index].resource = "senketsu.grpc"
+    let id = "${s.ctx.trace.id}:${s.ctx.trace.spans[index].id}"
+    s.pending.push(PendingGrpc { index, id: id.clone(), redact: s.policy.grpc(path, .Some(descriptor.clone())) })
+    id
+}
+
+priv fn grpc_metadata(redact: senketsu.redaction.GrpcRedactor, response: bool, fields: [http.H2Field])
+    -> Vec<senketsu.redaction.Header> {
+    let pairs: Vec<senketsu.redaction.Header> = []
+    for field in fields {
+        let name = std.bytes.to_str(field.name) ?? return []
+        if name.starts_with(":") || name.starts_with("grpc-") || (name is "content-type" | "te" | "traceparent" | "tracestate") {
+            continue
+        }
+        let value = std.bytes.to_str(field.value) ?? return []
+        pairs.push(senketsu.redaction.Header { name, value })
+    }
+    redact.metadata(response, pairs) ?? []
+}
+
+pub fn GrpcSession.metadata(mut s: GrpcSession, id: str, fields: [http.H2Field]) {
+    for p in mut s.pending {
+        if p.id != id { continue }
+        p.detail.request_metadata = grpc_metadata(p.redact, false, fields)
+        return
+    }
+}
+
+priv fn grpc_body(redact: senketsu.redaction.GrpcRedactor, side: PayloadSide, bytes: [u8], malformed: bool)
+    -> Option<GrpcPayload> {
+    match redact.message(side, bytes, malformed) {
+        .Nothing => .None,
+        .Content { body, .. } => .Some(GrpcPayload { body: .Some(std.enc.base64_str(body, .Standard)) }),
+        .Withheld(why) => .Some(GrpcPayload { withheld: .Some(why.as_str()) }),
+    }
+}
+
+priv fn grpc_streaming(body: Option<GrpcPayload>) -> bool {
+    body is .Some(existing) && existing.withheld == .Some("streaming")
+}
+
+pub fn GrpcSession.message(mut s: GrpcSession, id: str, side: PayloadSide, bytes: [u8], malformed: bool) {
+    for p in mut s.pending {
+        if p.id != id { continue }
+        if side is .Response {
+            if grpc_streaming(p.detail.response) { return }
+            p.detail.response = grpc_body(p.redact, side, bytes, malformed || p.detail.response.is_some())
+        } else {
+            if grpc_streaming(p.detail.request) { return }
+            p.detail.request = grpc_body(p.redact, side, bytes, malformed || p.detail.request.is_some())
+        }
+        return
+    }
+}
+
+pub fn GrpcSession.end(mut s: GrpcSession, id: str, headers: [http.H2Field], trailers: [http.H2Field],
+    status: Option<u8>, failed: bool, deadline: u64) needs { std.sys.Clock } {
+    for i in 0..s.pending.len() {
+        if s.pending[i].id != id { continue }
+        let p = s.pending.swap_remove(i) ?? return
+        let now = std.sys.Clock.now()
+        let code = if status is .Some(n) && n <= 16 { status } else { std.Option<u8>.None }
+        p.detail.grpc_status_code = code
+        p.detail.response_metadata = grpc_metadata(p.redact, true, headers)
+        p.detail.trailers = grpc_metadata(p.redact, true, trailers)
+        let detail = std.json.encode(p.detail)
+        if s.recorded + detail.len() > 180_224 {
+            detail = std.json.encode(GrpcDetail { grpc_status_code: code })
+        }
+        s.recorded += detail.len()
+        let duration = (now.saturating_sub(s.ctx.start) / 1000).saturating_sub(s.ctx.trace.spans[p.index].start_us)
+        s.ctx.trace.spans[p.index].duration_us = duration
+        s.ctx.trace.spans[p.index].ok = !failed && now < deadline && (code ?? 0) == 0
+        s.ctx.trace.spans[p.index].detail = move detail
+        return
+    }
+}
+
+priv fn grpc_attributes(span: Span, mut attrs: Vec<otel.Attribute>) -> bool {
+    if span.kind != "client" || span.resource != "senketsu.grpc" { return false }
+    let detail = std.json.decode<GrpcDetail>(span.detail) ?? return false
+    attrs.clear()
+    if detail.grpc_status_code is .Some(code) && code <= 16 {
+        attrs.push(otel.Attribute.int("encore.grpc.status_code", code.to_i64()))
+    }
+    true
+}

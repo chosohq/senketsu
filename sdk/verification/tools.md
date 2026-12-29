@@ -139,11 +139,11 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-grpc-manifest | codegen/grpc/generator/spec.blood:112 | Resolve one uniquely named gRPC API, its relative directory and an omitted or nonempty list of fully qualified services; reject escapes and competing selections. |
 | tools-grpc-includes | bin/grpc:154 | Resolve shared roots from the selected app; only a manifest enables built-in well-known paths, shadowed by one user source but never resolving user ambiguity. |
 | tools-grpc-literals | codegen/grpc/generator/source.blood:129 | Permit one leading BOM and concatenate adjacent decoded literals across trivia, never across punctuation or malformed input; check the resulting import, not its fragments. |
-| tools-grpc-closure | codegen/grpc/generator/schema.blood:25 | Load roots and only reachable imports once, rejecting missing, repeated or cyclic dependencies without admitting unrelated include services. |
+| tools-grpc-closure | codegen/grpc/generator/schema.blood:27 | Load roots and only reachable imports once, rejecting missing, repeated or cyclic dependencies without admitting unrelated include services. |
 | tools-grpc-visibility | codegen/grpc/generator/names.blood:83 | Require visibility through a direct or publicly re-exported dependency; a nearer aggregate prevents accidental binding of a relative type to an outer scope. |
-| tools-grpc-options | codegen/grpc/generator/options.blood:111 | Check standard options in context and reject unsupported extensions, malformed assignments and duplicate singular options before generation. |
-| tools-grpc-native | codegen/grpc/generator/schema.blood:72 | Use the native schema and canonical descriptors independent of protoc availability; fail closed on diagnostics or over-budget descriptors, retaining declaration order for bindings. |
-| tools-grpc-collisions | codegen/grpc/generator/schema.blood:83 | Reject generated symbol and file or directory collisions, including the inventory, before writing bindings. |
+| tools-grpc-options | codegen/grpc/generator/options.blood:130 | Check standard options in context and reject unsupported extensions, malformed assignments and duplicate singular options before generation. |
+| tools-grpc-native | codegen/grpc/generator/schema.blood:82 | Use the native schema and canonical descriptors independent of protoc availability; fail closed on diagnostics or over-budget descriptors, retaining declaration order for bindings. |
+| tools-grpc-collisions | codegen/grpc/generator/schema.blood:99 | Reject generated symbol and file or directory collisions, including the inventory, before writing bindings. |
 | tools-grpc-namespace | codegen/grpc/generator/names.blood:140 | Isolate a package rooted at a reserved runtime name under an unused Blood namespace without rewriting its protobuf identity or RPC path. |
 | tools-grpc-unknown | codegen/grpc/fixtures/products.blood:46 | Keep newer fields through a typed request and reply; malformed wire bytes do not decode as successful messages. |
 | tools-grpc-selection | codegen/grpc/generator/main.blood:41 | Default to root services only; explicit fully qualified selectors must resolve and cannot select undeclared imports. |
@@ -169,23 +169,23 @@ Finite models abstract processes, locks, Docker, storage and HTTP into ownership
 | tools-grpc-stream-isolation | sdk/grpc/README.md:218 | Cancellation or expiry affects only the owning live call, returns the corresponding error and leaves a sibling stream usable on the same client. |
 | tools-grpc-output | bin/grpc:183 | Under an output lock replace only a separate absent, empty or checksum-matching generated tree, restoring the old tree on ordinary publish failure. |
 | tools-grpc-callers | codegen/grpc/generator/callers.blood:66 | Only an opted-in selected method gets pooled bindings. Preserve stream directions and reject colliding caller symbols. |
-| tools-grpc-target | codegen/grpc/consumer/runtime/settings.blood:73 | Restrict base URLs to safe HTTP(S) targets, opt in to h2c and prepend only the validated base path to the RPC path. |
+| tools-grpc-target | codegen/grpc/consumer/runtime/settings.blood:74 | Restrict base URLs to safe HTTP(S) targets, opt in to h2c and prepend only the validated base path to the RPC path. |
 | tools-grpc-address | codegen/grpc/consumer/runtime/transport.blood:43 | Validate the whole resolved address set and deny private addresses by default before a TCP dial. |
 | tools-grpc-trust | codegen/grpc/consumer/runtime/transport.c:117 | HTTPS uses an explicit trust file instead of system roots when configured; require a trusted peer, matching identity and ALPN h2 with no downgrade. |
 | tools-grpc-connect | codegen/grpc/consumer/runtime/pool.blood:93 | Bound DNS, TCP and TLS by both the connection ceiling and remaining call budget, including when the RPC timeout is disabled. |
 | tools-grpc-pool | codegen/grpc/consumer/runtime/pool.blood:55 | Reuse one healthy session per base URL within the pool, coalescing concurrent opens and isolating distinct URLs. |
 | tools-grpc-retire | codegen/grpc/consumer/runtime/pool.blood:78 | Evict idle or least-recently-used entries at capacity without closing a session still held by a call. |
-| tools-grpc-reconnect | codegen/grpc/consumer/runtime/session.blood:81 | A lost session fails outstanding calls, never replays a submitted RPC and permits a fresh session on the next call. |
-| tools-grpc-headers | codegen/grpc/consumer/runtime/settings.blood:110 | Resolve metadata case-insensitively with last override winning per call, without changing client defaults or accepting reserved fields. |
-| tools-grpc-binary | codegen/grpc/consumer/runtime/settings.blood:105 | Binary metadata uses standard padded or unpadded base64; malformed encodings are rejected before dispatch. |
-| tools-grpc-info | codegen/grpc/consumer/runtime/session.blood:238 | Keep snapshots per RPC. Show status and initial metadata separately from final trailers, retaining trailers-only errors as initial metadata. |
+| tools-grpc-reconnect | codegen/grpc/consumer/runtime/session.blood:88 | A lost session fails outstanding calls, never replays a submitted RPC and permits a fresh session on the next call. |
+| tools-grpc-headers | codegen/grpc/consumer/runtime/settings.blood:111 | Resolve metadata case-insensitively with last override winning per call, without changing client defaults or accepting reserved fields. |
+| tools-grpc-binary | codegen/grpc/consumer/runtime/settings.blood:106 | Binary metadata uses standard padded or unpadded base64; malformed encodings are rejected before dispatch. |
+| tools-grpc-info | codegen/grpc/consumer/runtime/session.blood:264 | Keep snapshots per RPC. Show status and initial metadata separately from final trailers, retaining trailers-only errors as initial metadata. |
 | tools-grpc-error | codegen/grpc/consumer/runtime/response.blood:101 | Only service-sent gRPC errors carry a canonical HTTP status and typed details; local failures report zero. |
 | tools-grpc-details | codegen/grpc/consumer/runtime/response.blood:56 | Extract repeated Any details of a valid google.rpc.Status, preserve order and bytes, and reject mismatched type names or incomplete messages. |
 | tools-grpc-proxy | codegen/grpc/consumer/runtime/response.blood:110 | Map non-gRPC HTTP answers independently of RPC status, retaining 4xx/5xx and at most the bounded text prefix, without gRPC details. |
-| tools-grpc-limits | codegen/grpc/consumer/runtime/settings.blood:98 | Distinguish inherited, overridden and disabled timeouts. Only propagate remaining finite budget; expired calls never open. |
-| tools-grpc-expiry | codegen/grpc/consumer/runtime/session.blood:174 | One monotonic deadline covers connection, headers, send, and successive response messages. Expiry terminates a stream once, even with buffered replies. |
-| tools-grpc-release | codegen/grpc/consumer/runtime/session.blood:220 | Cancel or early release resets only a live owning call and retires its slot; a sibling can still complete in order. |
-| tools-grpc-cardinality | codegen/grpc/consumer/runtime/session.blood:304 | Unary and client-streaming success require one decodable response followed by clean completion, never a missing, duplicate, invalid or late-error reply. |
+| tools-grpc-limits | codegen/grpc/consumer/runtime/settings.blood:99 | Distinguish inherited, overridden and disabled timeouts. Only propagate remaining finite budget; expired calls never open. |
+| tools-grpc-expiry | codegen/grpc/consumer/runtime/session.blood:181 | One monotonic deadline covers connection, headers, send, and successive response messages. Expiry terminates a stream once, even with buffered replies. |
+| tools-grpc-release | codegen/grpc/consumer/runtime/session.blood:227 | Cancel or early release resets only a live owning call and retires its slot; a sibling can still complete in order. |
+| tools-grpc-cardinality | codegen/grpc/consumer/runtime/session.blood:346 | Unary and client-streaming success require one decodable response followed by clean completion, never a missing, duplicate, invalid or late-error reply. |
 | tools-grpc-loopback | codegen/grpc/consumer/loopback.blood:5 | The cleartext helper uses literal loopback only and a two-second connect and default RPC timeout. |
 | tools-generation-repeatability | docs/encore-rs.md:445 | Repeating generation with the same validated inputs and options must not change the emitted bindings. |
 | tools-generation-authority | sdk/grpc/README.md:6 | Generating a client or method inventory cannot add a catalog route, grant runtime access or start a listener. |
