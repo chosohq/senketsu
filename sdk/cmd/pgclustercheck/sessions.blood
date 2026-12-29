@@ -1,0 +1,141 @@
+namespace pgclustercheck
+
+priv fn refused(lease: pgcluster.Lease, session: str, generation: str) -> bool needs { Host } {
+    match move (try lease.attach(session, generation)) {
+        .Ok(pin) => { pin.stop() ?? (); false },
+        .Err(_) => true,
+    }
+}
+
+fn check_session(p: pgcluster.Plan, owner: pgcluster.Lease) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    let check = p.clone()
+    check.session = "independent-check"
+    check.generation = "other"
+    {
+        let extra = pgcluster.prepare(check)?
+        defer extra.stop()?
+        let a = cfg(owner, "catalog", .Write)?
+        let b = cfg(extra, "catalog", .Write)?
+        require(a.port == b.port && a.database == b.database && a.user != b.user, "unrelated Check replaced Run")?
+        count(extra, "1")?
+    }
+    let pin = owner.attach(p.session, p.generation)?
+    defer pin.stop()?
+    count(pin, "1")?
+    std.sys.Stdio.write_out("Check: first committed write survived failure; later Check released without retiring Run\n")?
+}
+
+fn attach(p: pgcluster.Plan, lease: pgcluster.Lease) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    let path = "${p.root}/migrations/2_pending.up.sql"
+    std.sys.write_text(path, "INVALID PENDING MIGRATION")?
+    defer std.sys.Fs.remove(path)?
+    require(refused(lease, p.session, "old") && refused(lease, "wrong", p.generation),
+        "accepted unverified attachment")?
+    {
+        let pin = lease.attach(p.session, p.generation)?
+        defer pin.stop()?
+        let initial = cfg(lease, "catalog", .Write)?
+        let attached = cfg(pin, "catalog", .Write)?
+        require(initial.port == attached.port && initial.user == attached.user && initial.password == attached.password &&
+            initial.database == attached.database, "Exec rotated writer")?
+        require(refused(pin, p.session, p.generation), "attached from Exec")?
+        write(pin, "2")?
+    }
+    lease.health()?
+    count(lease, "2")?
+    require(pgcluster.inspect(p, "books")? == pgcluster.Version { number: 1, dirty: false }, "Exec applied migration")?
+    std.sys.Stdio.write_out("Exec: exact session and generation, original login, no migration or owner interruption\n")?
+}
+
+fn generations(p: pgcluster.Plan) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    let first = pgcluster.prepare(p)?
+    let (prior, held, second) = {
+        errdefer first.stop() ?? ()
+        let prior = cfg(first, "catalog", .Write)?
+        let held = first.attach(p.session, p.generation)?
+        errdefer held.stop() ?? ()
+        let updated = p.clone()
+        updated.generation = "next"
+        updated.demands = [pgcluster.Demand { service: "reports", database: "books", endpoint: .Primary }]
+        let second = pgcluster.prepare(updated)?
+        errdefer second.stop() ?? ()
+        require(refused(first, p.session, p.generation), "stale attach succeeded")?
+        require(second.bindings("catalog").is_empty() && second.bindings("reports").len() == 1, "new generation inherited grants")?
+        (move prior, move held, move second)
+    }
+    defer second.stop()?
+    let writer = {
+        defer held.stop() ?? ()
+        first.stop()?
+        held.health()?
+        pg.connect(prior) ?? fail std.sys.io(.Invalid, "retired in-use writer")
+    }
+    defer writer.close()
+    require((try writer.simple_query("SELECT 1")).is_err(), "retired login kept an open connection")?
+    denied(prior)?
+    count(second, "2")?
+    std.sys.Stdio.write_out("replacement: stale generation refused; final holder retired its credentials and live backend\n")?
+}
+
+fn clones(plan: pgcluster.Plan) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    let p = plan.clone()
+    p.testing = true
+    p.session = "test"
+    let base = pgcluster.prepare(p)?
+    defer base.stop()?
+    let b = pgcluster.prepare(p)?
+    defer b.stop()?
+    let shared = cfg(base, "catalog", .Write)?
+    let right = cfg(b, "catalog", .Write)?
+    let left = {
+        let a = pgcluster.prepare(p)?
+        defer a.stop()?
+        let left = cfg(a, "catalog", .Write)?
+        require(shared.port == left.port && left.port == right.port && shared.database != left.database &&
+            shared.database != right.database && left.database != right.database, "wrong Test cluster or clone")?
+        require(refused(base, p.session, p.generation), "Test accepted Exec")?
+        write(a, "1")?
+        count(a, "1")?
+        count(base, "0")?
+        count(b, "0")?
+        let stolen = left.clone()
+        stolen.database = right.database.clone()
+        denied(stolen)?
+        let bad = cfg(b, "reports", .Read)?
+        bad.database = shared.database.clone()
+        denied(bad)?
+        move left
+    }
+    denied(left)?
+    let conn = pg.connect(right) ?? fail std.sys.io(.Invalid, "sibling case stopped")
+    defer conn.close()
+    require(query(mut conn, "SELECT count(*) FROM pg_database WHERE datname = '${left.database}'")? == "0",
+        "expired clone remains")?
+    write(base, "1")?
+    count(b, "0")?
+    base.health()?
+    std.sys.Stdio.write_out("Test: shared postmaster, three independent clones, cross-case denial and deterministic release\n")?
+}
+
+fn namespaces(plan: pgcluster.Plan) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    let original = pgcluster.prepare(plan)?
+    defer original.stop()?
+    let other = plan.clone()
+    other.space = "feature"
+    let fork = pgcluster.prepare(other)?
+    defer fork.stop()?
+    let parent = cfg(original, "catalog", .Write)?
+    let branch = cfg(fork, "catalog", .Write)?
+    require(parent.port != branch.port, "namespace shared cluster")?
+    parent.port = branch.port
+    denied(parent)?
+    count(fork, "2")?
+    write(fork, "3")?
+    count(fork, "3")?
+    count(original, "2")?
+    other.app = "other"
+    let separate = pgcluster.prepare(other)?
+    defer separate.stop()?
+    count(separate, "0")?
+    std.sys.Stdio.write_out("namespace: copy-on-write fork, independently writable; another app starts empty\n")?
+}

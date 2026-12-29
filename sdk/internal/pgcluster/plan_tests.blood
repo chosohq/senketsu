@@ -1,0 +1,102 @@
+namespace pgcluster
+
+priv fn fixture_plan(root: str) -> Plan {
+    Plan { root: root.clone(), app: "app", space: "default", session: "s", databases: [
+        Database { name: "my-db", owner: "owner", migrations: "migrations" },
+    ], demands: [Demand { service: "other", database: "my-db", endpoint: .Read }] }
+}
+
+test "physical and logical names are bounded without silent aliases" {
+    let long = "a".repeat(63)
+    let a = roles(long)
+    let b = roles("${long[0..62]}b")
+    assert a.reader.len() == 63 && a.writer.len() == 63 && a.admin.len() == 63
+    assert a.writer != b.writer && a.writer != a.reader && a.reader != a.admin
+    assert roles("my-db").writer == "db_my_db_writer" && ident("my-db") == "\"my-db\""
+    assert ident("a\"b") == "\"a\"\"b\""
+    assert test_database(long, "c".repeat(32)).len() == 61
+    assert test_database("a", "b") != test_database("a", "c")
+    let p = fixture_plan("/app")
+    p.check()?
+    p.databases.push(Database { name: "my_db", owner: "owner" })
+    assert (try p.check()).is_err()
+}
+
+test "the migration snapshot ignores unrelated files, rejects links and validates both directions" {
+    provide { std.sys.Host } {
+        let path = "/tmp/pgcluster-test-${token(16)?}"
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        defer std.sys.Fs.remove_tree(path)?
+        let plan = fixture_plan(path)
+        let db = plan.databases[0]
+        let dir = "$path/migrations"
+        assert (try db.source(path)).is_err()
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        for file in ["notes.txt", "x_ignored.up.sql", "010_add.up.sql", "1_down.down.sql", "1_up.up.sql",
+            "10_a.down.sql", "015_a.up.sql"] { std.sys.write_text("$dir/$file", file)? }
+        let snapshot = db.source(path)?
+        assert snapshot.files.len() == 5
+        let base = Version { number: -1, dirty: false }
+        let latest = Version { number: 15, dirty: false }
+        let up = snapshot.steps(base, .Up(0))?
+        assert up.len() == 3 && up[0].target == 1 && up[1].target == 10 && up[2].target == 15
+        assert snapshot.steps(base, .Up(1))?.len() == 1
+        assert snapshot.steps(latest, .Up(0))?.is_empty()
+        assert (try snapshot.steps(latest, .Down(1))).is_err()
+        let dirty = Version { number: 1, dirty: true }
+        assert (try snapshot.steps(dirty, .Up(0))).is_err()
+        let ten = Version { number: 10, dirty: false }
+        let down = snapshot.steps(ten, .Down(0))?
+        assert down.len() == 2 && down[0].target == 1 && down[1].target == -1
+        assert snapshot.steps(ten, .To(1))?.len() == 1
+        assert snapshot.steps(base, .To(10))?.len() == 2
+        std.sys.write_text("$dir/010_add.up.sql", "changed")?
+        assert db.source(path)?.fingerprint != snapshot.fingerprint
+        std.sys.write_text("$dir/001_other.up.sql", "duplicate")?
+        assert (try db.source(path)).is_err()
+        std.sys.Fs.remove("$dir/001_other.up.sql")?
+        std.sys.Fs.symlink("$dir/notes.txt", "$dir/3_link.up.sql")?
+        assert (try db.source(path)).is_err()
+        std.sys.Fs.rename(dir, "$path/real")?
+        std.sys.Fs.symlink("$path/real", dir)?
+        assert (try db.source(path)).is_err()
+    }
+}
+
+test "cluster keys and session state require private regular files" {
+    provide { std.sys.Host } {
+        let path = "/tmp/pgcluster-test-${token(16)?}"
+        directory(path)?
+        defer std.sys.Fs.remove_tree(path)?
+        let plan = fixture_plan(path)
+        let c = Cluster.open(path, plan, "")?
+        assert hex_id(c.password.expose(), 64)
+        store("$path/unsafe", "wrong")?
+        let file = std.sys.Fs.open("$path/unsafe", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o644)?
+        assert std.sys.Fs.stat_fd(file)?.mode & 0o777 == 0o644
+        assert (try read_file("$path/unsafe")).is_err()
+        std.sys.Fs.symlink("$path/key", "$path/alias")?
+        assert (try read_file("$path/alias")).is_err()
+        directory("$path/data")?
+        std.sys.Fs.remove("$path/key")?
+        assert (try Cluster.open(path, plan, "")).is_err()
+        store("$path/data/postmaster.pid", "1\n$path/data\n123\n5432")?
+        assert (try c.server()).is_err()
+    }
+}
+
+test "optional PostgreSQL components are selected by extension declarations, not comments" {
+    let source = Source { database: "orders", declared: true, fingerprint: "",
+        files: [Migration { number: 0, name: "0_setup.up.sql", up: true, body: "" }] }
+    for sql in ["-- CREATE EXTENSION postgis", "/* create extension postgis */", "CREATE EXTENSION other; SELECT postgis",
+        "CREATE EXTENSION postgis_tiger_geocoder"] {
+        source.files[0].body = sql.clone()
+        assert !source.postgis()
+    }
+    source.files[0].body = "CREATE /* optional */ EXTENSION IF NOT EXISTS \"postgis_topology\""
+    assert source.postgis()
+    source.files[0].up = false
+    assert !source.postgis()
+}

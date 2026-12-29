@@ -1,0 +1,101 @@
+namespace pgcluster
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { Error } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 }) ?? fail problem("cannot bind PostgreSQL loopback")
+    defer std.sys.Net.close(move fd) ?? ()
+    std.sys.Net.local_port(fd) ?? fail problem("cannot select PostgreSQL port")
+}
+
+priv fn Cluster.initialize(c: Cluster, parent: Option<Cluster>) needs { Host } fails { Error } {
+    let data = "${c.dir}/data"
+    if exists(data)? {
+        directory(data)?
+        if read_file("${c.dir}/build")? != BUILD { fail problem("incompatible PostgreSQL data directory; restore its original build") }
+        let control = c.command("${c.install}/bin/pg_controldata", [data.clone()])?
+        if !(control.status is .Code { code: 0 }) || !control.stdout.lines().any({ line =>
+            line.starts_with("Catalog version number:") && line.trim().ends_with(" 202610123")
+        }) { fail problem("incompatible PostgreSQL catalog; original data preserved") }
+        return
+    }
+    let stage = "${c.dir}/data.init"
+    if exists(stage)? { std.sys.Fs.remove_tree(stage) ?? fail problem("cannot recover PostgreSQL initialization") }
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    if parent is .Some(source) {
+        let conn = source.admin()?
+        defer conn.close()
+        let _ = rows(mut conn, "SELECT pg_branch($1)", [pg.Param.text(stage)])?
+    } else {
+        let args: Vec<str> = ["--pagestore", "--data-checksums", "-D", stage.clone(), "-U", "postgres",
+            "--auth=scram-sha-256", "--pwfile=${c.dir}/key", "-E", "UTF8", "--locale=C",
+            "--locale-provider=builtin", "--builtin-locale=C.UTF-8", "--no-instructions"]
+        if c.testing { args.push("--no-sync") }
+        let output = c.command("${c.install}/bin/initdb", args)?
+        if !(output.status is .Code { code: 0 }) { fail problem("local PostgreSQL initialization failed") }
+    }
+    store("${c.dir}/build", BUILD)?
+    std.sys.Fs.rename(stage, data) ?? fail problem("cannot install PostgreSQL data directory")
+}
+
+fn Cluster.server(c: Cluster) -> Option<u16> needs { Host } fails { Error } {
+    let path = "${c.dir}/data/postmaster.pid"
+    if !exists(path)? { return .None }
+    let lines = read_file(path)?.split("\n")
+    if lines.len() < 4 || lines[1] != "${c.dir}/data" { fail problem("invalid PostgreSQL server identity") }
+    let pid = std.num.parse_u64(lines[0]) ?? fail problem("invalid PostgreSQL PID")
+    if pid <= 1 || pid > std.i32.MAX.to_u64() { fail problem("invalid PostgreSQL PID") }
+    if !exists("/proc/$pid")? { return .None }
+    if (std.sys.Fs.read_link("/proc/$pid/exe") ?? "") != "${c.install}/bin/postgres" ||
+        (std.sys.Fs.read_link("/proc/$pid/cwd") ?? "") != lines[1] {
+        fail problem("unrecognized PostgreSQL server process")
+    }
+    let port = std.num.parse_u64(lines[3]) ?? 0
+    if port < 1024 || port > 65535 { fail problem("invalid PostgreSQL port") }
+    .Some(port.to_u16())
+}
+
+fn Cluster.stop_native(c: Cluster) needs { Host } fails { Error } {
+    if c.server()? != .Some(c.port) { return }
+    let output = c.command("${c.install}/bin/pg_ctl", ["-D", "${c.dir}/data", "stop", "-m", "fast", "-w", "-t", "60"])?
+    if !(output.status is .Code { code: 0 }) && c.server()? == .Some(c.port) {
+        let forced = c.command("${c.install}/bin/pg_ctl", ["-D", "${c.dir}/data", "stop", "-m", "immediate", "-w", "-t", "10"])?
+        if !(forced.status is .Code { code: 0 }) && c.server()?.is_some() { fail problem("cannot stop local PostgreSQL") }
+    }
+}
+
+fn Cluster.start_native(mut c: Cluster, parent: Option<Cluster>) needs { Host } fails { Error } {
+    c.initialize(parent)?
+    if c.server()? is .Some(port) {
+        c.port = port
+        c.wait()?
+        return
+    }
+    c.port = free_port()?
+    let extensions = "${home(false)?}/postgres-postgis-3.7.0+$BUILD"
+    let prefix = c.prefix()
+    let hba = "host all postgres 127.0.0.1/32 scram-sha-256\nhost all /^$prefix 127.0.0.1/32 scram-sha-256\n"
+    store("${c.dir}/data/pg_hba.conf", hba)?
+    let settings = """
+        include = 'data/postgresql.conf'
+        listen_addresses = '127.0.0.1'
+        port = ${c.port}
+        unix_socket_directories = ''
+        max_connections = 200
+        shared_buffers = '64MB'
+        log_min_error_statement = 'panic'
+        extension_control_path = '$$system:$extensions/share'
+        dynamic_library_path = '$$libdir:$extensions/lib'
+    """
+    if c.testing {
+        settings.push("\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\n")
+    }
+    store("${c.dir}/driver.conf", settings)?
+    errdefer c.stop_native() ?? ()
+    let result = c.command("${c.install}/bin/pg_ctl", ["-D", "data", "start", "-w", "-t", "60", "-l", "/dev/null",
+        "-o", "-c config_file=driver.conf"])?
+    if !(result.status is .Code { code: 0 }) || c.server()? != .Some(c.port) {
+        fail problem("local PostgreSQL exited during startup")
+    }
+    c.ready()?
+}
+
+fn Cluster.prefix(c: Cluster) -> str { "svc_${digest(c.dir)[0..12]}_" }

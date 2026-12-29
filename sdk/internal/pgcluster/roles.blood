@@ -1,0 +1,123 @@
+namespace pgcluster
+
+struct Roles { admin: str, writer: str, reader: str }
+
+fn roles(database: str) -> Roles {
+    let base = "db_${normalized(database)}"
+    Roles { admin: compact("${base}_admin"), writer: compact("${base}_writer"), reader: compact("${base}_reader") }
+}
+
+priv fn group(mut conn: pg.Conn, name: str, database: str = "") needs { Wire } fails { Error } {
+    let result = rows(mut conn, r"
+        SELECT NOT (rolcanlogin OR rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls),
+               coalesce(shobj_description(oid, 'pg_authid'), '')
+        FROM pg_roles WHERE rolname = $1", [pg.Param.text(name)])?
+    if result.rows.is_empty() {
+        let sql = "CREATE ROLE ${ident(name)} NOLOGIN"
+        if !database.is_empty() { sql.push("; COMMENT ON ROLE ${ident(name)} IS 'senketsu:$database'") }
+        run(mut conn, sql, "role creation")?
+    } else if field(result, 0, 0)? != "t" || (!database.is_empty() && field(result, 0, 1)? != "senketsu:$database") {
+        fail problem("conflicting PostgreSQL role ownership")
+    }
+}
+
+fn database_roles(mut conn: pg.Conn, database: str) -> Roles needs { Wire } fails { Error } {
+    for name in ["encore_services", "encore_reader", "encore_writer", "encore_admin", "encore_app"] {
+        group(mut conn, name)?
+    }
+    let db = roles(database)
+    for role in [db.admin.clone(), db.writer.clone(), db.reader.clone()] { group(mut conn, role, database)? }
+    run(mut conn, """
+        GRANT ${db.reader} TO ${db.writer}, encore_reader;
+        GRANT ${db.writer} TO ${db.admin}, encore_writer;
+        GRANT ${db.admin} TO encore_admin;
+        GRANT encore_services TO ${db.admin};
+        GRANT ${db.admin} TO encore_app WITH INHERIT FALSE, SET TRUE
+    """, "database groups")?
+    db
+}
+
+fn schemas(mut conn: pg.Conn) -> Vec<str> needs { Wire } fails { Error } {
+    let result = rows(mut conn, r"
+        SELECT nspname FROM pg_catalog.pg_namespace n
+        WHERE nspname NOT LIKE 'pg\_%' AND nspname <> 'information_schema'
+        AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend WHERE classid = 'pg_namespace'::regclass
+            AND objid = n.oid AND deptype = 'e') ORDER BY nspname")?
+    let names: Vec<str> = []
+    for i in 0..result.rows.len() { names.push(ident(field(result, i, 0)?)) }
+    names
+}
+
+priv fn ownership(mut conn: pg.Conn, admin: str) -> str needs { Wire } fails { Error } {
+    let objects = rows(mut conn, r"
+        WITH local AS (
+            SELECT oid, nspname, nspowner FROM pg_namespace
+            WHERE nspname NOT LIKE 'pg\_%' AND nspname <> 'information_schema'
+        ), objects AS (
+            SELECT 'pg_namespace'::regclass AS catalog, oid, nspowner AS owner, 'SCHEMA' AS kind, quote_ident(nspname) AS name
+            FROM local
+            UNION ALL
+            SELECT 'pg_class'::regclass, c.oid, c.relowner,
+                CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'
+                    WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'S' THEN 'SEQUENCE' WHEN 'c' THEN 'TYPE' ELSE 'TABLE' END,
+                format('%I.%I', n.nspname, c.relname)
+            FROM pg_class c JOIN local n ON n.oid = c.relnamespace
+            WHERE c.relkind IN ('r','p','v','m','f','S','c')
+                AND NOT (c.relkind = 'S' AND EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
+                    AND d.objid = c.oid AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a','i')))
+            UNION ALL
+            SELECT 'pg_proc'::regclass, p.oid, p.proowner, 'ROUTINE', p.oid::regprocedure::text
+            FROM pg_proc p JOIN local n ON n.oid = p.pronamespace
+            UNION ALL
+            SELECT 'pg_type'::regclass, t.oid, t.typowner, CASE t.typtype WHEN 'd' THEN 'DOMAIN' ELSE 'TYPE' END,
+                format('%I.%I', n.nspname, t.typname)
+            FROM pg_type t JOIN local n ON n.oid = t.typnamespace WHERE t.typtype IN ('d','e','r')
+        )
+        SELECT kind, name FROM objects o WHERE owner = current_user::regrole
+            AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = o.catalog AND d.objid = o.oid AND d.deptype = 'e')")?
+    let sql = ""
+    for i in 0..objects.rows.len() {
+        sql.push("ALTER ${field(objects, i, 0)?} ${field(objects, i, 1)?} OWNER TO $admin;\n")
+    }
+    sql
+}
+
+priv fn grants(schema: str, db: Roles, who: str, right: str, kind: str) -> str {
+    "GRANT $right ON ALL $kind IN SCHEMA $schema TO $who; ALTER DEFAULT PRIVILEGES FOR ROLE ${db.admin} IN SCHEMA $schema GRANT $right ON $kind TO $who;\n"
+}
+
+fn adopt(mut conn: pg.Conn, db: Roles, tracking: bool) needs { Wire } fails { Error } {
+    run(mut conn, "SET search_path = pg_catalog", "catalog search path")?
+    let sql = ownership(mut conn, db.admin)?
+    for schema in schemas(mut conn)? {
+        sql.push("REVOKE CREATE ON SCHEMA $schema FROM PUBLIC; GRANT USAGE ON SCHEMA $schema TO ${db.reader};")
+        sql.push("REVOKE ALL ON ALL TABLES IN SCHEMA $schema FROM PUBLIC;")
+        sql.push("REVOKE ALL ON ALL SEQUENCES IN SCHEMA $schema FROM PUBLIC;")
+        sql.push("GRANT ALL ON SCHEMA $schema TO ${db.admin};")
+        sql.push("REVOKE EXECUTE ON ALL ROUTINES IN SCHEMA $schema FROM PUBLIC;")
+        sql.push(grants(schema, db, db.reader, "SELECT", "TABLES"))
+        sql.push(grants(schema, db, db.reader, "SELECT", "SEQUENCES"))
+        sql.push(grants(schema, db, db.writer, "INSERT, UPDATE, DELETE", "TABLES"))
+        sql.push(grants(schema, db, db.writer, "UPDATE", "SEQUENCES"))
+        sql.push(grants(schema, db, db.writer, "EXECUTE", "ROUTINES"))
+        for kind in ["TABLES", "SEQUENCES", "ROUTINES"] {
+            sql.push(grants(schema, db, db.admin, "ALL PRIVILEGES", kind))
+        }
+    }
+    if tracking {
+        sql.push("REVOKE INSERT, UPDATE, DELETE ON public.schema_migrations FROM ${db.writer};")
+    }
+    if !sql.is_empty() { run(mut conn, sql, "migration ownership")? }
+}
+
+fn direct_reader(mut conn: pg.Conn, role: str, grant: bool) needs { Wire } fails { Error } {
+    let sql = ""
+    let verb = if grant { "GRANT" } else { "REVOKE" }
+    let prep = if grant { "TO" } else { "FROM" }
+    for schema in schemas(mut conn)? {
+        sql.push("$verb USAGE ON SCHEMA $schema $prep $role;")
+        sql.push("$verb SELECT ON ALL TABLES IN SCHEMA $schema $prep $role;")
+        sql.push("$verb SELECT ON ALL SEQUENCES IN SCHEMA $schema $prep $role;")
+    }
+    if !sql.is_empty() { run(mut conn, sql, "reader privileges")? }
+}
