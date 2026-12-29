@@ -26,6 +26,7 @@ they do not share a verdict.
 | [SQL](../sdk/verification/sql.md) | [Blood](../sdk/verification/sql_tests.blood) | PostgreSQL, reader roles, explorer, ClickHouse, migration and recovery |
 | [ClickHouse reads](../sdk/verification/clickhouse.md) | [Blood](../sdk/verification/clickhouse_tests.blood) | Read-only streaming transport, RowBinary, typed and dynamic projections, cardinality and cancellation |
 | [Replicas](../sdk/verification/replicas.md) | [Blood](../sdk/verification/replicas_tests.blood) | Read-only routing, recovery state, eligibility, pool lifecycle and no statement replay |
+| [Local PostgreSQL](../sdk/verification/pgcluster.md) | [Blood](../sdk/verification/pgcluster_tests.blood) | Checked plans, driver isolation, migration versions, service authority, attachments and Test clones |
 | [Storage](../sdk/verification/storage.md) | [Blood](../sdk/verification/storage_tests.blood) | Conditional writes, versioned reads, publication, retention and lifecycle |
 | [Object metadata](../sdk/verification/objectmeta.md) | [Blood](../sdk/verification/objectmeta_tests.blood) | Final map validation, preflight and preservation, provider limits, native mutation decoding and conditional streams |
 | [Provider objects](../sdk/verification/objects.md) | [Blood](../sdk/verification/objects_tests.blood) | Ranges, revisions, metadata, optional action scopes and provider conditions |

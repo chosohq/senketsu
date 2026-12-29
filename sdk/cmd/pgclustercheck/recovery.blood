@@ -1,0 +1,105 @@
+namespace pgclustercheck
+
+priv fn rejected(p: pgcluster.Plan) -> str needs { Host } fails { std.sys.IoError } {
+    match move (try pgcluster.prepare(p)) {
+        .Ok(lease) => {
+            lease.stop() ?? ()
+            fail std.sys.io(.Invalid, "accepted a failed migration")
+        },
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn checked_reader(lease: pgcluster.Lease) -> bool needs { Host } fails { std.sys.IoError } {
+    let binding = lease.bindings("reports")[0]
+    require(binding.endpoint is .Read, "wrong reader binding")?
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_DB__READ_BOOKS", binding.url.expose())
+        match move (try senketsu.Database.named("books").read().open()) {
+            .Ok(conn) => { conn.close(); true },
+            .Err(.Config(_)) => false,
+            .Err(_) => fail std.sys.io(.Invalid, "reader probe failed"),
+        }
+    }
+}
+
+fn migrations(p: pgcluster.Plan) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    let dir = "${p.root}/migrations"
+    let lease = pgcluster.prepare(p)?
+    defer lease.stop()?
+    let path = "$dir/0002_add.up.sql"
+    std.sys.write_text(path, "ALTER TABLE books ADD note text; SELECT * FROM never_show_this_sql")?
+    let diagnostic = rejected(p)?
+    require(diagnostic.contains("migration 2") && !diagnostic.contains("never_show") && !diagnostic.contains("postgres://"),
+        "unredacted or missing migration diagnostic")?
+    let state = pgcluster.inspect(p, "books")?
+    require(state.number == 2 && state.dirty, "failed migration was not dirty")?
+    let removed = p.clone()
+    removed.databases[0].migrations = ""
+    require(rejected(removed)?.contains("dirty"), "omitted declaration bypassed the journal")?
+    count(lease, "2")?
+    std.sys.Fs.remove(path)?
+    let _ = std.sys.Fs.copy_file("sdk/cmd/pgclustercheck/testdata/0002_add.up.sql", path)?
+    let _ = std.sys.Fs.copy_file("sdk/cmd/pgclustercheck/testdata/2_remove.down.sql", "$dir/2_remove.down.sql")?
+    require(rejected(p)?.contains("dirty"), "dirty migration resumed implicitly")?
+    let stale = pgcluster.Version { number: 1, dirty: false }
+    require((try pgcluster.migrate(p, "books", stale, .Set(1))).is_err(), "stale repair succeeded")?
+    require(pgcluster.migrate(p, "books", state, .Set(1))? == stale, "repair failed")?
+    let next = pgcluster.migrate(p, "books", stale, .Up(1))?
+    require(next.number == 2 && !next.dirty, "wrong repaired version")?
+    let before = pgcluster.migrate(p, "books", next, .Down(1))?
+    require(before == stale, "down failed")?
+    require(pgcluster.migrate(p, "books", before, .To(2))? == next, "targeted migration failed")?
+    let reader = cfg(lease, "reports", .Read)?
+    let conn = pg.connect(reader) ?? fail std.sys.io(.Invalid, "existing reader failed")
+    defer conn.close()
+    require(query(mut conn, "SELECT count(*) FROM audit.events")? == "0", "missing schema grant")?
+    let role = reader.user
+    let grant = "$dir/3_membership.up.sql"
+    let revoke = "$dir/4_restore.up.sql"
+    std.sys.write_text(grant, "GRANT db_books_reader, encore_services TO $role")?
+    let changed = pgcluster.migrate(p, "books", next, .Up(0))?
+    require(!checked_reader(lease)?, "SDK admitted a reader with memberships")?
+    std.sys.write_text(revoke, "REVOKE db_books_reader, encore_services FROM $role")?
+    let restored = pgcluster.migrate(p, "books", changed, .Up(0))?
+    require(restored.number == 4 && checked_reader(lease)?, "reader did not recover")?
+    let reopened = pgcluster.prepare(removed)?
+    defer reopened.stop()?
+    let writer = pg.connect(cfg(reopened, "catalog", .Write)?) ?? fail std.sys.io(.Invalid, "missing writer")
+    defer writer.close()
+    require((try writer.simple_query("DELETE FROM public.schema_migrations")).is_err(), "omitted declaration unlocked journal")?
+    std.sys.Stdio.write_out("migration: rollback, dirty hold even without declaration, compare-and-set repair, up/down/to, cross-schema grants; SDK rejected stable memberships\n")?
+}
+
+fn hold(root: str) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    let p = plan(root)
+    let lease = pgcluster.prepare(p)?
+    defer lease.stop()?
+    let writer = pg.connect(cfg(lease, "catalog", .Write)?) ?? fail std.sys.io(.Invalid, "interrupted owner")
+    defer writer.close()
+    let _ = writer.simple_query("BEGIN; INSERT INTO books(title) VALUES ('uncommitted')") ??
+        fail std.sys.io(.Invalid, "cannot hold transaction")
+    std.sys.Stdio.write_out("ready\n")?
+    std.sys.Clock.sleep(std.time.seconds(30))
+}
+
+fn interrupted(p: pgcluster.Plan) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    {
+        let cmd = std.sys.argv_command(["/proc/self/exe", "hold"])
+        let env: Vec<str> = ["HOME=${p.root}"]
+        if std.sys.Env.var("ENCORE_POSTGRES_ROOT") is .Some(path) { env.push("ENCORE_POSTGRES_ROOT=$path") }
+        cmd.env = .Some(move env)
+        let child = std.sys.spawn_io(cmd, .{ stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+        defer child.abort()
+        let buf = std.bytes.Bytes.new()
+        require(child.read_stdout_within(mut buf, 15_000_000_000)? == 6 && (buf.to_str() ?? "") == "ready\n", "child readiness")?
+    }
+    let reopened = pgcluster.prepare(p)?
+    defer reopened.stop()?
+    count(reopened, "2")?
+    let conn = pg.connect(cfg(reopened, "catalog", .Write)?) ?? fail std.sys.io(.Invalid, "reopened writer")
+    defer conn.close()
+    require(query(mut conn, "SELECT count(*) FROM pg_roles WHERE rolcanlogin AND starts_with(rolname,'svc_')")? == "4",
+        "abandoned login remained")?
+    std.sys.Stdio.write_out("interruption: killed holder rolled back, same server reopened, abandoned logins retired\n")?
+}

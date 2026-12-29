@@ -1,0 +1,193 @@
+namespace pgcluster
+
+struct Migration {
+    number: i64,
+    up: bool,
+    name: str,
+    body: str,
+}
+
+struct Source {
+    database: str,
+    files: Vec<Migration>,
+    declared: bool,
+    fingerprint: str,
+}
+
+pub fn migration_name(name: str) -> Option<(i64, bool)> {
+    let cut = name.find("_") ?? return .None
+    if cut == 0 { return .None }
+    for i in 0..cut {
+        if !std.text.is_ascii_digit(name.byte(i)) { return .None }
+    }
+    let up = std.bytes.rfind(name, ".up.") ?? 0
+    let down = std.bytes.rfind(name, ".down.") ?? 0
+    if up <= cut && down <= cut { return .None }
+    .Some((std.num.parse_i64(name[0..cut]) ?? return .None, up > down))
+}
+
+fn Database.source(db: Database, root: str) -> Source needs { std.sys.Fs } fails { Error } {
+    let files: Vec<Migration> = []
+    let fingerprint = ""
+    if !db.migrations.is_empty() {
+        let path = "$root/${db.migrations}"
+        if std.path.normalize(path) != path || (std.sys.Fs.resolve(path) ?? "") != path {
+            fail problem("invalid PostgreSQL migrations directory for ${db.name}")
+        }
+        let entries = std.sys.Fs.list(path) ?? fail problem("cannot list migrations for ${db.name}")
+        for entry in entries {
+            let .Some(pair) = migration_name(entry.name) else { continue }
+            if !(entry.kind is .File) { fail problem("unsafe migration for ${db.name}") }
+            let (number, up) = pair
+            let body = read_file("$path/${entry.name}", false)?
+            files.push(Migration { number, up, name: entry.name.clone(), body })
+        }
+        files.sort_by { a, b => if a.number == b.number { a.name.cmp(b.name) } else { a.number.cmp(b.number) } }
+        for i in 0..files.len() {
+            let current = files[i]
+            if i > 0 && files[i - 1].number == current.number && files[i - 1].up == current.up ||
+                i >= 2 && files[i - 2].number == current.number {
+                fail problem("duplicate migration ${current.number} for ${db.name}")
+            }
+            fingerprint.push("${digest(current.name)}${digest(current.body)}")
+        }
+    }
+    Source { database: db.name.clone(), files, declared: !db.migrations.is_empty(), fingerprint: digest(fingerprint) }
+}
+
+fn Source.postgis(s: Source) -> bool {
+    for file in s.files {
+        if !file.up { continue }
+        let sql = std.text.ascii_lower_str(file.body)
+        if !sql.contains("postgis") { continue }
+        let index: u64 = 0
+        let stage: u8 = 0
+        while index < sql.len() {
+            if sql.byte(index) == '-' && sql[index..].starts_with("--") {
+                index += sql[index..].find("\n") ?? break
+                continue
+            }
+            if sql.byte(index) == '/' && sql[index..].starts_with("/*") {
+                let close = sql[index + 2..].find("*/") ?? break
+                index += close + 4
+                continue
+            }
+            let start = index
+            while index < sql.len() && (std.text.is_ascii_alnum(sql.byte(index)) || sql.byte(index) == '_') { index += 1 }
+            if index == start {
+                if sql.byte(index) == ';' { stage = 0 }
+                index += 1
+                continue
+            }
+            let word = sql[start..index]
+            if (stage == 2 || stage == 5) && (word == "postgis" || word == "postgis_topology" ||
+                word == "postgis_raster" || word == "postgis_sfcgal") { return true }
+            stage = match word {
+                "create" => 1,
+                "extension" if stage == 1 => 2,
+                "if" if stage == 2 => 3,
+                "not" if stage == 3 => 4,
+                "exists" if stage == 4 => 5,
+                _ => 0,
+            }
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub number: i64,
+    pub dirty: bool,
+}
+
+@derive(Copy, Eq)
+pub enum Action {
+    Up(u64),
+    Down(u64),
+    To(i64),
+    Set(i64),
+}
+
+@derive(Copy, Eq)
+struct Step { index: u64, target: i64 }
+
+fn Source.steps(s: Source, current: Version, action: Action) -> Vec<Step> fails { Error } {
+    if current.dirty { fail problem("${s.database} migration ${current.number} is dirty; inspect and set the last good version") }
+    let reverse = match action {
+        .Down(_) => true,
+        .To(n) => n < current.number,
+        _ => false,
+    }
+    let steps: Vec<Step> = []
+    for i in 0..s.files.len() {
+        let j = if reverse { s.files.len() - i - 1 } else { i }
+        let version = s.files[j].number
+        if (version <= current.number) != reverse { continue }
+        match action {
+            .Up(n) | .Down(n) => if n > 0 && steps.len() >= n { break },
+            .To(n) => if (version <= n) == reverse { break },
+            .Set(_) => fail problem("version override requires explicit repair"),
+        }
+        if s.files[j].up == reverse {
+            if (!reverse && j + 1 < s.files.len() && s.files[j + 1].number == version) ||
+                (reverse && j > 0 && s.files[j - 1].number == version) { continue }
+            if !steps.is_empty() && s.files[steps[steps.len() - 1].index].number == version { continue }
+            fail problem("missing migration direction for ${s.database} version $version")
+        }
+        let target = version
+        if reverse {
+            let k = j
+            while k > 0 && s.files[k - 1].number == version { k -= 1 }
+            target = if k == 0 { -1 } else { s.files[k - 1].number }
+        }
+        steps.push(Step { index: j, target })
+    }
+    steps
+}
+
+@overflow(wrap)
+fn lock_number(name: str) -> u32 {
+    std.hash.crc32("public\0schema_migrations\0$name") * 1_486_364_155u32
+}
+
+fn version(mut conn: pg.Conn, name: str) -> Version needs { Wire } fails { Error } {
+    run(mut conn, """
+        SELECT pg_catalog.pg_advisory_lock(${lock_number(name)});
+        CREATE TABLE IF NOT EXISTS public.schema_migrations (version bigint PRIMARY KEY, dirty boolean NOT NULL DEFAULT false);
+        INSERT INTO public.schema_migrations SELECT -1, false WHERE NOT EXISTS (SELECT FROM public.schema_migrations)
+    """, "migration lock")?
+    let status = rows(mut conn, "SELECT version, dirty FROM public.schema_migrations")?
+    if status.rows.len() != 1 { fail problem("invalid PostgreSQL migration state") }
+    Version {
+        number: std.num.parse_i64(field(status, 0, 0)?) ?? fail problem("invalid PostgreSQL migration version"),
+        dirty: field(status, 0, 1)? == "t",
+    }
+}
+
+priv fn record(mut conn: pg.Conn, target: i64, dirty: bool) needs { Wire } fails { Error } {
+    run(mut conn, "DELETE FROM public.schema_migrations; INSERT INTO public.schema_migrations VALUES ($target, $dirty)",
+        "migration journal")?
+}
+
+fn Source.apply(s: Source, mut conn: pg.Conn, name: str, action: Action, expected: Option<Version> = .None)
+    -> Version needs { Wire } fails { Error } {
+    if !s.declared { fail problem("no migrations for ${s.database}") }
+    let current = version(mut conn, name)?
+    if expected is .Some(prior) && prior != current { fail problem("stale PostgreSQL migration state") }
+    if action is .Set(n) {
+        if n < -1 || expected.is_none() { fail problem("invalid PostgreSQL repair request") }
+        record(mut conn, n, false)?
+        return Version { number: n, dirty: false }
+    }
+    let steps = s.steps(current, action)?
+    for step in steps {
+        let file = s.files[step.index]
+        record(mut conn, step.target, true)?
+        run(mut conn, file.body, "${s.database} migration ${file.number}")?
+        run(mut conn, "RESET ROLE; RESET search_path", "migration session reset")?
+        record(mut conn, step.target, false)?
+        current.number = step.target
+    }
+    current
+}

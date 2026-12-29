@@ -1,0 +1,356 @@
+namespace senketsu
+
+priv fn pg_plan() -> pgcluster.Plan {
+    pgcluster.Plan {
+        root: "/work", app: "library", space: "default", session: "run",
+        databases: [pgcluster.Database { name: "books", owner: "catalog", migrations: "catalog/migrations" }],
+        demands: [pgcluster.Demand { service: "reports", database: "books", endpoint: .Read }],
+    }
+}
+
+priv fn pg_names(i: u64) -> Observation {
+    let p = pg_plan()
+    let name = ["a", "books", "user-items", "user_items", "a".repeat(63), "x9", "a-_b",
+        "", "user-", "user_", "9items", "A", "x".repeat(64), "x.y", "x/y", "encore_data", "encore-data", "a\"b"][i]
+    p.databases[0].name = name.clone()
+    p.demands[0].database = name.clone()
+    observe((try p.check()).is_ok() == (i < 7), i >= 7)
+}
+
+priv fn pg_authority(i: u64) -> Observation {
+    let p = pg_plan()
+    match i {
+        0 => (),
+        1 => { p.databases[0].owner = ""; p.demands.clear() },
+        2 => p.databases.push(pgcluster.Database { name: "alt", owner: "" }),
+        3 => p.app = "",
+        4 => p.space = "../../app",
+        5 => p.session = "",
+        6 => p.root = ".",
+        7 => p.databases.clear(),
+        8 => p.demands[0].service = "",
+        9 => p.demands[0].database = "unknown",
+        10 => p.databases[0].migrations = "../outside",
+        11 => p.databases[0].migrations = "/tmp",
+        12 => p.databases.push(pgcluster.Database { name: "books", owner: "other" }),
+        _ => {
+            p.databases[0].name = "my-db"
+            p.demands[0].database = "my-db"
+            p.databases.push(pgcluster.Database { name: "my_db", owner: "other" })
+        },
+    }
+    observe((try p.check()).is_ok() == (i < 3), i >= 3)
+}
+
+priv fn pg_key(i: u64) -> Observation {
+    let p = pg_plan()
+    let q = p.clone()
+    if i & 1 != 0 { q.app = "library-2" }
+    if i & 2 != 0 { q.testing = true }
+    if i & 4 != 0 { q.driver = .Docker }
+    if i & 8 != 0 { q.session = "check" }
+    if i & 16 != 0 { q.generation = "next" }
+    let shared = i & 7 == 0
+    observe(p.driver is .Native && p.storage_key().starts_with("native-run-") &&
+        (p.storage_key() == q.storage_key()) == shared, !shared)
+}
+
+priv fn pg_edges(i: u64) -> Observation {
+    let p = pg_plan()
+    p.demands.clear()
+    for j in 0..6 {
+        if i & (1u64 << j) == 0 { continue }
+        let endpoint = [pgcluster.Endpoint.Write, .Read, .Primary][j % 3]
+        let service = if j < 3 { "catalog" } else { "reports" }
+        let demand = pgcluster.Demand { service, database: "books", endpoint }
+        p.demands.push(demand.clone())
+        p.demands.push(demand)
+    }
+    let links = p.requests("books")
+    if links.len() * 2 != p.demands.len() || !p.requests("book").is_empty() { return .Violation }
+    for j in 0..6 {
+        let endpoint = [pgcluster.Endpoint.Write, .Read, .Primary][j % 3]
+        let service = if j < 3 { "catalog" } else { "reports" }
+        if links.any({ e => e.service == service && e.endpoint == endpoint }) != (i & (1u64 << j) != 0) {
+            return .Violation
+        }
+    }
+    observe((try p.check()).is_ok(), i == 0 || i == 1)
+}
+
+priv fn pg_files(i: u64) -> Observation {
+    let file = ["01_a.up.sql", "1_a.down.sql", "1_.up.s", "1_a.down.foo.up.sql", "1_a.up.a.down.sql",
+        "1.up.sql", "a_desc.up.sql", "1_desc.sql", "1_desc.UP.sql", "1_desc.up", "_a.up.sql", "-1_a.up.sql"][i]
+    let expected: Option<(i64, bool)> = if i < 5 { .Some((1, i != 1 && i != 4)) } else { .None }
+    observe(pgcluster.migration_name(file) == expected, expected.is_none())
+}
+
+test "proof pgcluster-names" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("pgcluster-names", 18, pg_names)
+        assert_inputs("pgcluster-authority", 14, pg_authority)
+        assert_inputs("pgcluster-storage", 32, pg_key)
+        assert_inputs("pgcluster-endpoints", 64, pg_edges)
+        assert_inputs("pgcluster-files", 12, pg_files)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum PgEvent { None, Published, Refused, Began, Failed, Repaired, Stale, Applied, Repeated }
+
+@derive(Copy, Eq, Hash)
+priv struct PgSchema {
+    version: u8 = 0, applied: u8 = 0, dirty: bool = false, ready: bool = false,
+    pending: bool = false, event: PgEvent = .None, broken: bool = false,
+}
+
+@derive(Copy)
+priv enum PgChange { Prepare, Commit, Interrupt, Publish(bool), Repair(u8), Retry }
+
+@derive(Copy)
+priv enum PgMigration { Barrier, Dirty, Repair, Ordered }
+
+impl SafetyRule<PgSchema, PgChange> for PgMigration {
+    fn init(_m: Self, mut out: Vec<PgSchema>) { out.push(PgSchema {}) }
+    fn actions(_m: Self, _s: PgSchema, mut out: Vec<PgChange>) {
+        for a in [PgChange.Prepare, .Commit, .Interrupt, .Publish(true), .Publish(false), .Repair(1), .Repair(2), .Retry] { out.push(a) }
+    }
+    fn step(_m: Self, s: PgSchema, a: PgChange) -> Option<PgSchema> {
+        let n = s
+        match a {
+            .Prepare if !s.dirty && s.version < 2 => {
+                n.version += 1
+                n.dirty = true
+                n.pending = true
+                n.event = .Began
+            },
+            .Commit if s.pending => {
+                n.applied += 1
+                n.pending = false
+                n.dirty = false
+                n.event = .Applied
+            },
+            .Interrupt if s.pending => { n.pending = false; n.event = .Failed },
+            .Repair(v) if s.dirty && !s.pending => {
+                if v == s.version {
+                    n.version = s.applied
+                    n.dirty = false
+                    n.event = .Repaired
+                } else { n.event = .Stale }
+            },
+            .Retry if s.dirty || s.version == 2 => n.event = if s.dirty { .Refused } else { .Repeated },
+            .Publish(declared) => {
+                let journal = declared || s.version > 0
+                n.ready = !(journal && s.dirty) && s.version == 2
+                n.event = if n.ready { .Published } else { .Refused }
+            },
+            _ => return .None,
+        }
+        if n.applied != s.applied && (!s.pending || n.applied != s.version) { n.broken = true }
+        if n.event == .Stale && (n.version != s.version || !n.dirty) { n.broken = true }
+        .Some(n)
+    }
+    fn audit(m: Self, s: PgSchema) -> Observation {
+        if s.broken || s.applied > 2 || s.ready && (s.applied != 2 || s.dirty) ||
+            s.pending && !s.dirty || s.version != s.applied + (if s.dirty { 1 } else { 0 }) { return .Violation }
+        match m {
+            .Barrier if s.event == .Published => .Normal,
+            .Barrier if s.event == .Refused && s.version == 2 => .Adverse,
+            .Dirty if s.event == .Applied => .Normal,
+            .Dirty if s.event == .Failed && s.dirty => .Adverse,
+            .Repair if s.event == .Repaired && s.applied == 1 => .Normal,
+            .Repair if s.event == .Stale => .Adverse,
+            .Ordered if s.event == .Applied && s.applied == 2 => .Normal,
+            .Ordered if s.event == .Repeated && s.applied == 2 => .Adverse,
+            _ => .Pending,
+        }
+    }
+}
+
+test "proof pgcluster-barrier" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<PgMigration, PgSchema, PgChange>("pgcluster-barrier", PgMigration.Barrier)
+        assert_rule<PgMigration, PgSchema, PgChange>("pgcluster-dirty", PgMigration.Dirty)
+        assert_rule<PgMigration, PgSchema, PgChange>("pgcluster-repair", PgMigration.Repair)
+        assert_rule<PgMigration, PgSchema, PgChange>("pgcluster-ordered", PgMigration.Ordered)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum PgLifeEvent { None, Start, Join, Replace, Stale, Attach, Release, Retire, Crash, Recover, Stop }
+
+@derive(Copy, Eq, Hash)
+priv struct PgLife {
+    owner: u8 = 0, child: u8 = 0, current: u8 = 0, check: bool = false,
+    roles: u8 = 0, server: bool = false, abandoned: bool = false,
+    event: PgLifeEvent = .None, broken: bool = false,
+}
+
+@derive(Copy)
+priv enum PgUse { Run, Check, Attach(u8), EndRun, EndCheck, EndExec, Kill, Reopen }
+
+@derive(Copy)
+priv enum PgLifeRule { Session, Attach, Pin, Retire, Recover }
+
+priv fn pg_claims(s: PgLife) -> u8 {
+    s.owner | s.child | (if s.check { 4 } else { 0 })
+}
+
+impl SafetyRule<PgLife, PgUse> for PgLifeRule {
+    fn init(_m: Self, mut out: Vec<PgLife>) { out.push(PgLife {}) }
+    fn actions(_m: Self, _s: PgLife, mut out: Vec<PgUse>) {
+        for a in [PgUse.Run, .Check, .Attach(1), .Attach(2), .EndRun, .EndCheck, .EndExec, .Kill, .Reopen] { out.push(a) }
+    }
+    fn step(_m: Self, s: PgLife, a: PgUse) -> Option<PgLife> {
+        let n = s
+        if s.abandoned && !(a is .Reopen) { return .None }
+        match a {
+            .Run if s.current < 2 => {
+                n.current += 1
+                n.owner = n.current
+                n.roles |= n.owner
+                n.server = true
+                n.event = if s.owner == 0 { .Start } else { .Replace }
+                if s.child != s.owner { n.roles &= 7u8 ^ s.owner }
+            },
+            .Check if !s.check => {
+                n.check = true
+                n.server = true
+                n.roles |= 4
+                n.event = .Join
+            },
+            .Attach(v) if s.child == 0 => {
+                if v == s.owner {
+                    n.child = v
+                    n.event = .Attach
+                } else { n.event = .Stale }
+            },
+            .EndRun if s.owner > 0 => { n.owner = 0; n.event = .Release },
+            .EndExec if s.child > 0 => { n.child = 0; n.event = .Release },
+            .EndCheck if s.check => { n.check = false; n.event = .Release },
+            .Kill if s.server => {
+                n.owner = 0
+                n.child = 0
+                n.check = false
+                n.abandoned = true
+                n.event = .Crash
+            },
+            .Reopen if s.abandoned => {
+                n.abandoned = false
+                n.owner = 1
+                n.current = 1
+                n.roles = 1
+                n.event = .Recover
+            },
+            _ => return .None,
+        }
+        if n.event == .Release {
+            n.roles &= pg_claims(n)
+            if n.roles != s.roles { n.event = .Retire }
+            if n.roles == 0 { n.server = false; n.event = .Stop }
+        }
+        if a is .Attach(v) && (n.roles != s.roles || n.server != s.server || n.child != 0 && v != s.owner) { n.broken = true }
+        if (a is .Check || a is .EndCheck) && (n.owner != s.owner || n.child != s.child) { n.broken = true }
+        .Some(n)
+    }
+    fn audit(m: Self, s: PgLife) -> Observation {
+        if s.broken || s.server != (s.roles != 0) || (!s.abandoned && s.roles != pg_claims(s)) ||
+            s.owner > 0 && s.owner != s.current { return .Violation }
+        match m {
+            .Session if s.event == .Join && s.owner != 0 => .Normal,
+            .Session if s.event == .Retire && !s.check && s.owner != 0 => .Adverse,
+            .Attach if s.event == .Attach => .Normal,
+            .Attach if s.event == .Stale && s.owner == 2 => .Adverse,
+            .Pin if s.event == .Stop => .Normal,
+            .Pin if s.event == .Release && s.child != 0 && s.owner == 0 => .Adverse,
+            .Retire if s.event == .Retire && s.roles == 2 => .Normal,
+            .Retire if s.event == .Replace && s.roles == 3 => .Adverse,
+            .Recover if s.event == .Recover => .Normal,
+            .Recover if s.event == .Crash && s.roles == 7 => .Adverse,
+            _ => .Pending,
+        }
+    }
+}
+
+test "proof pgcluster-session" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<PgLifeRule, PgLife, PgUse>("pgcluster-session", PgLifeRule.Session)
+        assert_rule<PgLifeRule, PgLife, PgUse>("pgcluster-attach", PgLifeRule.Attach)
+        assert_rule<PgLifeRule, PgLife, PgUse>("pgcluster-pin", PgLifeRule.Pin)
+        assert_rule<PgLifeRule, PgLife, PgUse>("pgcluster-retire", PgLifeRule.Retire)
+        assert_rule<PgLifeRule, PgLife, PgUse>("pgcluster-recover", PgLifeRule.Recover)
+    }
+}
+
+priv fn pg_case(i: u64) -> Observation {
+    let active = i & 1 != 0
+    let same = i & 2 != 0
+    let same_db = i & 4 != 0
+    let login = i & 8 != 0
+    let authorized = i & 16 != 0
+    let exists = active && login
+    let allowed = exists && same && same_db && authorized
+    observe(allowed == (i == 31), !allowed)
+}
+
+priv fn pg_clone(i: u64) -> Observation {
+    let healthy = i & 1 != 0
+    let frozen = i & 2 != 0
+    let same = i & 4 != 0
+    let native = i & 8 != 0
+    let ready = healthy && (frozen || !native) && same
+    observe(ready == (i == 5 || i == 7 || i == 15), !ready)
+}
+
+priv fn pg_login(i: u64) -> Observation {
+    let writer = i & 1 != 0
+    let grant = i & 2 != 0
+    let role = i & 4 != 0
+    let database = i & 8 != 0
+    let readonly = i & 16 != 0
+    let member = i & 32 != 0
+    let bind = grant && role && database && (writer || (readonly && !member))
+    let safe = if writer { i & 15 == 15 } else { i == 30 }
+    observe(bind == safe, !bind)
+}
+
+priv fn pg_owner(i: u64) -> Observation {
+    let root = i & 1 != 0
+    let extension = i & 2 != 0
+    let linked = i & 4 != 0
+    let local = i & 8 != 0
+    let adopt = local && root && !extension && !linked
+    observe(adopt == (i == 9), !adopt)
+}
+
+priv fn pg_start(i: u64) -> Observation {
+    let ok = i & 1 != 0
+    let loopback = i & 2 != 0
+    let identity = i & 4 != 0
+    let current = i & 8 != 0
+    let ready = i & 16 != 0
+    let admit = ok && loopback && identity && current && ready
+    observe(admit == (i == 31), !admit)
+}
+
+priv fn pg_branch(i: u64) -> Observation {
+    let p = pg_plan()
+    if i & 1 != 0 { p.driver = .Docker }
+    p.testing = i & 2 != 0
+    if i & 4 != 0 { p.space = "next" }
+    let existing = i & 8 != 0
+    let parent = i & 16 != 0
+    let fork = p.driver is .Native && !p.testing && p.space != "default" && !existing && parent
+    observe(fork == (i == 20), !fork)
+}
+
+test "proof pgcluster-case" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("pgcluster-case", 32, pg_case)
+        assert_inputs("pgcluster-template", 16, pg_clone)
+        assert_inputs("pgcluster-login", 64, pg_login)
+        assert_inputs("pgcluster-ownership", 16, pg_owner)
+        assert_inputs("pgcluster-health", 32, pg_start)
+        assert_inputs("pgcluster-fork", 32, pg_branch)
+    }
+}

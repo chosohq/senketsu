@@ -1,0 +1,176 @@
+namespace pgcluster
+
+pub struct Lease {
+    priv cluster: Cluster,
+    priv grants: Vec<Grant>,
+    priv claim: str,
+    priv session: str,
+    priv generation: str,
+    priv owner: bool,
+    priv pin: std.sys.Fs.Lock,
+}
+
+pub fn Lease.bindings(lease: Lease, service: str) -> Vec<Binding> {
+    let result: Vec<Binding> = []
+    for g in lease.grants {
+        if g.demand.service != service { continue }
+        result.push(Binding { database: g.demand.database.clone(), endpoint: g.demand.endpoint,
+            url: std.Redacted.new(g.url.expose().to_owned()) })
+    }
+    result
+}
+
+fn Cluster.stop(c: Cluster) needs { Host } fails { Error } {
+    if c.driver is .Docker { c.stop_docker()? } else { c.stop_native()? }
+}
+
+priv fn start(plan: Plan, parent: str) -> Cluster needs { Host } fails { Error } {
+    let dir = "$parent/${plan.space}"
+    if plan.driver is .Docker {
+        let c = Cluster.open(dir, plan, "")?
+        c.start_docker()?
+        return c
+    }
+    let install = native_install()?
+    if !plan.testing && plan.space != "default" && !exists("$dir/data")? && exists("$parent/default/data")? {
+        let source = Cluster.open("$parent/default", plan, install)?
+        let running = source.server()?.is_some()
+        source.start_native(.None)?
+        defer { if !running { source.stop_native() ?? () } }
+        let c = Cluster.open(dir, plan, install, source.password.expose())?
+        c.start_native(.Some(source.clone()))?
+        return c
+    }
+    let c = Cluster.open(dir, plan, install)?
+    c.start_native(.None)?
+    c
+}
+
+priv fn Cluster.current_port(c: Cluster) -> u16 needs { Host } fails { Error } {
+    if c.driver is .Docker { return c.container_port()? }
+    c.server()? ?? fail problem("local PostgreSQL server stopped")
+}
+
+priv fn Cluster.release(cluster: Cluster, refresh: bool = false) needs { Host } fails { Error } {
+    let c = cluster.clone()
+    let live = c.live()?
+    c.port = c.current_port()?
+    let cleanup = try {
+        let root = c.admin()?
+        defer root.close()
+        c.collect(mut root, live, refresh)?
+    }
+    if live.is_empty() { c.stop()? }
+    if cleanup is .Err(e) { fail e }
+}
+
+priv fn Cluster.marker(c: Cluster, session: str) -> str { "${c.dir}/owner-${digest(session)}" }
+
+priv fn Cluster.lock(c: Cluster) -> std.sys.Fs.Lock needs { Host } fails { Error } {
+    let base = std.path.parent(c.dir) ?? fail problem("invalid PostgreSQL cluster path")
+    exclusive("$base/lifecycle")?
+}
+
+pub fn prepare(plan: Plan) -> Lease needs { Host } fails { Error } {
+    plan.validate()?
+    let sources: Vec<Source> = []
+    for db in plan.databases { sources.push(db.source(plan.root)?) }
+    if plan.driver is .Native && sources.any({ s => s.postgis() }) { let _ = component(true)? }
+    let parent = plan.parent()?
+    let lock = exclusive("$parent/lifecycle")?
+    defer lock.release()
+    let c = start(plan, parent)?
+    errdefer c.release() ?? ()
+    let claim = token(16)?
+    let pin = c.pin(claim)?
+    errdefer pin.release()
+    let root = c.admin()?
+    defer root.close()
+    run(mut root, "REVOKE ALL ON DATABASE postgres, template1 FROM PUBLIC", "maintenance isolation")?
+    let live = c.live()?
+    c.collect(mut root, live)?
+    let grants: Vec<Grant> = []
+    for source in sources {
+        let physical = c.provision(mut root, source, claim)?
+        for demand in plan.requests(source.database) {
+            grants.push(c.grant(mut root, demand, physical, claim, grants.len())?)
+        }
+    }
+    if !plan.testing {
+        c.collect(mut root, live, true)?
+        store(c.marker(plan.session), claim)?
+    }
+    Lease { cluster: move c, grants: move grants, claim, session: plan.session.clone(), generation: plan.generation.clone(),
+        owner: true, pin: move pin }
+}
+
+pub fn Lease.health(lease: Lease) needs { Host } fails { Error } {
+    if lease.cluster.current_port()? != lease.cluster.port { fail problem("stale local PostgreSQL endpoint") }
+    lease.cluster.ready()?
+    for grant in lease.grants {
+        let config = pg.Config.from_url(grant.url.expose()) ?? fail problem("invalid PostgreSQL endpoint")
+        config.connect_timeout_ms = 2000
+        let conn = pg.connect(config) catch { e => fail sql_error("health check", e) }
+        conn.close()
+    }
+}
+
+pub fn Lease.attach(lease: Lease, session: str, generation: str) -> Lease needs { Host } fails { Error } {
+    let c = lease.cluster
+    if !lease.owner || c.testing || session != lease.session || generation.is_empty() || generation != lease.generation {
+        fail problem("PostgreSQL attachment requires the active checked Run generation")
+    }
+    let lock = c.lock()?
+    defer lock.release()
+    if read_file(c.marker(session))? != lease.claim { fail problem("stale PostgreSQL owner generation") }
+    lease.health()?
+    let grants: Vec<Grant> = []
+    for g in lease.grants { grants.push(g.duplicate()) }
+    Lease { cluster: c.clone(), grants: move grants, claim: lease.claim.clone(), session: session.clone(),
+        generation: generation.clone(), owner: false, pin: c.pin(lease.claim)? }
+}
+
+pub fn Lease.stop(move lease: Lease) needs { Host } fails { Error } {
+    let Lease { cluster: c, claim, session, owner, pin: hold, .. } = move lease
+    let lock = c.lock() catch { e => { hold.release(); fail e } }
+    defer lock.release()
+    hold.release()
+    if owner && !c.testing && (read_file(c.marker(session)) ?? "") == claim {
+        std.sys.Fs.remove(c.marker(session)) ?? fail problem("cannot release PostgreSQL owner")
+    }
+    c.release()?
+}
+
+pub fn inspect(plan: Plan, database: str) -> Version needs { Host } fails { Error } {
+    operate(plan, database, .None)?
+}
+
+pub fn migrate(plan: Plan, database: str, expected: Version, action: Action) -> Version needs { Host } fails { Error } {
+    operate(plan, database, .Some((expected, action)))?
+}
+
+priv fn operate(plan: Plan, database: str, change: Option<(Version, Action)>) -> Version needs { Host } fails { Error } {
+    plan.validate()?
+    let db = plan.databases.find({ d => d.name == database }) ?? fail problem("unknown PostgreSQL database")
+    if plan.testing || db.migrations.is_empty() { fail problem("expected a Run database with migrations") }
+    let source = db.source(plan.root)?
+    if (change is .Some((_, .Up(_))) || change is .Some((_, .To(_)))) && plan.driver is .Native && source.postgis() {
+        let _ = component(true)?
+    }
+    let parent = plan.parent()?
+    let lock = exclusive("$parent/lifecycle")?
+    defer lock.release()
+    if !exists("$parent/${plan.space}/key")? { fail problem("local PostgreSQL cluster not provisioned") }
+    let c = start(plan, parent)?
+    defer c.release(change.is_some())?
+    let root = c.admin()?
+    defer root.close()
+    if !database_exists(mut root, database)? { fail problem("local PostgreSQL database not provisioned") }
+    if change is .Some(pair) {
+        let (expected, action) = pair
+        return c.migrate(source, database, roles(database), action, .Some(expected))?
+    }
+    let conn = c.admin(database)?
+    defer conn.close()
+    version(mut conn, database)?
+}

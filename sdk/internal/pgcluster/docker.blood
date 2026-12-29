@@ -1,0 +1,74 @@
+namespace pgcluster
+
+priv const IMAGE: str = "encoredotdev/postgres:18"
+
+priv fn Cluster.docker(c: Cluster, args: Vec<str>) -> str needs { Host } fails { Error } {
+    let out = c.command("/usr/bin/docker", args)?
+    if !(out.status is .Code { code: 0 }) { fail problem("PostgreSQL Docker ${args[0]} failed") }
+    out.stdout.trim()
+}
+
+fn Cluster.container(c: Cluster) -> str {
+    "senketsu-postgres-${digest("${c.dir}\0${c.password.expose()}")[0..32]}"
+}
+
+priv fn Cluster.container_id(c: Cluster) -> Option<str> needs { Host } fails { Error } {
+    let name = c.container()
+    let id = c.docker(["ps", "-aq", "--no-trunc", "--filter", "name=^/$name$$"])?
+    if id.is_empty() { return .None }
+    if !hex_id(id, 64) || c.docker(["inspect", "-f", r#"{{ index .Config.Labels "senketsu.cluster" }}"#, id.clone()])? != name {
+        fail problem("unrecognized PostgreSQL container")
+    }
+    .Some(id)
+}
+
+fn Cluster.start_docker(mut c: Cluster) needs { Host } fails { Error } {
+    let name = c.container()
+    let id = if c.container_id()? is .Some(existing) {
+        let _ = c.docker(["start", existing.clone()])?
+        existing.clone()
+    } else {
+        let label = "senketsu.store=${digest(c.dir)}"
+        let args: Vec<str> = ["run", "-d", "--name", name.clone(), "--label", "senketsu.cluster=$name", "--label", label.clone(),
+            "--publish", "127.0.0.1::5432", "--shm-size=1gb", "-e", "POSTGRES_USER=postgres",
+            "-e", "POSTGRES_DB=postgres", "-e", "POSTGRES_PASSWORD_FILE=/run/pg-key", "-e", "POSTGRES_HOST_AUTH_METHOD=scram-sha-256",
+            "--mount", "type=bind,source=${c.dir}/key,target=/run/pg-key,readonly",
+            "-e", "PGDATA=/var/lib/postgresql/data"]
+        if c.testing {
+            args.append_cloned(["--mount", "type=tmpfs,destination=/var/lib/postgresql/data"])
+        } else {
+            let volume = "$name-data"
+            let _ = c.docker(["volume", "create", "--label", "senketsu.cluster=$name", "--label", label.clone(), volume.clone()])?
+            if c.docker(["volume", "inspect", "-f", r#"{{ index .Labels "senketsu.cluster" }}"#, volume.clone()])? != name {
+                fail problem("unrecognized PostgreSQL volume")
+            }
+            args.append_cloned(["-v", "$volume:/var/lib/postgresql/data"])
+        }
+        args.append_cloned([IMAGE, "-c", "log_min_error_statement=panic"])
+        if c.testing { args.append_cloned(["-c", "fsync=off"]) }
+        let created = c.docker(args)?
+        if !hex_id(created, 64) { fail problem("invalid PostgreSQL container identity") }
+        created
+    }
+    store("${c.dir}/container", id)?
+    errdefer { if (c.live() ?? ["unknown"]).is_empty() { c.stop_docker() ?? () } }
+    c.port = c.container_port()?
+    c.wait()?
+}
+
+fn Cluster.container_port(c: Cluster) -> u16 needs { Host } fails { Error } {
+    let id = c.container_id()? ?? fail problem("missing PostgreSQL container")
+    if read_file("${c.dir}/container")? != id { fail problem("PostgreSQL container identity changed") }
+    let address = c.docker(["port", id.clone(), "5432/tcp"])?
+    if !address.starts_with("127.0.0.1:") { fail problem("PostgreSQL Docker endpoint is not private") }
+    let port = std.num.parse_u64(address[10..]) ?? 0
+    if port < 1024 || port > 65535 { fail problem("invalid PostgreSQL Docker port") }
+    port.to_u16()
+}
+
+fn Cluster.stop_docker(c: Cluster) needs { Host } fails { Error } {
+    let .Some(id) = c.container_id()? else { return }
+    if read_file("${c.dir}/container")? != id { fail problem("PostgreSQL container identity changed") }
+    let _ = c.docker(["stop", "-t", "60", id.clone()])?
+    if c.testing { let _ = c.docker(["rm", "-v", id.clone()])? }
+}

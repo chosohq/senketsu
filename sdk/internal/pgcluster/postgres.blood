@@ -1,0 +1,60 @@
+namespace pgcluster
+
+bundle Wire = { std.sys.Net, std.sys.Poll }
+
+fn sql_error(stage: str, error: pg.Error) -> Error {
+    if error is .Server(e) && e.code.len() == 5 {
+        return problem("local PostgreSQL $stage failed (SQLSTATE ${e.code})")
+    }
+    problem("local PostgreSQL $stage failed")
+}
+
+fn run(mut conn: pg.Conn, sql: str, stage: str) needs { Wire } fails { Error } {
+    let results = conn.simple_query(sql) catch { e => fail sql_error(stage, e) }
+    if !(conn.tx_status() is .Idle) || results.any({ r => r.command_tag == "ROLLBACK" || r.command_tag == "PREPARE TRANSACTION" }) {
+        fail problem("local PostgreSQL $stage left an incomplete batch")
+    }
+}
+
+fn rows(mut conn: pg.Conn, sql: str, params: [pg.Param] = []) -> pg.QueryResult needs { Wire } fails { Error } {
+    conn.query(sql, params, 0, .None) catch { e => fail sql_error("catalog query", e) }
+}
+
+fn field(result: pg.QueryResult, row: u64, column: u64) -> str fails { Error } {
+    let .Some(bytes) = result.rows[row][column] else { fail problem("unexpected NULL in PostgreSQL catalog") }
+    std.bytes.to_str(bytes) ?? fail problem("invalid PostgreSQL catalog encoding")
+}
+
+fn scalar(mut conn: pg.Conn, sql: str, params: [pg.Param] = []) -> str needs { Wire } fails { Error } {
+    let result = rows(mut conn, sql, params)?
+    if result.rows.len() != 1 || result.rows[0].len() != 1 { fail problem("unexpected PostgreSQL catalog result") }
+    field(result, 0, 0)?
+}
+
+fn Cluster.admin(c: Cluster, db: str = "postgres") -> pg.Conn needs { Host } fails { Error } {
+    let cfg = pg.Config {
+        host: "127.0.0.1", port: c.port, user: "postgres", database: db.clone(),
+        password: c.password.expose().to_owned(), sslmode: .Disable, connect_timeout_ms: 2000,
+        options: "-c statement_timeout=60000 -c lock_timeout=10000",
+    }
+    pg.connect(cfg) catch { e => fail sql_error("connection", e) }
+}
+
+fn Cluster.ready(c: Cluster) needs { Host } fails { Error } {
+    let conn = c.admin()?
+    defer conn.close()
+    let dir = scalar(mut conn, "SELECT current_setting('data_directory') WHERE NOT pg_is_in_recovery()")?
+    if (c.driver is .Native && dir != "${c.dir}/data") ||
+        (c.driver is .Docker && dir != "/var/lib/postgresql/data") {
+        fail problem("PostgreSQL driver does not own this cluster")
+    }
+}
+
+fn Cluster.wait(c: Cluster) needs { Host } fails { Error } {
+    let deadline = std.sys.Clock.now() + 60_000_000_000
+    loop {
+        if (try c.ready()).is_ok() { return }
+        if std.sys.Clock.now() >= deadline { fail problem("local PostgreSQL readiness timed out") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}

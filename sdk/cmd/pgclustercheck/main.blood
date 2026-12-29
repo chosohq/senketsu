@@ -1,0 +1,159 @@
+namespace pgclustercheck
+
+bundle Host = { pgcluster.Host, std.sys.Stdio }
+
+fn require(ok: bool, why: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io(.Invalid, why) }
+}
+
+fn plan(root: str, docker: bool = false) -> pgcluster.Plan {
+    pgcluster.Plan {
+        root: root.clone(), app: "library", space: "default", session: "run", generation: "checked",
+        driver: if docker { .Docker } else { .Native },
+        databases: [
+            pgcluster.Database { name: "books", owner: "catalog", migrations: "migrations" },
+            pgcluster.Database { name: "book-notes", owner: "notes" },
+        ],
+        demands: [
+            pgcluster.Demand { service: "catalog", database: "books", endpoint: .Write },
+            pgcluster.Demand { service: "reports", database: "books", endpoint: .Read },
+            pgcluster.Demand { service: "reports", database: "books", endpoint: .Primary },
+            pgcluster.Demand { service: "notes", database: "book-notes", endpoint: .Write },
+        ],
+    }
+}
+
+fn cfg(lease: pgcluster.Lease, service: str, endpoint: pgcluster.Endpoint) -> pg.Config fails { std.sys.IoError } {
+    for binding in lease.bindings(service) {
+        if binding.endpoint == endpoint {
+            return pg.Config.from_url(binding.url.expose()) ?? fail std.sys.io(.Invalid, "malformed service endpoint")
+        }
+    }
+    fail std.sys.io(.NotFound, "missing service endpoint")
+}
+
+fn query(mut conn: pg.Conn, sql: str) -> str needs { Host } fails { std.sys.IoError } {
+    let result = conn.query(sql, [], 0, .None) ?? fail std.sys.io(.Invalid, "service query failed")
+    require(result.rows.len() == 1 && result.rows[0].len() == 1, "expected one cell")?
+    let .Some(bytes) = result.rows[0][0] else { fail std.sys.io(.Invalid, "unexpected NULL") }
+    std.bytes.to_str(bytes) ?? fail std.sys.io(.Invalid, "invalid cell")
+}
+
+fn count(lease: pgcluster.Lease, expected: str) needs { Host } fails { std.sys.IoError } {
+    provide { std.sys.Env.Test } {
+        for binding in lease.bindings("reports") {
+            let db = senketsu.Database.named(binding.database)
+            let reader = if binding.endpoint is .Read { db.read() } else { db.read_primary() }
+            let key = reader.env_key() ?? fail std.sys.io(.Invalid, "invalid endpoint key")
+            std.sys.Env.Test.set(key, binding.url.expose())
+            let conn = reader.open() ?? fail std.sys.io(.Invalid, "SDK refused reader")
+            defer conn.close()
+            require(query(mut conn, "SELECT count(*) FROM books")? == expected, "unexpected books")?
+            let insert = "INSERT INTO books(title) VALUES ('not allowed')"
+            let denied = try conn.exec(insert, [], 0, .None)
+            require(denied is .Err(.Server(e)) && e.code == "25006", "reader not read-only")?
+            let _ = conn.simple_query("SET default_transaction_read_only = off") ?? fail std.sys.io(.Invalid, "reader default")
+            let blocked = try conn.exec(insert, [], 0, .None)
+            require(blocked is .Err(.Server(e)) && e.code == "42501", "reader has write privileges")?
+        }
+    }
+}
+
+fn write(lease: pgcluster.Lease, expected: str) needs { Host } fails { std.sys.IoError } {
+    let bindings = lease.bindings("catalog")
+    require(bindings.len() == 1 && bindings[0].endpoint is .Write && bindings[0].database == "books", "writer bindings")?
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_DB_BOOKS", bindings[0].url.expose())
+        let conn = senketsu.Database.named("books").open() ?? fail std.sys.io(.Invalid, "SDK refused writer")
+        defer conn.close()
+        require(query(mut conn, "INSERT INTO books(title) VALUES ('Blood') RETURNING id")? == expected, "writer insert")?
+        require(query(mut conn, "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'books'::regclass")? ==
+            "db_books_admin", "migration ownership")?
+        require((try conn.simple_query("DROP TABLE books")).is_err(), "writer owns schema")?
+        require((try conn.simple_query("DELETE FROM public.schema_migrations")).is_err(), "writer controls migration journal")?
+    }
+}
+
+fn denied(config: pg.Config) needs { Host } fails { std.sys.IoError } {
+    let result = try pg.connect(config)
+    if move result is .Ok(conn) {
+        conn.close()
+        fail std.sys.io(.Invalid, "unexpected PostgreSQL access")
+    }
+}
+
+fn cold(p: pgcluster.Plan) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    let initial = p.clone()
+    initial.session = "first-check"
+    let lease = pgcluster.prepare(initial)?
+    defer lease.stop()?
+    lease.health()?
+    require(lease.bindings("reports").len() == 2 && lease.bindings("other").is_empty(), "scope")?
+    let notes = cfg(lease, "notes", .Write)?
+    require(notes.database == "book-notes", "hyphenated name changed")?
+    notes.database = "books"
+    denied(notes)?
+    count(lease, "0")?
+    write(lease, "1")?
+    count(lease, "1")?
+    let conn = pg.connect(cfg(lease, "catalog", .Write)?) ?? fail std.sys.io(.Invalid, "missing writer")
+    defer conn.close()
+    require((try conn.simple_query("SELECT 1/0")).is_err(), "expected failing Check statement")?
+    std.sys.Stdio.write_out("cold: migrated, committed, reader and primary isolated, writer cannot own or cross databases\n")?
+}
+
+fn run(p: pgcluster.Plan) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    std.sys.Fs.create_dir_mode("${p.root}/migrations", 0o700)?
+    let _ = std.sys.Fs.copy_file("sdk/cmd/pgclustercheck/testdata/0001_create.up.sql", "${p.root}/migrations/0001_create.up.sql")?
+    cold(p)?
+    {
+        let lease = pgcluster.prepare(p)?
+        defer lease.stop()?
+        count(lease, "1")?
+        std.sys.Stdio.write_out("restart: persisted data\n")?
+        check_session(p, lease)?
+        attach(p, lease)?
+    }
+    generations(p)?
+    clones(p)?
+    if p.driver is .Native {
+        namespaces(p)?
+        interrupted(p)?
+    }
+    migrations(p)?
+}
+
+priv fn extension(p: pgcluster.Plan) needs { Host } fails { std.sys.IoError, pgcluster.Error } {
+    std.sys.Fs.create_dir_mode("${p.root}/migrations", 0o700)?
+    let _ = std.sys.Fs.copy_file("sdk/cmd/pgclustercheck/testdata/1_extension.up.sql", "${p.root}/migrations/1_extension.up.sql")?
+    let lease = pgcluster.prepare(p)?
+    defer lease.stop()?
+    let conn = pg.connect(cfg(lease, "catalog", .Write)?) ?? fail std.sys.io(.Invalid, "missing extension writer")
+    defer conn.close()
+    require(query(mut conn, "SELECT postgis_lib_version()")?.starts_with("3.7"), "incorrect PostGIS version")?
+    std.sys.Stdio.write_out("PostGIS: pinned optional component loaded by migration\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, pgcluster.Error } {
+    provide { std.sys.Host } {
+        if std.sys.Env.arg(0) == .Some("hold") {
+            let dir = std.sys.Env.var("HOME") ?? return 2
+            if !dir.starts_with("/tmp/pgcluster-") || dir.len() != 47 { return 2 }
+            hold(dir)?
+            return 0
+        }
+        let root = "/tmp/pgcluster-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        defer std.sys.Fs.remove_tree(root)?
+        let install = std.sys.Env.var("ENCORE_POSTGRES_ROOT")
+        let docker = std.sys.Env.arg(0) == .Some("docker")
+        let postgis = std.sys.Env.arg(0) == .Some("postgis")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", root)
+            if install is .Some(path) { std.sys.Env.Test.set("ENCORE_POSTGRES_ROOT", path) }
+            defer { if docker { remove_fixture_containers(root)? } }
+            if postgis { extension(plan(root))? } else { run(plan(root, docker))? }
+        }
+        0
+    }
+}

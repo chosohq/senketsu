@@ -1,0 +1,83 @@
+namespace pgcluster
+
+const BUILD: str = "19.0-b8fe4e54cc8e"
+
+priv fn unpack(bytes: [u8], path: str) needs { std.sys.Fs } fails { Error } {
+    let archive = std.compress.gzip.decompress(bytes, 256 * 1024 * 1024) ?? fail problem("invalid PostgreSQL archive")
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    let target = ""
+    let data: Vec<u8> = []
+    let mode: u32 = 0o600
+    let offset: u64 = 0
+    while offset < archive.len() {
+        let end = std.num.min(offset + 65536, archive.len())
+        reader.push(archive[offset..end])
+        offset = end
+        loop {
+            match reader.next() ?? fail problem("invalid PostgreSQL archive member") {
+                .Entry(h) => {
+                    let name = "$path/${h.path}"
+                    match h.kind {
+                        .Directory => directory(name)?,
+                        .Regular => {
+                            target = name.clone()
+                            mode = if h.mode & 0o111 == 0 { 0o600 } else { 0o700 }
+                        },
+                        .Symlink => std.sys.Fs.symlink(h.link, name) ?? fail problem("cannot link PostgreSQL library"),
+                        .Hardlink => fail problem("unexpected link in PostgreSQL archive"),
+                    }
+                },
+                .Data { at, len } => data.push_bytes(reader.buffer()[at..at + len]),
+                .EntryEnd => {
+                    if !target.is_empty() {
+                        store(target, data, mode)?
+                        data.clear()
+                        target = ""
+                    }
+                },
+                .End | .NeedMore => break,
+            }
+        }
+    }
+    reader.expect_end() ?? fail problem("truncated PostgreSQL component")
+}
+
+fn component(extension: bool) -> str needs { Host } fails { Error } {
+    let parent = home(false)?
+    let name = if extension { "postgres/postgis/3.7.0+$BUILD" } else { "postgres/$BUILD" }
+    let target = "$parent/${std.text.replace(name, "/", "-")}"
+    let lock = exclusive(target)?
+    defer lock.release()
+    if exists(target)? {
+        directory(target)?
+        return target
+    }
+    let expected = if extension { "67cc85213411497b9e33c9024fa5de0d051da676cbca9c411ce43d7df3d49243" }
+        else { "81ed9133f8ed3d307cf6f1a39e4357e45399d6fd07c9aa96bc9f1a337c0e8781" }
+    let size: u64 = if extension { 26_184_038 } else { 30_116_868 }
+    let url = "https://storage.googleapis.com/encore-optional/v2/components/$name/linux-amd64.tar.gz"
+    let archive = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let request = http.ClientRequest.get(url).with_max_response_bytes(size)
+        http.Client.execute(request) ?? fail problem("cannot download pinned PostgreSQL component")
+    }
+    if archive.status != 200 || archive.body.len() != size || std.enc.hex_str(std.crypto.sha256(archive.body)) != expected {
+        fail problem("invalid pinned PostgreSQL component")
+    }
+    let stage = "$target.installing"
+    if exists(stage)? { std.sys.Fs.remove_tree(stage) ?? fail problem("cannot recover PostgreSQL install") }
+    directory(stage)?
+    errdefer std.sys.Fs.remove_tree(stage) ?? ()
+    unpack(archive.body, stage)?
+    std.sys.Fs.rename(stage, target) ?? fail problem("cannot install PostgreSQL component")
+    target
+}
+
+fn native_install() -> str needs { Host } fails { Error } {
+    let install = std.sys.Env.var("ENCORE_POSTGRES_ROOT") ?? component(false)?
+    if !driver_path(install) || (std.sys.Fs.resolve(install) ?? "") != install ||
+        !read_file("$install/VERSION", false)?.starts_with("version=$BUILD\n") ||
+        !exists("$install/bin/postgres")? || !exists("$install/bin/initdb")? || !exists("$install/bin/pg_ctl")? {
+        fail problem("expected the pinned Encore PostgreSQL page-store build")
+    }
+    install
+}

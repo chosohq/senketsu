@@ -1,0 +1,126 @@
+namespace pgcluster
+
+struct Grant {
+    demand: Demand,
+    url: std.Redacted<str>,
+}
+
+fn Grant.duplicate(g: Grant) -> Grant {
+    Grant { demand: g.demand.clone(), url: std.Redacted.new(g.url.expose().to_owned()) }
+}
+
+fn Cluster.grant(c: Cluster, mut root: pg.Conn, demand: Demand, database: str, claim: str, serial: u64)
+    -> Grant needs { Host } fails { Error } {
+    let writer = demand.endpoint is .Write
+    let suffix = if writer { "w" } else { "r" }
+    let tag = "${c.prefix()}${claim}_$suffix${serial}_"
+    if tag.len() >= 63 { fail problem("too many PostgreSQL service roles") }
+    let role = "$tag${normalized(demand.service)[0..std.num.min(63 - tag.len(), demand.service.len())]}"
+    let password = token(32)?
+    let marker = "senketsu:$claim:$suffix:$database"
+    let target = ident(database)
+    let sql = """
+        CREATE ROLE $role NOLOGIN;
+        COMMENT ON ROLE $role IS '$marker';
+        GRANT CONNECT ON DATABASE $target TO $role;
+    """
+    if writer {
+        sql.push("GRANT TEMPORARY ON DATABASE $target TO $role;")
+        sql.push("GRANT ${roles(demand.database).writer}, encore_services TO $role; GRANT $role TO encore_app;")
+    } else {
+        sql.push("ALTER ROLE $role SET default_transaction_read_only TO on;")
+    }
+    run(mut root, sql, "service role")?
+    if !writer {
+        let conn = c.admin(database)?
+        defer conn.close()
+        direct_reader(mut conn, role, true)?
+    }
+    run(mut root, "ALTER ROLE $role LOGIN PASSWORD '$password'", "service authentication")?
+    let url = "postgres://$role:$password@127.0.0.1:${c.port}/$database?sslmode=disable"
+    let cfg = pg.Config.from_url(url) ?? fail problem("cannot encode PostgreSQL service endpoint")
+    let conn = pg.connect(cfg) catch { e => fail sql_error("service readiness", e) }
+    defer conn.close()
+    let identity = scalar(mut conn, r"
+        SELECT current_user FROM pg_roles r WHERE r.rolname = session_user
+          AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+          AND current_database() = $1 AND NOT pg_is_in_recovery()
+          AND ($2::bool OR (current_setting('transaction_read_only') = 'on'
+               AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)))",
+        [pg.Param.text(database), pg.Param.text("$writer")])?
+    if identity != role { fail problem("PostgreSQL service identity not verified") }
+    Grant { demand: demand.clone(), url: std.Redacted.new(move url) }
+}
+
+fn Cluster.pin(c: Cluster, claim: str) -> std.sys.Fs.Lock needs { Host } fails { Error } {
+    std.sys.Fs.lock_path_within("${c.dir}/lease-$claim", std.time.seconds(5), .Shared) ??
+        fail problem("cannot pin PostgreSQL lease")
+}
+
+fn Cluster.live(c: Cluster) -> Vec<str> needs { Host } fails { Error } {
+    let claims: Vec<str> = []
+    for entry in std.sys.Fs.list(c.dir) ?? fail problem("cannot list PostgreSQL leases") {
+        let name = entry.name
+        if !name.starts_with(".lease-") || !name.ends_with(".lock") || name.len() != 44 { continue }
+        let claim = name[7..39]
+        if !hex_id(claim, 32) { fail problem("invalid PostgreSQL lease file") }
+        let available = std.sys.Fs.try_lock_path("${c.dir}/lease-$claim") ?? fail problem("cannot test PostgreSQL lease")
+        match move available {
+            .Some(lock) => {
+                lock.release()
+                std.sys.Fs.remove("${c.dir}/$name") ?? fail problem("cannot retire PostgreSQL lease")
+            },
+            .None => claims.push(claim.clone()),
+        }
+    }
+    claims
+}
+
+priv fn Cluster.retire(c: Cluster, mut root: pg.Conn, role: str, database: str, reader: bool) needs { Host } fails { Error } {
+    let name = ident(role)
+    run(mut root, "ALTER ROLE $name NOLOGIN PASSWORD NULL", "login retirement")?
+    let _ = rows(mut root, "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = $1",
+        [pg.Param.text(role)])?
+    if database_exists(mut root, database)? {
+        if reader {
+            let conn = c.admin(database)?
+            defer conn.close()
+            direct_reader(mut conn, name, false)?
+        }
+        run(mut root, "REVOKE ALL ON DATABASE ${ident(database)} FROM $name", "database retirement")?
+    }
+    run(mut root, "DROP ROLE $name", "role retirement")?
+}
+
+fn Cluster.collect(c: Cluster, mut root: pg.Conn, live: Vec<str>, refresh: bool = false) needs { Host } fails { Error } {
+    let logins = rows(mut root, r"
+        SELECT rolname, shobj_description(oid, 'pg_authid') FROM pg_roles
+        WHERE starts_with(rolname, 'svc_') AND starts_with(shobj_description(oid, 'pg_authid'), 'senketsu:')")?
+    for i in 0..logins.rows.len() {
+        let role = field(logins, i, 0)?
+        let mark = field(logins, i, 1)?.split(":")
+        if mark.len() != 4 || !hex_id(mark[1], 32) || !role.contains("_${mark[1]}_") ||
+            !resource(mark[3]) || !(mark[2] == "w" || mark[2] == "r") { fail problem("invalid PostgreSQL role marker") }
+        let reader = mark[2] == "r"
+        if !live.contains(mark[1]) {
+            c.retire(mut root, role, mark[3], reader)?
+        } else if refresh && reader && !c.testing {
+            let conn = c.admin(mark[3])?
+            defer conn.close()
+            direct_reader(mut conn, ident(role), true)?
+        }
+    }
+    if !c.testing { return }
+    let clones = rows(mut root, r"
+        SELECT datname, coalesce(shobj_description(oid, 'pg_database'), '')
+        FROM pg_database WHERE starts_with(datname, 'encore_test_')")?
+    for i in 0..clones.rows.len() {
+        let name = field(clones, i, 0)?
+        let marker = field(clones, i, 1)?
+        if name.len() != 61 || !hex_id(name[12..44], 32) || !hex_id(name[45..], 16) { continue }
+        let claim = name[12..44]
+        if !live.contains(claim) && (marker.is_empty() || marker == "senketsu:test:$claim") {
+            run(mut root, "DROP DATABASE ${ident(name)} WITH (FORCE)", "Test database cleanup")?
+        }
+    }
+}

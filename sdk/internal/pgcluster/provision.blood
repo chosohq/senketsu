@@ -1,0 +1,98 @@
+namespace pgcluster
+
+fn database_exists(mut root: pg.Conn, name: str) -> bool needs { Wire } fails { Error } {
+    !rows(mut root, "SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1", [pg.Param.text(name)])?.rows.is_empty()
+}
+
+priv fn allow(mut root: pg.Conn, name: str, db: Roles) needs { Wire } fails { Error } {
+    let target = ident(name)
+    run(mut root, """
+        REVOKE ALL ON DATABASE $target FROM PUBLIC;
+        GRANT ALL ON DATABASE $target TO ${db.admin};
+        ALTER DATABASE $target ALLOW_CONNECTIONS true
+    """, "database access")?
+}
+
+priv fn ensure_database(mut root: pg.Conn, name: str, db: Roles) needs { Wire } fails { Error } {
+    let target = ident(name)
+    if !database_exists(mut root, name)? {
+        run(mut root, "CREATE DATABASE $target OWNER ${db.admin} ALLOW_CONNECTIONS false", "database creation")?
+    } else if scalar(mut root, "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = $1",
+        [pg.Param.text(name)])? != db.admin {
+        fail problem("refusing to adopt an unmanaged PostgreSQL database")
+    }
+    allow(mut root, name, db)?
+}
+
+fn Cluster.migrate(c: Cluster, source: Source, name: str, db: Roles, action: Action, expected: Option<Version> = .None)
+    -> Version needs { Host } fails { Error } {
+    let state = Version { number: -1, dirty: false }
+    if source.declared {
+        let conn = c.admin(name)?
+        defer conn.close()
+        state = source.apply(mut conn, name, action, expected)?
+    }
+    let conn = c.admin(name)?
+    defer conn.close()
+    let tracking = source.declared || scalar(mut conn, "SELECT to_regclass('public.schema_migrations') IS NOT NULL")? == "t"
+    if tracking && !source.declared {
+        state = version(mut conn, name)?
+        if state.dirty { fail problem("${source.database} migration ${state.number} is dirty; restore the migration declaration") }
+    }
+    adopt(mut conn, db, tracking)?
+    state
+}
+
+priv fn test_template(source: Source) -> str {
+    "encore_tmpl_${digest(source.database)[0..20]}_${source.fingerprint[0..24]}"
+}
+
+fn test_database(database: str, claim: str) -> str {
+    "encore_test_${claim}_${digest(database)[0..16]}"
+}
+
+priv fn Cluster.template(c: Cluster, mut root: pg.Conn, s: Source, db: Roles) -> str needs { Host } fails { Error } {
+    let name = test_template(s)
+    let marker = "senketsu:template:${s.database}:${s.fingerprint}"
+    let prefix = "encore_tmpl_${digest(s.database)[0..20]}_"
+    let existing = rows(mut root, r"
+        SELECT datname, coalesce(shobj_description(oid, 'pg_database'), ''), pg_get_userbyid(datdba)
+        FROM pg_database WHERE starts_with(datname, $1)", [pg.Param.text(prefix)])?
+    let ready = false
+    for i in 0..existing.rows.len() {
+        let prior = field(existing, i, 0)?
+        let label = field(existing, i, 1)?
+        if prior == name && label == marker && field(existing, i, 2)? == db.admin {
+            ready = true
+        } else if field(existing, i, 2)? == db.admin && (label.starts_with("senketsu:template:${s.database}:") || label.is_empty()) {
+            run(mut root, "DROP DATABASE ${ident(prior)}", "expired template cleanup")?
+        } else { fail problem("conflicting PostgreSQL Test template") }
+    }
+    if !ready {
+        ensure_database(mut root, name, db)?
+        let _ = c.migrate(s, name, db, .Up(0))?
+        if c.driver is .Native {
+            let _ = rows(mut root, "SELECT pg_pagestore_freeze($1)", [pg.Param.text(name)])?
+        }
+        run(mut root, "COMMENT ON DATABASE ${ident(name)} IS '$marker'", "template marker")?
+    }
+    name
+}
+
+fn Cluster.provision(c: Cluster, mut root: pg.Conn, source: Source, claim: str) -> str needs { Host } fails { Error } {
+    let db = database_roles(mut root, source.database)?
+    if !c.testing {
+        ensure_database(mut root, source.database, db)?
+        let _ = c.migrate(source, source.database, db, .Up(0))?
+        return source.database.clone()
+    }
+    let template = c.template(mut root, source, db)?
+    let name = test_database(source.database, claim)
+    let strategy = if c.driver is .Native { "SNAPSHOT" } else { "FILE_COPY" }
+    let target = ident(name)
+    run(mut root, "CREATE DATABASE $target TEMPLATE ${ident(template)} STRATEGY = $strategy OWNER ${db.admin} ALLOW_CONNECTIONS false",
+        "Test clone")?
+    run(mut root, "COMMENT ON DATABASE $target IS 'senketsu:test:$claim'", "Test claim")?
+    allow(mut root, name, db)?
+    name
+}
