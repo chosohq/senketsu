@@ -25,6 +25,7 @@ they do not share a verdict.
 | [OpenSSL bindings](../sdk/verification/digest.md) | [Blood](../sdk/verification/digest_tests.blood) | Digest context ownership, provider status and size checks, byte lengths and comparison cleanup |
 | [OpenSSL client transport](../sdk/verification/tlsnative.md) | [Blood](../sdk/verification/tlsnative_tests.blood) | Trust bundle decoding and cleanup, session and BIO ownership, native buffer and error handling |
 | [SQL](../sdk/verification/sql.md) | [Blood](../sdk/verification/sql_tests.blood) | PostgreSQL, reader roles, explorer, ClickHouse, migration and recovery |
+| [PostgreSQL executors](../sdk/verification/postgres.md) | [Blood](../sdk/verification/postgres_tests.blood) | Service grants, framed queries, prepared ownership, row streaming, transaction outcomes, error diagnostics and pool recovery |
 | [ClickHouse reads](../sdk/verification/clickhouse.md) | [Blood](../sdk/verification/clickhouse_tests.blood) | Read-only streaming transport, RowBinary, typed and dynamic projections, cardinality and cancellation |
 | [Replicas](../sdk/verification/replicas.md) | [Blood](../sdk/verification/replicas_tests.blood) | Read-only routing, recovery state, eligibility, pool lifecycle and no statement replay |
 | [Storage](../sdk/verification/storage.md) | [Blood](../sdk/verification/storage_tests.blood) | Conditional writes, versioned reads, publication, retention and lifecycle |

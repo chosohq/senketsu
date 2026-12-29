@@ -1,0 +1,250 @@
+namespace senketsu.storage.postgres
+
+pub bundle IO = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+pub bundle Connect = { IO, std.sys.Env, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+
+priv linear struct Session {
+    socket: http.Socket,
+    address: std.sys.SocketAddr,
+    host: str,
+    pid: u32 = 0,
+    key: Option<u32> = .None,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    ready: bool = false,
+    status: pg.TxStatus = .Idle,
+    serial: u64 = 0,
+}
+
+priv fn disconnect(move s: Session) needs { IO } {
+    let Session { socket, .. } = move s
+    socket.close()
+}
+
+priv fn send(mut s: Session, bytes: [u8], deadline: u64 = std.u64.MAX) needs { IO } fails { Error } {
+    s.ready = false
+    s.socket.write_all(bytes, deadline) ?? fail connection_error("failed to write to PostgreSQL")
+}
+
+priv fn fill(mut s: Session, n: u64, deadline: u64) needs { IO } fails { Error } {
+    while s.rx.len() < n {
+        let read = s.socket.read(mut s.rx, 16384, deadline) ?? fail connection_error("failed to read from PostgreSQL")
+        if read == 0 { fail connection_error("the connection is closed") }
+    }
+}
+
+priv fn frame_size(header: [u8]) -> u64 fails { Error } {
+    if header.len() < 5 { fail .Other("short PostgreSQL message header") }
+    let n = std.bytes.load_u32_be(header, 1).to_u64()
+    if n < 4 || n > pg.MAX_MESSAGE_LEN { fail .Other("invalid PostgreSQL message length") }
+    n + 1
+}
+
+priv fn data_type_name(body: [u8]) -> Option<str> {
+    let pos: u64 = 0
+    while pos < body.len() && body[pos] != 0 {
+        let end = std.bytes.find_byte(body, pos + 1, body.len(), 0)
+        if end == body.len() { return .None }
+        if body[pos] == 'd' { return nonempty(std.bytes.to_str(body[pos + 1..end]) ?? "") }
+        pos = end + 1
+    }
+    .None
+}
+
+priv fn parameter_types(body: [u8]) -> Vec<u32> fails { Error } {
+    if body.len() < 2 { fail .Other("short PostgreSQL parameter description") }
+    let n = std.bytes.load_u16_be(body, 0).to_u64()
+    if body.len() != 2 + 4 * n { fail .Other("invalid PostgreSQL parameter description") }
+    let types: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { types.push(std.bytes.load_u32_be(body, 2 + 4 * i)) }
+    types
+}
+
+priv enum Message {
+    Backend(pg.BackendMsg),
+    Parameters(Vec<u32>),
+    Report(DatabaseError),
+}
+
+priv fn decode_frame(tag: u8, body: [u8]) -> Message fails { Error } {
+    if tag == 't' { return .Parameters(parameter_types(body)?) }
+    let msg = pg.decode_backend(tag, body) catch { e => fail client_error(e) }
+    if msg is .ErrorResponse(report) {
+        return .Report(server_report(report, data_type_name(body)))
+    }
+    .Backend(move msg)
+}
+
+priv fn receive(mut s: Session, deadline: u64 = std.u64.MAX) -> Message needs { IO } fails { Error } {
+    while true {
+        fill(mut s, 5, deadline)?
+        let n = frame_size(s.rx.view_of())?
+        fill(mut s, n, deadline)?
+        let bytes = s.rx.view_of()
+        let msg = decode_frame(bytes[0], bytes[5..n])?
+        s.rx.consume(n)
+        if msg is .Backend(.ParameterStatus { .. } | .NoticeResponse(_) | .NotificationResponse { .. }) { continue }
+        if msg is .Backend(.ReadyForQuery { status }) {
+            s.status = status
+            s.ready = true
+        }
+        return move msg
+    }
+    fail .Other("missing PostgreSQL response")
+}
+
+priv fn response(mut s: Session) -> Message needs { IO } fails { Error } {
+    let msg = receive(mut s)?
+    if msg is .Report(db) {
+        if db.severity != "FATAL" && db.severity != "PANIC" {
+            let sync = try receive(mut s, std.sys.Clock.now().saturating_add(1_000_000_000))
+            if !(sync is .Ok(.Backend(.ReadyForQuery { .. }))) { s.ready = false }
+        }
+        fail .Database(db.clone())
+    }
+    move msg
+}
+
+priv fn negotiate(fd: std.os.Fd, mode: pg.SslMode, deadline: u64) -> bool needs { IO } fails { Error } {
+    if mode is .Disable { return false }
+    let request: Vec<u8> = []
+    pg.encode_ssl_request(mut request)
+    std.sys.Net.send(fd, request) ?? fail connection_error("PostgreSQL SSL request failed")
+    let poll = std.sys.Poll.open() ?? fail connection_error("PostgreSQL SSL negotiation failed")
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), .{ raw: 1 }, .of(.Readable))
+        ?? fail connection_error("PostgreSQL SSL negotiation failed")
+    let ready = http.poll.wait_until(mut poll, mut events, .Some(deadline)) ?? fail connection_error("PostgreSQL SSL negotiation failed")
+    if !(ready is .Ready) { fail connection_error("PostgreSQL SSL negotiation timed out") }
+    let reply = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(fd, mut reply, 1) ?? fail connection_error("PostgreSQL SSL negotiation failed")
+    if n == 1 && reply.view_of()[0] == 'S' { return true }
+    if n == 1 && reply.view_of()[0] == 'N' && mode is .Prefer { return false }
+    fail connection_error("PostgreSQL refused TLS")
+}
+
+priv fn transport(addr: std.sys.SocketAddr, host: str, mode: pg.SslMode, deadline: u64) -> http.Socket
+    needs { IO, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let left = deadline.saturating_sub(std.sys.Clock.now())
+    if left == 0 { fail connection_error("timed out connecting to PostgreSQL") }
+    let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+    let fd = std.sys.Net.connect(addr, if deadline == std.u64.MAX { .None } else { .Some(timeout) }) catch {
+        e => fail connection_error(std.text.show(e))
+    }
+    let upgrade = negotiate(fd, mode, deadline) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    if !upgrade { return http.Socket.from_fd(move fd) ?? fail connection_error("failed to open PostgreSQL socket") }
+    let hs = {
+        errdefer std.sys.Net.close_quiet(move fd)
+        let name = tls.ServerName.parse(host) ?? fail connection_error("invalid PostgreSQL TLS name")
+        if mode is .VerifyFull && !(name is .Dns { .. }) { fail connection_error("verify-full requires a DNS hostname") }
+        let roots = tls.TrustStore.system() ?? fail connection_error("could not load PostgreSQL TLS roots")
+        if roots.len() == 0 { fail connection_error("no PostgreSQL TLS roots") }
+        let random = std.sys.Random.bytes(32) ?? fail connection_error("could not initialize PostgreSQL TLS")
+        defer random.zeroize()
+        if random.len() != 32 { fail connection_error("short PostgreSQL TLS seed") }
+        let seed = tls.array32(random.view_of())
+        defer std.mem.volatile_zero(mut seed)
+        std.sys.Net.set_nonblocking(fd, true) ?? fail connection_error("failed to configure PostgreSQL TLS socket")
+        tls.io.Handshake.client_manual(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall())
+    }
+    http.Socket.handshake(move hs, deadline) ?? fail connection_error("PostgreSQL TLS handshake failed")
+}
+
+priv fn cancel_request(s: Session) needs { IO, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let .Some(key) = s.key else { fail .Other("missing PostgreSQL cancellation key") }
+    let deadline = std.sys.Clock.now().saturating_add(1_000_000_000)
+    let socket = transport(s.address, s.host, if s.socket.is_tls() { .Require } else { .Disable }, deadline)?
+    defer socket.close_before(deadline)
+    let request: Vec<u8> = []
+    defer request.zeroize()
+    request.push_u32_be(16)
+    request.push_u32_be(80_877_102)
+    request.push_u32_be(s.pid)
+    request.push_u32_be(key)
+    socket.write_all(request, deadline) ?? fail connection_error("PostgreSQL cancellation failed")
+    let reply = std.bytes.Bytes.new()
+    let n = socket.read(mut reply, 1, deadline) ?? fail connection_error("PostgreSQL cancellation not acknowledged")
+    if n != 0 { fail .Other("unexpected PostgreSQL cancellation response") }
+}
+
+priv fn startup(mut s: Session, cfg: pg.Config, deadline: u64) needs { IO, std.sys.Random } fails { Error } {
+    let bytes: Vec<u8> = []
+    pg.encode_startup(pg.StartupParams {
+        user: cfg.user.clone(), database: cfg.database.clone(),
+        application_name: cfg.application_name.clone(), options: cfg.options.clone(),
+    }, mut bytes) catch { e => fail client_error(e) }
+    send(mut s, bytes, deadline)?
+    let scram: Option<pg.ScramClient> = .None
+    let challenged = false
+    let proof_sent = false
+    let verified = false
+    let authed = false
+    while true {
+        let out: Vec<u8> = []
+        defer out.zeroize()
+        match move receive(mut s, deadline)? {
+            .Backend(.AuthOk) if !authed && (!challenged || verified) => { authed = true; continue },
+            .Backend(.BackendKeyData { pid, secret_key }) if authed => {
+                s.pid = pid
+                s.key = .Some(secret_key)
+                continue
+            },
+            .Backend(.AuthCleartext) if !authed && !challenged && s.socket.is_tls() => {
+                pg.encode_password(cfg.password, mut out) catch { e => fail client_error(e) }
+                challenged = true
+                verified = true
+            },
+            .Backend(.AuthSasl { mechanisms }) if !authed && !challenged && mechanisms.contains("SCRAM-SHA-256") => {
+                let random = std.sys.Random.bytes(18) ?? fail .Other("could not initialize PostgreSQL SCRAM")
+                if random.len() != 18 { fail .Other("short PostgreSQL SCRAM nonce") }
+                let (client, first) = pg.ScramClient.client_first(std.enc.base64_str(random.view_of(), .Standard)) catch {
+                    e => fail client_error(e)
+                }
+                pg.encode_sasl_initial_response("SCRAM-SHA-256", first, mut out) catch { e => fail client_error(e) }
+                scram = .Some(move client)
+                challenged = true
+            },
+            .Backend(.AuthSaslContinue { data }) if !authed && !verified && !proof_sent => {
+                let .Some(client) = std.mem.replace(mut scram, .None) else { fail .Other("unexpected SCRAM continuation") }
+                let first = std.bytes.to_str(data) ?? fail .Other("invalid SCRAM continuation")
+                let final = client.handle_server_first(cfg.password, first) catch { e => fail client_error(e) }
+                defer std.text.zeroize(mut final)
+                pg.encode_sasl_response(final, mut out) catch { e => fail client_error(e) }
+                scram = .Some(move client)
+                proof_sent = true
+            },
+            .Backend(.AuthSaslFinal { data }) if !authed && !verified && proof_sent => {
+                let .Some(client) = std.mem.replace(mut scram, .None) else { fail .Other("unexpected SCRAM final") }
+                let last = std.bytes.to_str(data) ?? fail .Other("invalid SCRAM final")
+                client.verify_server_final(last) catch { e => fail client_error(e) }
+                verified = true
+                continue
+            },
+            .Backend(.ReadyForQuery { status: .Idle }) if authed => return,
+            .Report(db) => fail .Database(move db),
+            _ => fail .Other("unexpected or unsupported PostgreSQL startup message"),
+        }
+        send(mut s, out, deadline)?
+    }
+}
+
+priv fn connect(cfg: pg.Config) -> Session needs { Connect } fails { Error } {
+    pg.validate_config(cfg) catch { e => fail client_error(e) }
+    let deadline = if cfg.connect_timeout_ms == 0 { std.u64.MAX }
+        else { std.sys.Clock.now().saturating_add(cfg.connect_timeout_ms.saturating_mul(1_000_000)) }
+    let addresses: Vec<std.sys.SocketAddr> = if (try std.sys.SocketAddr.parse_ip(cfg.host, cfg.port)) is .Ok(addr) {
+        [addr]
+    } else {
+        let ips = std.sys.Dns.resolve(cfg.host) ?? fail connection_error("could not resolve PostgreSQL host")
+        std.sys.SocketAddr.from_dns(ips, cfg.port) ?? fail connection_error("invalid PostgreSQL address")
+    }
+    let last = connection_error("no PostgreSQL address")
+    for address in addresses {
+        let socket = transport(address, cfg.host, cfg.sslmode, deadline) catch { e => { last = move e; continue } }
+        let session = Session { socket: move socket, address, host: cfg.host.clone() }
+        errdefer disconnect(move session)
+        startup(mut session, cfg, deadline)?
+        return move session
+    }
+    fail last
+}

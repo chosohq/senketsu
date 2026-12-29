@@ -1,0 +1,190 @@
+namespace senketsu
+
+priv fn decode_postgres_value(field: pg.FieldDesc, move cell: Option<Vec<u8>>) -> sql.Val fails { pg.Error } {
+    postgres_value(field, move cell)?
+}
+
+namespace senketsu.storage.postgres
+
+pub struct Row {
+    priv fields: Vec<pg.FieldDesc>,
+    priv cells: Vec<Option<Vec<u8>>>,
+}
+
+pub fn Row.columns(row: Row) -> [pg.FieldDesc] from { row } { row.fields.view_of() }
+pub fn Row.len(row: Row) -> u64 { row.cells.len() }
+pub fn Row.is_empty(row: Row) -> bool { row.cells.is_empty() }
+
+pub fn Row.value(row: Row, index: u64) -> sql.Val fails { Error } {
+    if index >= row.len() { fail .Other("PostgreSQL column index out of range") }
+    senketsu.decode_postgres_value(row.fields[index], row.cells[index].clone()) catch { e => fail client_error(e) }
+}
+
+pub fn Row.try_get_at<T: sql.FromVal>(row: Row, index: u64) -> T from {} fails { Error } {
+    let value = row.value(index)?
+    T.from_val(value) ?? fail .Other("could not decode PostgreSQL column $index")
+}
+
+pub fn Row.try_get<T: sql.FromVal>(row: Row, name: str) -> T from {} fails { Error } {
+    for i in 0..row.len() {
+        if row.fields[i].name == name { return row.try_get_at<T>(i)? }
+    }
+    let lower = std.text.ascii_lower_str(name)
+    for i in 0..row.len() {
+        if std.text.ascii_lower_str(row.fields[i].name) == lower { return row.try_get_at<T>(i)? }
+    }
+    fail .Other("no such PostgreSQL column: $name")
+}
+
+pub fn Row.decode<T: sql.Row>(move row: Row) -> T from {} fails { Error } {
+    let columns: Vec<str> = Vec.with_capacity(row.len())
+    let vals: Vec<sql.Val> = Vec.with_capacity(row.len())
+    let Row { fields, cells } = move row
+    for cell in move cells {
+        let field = fields[vals.len()]
+        columns.push(field.name.clone())
+        let val = senketsu.decode_postgres_value(field, move cell) catch { e => fail client_error(e) }
+        vals.push(move val)
+    }
+    let map = sql.resolve_columns(T.columns(), columns) ?? fail .Other("PostgreSQL column mismatch")
+    T.from_indexed(sql.Record { vals }, map) ?? fail .Other("PostgreSQL row conversion failed")
+}
+
+pub struct Statement {
+    priv name: str,
+    priv owner: str,
+    priv types: Vec<u32>,
+    priv fields: Vec<pg.FieldDesc>,
+}
+
+pub fn Statement.params(stmt: Statement) -> [u32] from { stmt } { stmt.types.view_of() }
+pub fn Statement.columns(stmt: Statement) -> [pg.FieldDesc] from { stmt } { stmt.fields.view_of() }
+
+pub enum StatementRef { Query(str), Prepared(Statement) }
+
+pub trait ToStatement {
+    fn as_statement(q: Self) -> StatementRef
+}
+
+impl ToStatement for str {
+    fn as_statement(q: Self) -> StatementRef { .Query(q.clone()) }
+}
+
+impl ToStatement for Statement {
+    fn as_statement(q: Self) -> StatementRef { .Prepared(q.clone()) }
+}
+
+priv fn unexpected() -> Error { .Other("unexpected PostgreSQL query response") }
+
+priv fn describe(mut s: Session) -> Vec<pg.FieldDesc> needs { IO } fails { Error } {
+    match move response(mut s)? {
+        .Backend(.RowDescription { fields }) => move fields,
+        .Backend(.NoData) => [],
+        _ => fail unexpected(),
+    }
+}
+
+priv fn prepare_statement(mut s: Session, owner: str, query: str, types: [u32]) -> Statement needs { IO } fails { Error } {
+    if s.serial == std.u64.MAX { fail .Other("PostgreSQL statement limit") }
+    s.serial += 1
+    let name = "senketsu_${s.serial}"
+    let out: Vec<u8> = []
+    pg.encode_parse(name, query, types, mut out) catch { e => fail client_error(e) }
+    pg.encode_describe('S', name, mut out) catch { e => fail client_error(e) }
+    pg.encode_sync(mut out)
+    send(mut s, out)?
+    if !(response(mut s)? is .Backend(.ParseComplete)) { fail unexpected() }
+    let .Parameters(inferred) = response(mut s)? else { fail unexpected() }
+    let fields = describe(mut s)?
+    if !(response(mut s)? is .Backend(.ReadyForQuery { .. })) { fail unexpected() }
+    Statement { name, owner: owner.clone(), types: move inferred, fields: move fields }
+}
+
+priv fn query_packet(owner: str, move query: StatementRef, params: [pg.Param], typed: bool, max_rows: u32 = 0) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let name = match move query {
+        .Query(text) => {
+            let oids: Vec<u32> = Vec.with_capacity(params.len())
+            for p in params {
+                if typed && p.oid == 0 { fail .Other("typed queries require a PostgreSQL type for every parameter") }
+                oids.push(p.oid)
+            }
+            pg.encode_parse("", text, oids, mut out) catch { e => fail client_error(e) }
+            ""
+        },
+        .Prepared(stmt) => {
+            if owner.is_empty() || stmt.owner != owner { fail .Other("statement belongs to another PostgreSQL connection") }
+            if stmt.types.len() != params.len() { fail .Other("wrong PostgreSQL parameter count") }
+            for i in 0..params.len() {
+                if params[i].oid != 0 && params[i].oid != stmt.types[i] { fail .Other("wrong PostgreSQL parameter type") }
+            }
+            stmt.name
+        },
+    }
+    pg.encode_bind_params("", name, params, mut out) catch { e => fail client_error(e) }
+    pg.encode_describe('P', "", mut out) catch { e => fail client_error(e) }
+    pg.encode_execute("", max_rows, mut out) catch { e => fail client_error(e) }
+    pg.encode_sync(mut out)
+    move out
+}
+
+priv fn start_query(mut s: Session, owner: str, move statement: StatementRef, params: [pg.Param], typed: bool, max_rows: u32 = 0)
+    -> Vec<pg.FieldDesc> needs { IO } fails { Error } {
+    let parsed = statement is .Query(_)
+    let out = query_packet(owner, move statement, params, typed, max_rows)?
+    send(mut s, out)?
+    if parsed && !(response(mut s)? is .Backend(.ParseComplete)) { fail unexpected() }
+    if !(response(mut s)? is .Backend(.BindComplete)) { fail unexpected() }
+    describe(mut s)?
+}
+
+priv fn command_count(tag: str) -> u64 {
+    let start = tag.len()
+    while start > 0 && tag.byte(start - 1) != ' ' { start -= 1 }
+    std.num.parse_u64(tag[start..]) ?? 0
+}
+
+priv enum Step { Data(Vec<Option<Vec<u8>>>), Done(Option<u64>) }
+
+priv fn read_step(mut s: Session, count: u64) -> Step needs { IO } fails { Error } {
+    let affected: Option<u64> = match move response(mut s)? {
+        .Backend(.DataRow { values }) if values.len() == count => return .Data(move values),
+        .Backend(.CommandComplete { tag }) => Option<u64>.Some(command_count(tag)),
+        .Backend(.EmptyQueryResponse) => .None,
+        _ => fail unexpected(),
+    }
+    if !(response(mut s)? is .Backend(.ReadyForQuery { .. })) { fail unexpected() }
+    .Done(affected)
+}
+
+priv fn simple(mut s: Session, text: str, collect: bool) -> Vec<pg.QueryResult> needs { IO } fails { Error } {
+    let out: Vec<u8> = []
+    pg.encode_query(text, mut out) catch { e => fail client_error(e) }
+    send(mut s, out)?
+    let results: Vec<pg.QueryResult> = []
+    let cur_fields = Vec.new<pg.FieldDesc>()
+    let rows = Vec.new<Vec<Option<Vec<u8>>>>()
+    while true {
+        let msg = response(mut s)?
+        match move msg {
+            .Backend(.ReadyForQuery { .. }) => return move results,
+            .Backend(.RowDescription { fields }) => { cur_fields = move fields },
+            .Backend(.DataRow { values }) => {
+                if values.len() != cur_fields.len() { fail unexpected() }
+                if collect { rows.push(move values) }
+            },
+            .Backend(.CommandComplete { tag }) => {
+                if collect {
+                    results.push(pg.QueryResult {
+                        fields: std.mem.replace<Vec<pg.FieldDesc>>(mut cur_fields, []),
+                        rows: std.mem.replace<Vec<Vec<Option<Vec<u8>>>>>(mut rows, []),
+                        rows_affected: pg.parse_command_tag_rows(tag), command_tag: move tag,
+                    })
+                }
+            },
+            .Backend(.EmptyQueryResponse) => (),
+            _ => fail unexpected(),
+        }
+    }
+    fail unexpected()
+}

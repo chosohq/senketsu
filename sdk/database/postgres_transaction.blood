@@ -1,0 +1,105 @@
+namespace senketsu.storage.postgres
+
+@derive(Copy)
+pub struct TransactionOptions {
+    pub isolation: Option<pg.Isolation> = .None,
+    pub read_only: Option<bool> = .None,
+    pub deferrable: Option<bool> = .None,
+}
+
+priv fn begin_sql(options: TransactionOptions, read_only: bool) -> str fails { Error } {
+    if read_only && options.read_only is .Some(false) {
+        fail .Other("a read handle's transactions are read-only: read_only(false) is not allowed")
+    }
+    let sql = if options.isolation is .Some(isolation) { pg.format_begin_sql(pg.TxOptions { isolation }) } else { "BEGIN" }
+    if read_only || options.read_only is .Some(true) { sql.push(" READ ONLY") }
+    else if options.read_only is .Some(false) { sql.push(" READ WRITE") }
+    if options.deferrable is .Some(enabled) { sql.push(if enabled { " DEFERRABLE" } else { " NOT DEFERRABLE" }) }
+    sql
+}
+
+pub fn Executor.transaction<T: CanBegin>(db: Executor<T>, options: TransactionOptions = TransactionOptions {})
+    -> Executor<Transaction> needs { Connect } fails { Error } {
+    let query = begin_sql(options, db.read_only)?
+    let owner = if db.owner.is_empty() {
+        let id = std.sys.Random.bytes(16) ?? fail .Other("could not identify PostgreSQL transaction")
+        if id.len() != 16 { fail .Other("invalid PostgreSQL transaction id") }
+        std.enc.hex_str(id)
+    } else { db.owner.clone() }
+    let loan = borrow_session(db)?
+    {
+        errdefer finish(move loan)
+        if loan.lease.session.status != .Idle { fail .Other("PostgreSQL transaction already active") }
+        let _ = simple(mut loan.lease.session, query, false)?
+        if loan.lease.session.status != .InTx { fail unexpected() }
+    }
+    let Loan { lease, slot } = move loan
+    let pin = match move slot {
+        .None => Shared.new_mutex(Pin { lease: .Some(move lease), transaction: true }),
+        .Some(existing) => {
+            let prior = existing.with_mutex() { mut state =>
+                state.transaction = true
+                std.mem.replace(mut state.lease, .Some(move lease))
+            }
+            if move prior is .Some(old) { release_lease(move old) }
+            move existing
+        },
+    }
+    Executor { kind: Transaction {}, owner, read_only: db.read_only || options.read_only is .Some(true), access: db.access.clone(),
+        target: .Pinned { slot: move pin, transaction: true } }
+}
+
+priv fn complete(mut s: Session, commit: bool) needs { IO } fails { Error } {
+    if !s.ready || s.status == .Idle { fail .Other("no active PostgreSQL transaction") }
+    let aborted = s.status == .Failed
+    let query = if commit && !aborted { "COMMIT" } else { "ROLLBACK" }
+    let result = simple(mut s, query, true)?
+    if s.status != .Idle || result.len() != 1 || result[0].command_tag != query { fail unexpected() }
+    if commit && aborted { fail .Other("cannot commit an aborted PostgreSQL transaction") }
+}
+
+priv fn end_transaction(slot: Shared<Mutex<Pin>>, commit: bool) needs { IO } fails { Error } {
+    let active = slot.with_mutex() { mut state =>
+        let lease = std.mem.replace(mut state.lease, .None)
+        if lease.is_none() { state.closed = true }
+        move lease
+    }
+    let .Some(lease) = move active else { fail .Other("PostgreSQL transaction closed or still streaming") }
+    let result = try complete(mut lease.session, commit)
+    let dropped: Option<Lease> = slot.with_mutex() { mut state =>
+        state.transaction = false
+        if !lease.session.ready || lease.session.status != .Idle {
+            state.closed = true
+            .Some(move lease)
+        } else {
+            std.mem.replace(mut state.lease, .Some(move lease))
+        }
+    }
+    if move dropped is .Some(lost) { release_lease(move lost) }
+    if result is .Err(e) { fail e.clone() }
+}
+
+priv fn end(move tx: Executor<Transaction>, commit: bool) needs { IO } fails { Error } {
+    let Executor { target, .. } = move tx
+    match move target {
+        .Pinned { slot, .. } => {
+            defer release_pin(move slot)
+            end_transaction(slot, commit)?
+        },
+        .Pool(p) => {
+            let Pool { slots, .. } = move p
+            release_pool(move slots)
+            fail .Other("expected PostgreSQL transaction")
+        },
+    }
+}
+
+pub fn Executor.commit(move tx: Executor<Transaction>) needs { IO, std.sys.Env } fails { Error } {
+    let allowed = (try authority(tx.access.name, tx.access.write)) is .Ok(now) && now == tx.access
+    if !allowed {
+        tx.close()
+        fail .Other("PostgreSQL service identity changed")
+    }
+    end(move tx, true)?
+}
+pub fn Executor.rollback(move tx: Executor<Transaction>) needs { IO } fails { Error } { end(move tx, false)? }
