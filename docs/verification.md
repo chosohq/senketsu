@@ -23,6 +23,7 @@ they do not share a verdict.
 | [Shutdown](../sdk/verification/shutdown.md) | [Blood](../sdk/verification/shutdown_tests.blood) | Process intake, drain budget, resource release, final export and forced exit |
 | [Boundary](../sdk/verification/boundary.md) | [Blood](../sdk/verification/boundary_tests.blood) | Profiles, peers, cloud SDK, bridge and workers |
 | [OpenSSL bindings](../sdk/verification/digest.md) | [Blood](../sdk/verification/digest_tests.blood) | Digest context ownership, provider status and size checks, byte lengths and comparison cleanup |
+| [OpenSSL client transport](../sdk/verification/tlsnative.md) | [Blood](../sdk/verification/tlsnative_tests.blood) | Trust bundle decoding and cleanup, session and BIO ownership, native buffer and error handling |
 | [SQL](../sdk/verification/sql.md) | [Blood](../sdk/verification/sql_tests.blood) | PostgreSQL, reader roles, explorer, ClickHouse, migration and recovery |
 | [ClickHouse reads](../sdk/verification/clickhouse.md) | [Blood](../sdk/verification/clickhouse_tests.blood) | Read-only streaming transport, RowBinary, typed and dynamic projections, cardinality and cancellation |
 | [Replicas](../sdk/verification/replicas.md) | [Blood](../sdk/verification/replicas_tests.blood) | Read-only routing, recovery state, eligibility, pool lifecycle and no statement replay |

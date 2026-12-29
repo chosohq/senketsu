@@ -1,0 +1,87 @@
+namespace senketsu
+
+priv const CLIENT_TLS_TEST_ROOT: str = """
+    -----BEGIN CERTIFICATE-----
+    MIIBlTCCATugAwIBAgIUEjoVcjRpuwbk3nTNSWh7UNdiZdAwCgYIKoZIzj0EAwIw
+    IDEeMBwGA1UEAwwVZGlzcG9zYWJsZS1uYXRpdmUtdGxzMB4XDTI2MTIyOTAyNDE1
+    NFoXDTI3MDExMzAyNDE1NFowIDEeMBwGA1UEAwwVZGlzcG9zYWJsZS1uYXRpdmUt
+    dGxzMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfWnEcpLBmfyEtM/kCTwRln5z
+    Iv1b0HPg9W9+w/LVoP146jAC7zRAX2/3J1Z/ayZC/+ZYzQlpmd0ehdP1ni4kAKNT
+    MFEwHQYDVR0OBBYEFGdGRpeUz82468qQg2dHOsA9HL6RMB8GA1UdIwQYMBaAFGdG
+    RpeUz82468qQg2dHOsA9HL6RMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwID
+    SAAwRQIgPnIl/nq9BenFue73Rog5txzP23D3CgGJT65uFr+uoMICIQD1RcnK3Xr8
+    +oX6hju/Ietdx32tcz26QYqAOotgznRgGg==
+    -----END CERTIFICATE-----
+    """
+
+priv fn client_tls_load(pem: str) -> bool needs { OpenSslClient } {
+    let ctx = tls_context(pem) ?? return false
+    tls_free_context(move ctx)
+    true
+}
+
+test "OpenSSL client accepts only usable PEM stores and recovers without prompting" {
+    provide { OpenSslClient } {
+        let root = CLIENT_TLS_TEST_ROOT
+        let other = "-----BEGIN OTHER-----\nYQ==\n-----END OTHER-----\n"
+        let encrypted = root.replace("MIIBlT", "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00000000000000000000000000000000\n\nMIIBlT")
+        for bad in ["", "not PEM", other.clone(), "$root\0", "$root\n$encrypted",
+            "$root\n-----BEGIN CERTIFICATE-----\n!", "$root\n-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n"] {
+            assert !client_tls_load(bad)
+            assert ClientTlsNative.last_error().to_u64() == 0
+        }
+        assert client_tls_load("$other$root\n$other$root\n")
+        assert client_tls_load(root.replace("CERTIFICATE", "X509 CERTIFICATE"))
+        assert client_tls_load(root.replace("CERTIFICATE", "TRUSTED CERTIFICATE"))
+    }
+}
+
+priv fn client_tls_start(ctx: TlsContext, host: [u8], ip: bool) -> bool needs { OpenSslClient } {
+    let session = tls_client(ctx, host, ip) ?? return false
+    defer release_session(move session)
+    tls_handshake(session) == -2
+}
+
+test "OpenSSL client admits DNS and IP names without accepting NUL or truncation" {
+    provide { OpenSslClient } {
+        let ctx = tls_context(CLIENT_TLS_TEST_ROOT)?
+        defer tls_free_context(move ctx)
+        assert !client_tls_start(ctx, "", false)
+        assert !client_tls_start(ctx, "ok.test\0.invalid", false)
+        assert !client_tls_start(ctx, [97u8; 256], false)
+        assert !client_tls_start(ctx, "api.test", true)
+        assert client_tls_start(ctx, "127.0.0.1", true)
+        assert client_tls_start(ctx, "::1", true)
+        assert client_tls_start(ctx, "api.test", false)
+    }
+}
+
+test "OpenSSL client drains a fragmented flight and rejects non-TLS input before reuse" {
+    provide { OpenSslClient } {
+        let ctx = tls_context(CLIENT_TLS_TEST_ROOT)?
+        defer tls_free_context(move ctx)
+        for _ in 0..4 {
+            let session = tls_client(ctx, "api.test", false)?
+            defer release_session(move session)
+            let buf = [0u8; 13]
+            assert tls_read(session, mut buf[..0]) == -1
+            assert tls_write(session, "") == -1 && !tls_ingest(session, "")
+            assert tls_handshake(session) == -2
+            assert tls_drain(session, mut buf[..0]) == -1
+            assert tls_drain(session, mut buf) == 13 && buf[0] == 22
+            let total: i32 = 13
+            loop {
+                let n = tls_drain(session, mut buf)
+                if n == 0 { break }
+                assert n > 0 && n <= 13
+                total += n
+            }
+            assert total > 13 && !tls_pending(session)
+            assert tls_ingest(session, "H") && tls_pending(session)
+            assert tls_handshake(session) == -2
+            assert tls_ingest(session, "TTP/1.1 200 OK\r\n\r\n")
+            assert tls_handshake(session) == -1
+        }
+        assert client_tls_start(ctx, "api.test", false)
+    }
+}
