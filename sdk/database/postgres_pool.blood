@@ -1,0 +1,261 @@
+namespace senketsu
+
+pub fn Database.executor(db: Database, max_size: u64)
+    -> senketsu.storage.postgres.Executor<senketsu.storage.postgres.DatabaseRef>
+    needs { std.sys.Env } fails { senketsu.storage.postgres.Error } {
+    let access = senketsu.storage.postgres.authority(db.name, true)?
+    let config = database_config(db) catch { e => fail senketsu.storage.postgres.config_error(e) }
+    senketsu.storage.postgres.new_executor(move access, move config, max_size, .None)?
+}
+
+pub fn DatabaseReader.executor(reader: DatabaseReader, max_size: u64)
+    -> senketsu.storage.postgres.Executor<senketsu.storage.postgres.DatabaseRef>
+    needs { std.sys.Env } fails { senketsu.storage.postgres.Error } {
+    let access = senketsu.storage.postgres.authority(reader.db.name, false)?
+    let (config, _) = reader_binding(reader) catch { e => fail senketsu.storage.postgres.config_error(e) }
+    senketsu.storage.postgres.new_executor(move access, move config, max_size, .Some(reader.primary))?
+}
+
+priv fn executor_access(name: str, write: bool) -> Option<(str, str, str)> needs { std.sys.Env } fails { pg.Error } {
+    postgres_access(name, write)?
+}
+
+priv fn postgres_profile() -> (bool, bool) needs { std.sys.Env } fails { pg.Error } {
+    validate_security() ?? fail .Config("Invalid security profile")
+    (external_security(), (std.sys.Env.var("SENKETSU_DATA_MODE") ?? "") == "managed")
+}
+
+priv fn postgres_probe(provider: bool, managed: bool) -> str {
+    if provider { database_transport_query(managed) } else { reader_admission_query() }
+}
+
+namespace senketsu.storage.postgres
+
+@derive(Copy)
+pub struct DatabaseRef {}
+@derive(Copy)
+pub struct Connection {}
+@derive(Copy)
+pub struct Transaction {}
+
+pub trait Preparable {}
+impl Preparable for Connection {}
+impl Preparable for Transaction {}
+
+pub trait CanBegin {}
+impl CanBegin for DatabaseRef {}
+impl CanBegin for Connection {}
+
+priv linear struct Pool {
+    config: pg.Config,
+    primary: Option<bool>,
+    profile: (bool, bool),
+    slots: Shared<Mutex<pool.Pool<Session>>>,
+}
+
+priv linear struct Lease {
+    session: Session,
+    ticket: pool.LeaseTicket,
+    slots: Shared<Mutex<pool.Pool<Session>>>,
+}
+
+priv linear struct Pin {
+    lease: Option<Lease>,
+    transaction: bool = false,
+    closed: bool = false,
+}
+
+priv linear enum Target {
+    Pool(Pool),
+    Pinned { slot: Shared<Mutex<Pin>>, transaction: bool },
+}
+
+@derive(Eq)
+priv struct Authority {
+    name: str,
+    write: bool,
+    identity: Option<(str, str, str)>,
+    worker: Option<str>,
+}
+
+priv fn authority(name: str, write: bool) -> Authority needs { std.sys.Env } fails { Error } {
+    let identity = senketsu.executor_access(name, write) ?? fail .Other("PostgreSQL access not granted to this service")
+    Authority { name: name.clone(), write, identity, worker: std.sys.Env.var("SENKETSU_WORKER") }
+}
+
+pub linear struct Executor<T> {
+    priv kind: T,
+    priv target: Target,
+    priv owner: str,
+    priv read_only: bool,
+    priv access: Authority,
+}
+
+priv linear struct Loan {
+    lease: Lease,
+    slot: Option<Shared<Mutex<Pin>>>,
+}
+
+priv fn config_error(e: pg.Error) -> Error {
+    if e is .Config(reason) { return connection_error(reason) }
+    client_error(e)
+}
+
+priv fn new_executor(move access: Authority, move config: pg.Config, max_size: u64, primary: Option<bool>)
+    -> Executor<DatabaseRef> needs { std.sys.Env } fails { Error } {
+    let profile = senketsu.postgres_profile() catch { e => fail config_error(e) }
+    let (external, _) = profile
+    if !external && config.options.is_empty() { config.options = "-c statement_timeout=15000 -c lock_timeout=5000" }
+    let slots = pool.Pool.new<Session>(pool.Config { max_size }) ?? fail .Other("invalid PostgreSQL pool size")
+    let p = Pool { config: move config, primary, profile, slots: Shared.new_mutex(move slots) }
+    Executor { kind: DatabaseRef {}, target: .Pool(move p), owner: "", read_only: primary.is_some(), access }
+}
+
+priv fn check_session(mut s: Session, query: str, params: [pg.Param]) -> str needs { IO } fails { Error } {
+    let fields = start_query(mut s, "", .Query(query.clone()), params, false)?
+    let .Data(row) = read_step(mut s, fields.len())? else { fail .Other("PostgreSQL session not verified") }
+    if row.len() != 1 || !(read_step(mut s, fields.len())? is .Done(_)) || s.status != .Idle {
+        fail .Other("unexpected PostgreSQL session evidence")
+    }
+    let .Some(bytes) = row[0] else { fail .Other("missing PostgreSQL session evidence") }
+    std.bytes.to_str(bytes) ?? fail .Other("invalid PostgreSQL session evidence")
+}
+
+priv fn admit(p: Pool, move existing: Option<Session>) -> Session needs { Connect } fails { Error } {
+    let session = match move existing {
+        .Some(idle) => move idle,
+        .None => connect(p.config)?,
+    }
+    errdefer disconnect(move session)
+    let (external, managed) = p.profile
+    if external {
+        let _ = check_session(mut session, senketsu.postgres_probe(true, managed), [])?
+    }
+    if p.primary is .Some(primary) {
+        let state = check_session(mut session, senketsu.postgres_probe(false, false),
+            [pg.Param.text(p.config.user), pg.Param.text(p.config.database)])?
+        if state != "f" && (primary || state != "t") { fail .Other("PostgreSQL reader requires a primary") }
+    }
+    move session
+}
+
+priv fn checkout(p: Pool) -> Lease needs { Connect } fails { Error } {
+    let profile = senketsu.postgres_profile() catch { e => fail config_error(e) }
+    if profile != p.profile { fail .Other("PostgreSQL pool security profile changed") }
+    let now = std.sys.Clock.now()
+    let (result, retired) = p.slots.with_mutex() { mut slots => (try slots.acquire(now), slots.drain_retired()) }
+    for old in move retired { disconnect(move old) }
+    let (existing, ticket) = match move result {
+        .Err(.Full) => fail connection_error("timed out waiting for a connection"),
+        .Err(_) => fail connection_error("the connection is closed"),
+        .Ok(.Reused { value, ticket }) => (Option<Session>.Some(move value), move ticket),
+        .Ok(.Create { ticket }) => (Option<Session>.None, move ticket),
+    }
+    let session = admit(p, move existing) catch { e => {
+        p.slots.with_mutex() { mut slots => slots.discard(move ticket) }
+        fail e
+    } }
+    Lease { session: move session, ticket: move ticket, slots: p.slots.share() }
+}
+
+priv fn release_pool(move slots: Shared<Mutex<pool.Pool<Session>>>) needs { IO } {
+    Shared.release_mutex_with(move slots) { move pool =>
+        for idle in move pool.into_idle() { disconnect(move idle) }
+    }
+}
+
+priv fn release_lease(move lease: Lease) needs { IO } {
+    let Lease { session, ticket, slots } = move lease
+    let healthy = session.ready && session.status == .Idle
+    if healthy {
+        healthy = (try simple(mut session, "DISCARD ALL", false)).is_ok() && session.status == .Idle
+    }
+    let now = std.sys.Clock.now()
+    let retired = slots.with_mutex() { mut pool =>
+        pool.release_if_healthy(move ticket, move session, healthy, now)
+    }
+    if move retired is .Some(old) { disconnect(move old) }
+    release_pool(move slots)
+}
+
+priv fn release_pin(move slot: Shared<Mutex<Pin>>) needs { IO } {
+    Shared.release_mutex_with(move slot) { move pin =>
+        let Pin { lease, .. } = move pin
+        if move lease is .Some(active) { release_lease(move active) }
+    }
+}
+
+priv fn borrow_session<T>(db: Executor<T>) -> Loan needs { Connect } fails { Error } {
+    if authority(db.access.name, db.access.write)? != db.access { fail .Other("PostgreSQL service identity changed") }
+    match db.target {
+        .Pool(p) => Loan { lease: checkout(p)?, slot: .None },
+        .Pinned { slot, transaction } => {
+            let result: Result<Lease, Error> = slot.with_mutex() { mut pin =>
+                if pin.closed { .Err(connection_error("the connection is closed")) }
+                else if pin.transaction != transaction { .Err(.Other("PostgreSQL connection belongs to a transaction")) }
+                else {
+                    match move std.mem.replace(mut pin.lease, .None) {
+                        .None => .Err(.Other("PostgreSQL connection has an active query")),
+                        .Some(lease) => .Ok(move lease),
+                    }
+                }
+            }
+            match move result {
+                .Ok(lease) => Loan { lease: move lease, slot: .Some(slot.share()) },
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+priv fn finish(move loan: Loan) needs { IO } {
+    let Loan { lease, slot } = move loan
+    let .Some(pin) = move slot else { release_lease(move lease); return }
+    let dropped: Option<Lease> = pin.with_mutex() { mut state =>
+        if state.closed || !lease.session.ready {
+            state.closed = true
+            .Some(move lease)
+        } else {
+            std.mem.replace(mut state.lease, .Some(move lease))
+        }
+    }
+    if move dropped is .Some(lost) { release_lease(move lost) }
+    release_pin(move pin)
+}
+
+pub fn Executor.stats(db: Executor<DatabaseRef>) -> pool.Stats {
+    let .Pool(p) = db.target else {
+        return pool.Stats { idle: 0, in_use: 0, max_size: 0, hits: 0, misses: 0,
+            evicted_idle: 0, evicted_lifetime: 0, invalidated: 0, rejected_full: 0 }
+    }
+    p.slots.with_mutex() { mut slots => slots.stats() }
+}
+
+pub fn Executor.acquire(db: Executor<DatabaseRef>) -> Executor<Connection> needs { Connect } fails { Error } {
+    if authority(db.access.name, db.access.write)? != db.access { fail .Other("PostgreSQL service identity changed") }
+    let .Pool(p) = db.target else { fail .Other("expected a PostgreSQL pool") }
+    let id = std.sys.Random.bytes(16) ?? fail .Other("could not identify PostgreSQL connection")
+    if id.len() != 16 { fail .Other("invalid PostgreSQL connection id") }
+    let slot = Shared.new_mutex(Pin { lease: .Some(checkout(p)?) })
+    Executor { kind: Connection {}, target: .Pinned { slot: move slot, transaction: false },
+        owner: std.enc.hex_str(id), read_only: db.read_only, access: db.access.clone() }
+}
+
+pub fn Executor.is_closed<T: Preparable>(db: Executor<T>) -> bool {
+    let .Pinned { slot, .. } = db.target else { return true }
+    slot.with_mutex() { mut pin => pin.closed }
+}
+
+pub fn Executor.close<T>(move db: Executor<T>) needs { IO } {
+    let Executor { target, .. } = move db
+    match move target {
+        .Pool(p) => {
+            let Pool { slots, .. } = move p
+            release_pool(move slots)
+        },
+        .Pinned { slot, transaction } => {
+            if transaction { end_transaction(slot, false) ?? () }
+            release_pin(move slot)
+        },
+    }
+}

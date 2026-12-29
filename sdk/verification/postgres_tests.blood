@@ -1,0 +1,535 @@
+namespace senketsu.storage.postgres
+
+priv fn pg_frame_check(i: u64) -> bool {
+    let lengths = [0u32, 1, 3, 4, 5, 67_108_864, 67_108_865, 0xffffffff]
+    let head: Vec<u8> = ['D']
+    head.push_u32_be(lengths[i % 8])
+    let size = try frame_size(head.view_of()[0..i / 8])
+    if i / 8 < 5 || i % 8 < 3 || i % 8 > 5 { return size.is_err() }
+    size is .Ok(n) && n == lengths[i % 8].to_u64() + 1
+}
+
+priv fn pg_diagnostic_check(i: u64) -> bool {
+    let body: Vec<u8> = []
+    body.push_str("Slocal\0VERROR\0C23505\0Mduplicate\0")
+    let labels = ["Ddetail", "Hhint", "sschema", "ttable", "ccolumn", "ddomain", "nconstraint", "P12"]
+    for n in 0..8 {
+        if i & (1u64 << n) != 0 { body.push_str(labels[n]); body.push_byte(0) }
+    }
+    body.push_byte(0)
+    let .Report(db) = decode_frame('E', body) ?? return false else { return false }
+    let details = [db.detail(), db.hint(), db.schema_name(), db.table_name(), db.column_name(),
+        db.data_type_name(), db.constraint_name()]
+    for n in 0..7 {
+        if i & (1u64 << n) == 0 {
+            if details[n].is_some() { return false }
+        } else if details[n] != .Some(labels[n][1..].clone()) { return false }
+    }
+    db.sql_state == "23505" && db.code == .UniqueViolation && db.severity == "ERROR" && db.message == "duplicate" &&
+        db.details.view().position == (if i < 128 { .None } else { .Some(12) }) &&
+        "$db" == "ERROR: duplicate (Code unique_violation: SQLSTATE 23505)"
+}
+
+priv fn pg_packet_check(i: u64) -> bool {
+    let typed = i % 2 == 1
+    let query = r"SELECT $1"
+    let p = pg.Param.ext(if i / 2 == 1 { 0 } else { pg.INT4 }, i >= 4,
+        if i >= 6 { .None } else { .Some(std.bytes.of_str("bound")) })
+    let bytes = query_packet("", .Query(query.clone()), [p.clone()], typed) ?? return i == 3
+    if i == 3 { return false }
+    let pos: u64 = 0
+    let tags: [u8; 5] = ['P', 'B', 'D', 'E', 'S']
+    for expected in tags {
+        if pos + 5 > bytes.len() || bytes[pos] != expected { return false }
+        let len = std.bytes.load_u32_be(bytes, pos + 1).to_u64()
+        if len < 4 || pos + 1 + len > bytes.len() { return false }
+        if expected == 'P' {
+            if len != 4 + query.len() + 8 || (std.bytes.to_str(bytes.view_of()[pos+6..pos+6+query.len()]) ?? "") != query {
+                return false
+            }
+            if std.bytes.load_u32_be(bytes, pos + len - 3) != p.oid { return false }
+        }
+        if expected == 'E' && (len != 9 || std.bytes.load_u32_be(bytes, pos + 6) != 0) { return false }
+        pos += 1 + len
+    }
+    pos == bytes.len()
+}
+
+priv fn pg_stmt_check(i: u64) -> bool {
+    let owner = ["", "a", "b"][i % 3]
+    let stmt = Statement { name: "senketsu_1", owner: "a", types: [pg.INT4], fields: [] }
+    let params: Vec<pg.Param> = []
+    for _ in 0..i / 3 % 3 { params.push(pg.Param.ext(if i < 9 { pg.INT4 } else { pg.TEXT }, false, .None)) }
+    let packet = query_packet(owner, .Prepared(move stmt), params, false) ?? return i != 4
+    i == 4 && packet[0] == 'B'
+}
+
+priv fn pg_types_check(i: u64) -> bool {
+    let body: Vec<u8> = []
+    body.push_u16_be((i / 3).to_u16())
+    for n in 0..i % 3 { body.push_u32_be(if n == 0 { pg.INT4 } else { pg.TEXT }) }
+    let msg = decode_frame('t', body) ?? return i % 3 != i / 3
+    let .Parameters(types) = msg else { return false }
+    types.len() == i / 3 && types.len() == i % 3 && (types.is_empty() || types[0] == pg.INT4) &&
+        (types.len() < 2 || types[1] == pg.TEXT)
+}
+
+priv fn pg_count_check(i: u64) -> bool {
+    let tags = ["SELECT 7", "UPDATE 3", "INSERT 0 1", "DELETE 0", "MERGE 1", "CREATE TABLE", "", "UPDATE bad",
+        "UPDATE 18446744073709551615", "UPDATE 18446744073709551616"]
+    let counts = [7u64, 3, 1, 0, 1, 0, 0, 0, std.u64.MAX, 0]
+    command_count(tags[i]) == counts[i]
+}
+
+priv fn pg_tx_check(i: u64) -> bool {
+    let isolation: [Option<pg.Isolation>; 5] = [.None, .Some(.ReadUncommitted), .Some(.ReadCommitted),
+        .Some(.RepeatableRead), .Some(.Serializable)]
+    let flags: [Option<bool>; 3] = [.None, .Some(false), .Some(true)]
+    let ro = i % 2 == 1
+    let r = i / 2 % 3
+    let d = i / 6 % 3
+    let level = i / 18
+    let q = begin_sql(TransactionOptions { read_only: flags[r], deferrable: flags[d], isolation: isolation[level] }, ro)
+        ?? return ro && r == 1
+    if ro && r == 1 { return false }
+    let prefix = ["BEGIN", "BEGIN ISOLATION LEVEL READ UNCOMMITTED", "BEGIN ISOLATION LEVEL READ COMMITTED",
+        "BEGIN ISOLATION LEVEL REPEATABLE READ", "BEGIN ISOLATION LEVEL SERIALIZABLE"]
+    let access = if ro || r == 2 { " READ ONLY" } else if r == 1 { " READ WRITE" } else { "" }
+    let deferment = ["", " NOT DEFERRABLE", " DEFERRABLE"]
+    q == "${prefix[level]}$access${deferment[d]}"
+}
+
+namespace senketsu
+
+priv fn postgres_states(i: u64) -> Observation {
+    let states = ["XX000", "23502", "23503", "23505", "23514", "23P01", "25P02", "40P01", "53300",
+        "40001", "25006", "55P03", "57014", "08001", "08P01", "08000", "08006", "", "08", "080001", "23500", "42501"]
+    let expected = ["other", "not_null_violation", "foreign_key_violation", "unique_violation", "check_violation",
+        "exclude_violation", "transaction_failed", "deadlock_detected", "too_many_connections", "serialization_failure",
+        "read_only_transaction", "lock_not_available", "query_canceled", "connection_failure"]
+    let index = if i < 14 { i } else if i < 17 { 13 } else { 0 }
+    let code = senketsu.storage.postgres.ErrorCode.from_sqlstate(states[i])
+    observe(code == senketsu.storage.postgres.ErrorCode.all()[index] && "$code" == expected[index], index == 0)
+}
+
+priv fn postgres_origin(i: u64) -> Observation {
+    let errors: Vec<pg.Error> = [.Server(.{ severity: "PANIC", code: "XX000", message: "panic" }), .Closed,
+        .Io("io"), .Tls("tls"), .Config("config"), .Codec("codec"), .Unsupported("feature"), .Protocol("wire"), .Auth("auth")]
+    let result = QueryError.Postgres(errors[i].clone()).database_error()
+    let ok = if i == 0 { result is .Some(e) && e.severity == "PANIC" && e.code == .Other && e.sql_state == "XX000" }
+        else if i < 4 { result is .Some(e) && e.severity == "ERROR" && e.sql_state == "08001" && e.code == .ConnectionFailure }
+        else { result.is_none() }
+    observe(ok, i >= 4)
+}
+
+priv fn postgres_diagnostics(i: u64) -> Observation {
+    observe(senketsu.storage.postgres.pg_diagnostic_check(i), i < 255)
+}
+
+priv fn postgres_headers(i: u64) -> Observation {
+    observe(senketsu.storage.postgres.pg_frame_check(i), i < 40 || i % 8 < 3 || i % 8 > 5)
+}
+
+priv fn postgres_packets(i: u64) -> Observation {
+    observe(senketsu.storage.postgres.pg_packet_check(i), i == 3)
+}
+
+priv fn postgres_owner(i: u64) -> Observation {
+    observe(senketsu.storage.postgres.pg_stmt_check(i), i != 4)
+}
+
+priv fn postgres_types(i: u64) -> Observation {
+    observe(senketsu.storage.postgres.pg_types_check(i), i % 3 != i / 3)
+}
+
+priv fn postgres_count(i: u64) -> Observation {
+    observe(senketsu.storage.postgres.pg_count_check(i), i == 6 || i == 7 || i == 9)
+}
+
+priv fn postgres_options(i: u64) -> Observation {
+    observe(senketsu.storage.postgres.pg_tx_check(i), i % 6 == 3)
+}
+
+test "proof postgres-states" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("postgres-states", 22, postgres_states)
+        assert_inputs("postgres-origin", 9, postgres_origin)
+        assert_inputs("postgres-diagnostics", 256, postgres_diagnostics)
+        assert_inputs("postgres-headers", 48, postgres_headers)
+        assert_inputs("postgres-packets", 8, postgres_packets)
+        assert_inputs("postgres-owner", 18, postgres_owner)
+        assert_inputs("postgres-types", 9, postgres_types)
+        assert_inputs("postgres-count", 10, postgres_count)
+        assert_inputs("postgres-options", 90, postgres_options)
+    }
+}
+
+priv fn postgres_native_names(i: u64) -> Observation {
+    let names = ["a", "book-store", "book_store", "x--_1", "x".repeat(63), "x".repeat(64), "2", "-", "-x", "x-",
+        "x_", "x.y", "aé", "encore_test", "encore-test", "senketsu-internal", "x y", ""]
+    let name = names[i % 18]
+    let db = Database.named(name)
+    let expected = ["", "_READ_", "_PRIMARY_"]
+    let result = match i / 18 {
+        0 => try db.env_key(true),
+        1 => try db.read().env_key(true),
+        _ => try db.read_primary().env_key(true),
+    }
+    let bad = i % 18 >= 5
+    let key = "SENKETSU_DB_${expected[i / 18]}${std.text.ascii_upper_str(name).replace("-", "_")}"
+    observe(if bad { result.is_err() } else { result is .Ok(s) && s == key && db.name == name }, bad)
+}
+
+priv fn postgres_binding_input(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let write = i % 2 == 1
+        let mode = i / 2
+        let key = "SENKETSU_POSTGRES_BINDING"
+        if mode != 0 && mode != 2 { pg_test_identity() }
+        let action = if write { "write" } else { "read" }
+        let base = pg_test_projection("book-store", action)
+        let grant = std.json.encode(PostgresGrant { kind: "database", name: "book-store", action: action.clone() })
+        let raw = match mode {
+            0 | 1 => "",
+            2 | 3 | 4 => base.clone(),
+            5 => pg_test_projection("book_store", action),
+            6 => pg_test_projection("book-store", if write { "read" } else { "write" }),
+            7 => pg_test_projection("book-store", "admin"),
+            8 => base.replace("catalog-1", "stale"),
+            9 => base.replace("library", "outside"),
+            10 => base.replace("\"catalog\"", "\"books\""),
+            11 => base.replace("\"worker\":\"\"", "\"worker\":\"mail\""),
+            12 => base.replace(grant, ""),
+            13 => base.replace(grant, "$grant,$grant"),
+            14 => base.replace("database", "cache"),
+            15 => base.replace("\"kind\"", "\"extra\":1,\"kind\""),
+            16 => base.replace("\"grants\"", "\"grants\":[],\"grants\""),
+            17 => base.replace(grant, "$grant,${grant.replace("book-store", "book_store")}"),
+            18 => base.replace("\"worker\":\"\"", "\"worker\":\"mail\""),
+            19 => base.replace("\"worker\":\"\",", ""),
+            20 => "{",
+            _ => base.replace(grant, "$grant,${grant.replace(action, if write { "read" } else { "write" })}"),
+        }
+        if mode >= 2 { std.sys.Env.Test.set(key, raw) }
+        if mode == 4 || mode == 18 { std.sys.Env.Test.set("SENKETSU_WORKER", "mail") }
+        let result = try postgres_access("book-store", write)
+        let allowed = mode == 3 || mode == 18 || mode == 21
+        let correct = if mode == 0 { result is .Ok(.None) }
+            else if allowed { result is .Ok(.Some(id)) && id == ("library", "catalog", "catalog-1") }
+            else { result is .Err(.Config(_)) }
+        observe(correct, mode != 0 && !allowed)
+    }
+}
+
+priv fn postgres_mounted(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let write = i % 2 == 1
+        let action = if write { "write" } else { "read" }
+        let mode = i / 2
+        pg_test_identity()
+        std.sys.Env.Test.set("SENKETSU_POSTGRES_BINDING", pg_test_projection("books", action))
+        let grants = Map.new<str, Vec<WorkloadGrant>>()
+        grants.insert("catalog", [WorkloadGrant { kind: "database", name: if mode == 2 { "other" } else { "books" },
+            action: if mode == 3 { if write { "read" } else { "write" } } else { action.clone() } }])
+        let workload = Workload {
+            metadata: .{ app: if mode == 4 { "other" } else { "library" }, workload: "main", target: "self-hosted",
+                environment: .{ name: "development", type: "development" } },
+            hosted_services: [if mode == 1 { "other" } else { "catalog" }], hosted_workers: [], hosted_gateways: [],
+            service_grants: grants, service_discovery: Map.new(), colocated: [],
+        }
+        std.sys.Env.Test.set("SENKETSU_RUNTIME_SCOPE", if mode == 5 { "invalid" } else { std.json.encode(workload) })
+        observe((try postgres_access("books", write)).is_ok() == (mode == 0), mode != 0)
+    }
+}
+
+test "proof postgres-native-names" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("postgres-native-names", 54, postgres_native_names)
+        assert_inputs("postgres-binding", 44, postgres_binding_input)
+        assert_inputs("postgres-mounted", 12, postgres_mounted)
+    }
+}
+
+priv shareable service PgTrace {
+    fn note(event: str)
+    fn events() -> str
+}
+
+priv layer PgTraceStore: PgTrace {
+    let log: Mutex<str> = Mutex.new("")
+    fn note(event: str) { log.with { mut t => t.push(event) } }
+    fn events() -> str { log.with { t => t.clone() } }
+}
+
+priv fn pg_script(mode: u64, count: u64) -> Vec<u8> {
+    let reply: Vec<u8> = []
+    if mode == 7 { sql_fail(mut reply, "53300", 'I'); return reply }
+    if mode != 8 { sql_frame(mut reply, 'R', [0,0,0,0]) }
+    sql_frame(mut reply, 'Z', ['I'])
+    if mode >= 11 {
+        let evidence: Option<str> = match mode { 12 => .Some("t"), 13 => .None, 14 => .Some("bad"), _ => .Some("f") }
+        sql_rows(mut reply, "pg_is_in_recovery", pg.BOOL, evidence, if mode == 15 { 0 } else if mode == 16 { 2 } else { 1 }, 'I')
+    }
+    if mode == 6 { sql_fail(mut reply, "42601", 'I') }
+    else {
+        let rows: Vec<u8> = []
+        sql_rows(mut rows, "id", pg.INT4, .Some(if mode == 5 { "bad" } else { "7" }), count, 'I')
+        let suffix: Vec<u8> = []
+        sql_done(mut suffix, "SELECT $count", 'I')
+        reply.push_bytes(rows.view_of()[..rows.len()-suffix.len()])
+        if mode == 1 {
+            sql_fail(mut reply, "23505", 'I')
+        } else if mode == 2 {
+            sql_frame(mut reply, 'C', "UPDATE 42\0")
+        } else if mode == 3 {
+            sql_frame(mut reply, 'D', [0,0])
+        } else {
+            sql_done(mut reply, "UPDATE 42", if mode == 9 { 'T' } else { 'I' })
+        }
+    }
+    if mode == 10 { sql_fail(mut reply, "42501", 'I') }
+    else if mode != 2 && mode != 3 { sql_done(mut reply, "DISCARD ALL", 'I') }
+    reply
+}
+
+priv layer PgPeer(mode: u64, count: u64): std.sys.Net needs { std.sys.Net, PgTrace } {
+    let peer: Mutex<Option<std.os.Fd>> = Mutex.new(Option<std.os.Fd>.None)
+    defer replica_close_peer(move peer)
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let listener = std.sys.Net.listen(addr, .{ backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(addr, timeout)?
+        errdefer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener)?
+        errdefer std.sys.Net.close_quiet(move server)
+        std.sys.Net.send(server, pg_script(mode, count))?
+        std.sys.Net.shutdown_write(server)?
+        peer.with { mut slot =>
+            if move std.mem.replace(mut slot, .Some(move server)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        }
+        PgTrace.note("D")
+        move client
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if from == 0 && tx.len() > 0 {
+            let b = tx.view_of()
+            if b[0] == 'P' { PgTrace.note("E") }
+            else if b[0] == 'Q' { PgTrace.note("R") }
+            else { PgTrace.note("S") }
+        }
+        n
+    }
+    ..
+}
+
+priv fn postgres_run(mode: u64, count: u64, typed: bool) -> bool
+    needs { senketsu.storage.postgres.Connect } fails { senketsu.storage.postgres.Error } {
+    let pool = Database.named("books").executor(1)?
+    defer pool.close()
+    let text = r"UPDATE books SET value=$1 RETURNING id"
+    let held = if typed {
+        try pool.query_typed_raw(text, [pg.Param.ext(pg.INT4, false, .Some(std.bytes.of_str("1")))])
+    } else { try pool.query_raw(text, [pg.Param.text("1")]) }
+    let rows = match move held {
+        .Err(err) => {
+            if pool.stats().in_use != 0 { return false }
+            return match mode {
+                6 => err is .Database(e) && e.sql_state == "42601" && pool.stats().idle == 1,
+                7 => err is .Database(e) && e.code == .TooManyConnections && pool.stats().invalidated == 1,
+                8 => err is .Other(_) && pool.stats().invalidated == 1,
+                _ => false,
+            }
+        },
+        .Ok(rows) => move rows,
+    }
+    {
+        defer rows.close()
+        if pool.stats().in_use != 1 || rows.rows_affected().is_some() { return false }
+        if (try pool.execute("SELECT 1", [])).is_ok() { return false }
+        for n in 0..count {
+            let .Some(row) = rows.next()? else { return false }
+            let value = try row.try_get<i64>("id")
+            if mode == 5 {
+                if !(value is .Err(.Other(_))) { return false }
+            } else if !(value is .Ok(7)) { return false }
+            if rows.rows_affected().is_some() || pool.stats().in_use != 1 { return false }
+        }
+        if mode != 4 {
+            let end = try rows.next()
+            let correct = match mode {
+                1 => end is .Err(.Database(e)) && e.code == .UniqueViolation,
+                2 => end is .Err(.Database(e)) && e.code == .ConnectionFailure,
+                3 => end is .Err(.Other(_)),
+                _ => end is .Ok(.None),
+            }
+            if !correct || rows.next()?.is_some() || pool.stats().in_use != 0 { return false }
+            let expected: Option<u64> = if mode >= 1 && mode <= 3 { .None } else { .Some(42) }
+            if rows.rows_affected() != expected { return false }
+        }
+    }
+    let discarded = mode == 2 || mode == 3 || mode == 4 || mode >= 9
+    let stats = pool.stats()
+    stats.in_use == 0 && stats.invalidated == (if discarded { 1 } else { 0 }) &&
+        stats.idle == (if discarded { 0 } else { 1 }) && stats.rejected_full == 1
+}
+
+priv fn postgres_peer(mode: u64, count: u64, typed: bool) -> bool
+    needs { senketsu.storage.postgres.Connect, PgTrace } {
+    provide { PgPeer(mode, count) } { postgres_run(mode, count, typed) ?? false }
+}
+
+priv fn postgres_exchange(mode: u64, i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, PgTraceStore } {
+        std.sys.Env.Test.set("SENKETSU_DB_BOOKS", "postgres://owner@127.0.0.1:6400/db?sslmode=disable")
+        let count = i / 2 % 3
+        let valid = postgres_peer(mode, count, i % 2 == 1)
+        let events = match mode { 7 | 8 => "DS", 2 | 3 | 4 | 9 => "DSE", _ => "DSER" }
+        observe(valid && PgTrace.events() == events && std.sim.NetCtrl.open_socket_count() == 0, mode != 0)
+    }
+}
+
+priv fn postgres_rows(i: u64) -> Observation { postgres_exchange(i / 6, i) }
+priv fn postgres_release(i: u64) -> Observation { postgres_exchange([0u64,4,9,10][i / 6], i) }
+priv fn postgres_startup(i: u64) -> Observation { postgres_exchange([0u64,6,7,8][i / 6], i) }
+
+priv fn pg_api_case(op: u64, mode: u64, count: u64) -> bool
+    needs { senketsu.storage.postgres.Connect, PgTrace } fails { senketsu.storage.postgres.Error } {
+    provide { PgPeer(mode, count) } {
+        let db = Database.named("books")
+        let pool = match op {
+            4 => db.read().executor(1)?,
+            5 => db.read_primary().executor(1)?,
+            _ => db.executor(1)?,
+        }
+        defer pool.close()
+        let text = "UPDATE books SET n=n+1 RETURNING id"
+        let success = match op {
+            0 => {
+                let rows = try pool.query_one(text, [])
+                if mode == 1 { rows is .Err(.Database(_)) }
+                else if count == 0 { rows is .Err(.NoRows) }
+                else if count > 1 { rows is .Err(.TooManyRows) }
+                else { rows is .Ok(row) && row.try_get_at<i64>(0)? == 7 }
+            },
+            1 => {
+                let rows = try pool.query_opt(text, [])
+                if mode == 1 { rows is .Err(.Database(_)) }
+                else if count == 0 { rows is .Ok(.None) }
+                else if count > 1 { rows is .Err(.TooManyRows) }
+                else { rows is .Ok(.Some(row)) && row.try_get_at<i64>(0)? == 7 }
+            },
+            2 | 3 => {
+                let result = if op == 2 { try pool.execute(text, []) } else { try pool.execute_raw(text, []) }
+                if mode == 1 { result is .Err(.Database(_)) } else { result is .Ok(42) }
+            },
+            _ => {
+                let result = try pool.query("SELECT id FROM books", [])
+                if mode == 11 || mode == 12 && op == 4 { result is .Ok(rows) && rows.len() == count && PgTrace.events() == "DSEER" }
+                else { result.is_err() && PgTrace.events() == "DSE" && pool.stats().invalidated == 1 }
+            },
+        }
+        success && pool.stats().in_use == 0 && (op >= 4 || PgTrace.events() == "DSER")
+    }
+}
+
+priv fn pg_api(op: u64, mode: u64, count: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, PgTraceStore } {
+        std.sys.Env.Test.set("SENKETSU_DB_BOOKS", "postgres://owner@127.0.0.1:6400/db?sslmode=disable")
+        std.sys.Env.Test.set("SENKETSU_DB__READ_BOOKS", "postgres://reader@127.0.0.1:6400/db?sslmode=disable")
+        std.sys.Env.Test.set("SENKETSU_DB__PRIMARY_BOOKS", "postgres://primary@127.0.0.1:6400/db?sslmode=disable")
+        let valid = pg_api_case(op, mode, count) ?? false
+        let bad = mode == 1 || op < 2 && count != 1 || mode > 12 || mode == 12 && op == 5
+        observe(valid && std.sim.NetCtrl.open_socket_count() == 0, bad)
+    }
+}
+
+priv fn postgres_cardinality(i: u64) -> Observation { pg_api(i % 2, i / 6, i / 2 % 3) }
+priv fn postgres_execution(i: u64) -> Observation { pg_api(2 + i % 2, i / 6, i / 2 % 3) }
+priv fn postgres_reader(i: u64) -> Observation { pg_api(4 + i % 2, 11 + i / 6, i / 2 % 3) }
+
+test "proof postgres-rows" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("postgres-rows", 36, postgres_rows)
+        assert_inputs("postgres-release", 24, postgres_release)
+        assert_inputs("postgres-startup", 24, postgres_startup)
+        assert_inputs("postgres-cardinality", 12, postgres_cardinality)
+        assert_inputs("postgres-execution", 12, postgres_execution)
+        assert_inputs("postgres-reader", 36, postgres_reader)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum PgPhase { Idle, Transaction, Streaming, Failed, Complete, Closed }
+
+@derive(Copy, Eq, Hash)
+priv struct PgHistory {
+    phase: PgPhase = .Idle,
+    staged: u64 = 0,
+    rows: u64 = 0,
+    count: Option<u64> = .None,
+    durable: u64 = 0,
+    denied: bool = false,
+}
+
+@derive(Copy)
+priv enum PgEvent { Begin, Write, Row, Eof, Error, Commit, Rollback, Drop, Revoke }
+
+@derive(Copy)
+priv struct PgAtomic {}
+
+impl SafetyRule<PgHistory, PgEvent> for PgAtomic {
+    fn init(_m: Self, mut out: Vec<PgHistory>) { out.push(PgHistory {}) }
+    fn actions(_m: Self, s: PgHistory, mut out: Vec<PgEvent>) {
+        if s.phase == .Closed { return }
+        out.push(.Drop)
+        if !s.denied { out.push(.Revoke) }
+        match s.phase {
+            .Idle => out.push(.Begin),
+            .Transaction => { out.push(.Write); out.push(.Rollback) },
+            .Streaming => {
+                if s.rows < 2 { out.push(.Row) } else { out.push(.Eof) }
+                out.push(.Error)
+                out.push(.Commit)
+            },
+            .Failed | .Complete => { out.push(.Commit); out.push(.Rollback) },
+            .Closed => (),
+        }
+    }
+    fn step(_m: Self, s: PgHistory, event: PgEvent) -> Option<PgHistory> {
+        let next = s
+        match event {
+            .Begin => next.phase = if s.denied { .Closed } else { .Transaction },
+            .Write => {
+                if s.denied { next.phase = .Closed }
+                else { next.phase = .Streaming; next.staged += 2 }
+            },
+            .Row => next.rows += 1,
+            .Eof => { next.phase = .Complete; next.count = .Some(2) },
+            .Error => next.phase = .Failed,
+            .Commit => {
+                if s.phase == .Complete && !s.denied { next.durable = s.staged }
+                next.phase = .Closed
+            },
+            .Rollback | .Drop => next.phase = .Closed,
+            .Revoke => next.denied = true,
+        }
+        if next.phase == .Closed { next.staged = 0 }
+        .Some(next)
+    }
+    fn audit(_m: Self, s: PgHistory) -> Observation {
+        if s.staged > 2 || s.rows > 2 || s.count.is_some() && (s.rows != 2 || s.phase != .Complete && s.phase != .Closed) {
+            return .Violation
+        }
+        if s.phase != .Closed { return if s.durable == 0 { .Pending } else { .Violation } }
+        observe(s.staged == 0 && (s.durable == 0 || s.durable == 2 && s.count == .Some(2) && !s.denied), s.durable == 0)
+    }
+}
+
+test "proof postgres-atomic" {
+    provide { std.sys.SystemStdio } {
+        assert_rule<PgAtomic, PgHistory, PgEvent>("postgres-atomic", PgAtomic {})
+    }
+}

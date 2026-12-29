@@ -1,6 +1,8 @@
 # PostgreSQL
 
-Set `SENKETSU_DB_ORDERS` to a PostgreSQL URL for an existing database. Resource names use lowercase ASCII letters, digits and underscores, start with a letter, end with a letter or digit, and have at most 63 bytes. `db.env_key()?` returns the environment key, never its value.
+For standalone use, set `SENKETSU_DB_ORDERS` to a PostgreSQL URL for an existing database. Standalone resource names use lowercase ASCII letters, digits and underscores, start with a letter, end with a letter or digit, and have at most 63 bytes. `db.env_key()?` returns the environment key, never its value. The native launcher projection also accepts interior hyphens; `db.env_key(true)?` projects them to underscores only in endpoint keys. Grants match the exact logical name. A launcher must reject collisions before provisioning.
+
+Use the [PostgreSQL executor](EXECUTOR.md) for parameterized statements, `UPDATE … RETURNING` streams, transaction-scoped queries and structured SQLSTATE errors. The existing raw connection and `sql.pg` APIs below remain available.
 
 See [readers](READERS.md) for separate read-only identities, primary-only reads and [opt-in replica failover](READERS.md#replica-routing). Writer bindings never participate in reader failover.
 

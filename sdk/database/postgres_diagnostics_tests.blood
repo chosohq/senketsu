@@ -1,0 +1,194 @@
+namespace senketsu.storage.postgres
+
+priv fn reported<T>(db: Executor<T>, query: str, state: str, code: ErrorCode)
+    -> DatabaseError needs { Connect, std.r#test.Asserts } fails { Error } {
+    let .Err(error) = try db.execute(query, []) else { fail .Other("expected PostgreSQL failure") }
+    let .Some(detail) = error.database_error() else { fail error }
+    assert detail.code == code && detail.sql_state == state && detail.severity == "ERROR"
+    assert detail.code == ErrorCode.from_sqlstate(state)
+    assert !detail.message.is_empty() && detail == detail.clone()
+    assert "$error".contains("(Code ${code.as_str()}: SQLSTATE $state)")
+    detail
+}
+
+test "postgres executor maps all server states and distinguishes transport from caller failures" {
+    let states = ["22012", "23502", "23503", "23505", "23514", "23P01", "25P02", "40P01", "53300",
+        "40001", "25006", "55P03", "57014", "08001"]
+    let names = ["other", "not_null_violation", "foreign_key_violation", "unique_violation", "check_violation",
+        "exclude_violation", "transaction_failed", "deadlock_detected", "too_many_connections", "serialization_failure",
+        "read_only_transaction", "lock_not_available", "query_canceled", "connection_failure"]
+    let all = ErrorCode.all()
+    let seen = Set.new<ErrorCode>()
+    for i in 0..14 {
+        assert seen.insert(all[i]) && all[i].as_str() == names[i] && "${all[i]}" == names[i]
+        assert ErrorCode.from_sqlstate(states[i]) == all[i]
+        let e = pg.ServerError { code: states[i].clone(), severity: "FATAL", message: "diagnostic", hint: "recover" }
+        let converted = DatabaseError.from_db_error(e)
+        assert DatabaseError.from_client_error(.Server(e)) == .Some(converted.clone())
+        assert converted.code == all[i] && converted.hint() == .Some("recover")
+        assert converted.constraint_name().is_none() && converted.severity == "FATAL"
+    }
+    for code in ["08000", "08003", "08006", "08P01"] { assert ErrorCode.from_sqlstate(code) == .ConnectionFailure }
+    for code in ["", "08", "080010", "23000", "40000", "XX000"] { assert ErrorCode.from_sqlstate(code) == .Other }
+    assert DatabaseError.from_client_error(.Codec("bind")).is_none()
+    assert DatabaseError.from_client_error(.Protocol("invalid")).is_none()
+    assert DatabaseError.from_client_error(.Closed) is .Some(e) && e.sql_state == "08001" && e.details.view() == ErrorDetails {}
+    assert Error.NoRows.database_error().is_none()
+    assert Error.TooManyRows.database_error().is_none()
+    assert Error.Other("invalid").database_error().is_none()
+}
+
+test "postgres executor preserves all five constraint classes and server diagnostics" {
+    provide { std.sys.Host } {
+        let db = disposable() ?? return
+        let pool = db.executor(1)?
+        defer pool.close()
+        let conn = pool.acquire()?
+        defer conn.close()
+        conn.batch_execute("CREATE TEMP TABLE parent(id int PRIMARY KEY);
+            INSERT INTO parent VALUES (1);
+            CREATE TEMP TABLE limits(id int CONSTRAINT limits_pk PRIMARY KEY,
+                parent_id int NOT NULL REFERENCES parent(id), n int CHECK(n > 0),
+                span int4range, EXCLUDE USING gist (span WITH &&));
+            INSERT INTO limits VALUES(1,1,1,'[1,3)')")?
+        let missing = reported(conn, "INSERT INTO limits VALUES(2,NULL,2,NULL)", "23502", .NotNullViolation)?
+        assert missing.column_name() == .Some("parent_id") && missing.table_name() == .Some("limits")
+        let _ = reported(conn, "INSERT INTO limits VALUES(2,2,1,NULL)", "23503", .ForeignKeyViolation)?
+        let unique = reported(conn, "INSERT INTO limits VALUES(1,1,1,NULL)", "23505", .UniqueViolation)?
+        assert unique.constraint_name() == .Some("limits_pk") && unique.table_name() == .Some("limits")
+        assert unique.schema_name() is .Some(schema) && schema.starts_with("pg_temp")
+        assert unique.detail() is .Some(detail) && detail.contains("(id)=(1)")
+        assert !"$unique".contains("(id)=(1)")
+        let _ = reported(conn, "INSERT INTO limits VALUES(2,1,-1,NULL)", "23514", .CheckViolation)?
+        let _ = reported(conn, "INSERT INTO limits VALUES(2,1,1,'[2,4)')", "23P01", .ExcludeViolation)?
+        conn.batch_execute("CREATE DOMAIN pg_temp.positive AS int CHECK(VALUE>0)")?
+        let domain = reported(conn, "SELECT (-1)::pg_temp.positive", "23514", .CheckViolation)?
+        assert domain.data_type_name() == .Some("positive")
+        let syntax = reported(conn, "SELEC 1", "42601", .Other)?
+        assert syntax.details.view().position == .Some(1)
+        let _ = reported(conn, "SELECT 1/0", "22012", .Other)?
+        conn.batch_execute("SET statement_timeout='50ms'")?
+        let _ = reported(conn, "SELECT pg_sleep(5)", "57014", .QueryCanceled)?
+        conn.batch_execute("RESET statement_timeout")?
+        assert scalar(conn, "SELECT count(*) FROM limits")? == 1
+    }
+}
+
+test "postgres executor preserves contention errors on the same session and recovers after rollback" {
+    provide { std.sys.Host } {
+        let db = disposable() ?? return
+        let observer = db.open()?
+        defer observer.close()
+        let key = observer.backend_pid()
+        let table = "public.pg_locks_$key"
+        let _ = observer.simple_query("CREATE TABLE $table(n int); INSERT INTO $table VALUES(0)")?
+        defer { let _ = observer.simple_query("ROLLBACK; DROP TABLE $table")? }
+        let pool = db.executor(1)?
+        defer pool.close()
+        let conn = pool.acquire()?
+        defer conn.close()
+        let pid = scalar(conn, "SELECT pg_backend_pid()")?
+        let _ = observer.simple_query("BEGIN; SELECT * FROM $table FOR UPDATE")?
+        let _ = reported(conn, "SELECT * FROM $table FOR UPDATE NOWAIT", "55P03", .LockNotAvailable)?
+        let _ = observer.simple_query("ROLLBACK")?
+        {
+            let tx = conn.transaction(.{ isolation: .Some(.RepeatableRead) })?
+            defer tx.close()
+            assert scalar(tx, "SELECT n FROM $table")? == 0
+            let _ = observer.simple_query("UPDATE $table SET n=n+1")?
+            let _ = reported(tx, "UPDATE $table SET n=n+1", "40001", .SerializationFailure)?
+        }
+        {
+            let tx = conn.transaction()?
+            defer tx.close()
+            tx.batch_execute("SET LOCAL deadlock_timeout='250ms'; SELECT pg_advisory_xact_lock($key,1)")?
+            let _ = observer.simple_query("BEGIN; SET LOCAL deadlock_timeout='3s'; SET LOCAL lock_timeout='4s';
+                SELECT pg_advisory_xact_lock($key,2)")?
+            let rows = tx.query_raw("SELECT repeat('x',65536), CASE WHEN i=2 THEN pg_advisory_xact_lock($key,2)::text ELSE '' END
+                FROM generate_series(1,2) i", [])?
+            defer rows.close()
+            assert rows.next()?.is_some()
+            assert wait_for(mut observer, "$key = ANY(pg_blocking_pids($pid))")?
+            let _ = observer.simple_query("SELECT pg_advisory_xact_lock($key,1); COMMIT")?
+            let failed = try rows.next()
+            assert failed is .Err(.Database(e)) && e.code == .DeadlockDetected && e.sql_state == "40P01"
+            assert rows.rows_affected().is_none()
+        }
+        assert scalar(conn, "SELECT n FROM $table")? == 1
+        assert scalar(conn, "SELECT pg_backend_pid()")? == pid
+    }
+}
+
+test "postgres executor has no reader fallback and checks grants, role limits and transaction access" {
+    provide { std.sys.Host } {
+        let db = disposable() ?? return
+        let url = std.sys.Env.var("SENKETSU_DB_SDK_TEST") ?? return
+        let cfg = pg.Config.from_url(url)?
+        let owner = db.open()?
+        defer owner.close()
+        let login = "senk_read_${owner.backend_pid()}"
+        let table = "public.pg_read_books_${owner.backend_pid()}"
+        let token = std.enc.hex_str(std.sys.Random.bytes(24)?)
+        let _ = owner.simple_query("CREATE ROLE $login LOGIN CONNECTION LIMIT 1 PASSWORD '$token';
+            ALTER ROLE $login SET default_transaction_read_only = on; CREATE TABLE $table(id int); GRANT SELECT ON $table TO $login")?
+        defer { let _ = owner.simple_query("DROP TABLE $table; DROP ROLE $login")? }
+        let read_url = "postgres://$login:$token@${cfg.host}:${cfg.port}/${cfg.database}?sslmode=disable"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(db.env_key()?, url)
+            let writer = db.executor(1)?
+            defer writer.close()
+            assert writer.execute("INSERT INTO $table VALUES(1)", [])? == 1
+            let read = db.read()
+            match try read.executor(1) {
+                .Ok(pool) => { pool.close(); assert false },
+                .Err(e) => assert !"$e".contains(token),
+            }
+            for reader in [read, db.read_primary()] {
+                std.sys.Env.Test.set(reader.env_key()?, read_url)
+                let pool = reader.executor(2)?
+                defer pool.close()
+                assert scalar(pool, "SELECT id FROM $table")? == 1
+                let _ = reported(pool, "UPDATE $table SET id=2 RETURNING id", "25006", .ReadOnlyTransaction)?
+                {
+                    let conn = pool.acquire()?
+                    defer conn.close()
+                    let full = try pool.execute("SELECT 1", [])
+                    assert full is .Err(.Database(e)) && e.code == .TooManyConnections && e.sql_state == "53300" && e.severity == "FATAL"
+                    match try conn.transaction(.{ read_only: .Some(false) }) {
+                        .Err(error) => assert error is .Other(_),
+                        .Ok(tx) => { tx.close(); assert false },
+                    }
+                    let tx = conn.transaction(.{ isolation: .Some(.Serializable), deferrable: .Some(true) })?
+                    defer tx.close()
+                    assert scalar(tx, "SELECT id FROM $table")? == 1
+                    let _ = reported(tx, "INSERT INTO $table VALUES (3)", "25006", .ReadOnlyTransaction)?
+                }
+                let _ = owner.simple_query("GRANT UPDATE(id) ON $table TO $login")?
+                assert (try pool.query("SELECT 1", [])) is .Err(.Other(_))
+                assert pool.stats().in_use == 0
+                let _ = owner.simple_query("REVOKE UPDATE(id) ON $table FROM $login")?
+                assert scalar(pool, "SELECT id FROM $table")? == 1
+            }
+            assert writer.query_one("UPDATE $table SET id=id+1 RETURNING id", [])?.try_get<i64>("id")? == 2
+        }
+    }
+}
+
+test "postgres executor reports transport failures with synthetic connection SQLSTATE" {
+    provide { std.sys.Host } {
+        let port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+        let db = senketsu.Database.named("unavailable")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set(db.env_key()?, "postgres://postgres@127.0.0.1:$port/test?sslmode=disable")
+            let pool = db.executor(1)?
+            defer pool.close()
+            let error = try pool.query("SELECT 1", [])
+            assert error is .Err(.Database(e)) && e.code == .ConnectionFailure && e.sql_state == "08001"
+            assert pool.stats().in_use == 0
+        }
+    }
+}

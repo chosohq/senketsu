@@ -27,7 +27,7 @@ The SQL replay check covers a caller operation, not retries by external drivers.
 | replicas-deadline | sdk/database/replicas.blood:78 | Cap probe waits at the remaining verification budget without extending shorter waits and fail at or past the deadline. |
 | replicas-probe-budget | sdk/database/replicas.blood:88 | Provider and reader checks share one second after startup; a blocked check at the deadline makes that node unavailable. |
 | replicas-failures | sdk/database/replicas.blood:61 | Only closure, I/O and SQLSTATE 57P01, 57P02, 57P03 or 53300 permit another candidate; other failures become a generic configuration error. |
-| replicas-evidence | sdk/database/reader.blood:89 | Require exactly one reader evidence row with one non-null decodable recovery flag; malformed or missing evidence stops routing. |
+| replicas-evidence | sdk/database/reader.blood:95 | Require exactly one reader evidence row with one non-null decodable recovery flag; malformed or missing evidence stops routing. |
 | replicas-provider | sdk/database/replicas.blood:94 | External probes require backend TLS evidence for the pinned client certificate or managed SCRAM mode before reader verification. |
 | replicas-read-order | sdk/database/replicas.blood:131 | Ordinary reads try listed standbys in order before the base, which may be in either recovery state. |
 | replicas-primary-order | sdk/database/replicas.blood:106 | Primary reads try their base before the list and may select a promoted node but never one in recovery. |
