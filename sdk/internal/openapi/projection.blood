@@ -1,0 +1,286 @@
+namespace openapi_reader
+
+priv struct Names {
+    used: Set<str> = Set.new(),
+    next: Map<str, u64> = Map.new(),
+}
+
+priv fn reserve_names(mut pool: Names, names: [str]) {
+    for name in names { let _ = pool.used.insert(name.clone()) }
+}
+
+priv fn unique_name(mut pool: Names, base: str) -> str {
+    if pool.used.insert(base.clone()) { return base.clone() }
+    let n = pool.next.get(base) ?? 2
+    while !pool.used.insert("$base$n") { n += 1 }
+    pool.next.insert(base.clone(), n + 1)
+    "$base$n"
+}
+
+priv fn symbol(value: str, pascal: bool) -> str {
+    let result = ""
+    let start = true
+    let lower = false
+    let digit = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let number = std.text.is_ascii_digit(b)
+        if !std.text.is_ascii_alpha(b) && !number { start = true; continue }
+        let upper = std.text.is_ascii_upper(b)
+        let acronym = upper && i + 1 < value.len() && std.text.is_ascii_lower(value.byte(i + 1))
+        let split = start || (upper && lower) || acronym || digit != number
+        if result.is_empty() && number { result.push(if pascal { "N" } else { "n" }) }
+        if !pascal && split && !result.is_empty() { result.push("_") }
+        let c = if pascal && split { std.text.ascii_upper(b) } else { std.text.ascii_lower(b) }
+        if c < 128 { result.push_byte(c) }
+        lower = std.text.is_ascii_lower(b)
+        digit = number
+        start = false
+        if result.len() >= 56 { break }
+    }
+    if result.is_empty() { return if pascal { "Value" } else { "value" } }
+    let reserved: Vec<str> = ["assert", "fail", "try", "provide", "scope", "fork", "all", "race", "quote",
+        "race_ok", "with_timeout", "defer", "errdefer", "is", "catch", "from", "needs", "fails"]
+    if !identifier(result) || reserved.contains(result) {
+        result.push("_")
+    }
+    result
+}
+
+priv fn quoted(value: str) -> str {
+    std.text.fmt_quoted(value).replace(r"$", r"$$")
+}
+
+priv fn keys(node: std.json.DocNode) -> Vec<str> {
+    let result: Vec<str> = []
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) { result.push(f.key_str()) }
+    result.sort()
+    result
+}
+
+priv fn unescape(token: str) -> str { token.replace("~1", "/").replace("~0", "~") }
+
+priv fn lookup(root: std.json.DocNode, target: str) -> str fails { Invalid } {
+    let missing = bad("unresolvable local reference", target)
+    if target == "#" { return root.encode() }
+    if !target.starts_with("#/") { fail missing }
+    let suffix = target[2..].clone()
+    let parts = suffix.split("/")
+    walk_pointer(root, parts, 0, missing)?
+}
+
+priv fn walk_pointer(node: std.json.DocNode, parts: [str], i: u64, missing: Invalid) -> str fails { Invalid } {
+    if i == parts.len() { return node.encode() }
+    let part = parts[i]
+    let next = if node.is_array() {
+        let index = std.num.parse_u64(part) ?? fail missing.clone()
+        if "$index" != part { fail missing.clone() }
+        node.at(index) ?? fail missing.clone()
+    } else { node.get(unescape(part)) ?? fail missing.clone() }
+    walk_pointer(next, parts, i + 1, missing)?
+}
+
+priv struct TypeUse {
+    name: str = "std.json.Value",
+    nullable: bool = false,
+    element: str = "",
+}
+
+priv struct Property {
+    wire: str,
+    value: TypeUse,
+    required: bool,
+}
+
+priv struct Shape {
+    kind: str = "alias",
+    value: TypeUse = TypeUse {},
+    fields: Vec<Property> = [],
+    variants: Vec<str> = [],
+}
+
+priv struct Projection {
+    names: Names = Names {},
+    declared: Map<str, str> = Map.new(),
+    types: Map<str, Shape> = Map.new(),
+    order: Vec<str> = [],
+    active: Set<str> = Set.new(),
+    pointers: Set<str> = Set.new(),
+    work: u64 = 0,
+}
+
+priv fn Projection.add(mut p: Projection, name: str, move shape: Shape) fails { Invalid } {
+    if p.order.len() >= 4096 { fail bad("too many projected types") }
+    p.order.push(name.clone())
+    p.types.insert(name.clone(), move shape)
+}
+
+priv fn normalize_named(mut p: Projection, root: std.json.DocNode, wire: str, depth: u64) -> str fails { Invalid } {
+    let at = "$SCHEMA_PREFIX${pointer(wire)}"
+    let name = p.declared.get(wire) ?? fail bad("undeclared schema", at)
+    if p.types.contains(name) || !p.active.insert(name.clone()) { return name }
+    let components = root.get("components") ?? fail bad("missing components")
+    let schemas = components.get("schemas") ?? fail bad("missing schemas")
+    let raw = schemas.get(wire) ?? fail bad("undeclared schema", at)
+    let shape = normalize_shape(mut p, root, raw, name, depth + 1)?
+    let _ = p.active.remove(name)
+    p.add(name, move shape)?
+    name
+}
+
+priv fn normalize_use(mut p: Projection, root: std.json.DocNode, node: std.json.DocNode, hint: str, depth: u64)
+    -> TypeUse fails { Invalid } {
+    let shape = normalize_shape(mut p, root, node, hint, depth + 1)?
+    if shape.kind == "alias" { return move shape.value }
+    let name = unique_name(mut p.names, symbol(hint, true))
+    let nullable = shape.value.nullable
+    p.add(name, move shape)?
+    TypeUse { name, nullable }
+}
+
+priv fn merged_shape(mut p: Projection, root: std.json.DocNode, members: std.json.DocNode, hint: str, depth: u64)
+    -> Shape fails { Invalid } {
+    let result = Shape { kind: "object" }
+    let indexes = Map.new<str, u64>()
+    let items = members.elems()
+    while items.next(members) is .Some(child) {
+        let part = normalize_shape(mut p, root, child, hint, depth + 1)?
+        if part.kind == "alias" {
+            if p.active.contains(part.value.name) { return Shape {} }
+            part = p.types.get(part.value.name) ?? return Shape {}
+        }
+        if part.kind != "object" { return Shape {} }
+        p.work += part.fields.len()
+        if p.work > 65536 { fail bad("schema expansion limit exceeded") }
+        for f in move part.fields {
+            if indexes.get_view(f.wire) is .Some(i) {
+                f.required = f.required || result.fields[i].required
+                result.fields[i] = move f
+            } else {
+                indexes.insert(f.wire.clone(), result.fields.len())
+                result.fields.push(move f)
+            }
+        }
+    }
+    result
+}
+
+priv fn union_shape(mut p: Projection, root: std.json.DocNode, members: std.json.DocNode, hint: str, depth: u64)
+    -> Shape fails { Invalid } {
+    let single = TypeUse {}
+    let nullable = false
+    let count: u64 = 0
+    for i in 0..members.len() {
+        let child = members.at(i) ?? fail bad("invalid union")
+        let value = normalize_use(mut p, root, child, "${hint}Option${i + 1}", depth)?
+        if value.name == "std.json.Value" && value.nullable { nullable = true; continue }
+        count += 1
+        single = move value
+    }
+    if count != 1 { single = TypeUse {} }
+    single.nullable = nullable || single.nullable
+    Shape { value: move single }
+}
+
+priv fn schema_kind(mut p: Projection, root: std.json.DocNode, node: std.json.DocNode, hint: str, depth: u64, kind: str)
+    -> Shape fails { Invalid } {
+    if node.get("allOf") is .Some(all_of) && all_of.is_array() {
+        return merged_shape(mut p, root, all_of, hint, depth)?
+    }
+    for key in ["oneOf", "anyOf"] {
+        if node.get(key) is .Some(choices) && choices.is_array() {
+            return union_shape(mut p, root, choices, hint, depth)?
+        }
+    }
+    if (kind == "string" || kind.is_empty()) && node.get("enum") is .Some(values) && values.is_array() {
+        let variants: Vec<str> = []
+        let entries = values.elems()
+        while entries.next(values) is .Some(entry) {
+            if entry.as_str() is .Some(wire) { variants.push(move wire) }
+        }
+        if variants.len() == values.len() && !variants.is_empty() { return Shape { kind: "enum", variants } }
+    }
+    if kind == "object" || kind.is_empty() {
+        if node.get("properties") is .Some(props) && props.is_object() {
+            let required = Set.new<str>()
+            if node.get("required") is .Some(list) {
+                let entries = list.elems()
+                while entries.next(list) is .Some(e) {
+                    if e.as_str() is .Some(key) { let _ = required.insert(move key) }
+                }
+            }
+            let fields: Vec<Property> = []
+            for wire in keys(props) {
+                let child = props.get(wire) ?? fail bad("invalid field")
+                let value = normalize_use(mut p, root, child, "$hint${symbol(wire, true)}", depth)?
+                fields.push(Property { required: required.contains(wire), wire: wire.clone(), value })
+            }
+            return Shape { kind: "object", fields }
+        }
+        if node.get("additionalProperties") is .Some(child) && child.as_bool() != .Some(false) {
+            let inner = normalize_use(mut p, root, child, "${hint}Value", depth)?
+            return Shape { value: TypeUse { name: "Map<str, ${inner.name}>" } }
+        }
+    }
+    if kind == "array" || (kind.is_empty() && node.get("items").is_some()) {
+        let inner = if node.get("items") is .Some(child) {
+            normalize_use(mut p, root, child, "${hint}Item", depth)?
+        } else { TypeUse {} }
+        return Shape { value: TypeUse { name: "Vec<${inner.name}>", element: inner.name.clone() } }
+    }
+    let name = match kind {
+        "integer" => match text(node, "format") { "int64" => "i64", "uint64" => "u64", _ => "i32" }
+        "number" => "f64"
+        "boolean" => "bool"
+        "string" => "str"
+        _ => "std.json.Value"
+    }
+    Shape { value: TypeUse { name, nullable: kind == "null" } }
+}
+
+priv fn normalize_shape(mut p: Projection, root: std.json.DocNode, node: std.json.DocNode, hint: str, depth: u64)
+    -> Shape fails { Invalid } {
+    p.work += 1
+    if depth > 96 || p.work > 65536 { fail bad("schema expansion limit exceeded") }
+    if node.get(r"$ref") is .Some(reference) {
+        let target = reference.as_str() ?? fail bad("expected a local reference")
+        if target.starts_with(SCHEMA_PREFIX) && !target[SCHEMA_PREFIX.len()..].contains("/") {
+            let token = target[SCHEMA_PREFIX.len()..].clone()
+            let name = normalize_named(mut p, root, unescape(token), depth)?
+            return Shape { value: TypeUse { name } }
+        }
+        if !p.pointers.insert(target.clone()) { fail bad("cyclic unnamed reference", target) }
+        let source = lookup(root, target)?
+        let doc = std.json.Doc.parse(source) ?? fail bad("invalid schema reference", target)
+        let value = normalize_shape(mut p, root, doc.root(), hint, depth + 1)?
+        let _ = p.pointers.remove(target)
+        return value
+    }
+    let nullable = if node.get("nullable") is .Some(value) { value.as_bool() ?? false } else { false }
+    let kind = text(node, "type")
+    if node.get("type") is .Some(types) && types.is_array() {
+        let items = types.elems()
+        let count: u64 = 0
+        while items.next(types) is .Some(item) {
+            let ty = item.as_str() ?? continue
+            if ty == "null" { nullable = true }
+            else { kind = move ty; count += 1 }
+        }
+        if count > 1 { return Shape { value: TypeUse { nullable } } }
+    }
+    let shape = schema_kind(mut p, root, node, hint, depth, kind)?
+    shape.value.nullable = shape.value.nullable || nullable
+    shape
+}
+
+priv fn declared_types(root: std.json.DocNode) -> Projection fails { Invalid } {
+    let p = Projection {}
+    reserve_names(mut p.names, ["Client", "Option", "String", "Substring", "Vec", "Map", "Set", "Box", "Result", "Self"])
+    if root.get("components") is .Some(components) && components.get("schemas") is .Some(schemas) {
+        let list = keys(schemas)
+        for name in list { p.declared.insert(name.clone(), unique_name(mut p.names, symbol(name, true))) }
+        for name in list { let _ = normalize_named(mut p, root, name, 0)? }
+    }
+    p
+}

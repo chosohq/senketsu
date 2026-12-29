@@ -46,6 +46,7 @@ they do not share a verdict.
 | [Telemetry](../sdk/verification/telemetry.md) | [Blood](../sdk/verification/telemetry_tests.blood) | Context, spans, logs, redaction, metrics, OTLP and dashboard projections |
 | [Tools](../sdk/verification/tools.md) | [Blood](../sdk/verification/tools_tests.blood) | Runner, scaffolding, sessions, namespace forks, inspection, MCP, client and streaming RPC generation |
 | [Native OpenAPI](../sdk/verification/openapi.md) | [Blood](../sdk/verification/openapi_tests.blood) | Retained input, strict client and policy schemas, diagnostics, generated source and recorded copies |
+| [Private OpenAPI clients](../sdk/verification/openapiclient.md) | [Blood](../sdk/verification/openapiclient_tests.blood) | Named service documents, typed projection, request construction, protected redirects, metadata and error handling |
 | [Workloads](../sdk/verification/workloads.md) | [Blood](../sdk/verification/workloads_tests.blood) | Runtime bindings, isolated API and worker roles, readiness and worker progress |
 | [Permissions](../sdk/verification/permissions.md) | [Blood](../sdk/verification/permissions_tests.blood) | Offline role compilation and provider-specific permission projections |
 | [Release](../sdk/verification/release.md) | [Blood](../sdk/verification/release_tests.blood) | Deployment admission, data identities, topology, scaling and recovery |

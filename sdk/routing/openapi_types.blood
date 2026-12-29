@@ -1,0 +1,187 @@
+namespace senketsu.clients
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    Canceled, Unknown, InvalidArgument, DeadlineExceeded, NotFound, AlreadyExists, PermissionDenied,
+    ResourceExhausted, FailedPrecondition, Aborted, OutOfRange, Unimplemented, Internal, Unavailable,
+    DataLoss, Unauthenticated,
+}
+
+pub struct Error {
+    pub code: Code,
+    pub message: str,
+}
+
+@derive(Copy, Show)
+pub enum Cause {
+    Discovery(senketsu.CallError),
+    Builder,
+    Transport,
+    Timeout(http.TimeoutPhase),
+    Canceled,
+    Read,
+    Decode(u64),
+}
+
+pub struct CallError {
+    pub code: Code,
+    pub message: str,
+    pub status: u16 = 0,
+    pub cause: Option<Cause> = .None,
+}
+
+pub fn CallError.error(e: CallError) -> Error {
+    Error { code: e.code, message: e.message.clone() }
+}
+
+pub fn unless_not_found<T>(move result: Result<T, CallError>) -> Option<T> fails { CallError } {
+    match move result {
+        .Ok(value) => .Some(move value)
+        .Err(e) => {
+            if e.code == .NotFound { return .None }
+            fail move e
+        }
+    }
+}
+
+priv const CODES: [Code; 16] = [
+    .Canceled, .Unknown, .InvalidArgument, .DeadlineExceeded, .NotFound, .AlreadyExists, .PermissionDenied,
+    .ResourceExhausted, .FailedPrecondition, .Aborted, .OutOfRange, .Unimplemented, .Internal, .Unavailable,
+    .DataLoss, .Unauthenticated,
+]
+
+pub fn Code.name(code: Code) -> str {
+    match code {
+        .Canceled => "canceled", .Unknown => "unknown", .InvalidArgument => "invalid_argument",
+        .DeadlineExceeded => "deadline_exceeded", .NotFound => "not_found", .AlreadyExists => "already_exists",
+        .PermissionDenied => "permission_denied", .ResourceExhausted => "resource_exhausted",
+        .FailedPrecondition => "failed_precondition", .Aborted => "aborted", .OutOfRange => "out_of_range",
+        .Unimplemented => "unimplemented", .Internal => "internal", .Unavailable => "unavailable",
+        .DataLoss => "data_loss", .Unauthenticated => "unauthenticated",
+    }
+}
+
+impl std.Show for CallError {
+    fn show(e: Self, mut out: str) { out.push("${e.code.name()}: ${e.message}") }
+}
+
+pub fn CallError.new(code: Code, message: str) -> CallError {
+    let status: u16 = match code {
+        .Canceled => 499, .Unknown | .Internal | .DataLoss => 500,
+        .InvalidArgument | .FailedPrecondition | .OutOfRange => 400, .DeadlineExceeded => 504,
+        .NotFound => 404, .AlreadyExists | .Aborted => 409, .PermissionDenied => 403,
+        .ResourceExhausted => 429, .Unimplemented => 501, .Unavailable => 503, .Unauthenticated => 401,
+    }
+    CallError { code, message: message.clone(), status }
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    code: Option<str> = .None,
+    message: Option<str> = .None,
+}
+
+pub fn error_answer(status: u16, body: [u8]) -> CallError {
+    let code: Code = match status {
+        400 => .InvalidArgument, 401 => .Unauthenticated, 403 => .PermissionDenied, 404 => .NotFound,
+        408 | 504 => .DeadlineExceeded, 409 => .AlreadyExists, 429 => .ResourceExhausted, 499 => .Canceled,
+        500 => .Internal, 501 => .Unimplemented, 502 | 503 => .Unavailable, _ => .Unknown,
+    }
+    let parsed = std.json.decode_bytes<ErrorBody>(body) ?? ErrorBody {}
+    if parsed.code is .Some(value) {
+        for item in CODES {
+            if value.eq_ignore_ascii_case(item.name()) { code = item; break }
+        }
+    }
+    let message = parsed.message ?? (if body.is_empty() { reason(status) } else { std.text.from_utf8_lossy(body) })
+    let e = CallError.new(code, message)
+    if status >= 400 { e.status = status }
+    e
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        300 => "Multiple Choices", 305 => "Use Proxy", 402 => "Payment Required", 406 => "Not Acceptable",
+        407 => "Proxy Authentication Required", 413 => "Payload Too Large", 418 => "I'm a teapot",
+        421 => "Misdirected Request", 422 => "Unprocessable Entity", 423 => "Locked", 424 => "Failed Dependency",
+        425 => "Too Early", 426 => "Upgrade Required", 428 => "Precondition Required", 451 => "Unavailable For Legal Reasons",
+        506 => "Variant Also Negotiates", 507 => "Insufficient Storage", 508 => "Loop Detected",
+        510 => "Not Extended", 511 => "Network Authentication Required",
+        _ => http.reason(status),
+    }
+}
+
+priv struct Response {
+    generation: u64 = 0,
+    status: u16 = 0,
+    headers: http.ClientHeaders = http.ClientHeaders.new(),
+}
+
+pub linear struct ResponseInfo {
+    priv state: std.sync.Mutex<Response>,
+}
+
+@derive(Copy)
+pub struct Binding {
+    priv state: view std.sync.Mutex<Response>,
+    priv generation: u64,
+}
+
+pub fn ResponseInfo.new() -> ResponseInfo {
+    ResponseInfo { state: std.sync.Mutex.new(Response {}) }
+}
+
+pub fn ResponseInfo.close(move info: ResponseInfo) {
+    let ResponseInfo { state } = move info
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn ResponseInfo.bind(info: view ResponseInfo) -> Binding from { info } {
+    let generation = info.state.with { mut s =>
+        s = Response { generation: s.generation + 1 }
+        s.generation
+    }
+    Binding { state: info.state, generation }
+}
+
+pub fn Binding.capture(b: Binding, status: u16, headers: http.ClientHeaders) {
+    b.state.with { mut s =>
+        if s.generation == b.generation {
+            s.status = status
+            s.headers = headers.clone()
+        }
+    }
+}
+
+pub fn ResponseInfo.status(info: ResponseInfo) -> u16 {
+    info.state.with { mut s => s.status }
+}
+
+pub fn ResponseInfo.headers(info: ResponseInfo) -> http.ClientHeaders {
+    info.state.with { mut s => s.headers.clone() }
+}
+
+pub fn ResponseInfo.trailers(_info: ResponseInfo) -> http.ClientHeaders { http.ClientHeaders.new() }
+
+pub struct Boxed<T> {
+    priv inner: std.Box<T>,
+}
+
+pub fn Boxed.new<T>(move value: T) -> Boxed<T> { Boxed<T> { inner: std.Box.new(move value) } }
+
+pub fn Boxed.view<T>(value: Boxed<T>) -> view T from { value } { value.inner.view() }
+
+impl<T: std.Json> std.Json for Boxed<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json<T>(x.inner.view(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Boxed<T> fails { std.json.Bad } {
+        Boxed.new(std.Json.from_json<T>(bytes, mut at)?)
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Boxed<T> fails { std.json.Bad } {
+        Boxed.new(std.Json.from_json_at<T>(bytes, mut at, depth)?)
+    }
+    fn absent() -> Boxed<T> fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "value", found: .Missing }
+    }
+}

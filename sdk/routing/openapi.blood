@@ -1,0 +1,242 @@
+namespace senketsu
+
+pub struct OpenApiSettings {
+    priv peer: Option<Client> = .None,
+    priv edge: Option<ServiceEdge> = .None,
+    priv base: Option<str> = .None,
+    priv headers: Vec<(str, str)> = [],
+    priv timeout_ms: u64 = 5000,
+}
+
+priv struct ServiceEdge { app: str, caller: str, target: str }
+
+pub fn OpenApiSettings.new() -> OpenApiSettings { OpenApiSettings {} }
+
+pub fn OpenApiSettings.declared(app: str, caller: str, target: str) -> OpenApiSettings {
+    let edge = ServiceEdge { app: app.clone(), caller: caller.clone(), target: target.clone() }
+    OpenApiSettings { edge: .Some(move edge) }
+}
+
+pub fn OpenApiSettings.resolve(plan: Catalog, caller: str, target: str, redirects: Option<Vec<str>> = .None)
+    -> OpenApiSettings needs { std.sys.Env } fails { CallError } {
+    let service = plan.resolve(caller, target)?
+    let peer = if redirects is .Some(allowed) { service.with_redirects(allowed)? } else { move service }
+    OpenApiSettings { peer: .Some(move peer) }
+}
+
+pub fn OpenApiSettings.base_url(mut settings: OpenApiSettings, url: str) {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    settings.base = .Some(url[..end].clone())
+}
+
+pub fn OpenApiSettings.timeout(mut settings: OpenApiSettings, ms: u64) {
+    settings.timeout_ms = std.num.min<u64>(ms, 5000)
+}
+
+pub fn OpenApiSettings.header(mut settings: OpenApiSettings, name: str, value: str) {
+    settings.headers.push((name.clone(), value.clone()))
+}
+
+priv fn openapi_discover(settings: OpenApiSettings, service: str) -> Client needs { std.sys.Env } fails { CallError } {
+    let caller = std.sys.Env.var("SENKETSU_SERVICE") ?? fail .Configuration
+    if settings.edge is .Some(edge) {
+        if edge.target != service || edge.caller != caller || std.sys.Env.var("SENKETSU_APP") != .Some(edge.app.clone()) {
+            fail .Forbidden
+        }
+    }
+    let plan = if std.sys.Env.var("SENKETSU_CATALOG") is .Some(raw) {
+        let catalog = std.json.decode<Catalog>(raw) ?? fail .Configuration
+        if settings.edge is .Some(edge) && edge.app != catalog.app { fail .Forbidden }
+        catalog
+    } else {
+        let .Some(edge) = settings.edge else { fail .Configuration }
+        Catalog { app: edge.app.clone(), services: [
+            Service { name: edge.caller.clone(), calls: [edge.target.clone()] },
+            Service { name: edge.target.clone() }] }
+    }
+    plan.resolve(caller, service) catch {
+        err => {
+            let .Some(base) = settings.base else { fail err }
+            if !(err is .Configuration) || external_security() || std.sys.Env.var("SENKETSU_TEST_SESSION") != .Some("1") ||
+                std.sys.Env.var_bytes("SENKETSU_DISCOVERY").is_some() || !plan.services.any({ s => s.name == service }) {
+                fail err
+            }
+            validate_security() ?? fail .Configuration
+            let key = std.text.ascii_upper_str(service).replace("-", "_")
+            if std.sys.Env.var_bytes("SENKETSU_SERVICE_$key").is_some() { fail err }
+            plan.client(caller, service, base)?
+        }
+    }
+}
+
+priv fn openapi_peer(settings: OpenApiSettings, service: str) -> Client needs { std.sys.Env } fails { CallError } {
+    let peer = if settings.peer is .Some(resolved) {
+        if resolved.target != service { fail .Forbidden }
+        resolved.clone()
+    } else { openapi_discover(settings, service)? }
+    if settings.base is .Some(base) {
+        if peer.provider { fail .Configuration }
+        let destination = service_base(base)?
+        let registered = service_base(peer.origin)?
+        if http.same_origin(registered, destination) {
+            if !within_base(registered, destination) { fail .Forbidden }
+        } else {
+            if registered.scheme == .Https && destination.scheme == .Http { fail .Forbidden }
+            peer.forward_fields = false
+            peer.redirects = .None
+        }
+        peer.origin = base.clone()
+    }
+    peer
+}
+
+priv fn openapi_invalid() -> clients.CallError {
+    clients.CallError { code: .InvalidArgument, message: "invalid service request", cause: .Some(.Builder) }
+}
+
+priv fn openapi_canceled() -> clients.CallError {
+    clients.CallError { code: .Canceled, message: "call canceled", cause: .Some(.Canceled) }
+}
+
+priv fn openapi_failure(req: http.ClientRequest, err: http.ClientError, status: u16) -> clients.CallError {
+    if std.tasks.scope_cancelled() { return openapi_canceled() }
+    let reading = status != 0
+    let message = if reading { "failed to read response" } else {
+        let end = req.url.find("?") ?? req.url.len()
+        "${http.method_name(req.method)} ${req.url[..end]}"
+    }
+    if err is .Request { kind, .. } {
+        match kind {
+            .Timeout { phase } => return clients.CallError { code: .DeadlineExceeded, message: "$message: timeout",
+                status: if reading && (status < 200 || status >= 300) { status } else { 0 }, cause: .Some(.Timeout(phase)) }
+            .Cancelled => return openapi_canceled()
+            .InvalidUrl { .. } | .InvalidHeader { .. } => return openapi_invalid()
+            _ => {}
+        }
+    }
+    if reading && (status < 200 || status >= 300) { return clients.error_answer(status, []) }
+    clients.CallError { code: .Unavailable, message: "$message: unavailable", cause: .Some(if reading { .Read } else { .Transport }) }
+}
+
+pub struct OpenApiRequest {
+    priv req: http.ClientRequest,
+    priv peer: Client,
+}
+
+pub fn OpenApiRequest.new(settings: OpenApiSettings, service: str, method: http.Method, path: str)
+    -> OpenApiRequest needs { std.sys.Env } fails { clients.CallError } {
+    if std.tasks.scope_cancelled() { fail openapi_canceled() }
+    let peer = openapi_peer(settings, service) catch {
+        err => fail clients.CallError { code: if err is .Forbidden { .PermissionDenied } else { .InvalidArgument },
+            message: "cannot resolve service $service", cause: .Some(.Discovery(err)) }
+    }
+    if settings.timeout_ms == 0 {
+        fail clients.CallError { code: .DeadlineExceeded, message: "call timed out", cause: .Some(.Timeout(.Total)) }
+    }
+    if method != .Trace && routing_method(http.method_name(method)).is_none() { fail openapi_invalid() }
+    if path.len() > 8192 || !valid_path(path) { fail openapi_invalid() }
+    let req = http.ClientRequest.new(method, path)
+        .with_timeout(http.ClientTimeout { total_ms: settings.timeout_ms })
+        .with_max_response_bytes(1048576)
+    let call = OpenApiRequest { req, peer }
+    for pair in settings.headers { call.header(pair.0, pair.1)? }
+    call
+}
+
+pub fn openapi_segment(mut path: str, value: str) fails { clients.CallError } {
+    if value.is_empty() || value.len() > 2048 || value == "." || value == ".." { fail openapi_invalid() }
+    std.url.encode_component(mut path, value)
+    if path.len() > 8192 { fail openapi_invalid() }
+}
+
+pub fn OpenApiRequest.query(mut call: OpenApiRequest, name: str, value: str) fails { clients.CallError } {
+    if value.len() > 8192 || name.len() > 8192 { fail openapi_invalid() }
+    call.req.url.push(if call.req.url.contains("?") { "&" } else { "?" })
+    std.url.encode_form(mut call.req.url, name)
+    call.req.url.push("=")
+    std.url.encode_form(mut call.req.url, value)
+    if call.req.url.len() > 8192 { fail openapi_invalid() }
+}
+
+pub fn OpenApiRequest.header(mut call: OpenApiRequest, name: str, value: str) fails { clients.CallError } {
+    match std.text.ascii_lower_str(name) {
+        "host" | "connection" | "transfer-encoding" | "content-length" | "upgrade" | "trailer" => fail openapi_invalid()
+        _ => {}
+    }
+    call.req.headers.set(name, value) ?? fail openapi_invalid()
+}
+
+pub fn OpenApiRequest.body(mut call: OpenApiRequest, media: str, value: [u8]) fails { clients.CallError } {
+    call.header("content-type", media)?
+    call.req.body = .Bytes { data: std.slice.to_vec(value) }
+}
+
+pub fn OpenApiRequest.json<T: std.Json>(mut call: OpenApiRequest, value: T) {
+    call.req.body = .Json { data: std.json.encode(value) }
+}
+
+priv fn openapi_open(peer: Client, mut ctx: Context, mut req: http.ClientRequest, binding: Option<clients.Binding>)
+    -> http.OpenedResponse needs { http.Client, std.sys.Clock } fails { clients.CallError } {
+    let child = peer.forward_fields && ctx.trace.sampled && !ctx.active.is_empty() && !req.headers.contains("traceparent")
+    let start = ctx.trace.spans.len()
+    if child { ctx.begin(Operation { service: ctx.trace.service.clone(), kind: "client", name: http.method_name(req.method) }) }
+    let status: u16 = 0
+    defer {
+        if child {
+            if status >= 100 && status <= 599 && start < ctx.trace.spans.len() && ctx.recording.is_none() {
+                ctx.trace.spans[start].detail = "http.response.status_code=$status"
+            }
+            ctx.end(status != 0 && (status < 400 || status >= 600))
+        }
+    }
+    let hops: u64 = 0
+    loop {
+        if std.tasks.scope_cancelled() { fail openapi_canceled() }
+        let internal = peer.forward_fields && at_service(peer, req.url)
+        prepare_hop(peer, ctx, mut req, internal) ?? fail openapi_invalid()
+        let opened = http.Client.open(req) catch {
+            err => {
+                if err is .Response { status: received, headers, .. } {
+                    status = received
+                    if binding is .Some(b) { b.capture(status, headers) }
+                }
+                fail openapi_failure(req, err, status)
+            }
+        }
+        if !advance_hop(peer, mut req, opened.status, opened.headers, hops, false) {
+            status = opened.status
+            return move opened
+        }
+        opened.close_quiet()
+        hops += 1
+    }
+}
+
+pub fn OpenApiRequest.send(move call: OpenApiRequest, mut ctx: Context, binding: Option<clients.Binding>, empty: bool = false)
+    -> Vec<u8> needs { http.Client, std.sys.Clock } fails { clients.CallError } {
+    let OpenApiRequest { req, peer } = move call
+    if req.method == .Trace && !req.body.is_empty() { fail openapi_invalid() }
+    req.url = service_url(peer, req.url) ?? fail openapi_invalid()
+    let opened = openapi_open(peer, mut ctx, mut req, binding)?
+    let status = opened.status
+    if binding is .Some(b) { b.capture(status, opened.headers) }
+    let success = status >= 200 && status < 300
+    if success && empty {
+        opened.close_quiet()
+        return []
+    }
+    let response = final_response(req, move opened) catch { err => fail openapi_failure(req, err, status) }
+    if !success { fail clients.error_answer(status, response.body) }
+    move response.body
+}
+
+pub fn OpenApiRequest.json_answer<T: std.Json>(move call: OpenApiRequest, mut ctx: Context, binding: Option<clients.Binding>)
+    -> T needs { http.Client, std.sys.Clock } fails { clients.CallError } {
+    let bytes = call.send(mut ctx, binding)?
+    if bytes.is_empty() { bytes = std.bytes.of_str("null") }
+    std.json.decode_bytes<T>(bytes) catch {
+        std.json.Bad { at, .. } => fail clients.CallError { code: .Internal, message: "failed to decode response at byte $at",
+            cause: .Some(.Decode(at)) }
+    }
+}

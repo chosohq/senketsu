@@ -1,0 +1,197 @@
+namespace openapi_reader
+
+priv struct Argument {
+    wire: str,
+    location: str,
+    value: TypeUse,
+    required: bool,
+    name: str = "",
+}
+
+priv struct Media {
+    kind: str = "empty",
+    content_type: str = "",
+    value: TypeUse = TypeUse { name: "()" },
+}
+
+priv struct Endpoint {
+    id: str,
+    verb: str,
+    path: Vec<str>,
+    args: Vec<Argument> = [],
+    body: Media = Media {},
+    reply: Media = Media {},
+}
+
+priv fn api_id(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b != '_' && !std.text.is_ascii_digit(b) && !std.text.is_ascii_alpha(b) { return false }
+    }
+    true
+}
+
+priv fn check_local(node: std.json.DocNode, path: str) fails { Invalid } {
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        let name = f.key_str()
+        let child = "$path/${pointer(name)}"
+        if name == r"$ref" && f.value.as_str() is .Some(target) && !target.starts_with("#") {
+            fail bad("external references are not supported", child)
+        }
+        check_local(f.value, child)?
+    }
+    let items = node.elems()
+    let index: u64 = 0
+    while items.next(node) is .Some(item) {
+        check_local(item, "$path/$index")?
+        index += 1
+    }
+}
+
+priv fn media_type(mut p: Projection, root: std.json.DocNode, node: std.json.DocNode, hint: str) -> TypeUse fails { Invalid } {
+    if node.get("schema") is .Some(schema) { return normalize_use(mut p, root, schema, hint, 0)? }
+    TypeUse {}
+}
+
+priv fn choose_media(mut p: Projection, root: std.json.DocNode, node: std.json.DocNode, hint: str, answer: bool)
+    -> Media fails { Invalid } {
+    let content = node.get("content") ?? return Media {}
+    let raw = Media { kind: "raw", value: TypeUse { name: "Vec<u8>" } }
+    if answer && content.get("text/event-stream") is .Some(event) {
+        let _ = media_type(mut p, root, event, "${hint}Event")?
+        return raw
+    }
+    let names = keys(content)
+    if names.is_empty() { return Media {} }
+    for name in names {
+        let end = name.find(";") ?? name.len()
+        let base = name[..end].trim()
+        if base != "application/json" && !base.ends_with("+json") { continue }
+        let entry = content.get(name) ?? fail bad("missing media type")
+        let key = if answer { "${hint}Response" } else { "${hint}Request" }
+        return Media { kind: "json", value: media_type(mut p, root, entry, key)? }
+    }
+    raw.content_type = names[0].clone()
+    raw
+}
+
+priv fn payload(mut p: Projection, root: std.json.DocNode, op: std.json.DocNode, hint: str, answer: bool)
+    -> Media fails { Invalid } {
+    let parent = if answer { op.get("responses") ?? return Media {} } else { op }
+    let entry = if answer {
+        let selected = "default"
+        for key in keys(parent) {
+            if key.starts_with("2") && key.len() == 3 { selected = key.clone(); break }
+        }
+        parent.get(selected) ?? return Media {}
+    } else { parent.get("requestBody") ?? return Media {} }
+    if entry.get(r"$ref") is .Some(ref_node) {
+        let target = ref_node.as_str() ?? fail bad("invalid body reference")
+        let source = lookup(root, target)?
+        let doc = std.json.Doc.parse(source) ?? fail bad("invalid body reference", target)
+        return choose_media(mut p, root, doc.root(), hint, answer)?
+    }
+    choose_media(mut p, root, entry, hint, answer)?
+}
+
+priv fn argument(mut p: Projection, root: std.json.DocNode, param: std.json.DocNode, hint: str, at: str)
+    -> Argument fails { Invalid } {
+    let wire = text(param, "name")
+    let location = text(param, "in")
+    if wire.is_empty() { fail bad("parameter without a name", at) }
+    if location == "cookie" { return Argument { wire, location, value: TypeUse {}, required: false } }
+    if location != "path" && location != "query" && location != "header" { fail bad("invalid parameter location", at) }
+    let value = media_type(mut p, root, param, "$hint${symbol(wire, true)}")?
+    let required = location == "path" || (param.get("required") is .Some(flag) && flag.as_bool() == .Some(true))
+    if location == "path" && value.nullable { fail bad("nullable path parameter", at) }
+    Argument { wire, location, value, required }
+}
+
+priv fn collect_arguments(mut params: Vec<Argument>, mut p: Projection, root: std.json.DocNode,
+    parent: std.json.DocNode, hint: str, at: str) fails { Invalid } {
+    let list = parent.get("parameters") ?? return
+    if !list.is_array() || list.len() > 256 { fail bad("invalid parameter list", "$at/parameters") }
+    for i in 0..list.len() {
+        let param = list.at(i) ?? fail bad("expected parameter")
+        let path = "$at/parameters/$i"
+        let arg = if param.get(r"$ref") is .Some(ref_node) {
+            let target = ref_node.as_str() ?? fail bad("invalid parameter reference", path)
+            let source = lookup(root, target)?
+            let doc = std.json.Doc.parse(source) ?? fail bad("invalid parameter reference", target)
+            argument(mut p, root, doc.root(), hint, path)?
+        } else { argument(mut p, root, param, hint, path)? }
+        if arg.location == "cookie" { continue }
+        let dest = params.len()
+        for j in 0..params.len() {
+            if params[j].wire == arg.wire && params[j].location == arg.location { dest = j; break }
+        }
+        if dest == params.len() { params.push(move arg) } else { params[dest] = move arg }
+    }
+}
+
+priv fn bound_arguments(params: Vec<Argument>, parts: Vec<str>, at: str) -> Vec<Argument> fails { Invalid } {
+    let path = Map.new<str, Argument>()
+    let args: Vec<Argument> = []
+    for param in params {
+        if param.location == "path" { path.insert(param.wire.clone(), param.clone()) }
+    }
+    for part in parts {
+        if !part.starts_with("{") { continue }
+        let name = part[1..part.len() - 1]
+        args.push(path.remove(name) ?? fail bad("missing or repeated path parameter", at))
+    }
+    if !path.is_empty() { fail bad("unused path parameter", at) }
+    for param in params {
+        if param.location != "path" { args.push(param.clone()) }
+    }
+    args
+}
+
+priv fn private_endpoints(mut p: Projection, root: std.json.DocNode) -> Vec<Endpoint> fails { Invalid } {
+    let endpoints: Vec<Endpoint> = []
+    let paths = root.get("paths") ?? return []
+    let ids = Set.new<str>()
+    let routes = Set.new<str>()
+    for template in keys(paths) {
+        if !template.starts_with("/") { continue }
+        let path_at = "#/paths/${pointer(template)}"
+        let item = paths.get(template) ?? fail bad("invalid path", path_at)
+        if template.len() > 8192 || template.contains("?") || template.contains("#") || template.contains("\\") {
+            fail bad("invalid service path", path_at)
+        }
+        let parts: Vec<str> = []
+        let skeleton = ""
+        for part in template.split("/") {
+            if part.is_empty() { continue }
+            if part.contains("{") || part.contains("}") {
+                if !part.starts_with("{") || !part.ends_with("}") || !api_id(part[1..part.len() - 1]) {
+                    fail bad("invalid path capture", path_at)
+                }
+                skeleton.push("/{}")
+            } else {
+                if part == "." || part == ".." { fail bad("invalid service path", path_at) }
+                skeleton.push("/$part")
+            }
+            parts.push(part.clone())
+        }
+        for method in ["get", "put", "post", "delete", "options", "head", "patch", "trace"] {
+            let op = item.get(method) ?? continue
+            let at = "$path_at/$method"
+            let id = text(op, "operationId")
+            if !api_id(id) || !ids.insert(id.clone()) { fail bad("invalid or duplicate operationId", at) }
+            if !routes.insert("$method $skeleton") { fail bad("conflicting operation path", at) }
+            let hint = symbol(id, true)
+            let params: Vec<Argument> = []
+            collect_arguments(mut params, mut p, root, item, hint, path_at)?
+            collect_arguments(mut params, mut p, root, op, hint, at)?
+            let args = bound_arguments(params, parts, at)?
+            let body = payload(mut p, root, op, hint, false)?
+            let reply = payload(mut p, root, op, hint, true)?
+            endpoints.push(Endpoint { id, verb: symbol(method, true), path: parts.clone(), args, body, reply })
+        }
+    }
+    endpoints.sort_by { a, b => a.id.cmp(b.id) }
+    endpoints
+}

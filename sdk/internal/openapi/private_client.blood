@@ -1,0 +1,293 @@
+namespace openapi_reader
+
+pub struct ServiceDocument {
+    pub service: str,
+    pub name: str = "openapi",
+    pub document: Document,
+}
+
+pub struct PrivateModule {
+    pub module: str,
+    pub file: str,
+    pub source: str,
+}
+
+pub struct ClientOwner {
+    pub app: str,
+    pub caller: str,
+}
+
+pub fn private_clients(consumer: str, inputs: [ServiceDocument], owner: Option<ClientOwner> = .None)
+    -> Vec<PrivateModule> fails { Invalid } {
+    check_namespace(consumer)?
+    let modules: Vec<PrivateModule> = []
+    let files = Set.new<str>()
+    let services = Map.new<str, str>()
+    for input in inputs {
+        if !service_name(input.service) || !api_id(input.name) { fail bad("invalid service or API name") }
+        let target = symbol(symbol(input.service, true), false)
+        let entry = symbol(input.name, false)
+        let module = "$consumer.clients.$target.$entry"
+        let file = "clients/$target/$entry.blood"
+        let prior = services.get(target) ?? input.service.clone()
+        if prior != input.service || !files.insert(file.clone()) { fail bad("conflicting generated module: $module") }
+        services.insert(target, input.service.clone())
+        let output = private_client(input.document, input.service, module, owner)?
+        modules.push(PrivateModule { module, file, source: move output.source })
+    }
+    modules.sort_by { a, b => a.file.cmp(b.file) }
+    modules
+}
+
+priv fn reaches(p: Projection, start: str, owner: str) -> bool {
+    let todo: Vec<str> = [start.clone()]
+    let seen = Set.new<str>()
+    while !todo.is_empty() {
+        let name = todo.pop() ?? break
+        if name == owner { return true }
+        if !seen.insert(name.clone()) { continue }
+        let .Some(shape) = p.types.get_view(name) else { continue }
+        if shape.kind == "alias" { todo.push(shape.value.name.clone()) }
+        for f in shape.fields { todo.push(f.value.name.clone()) }
+    }
+    false
+}
+
+priv fn emit_object(mut out: str, p: Projection, name: str, shape: Shape) {
+    let names = Names {}
+    out.push("\n@derive(std.Json)\npub struct $name {\n")
+    for field in shape.fields {
+        let key = unique_name(mut names, symbol(field.wire, false))
+        let attrs: Vec<str> = []
+        if field.wire != key { attrs.push("rename: ${quoted(field.wire)}") }
+        if !field.required { attrs.push("omit_empty") }
+        if !attrs.is_empty() { out.push("    @std.Json(${std.text.join(attrs, ", ")})\n") }
+        let ty = field.value.name.clone()
+        if reaches(p, ty, name) { ty = "senketsu.clients.Boxed<$ty>" }
+        if !field.required || field.value.nullable { ty = "Option<$ty> = .None" }
+        out.push("    pub $key: $ty,\n")
+    }
+    out.push("}\n")
+}
+
+priv fn emit_enum(mut out: str, name: str, values: Vec<str>) {
+    let names = Names {}
+    let seen = Set.new<str>()
+    let encode = ""
+    let decode = ""
+    out.push("\n@derive(Copy, Eq, Show)\npub enum $name {\n")
+    for wire in values {
+        if !seen.insert(wire.clone()) { continue }
+        let variant = unique_name(mut names, symbol(wire, true))
+        out.push("    $variant,\n")
+        encode.push("        .$variant => ${quoted(wire)}\n")
+        decode.push("            ${quoted(wire)} => .$variant\n")
+    }
+    out.push("}\n\npub fn $name.as_str(value: $name) -> str {\n    match value {\n$encode    }\n}\n")
+    out.push("\nimpl std.Json for $name {\n")
+    out.push("    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.as_str()) }\n")
+    out.push("    fn from_json(bytes: [u8], mut at: u64) -> $name fails { std.json.Bad } {\n")
+    out.push("        let start = at\n        match std.json.get_str(bytes, mut at)? {\n$decode")
+    out.push("            _ => fail std.json.Bad { at: start, expected: \"$name\", found: .Str }\n        }\n    }\n")
+    out.push("    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> $name fails { std.json.Bad } {\n")
+    out.push("        std.Json.from_json(bytes, mut at)?\n    }\n")
+    out.push("    fn absent() -> $name fails { std.json.Bad } {\n")
+    out.push("        fail std.json.Bad { at: 0, expected: \"$name\", found: .Missing }\n    }\n}\n")
+}
+
+priv fn emit_types(mut out: str, p: Projection) fails { Invalid } {
+    for name in p.order {
+        let .Some(shape) = p.types.get_view(name) else { fail bad("missing type: $name") }
+        if shape.kind == "object" { emit_object(mut out, p, name, shape) }
+        else if shape.kind == "enum" { emit_enum(mut out, name, shape.variants) }
+        else {
+            let target = shape.value.name.clone()
+            let seen = Set.new<str>()
+            while p.types.get_view(target) is .Some(next) && next.kind == "alias" {
+                if !seen.insert(target.clone()) { fail bad("cyclic schema alias: $name") }
+                target = next.value.name.clone()
+            }
+            out.push("\n@derive(std.Json)\n@std.Json(transparent)\npub struct $name { pub value: ${shape.value.name} }\n")
+        }
+        if out.len() > 16777216 { fail bad("generated module too large") }
+    }
+}
+
+priv fn emit_settings(mut out: str, service: str, owner: Option<ClientOwner>) {
+    out.push("\npriv const SERVICE: str = \"$service\"\n")
+    let settings = if owner is .Some(edge) {
+        "senketsu.OpenApiSettings.declared(${quoted(edge.app)}, ${quoted(edge.caller)}, SERVICE)"
+    } else { "senketsu.OpenApiSettings.new()" }
+    out.push("\npub struct Client {\n    priv settings: senketsu.OpenApiSettings = $settings,\n}\n")
+    out.push(r#"
+pub fn Client.new() -> Client { Client {} }
+
+pub fn Client.resolve(plan: senketsu.Catalog, caller: str, redirects: Option<Vec<str>> = .None) -> Client
+    needs { std.sys.Env } fails { senketsu.CallError } {
+    Client { settings: senketsu.OpenApiSettings.resolve(plan, caller, SERVICE, redirects)? }
+}
+
+pub fn Client.base_url(move client: Client, url: str) -> Client {
+    client.settings.base_url(url)
+    client
+}
+
+pub fn Client.header(move client: Client, name: str, value: str) -> Client {
+    client.settings.header(name, value)
+    client
+}
+
+pub fn Client.timeout(move client: Client, ms: u64) -> Client {
+    client.settings.timeout(ms)
+    client
+}
+"#)
+}
+
+priv fn param_text(p: Projection, ty: str, place: str) -> str {
+    let name = ty.clone()
+    let value = place.clone()
+    while p.types.get_view(name) is .Some(shape) {
+        if shape.kind == "enum" { return "$value.as_str()" }
+        if shape.kind != "alias" { break }
+        name = shape.value.name.clone()
+        value.push(".value")
+    }
+    match name {
+        "str" => value
+        "i32" | "i64" | "u64" | "bool" | "f64" => "std.text.show($value)"
+        _ => "std.json.encode($value)"
+    }
+}
+
+priv fn emit_target(mut out: str, p: Projection, op: Endpoint) fails { Invalid } {
+    out.push("    let path = \"\"\n")
+    if op.path.is_empty() { out.push("    path.push(\"/\")\n") }
+    let index: u64 = 0
+    for part in op.path {
+        if !part.starts_with("{") {
+            out.push("    path.push(${quoted("/$part")})\n")
+            continue
+        }
+        let .Some(field) = op.args.get_view(index) else { fail bad("missing path binding") }
+        index += 1
+        out.push("    path.push(\"/\")\n")
+        let text = param_text(p, field.value.name, "call.${field.name}")
+        out.push("    senketsu.openapi_segment(mut path, $text)?\n")
+    }
+    out.push("    let request = senketsu.OpenApiRequest.new(call.settings, SERVICE, .${op.verb}, path)?\n")
+}
+
+priv fn emit_params(mut out: str, p: Projection, op: Endpoint) {
+    for arg in op.args {
+        if arg.location == "path" { continue }
+        if arg.location == "body" {
+            if op.body.kind == "json" { out.push("    request.json(call.${arg.name})\n") }
+            else { out.push("    request.body(${quoted(op.body.content_type)}, call.${arg.name})?\n") }
+            continue
+        }
+        let place = "call.${arg.name}"
+        let optional = !arg.required || arg.value.nullable
+        let indent = "    "
+        if optional {
+            out.push("${indent}if $place is .Some(value) {\n")
+            place = "value"
+            indent.push("    ")
+        }
+        let array = arg.location == "query" && !arg.value.element.is_empty()
+        if array {
+            out.push("${indent}for item in $place {\n")
+            indent.push("    ")
+            place = "item"
+        }
+        let ty = if array { arg.value.element.clone() } else { arg.value.name.clone() }
+        let text = param_text(p, ty, place)
+        out.push("${indent}request.${arg.location}(${quoted(arg.wire)}, $text)?\n")
+        if optional && array { out.push("        }\n") }
+        if optional || array { out.push("    }\n") }
+    }
+}
+
+priv fn emit_options(mut out: str, name: str, args: Vec<Argument>) {
+    for arg in args {
+        if arg.required { continue }
+        out.push("\npub fn $name.${arg.name}(move call: $name, move value: ${arg.value.name}) -> $name from { call } {\n")
+        out.push("    call.${arg.name} = .Some(move value)\n    call\n}\n")
+    }
+    out.push("\npub fn $name.header(move call: $name, name: str, value: str) -> $name from { call } {\n")
+    out.push("    call.settings.header(name, value)\n    call\n}\n")
+    out.push("\npub fn $name.timeout(move call: $name, ms: u64) -> $name from { call } {\n")
+    out.push("    call.settings.timeout(ms)\n    call\n}\n")
+    out.push("\npub fn $name.no_timeout(move call: $name) -> $name from { call } { call.timeout(5000) }\n")
+    out.push("\npub fn $name.response_info(move call: $name, info: view senketsu.clients.ResponseInfo) -> $name from { call, info } {\n")
+    out.push("    call.binding = .Some(info.bind())\n    call\n}\n")
+}
+
+priv fn emit_endpoint(mut out: str, p: Projection, move op: Endpoint, name: str, method: str) fails { Invalid } {
+    let pool = Names {}
+    reserve_names(mut pool, ["client", "call", "settings", "binding", "ctx", "timeout", "header", "send", "no_timeout",
+        "response_info", "std", "http", "senketsu", "clone"])
+    if op.body.kind != "empty" {
+        op.args.push(Argument { wire: "body", value: op.body.value.clone(), required: true, location: "body" })
+    }
+    let params: Vec<str> = []
+    let args: Vec<str> = []
+    let init = ""
+    out.push("\npub struct $name {\n    priv settings: senketsu.OpenApiSettings,\n")
+    out.push("    priv binding: Option<senketsu.clients.Binding> = .None,\n")
+    for i in 0..op.args.len() {
+        let key = unique_name(mut pool, symbol(op.args[i].wire, false))
+        op.args[i].name = key.clone()
+        let field = op.args[i]
+        let ty = field.value.name.clone()
+        if !field.required || field.value.nullable && field.location != "body" { ty = "Option<$ty>" }
+        if field.required {
+            params.push("move $key: $ty")
+            args.push("move $key")
+            init.push(", $key: move $key")
+        } else { ty.push(" = .None") }
+        out.push("    priv $key: $ty,\n")
+    }
+    out.push("}\n\npub fn $method(${std.text.join(params, ", ")}) -> $name from {} {\n")
+    out.push("    Client.new().$method(${std.text.join(args, ", ")})\n}\n")
+    let signature = if params.is_empty() { "" } else { ", ${std.text.join(params, ", ")}" }
+    out.push("\npub fn Client.$method(client: Client$signature) -> $name from {} {\n")
+    out.push("    $name { settings: client.settings.clone()$init }\n}\n")
+    emit_options(mut out, name, op.args)
+    out.push("\npub fn $name.send(call: $name, mut ctx: senketsu.Context) -> ${op.reply.value.name} from {}\n")
+    out.push("    needs { std.sys.Env, std.sys.Clock, http.Client } fails { senketsu.clients.CallError } {\n")
+    emit_target(mut out, p, op)?
+    emit_params(mut out, p, op)
+    match op.reply.kind {
+        "json" => out.push("    request.json_answer<${op.reply.value.name}>(mut ctx, call.binding)?\n")
+        "raw" => out.push("    request.send(mut ctx, call.binding)?\n")
+        _ => out.push("    let _ = request.send(mut ctx, call.binding, true)?\n")
+    }
+    out.push("}\n")
+}
+
+pub fn private_client(spec: Document, service: str, module: str, owner: Option<ClientOwner> = .None)
+    -> Output fails { Invalid } {
+    check_namespace(module)?
+    if !service_name(service) { fail bad("invalid service name") }
+    let doc = spec.parse()?
+    let root = doc.root()
+    if !text(root, "openapi").starts_with("3.") { fail bad("expected OpenAPI 3.x", "#/openapi") }
+    check_local(root, "#")?
+    let p = declared_types(root)?
+    let ops = private_endpoints(mut p, root)?
+    let out = "// Code generated by Senketsu for $service. DO NOT EDIT.\nnamespace $module\n"
+    emit_types(mut out, p)?
+    if !ops.is_empty() { emit_settings(mut out, service, owner) }
+    let functions = Names {}
+    reserve_names(mut functions, ["new", "resolve", "base_url", "timeout", "header", "clone", "main"])
+    for op in move ops {
+        let base = symbol(op.id, true)
+        let candidate = if p.names.used.contains(base) { "${base}Call" } else { base.clone() }
+        let name = unique_name(mut p.names, candidate)
+        let method = unique_name(mut functions, symbol(op.id, false))
+        emit_endpoint(mut out, p, move op, name, method)?
+        if out.len() > 16777216 { fail bad("generated module too large") }
+    }
+    Output { source: move out }
+}

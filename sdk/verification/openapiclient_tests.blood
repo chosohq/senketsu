@@ -1,0 +1,362 @@
+namespace senketsu
+
+priv fn private_source(input: str) -> str fails { openapi_reader.Invalid } {
+    let doc = openapi_reader.document("catalog.json", input)?
+    openapi_reader.private_client(doc, "catalog", "orders.clients.catalog.openapi")?.source
+}
+
+priv fn private_models(models: str) -> str fails { openapi_reader.Invalid } {
+    private_source("{\"openapi\":\"3.1.0\",\"components\":{\"schemas\":{$models}}}")?
+}
+
+priv fn private_modules(i: u64) -> Observation {
+    let name = ["alpha", "moreInfo", "main_api", "mainAPI", "1bad", "a.b"][i]
+    let doc = openapi_reader.document("catalog.json", r#"{"openapi":"3.0.3","paths":{}}"#) ?? return .Violation
+    let a = openapi_reader.ServiceDocument { service: "catalog", name: "mainAPI", document: doc.clone() }
+    let b = openapi_reader.ServiceDocument { service: "catalog", name: name.clone(), document: doc }
+    let modules = openapi_reader.private_clients("shop", [a, b]) ?? return observe(i >= 2, true)
+    observe(i < 2 && modules.len() == 2 && modules[0].file == (if i == 0 { "clients/catalog/alpha.blood" }
+        else { "clients/catalog/main_api.blood" }) && modules[1].file > modules[0].file, false)
+}
+
+priv const PRIVATE_PATHS: str = r#"{"openapi":"3.0.3","paths":{
+    "/a/{id}":{"get":{"operationId":"getOne","parameters":[{"name":"id","in":"path","schema":{"type":"string"}}]}},
+    "/b":{"get":{"operationId":"getTwo"}}}}"#
+
+priv fn private_identity(i: u64) -> Observation {
+    let raw = match i {
+        0 => PRIVATE_PATHS.clone()
+        1 => PRIVATE_PATHS.replace("getTwo", "get_one")
+        2 => PRIVATE_PATHS.replace("getTwo", "getOne")
+        3 => PRIVATE_PATHS.replace("/b", "/a/{other}")
+        4 => PRIVATE_PATHS.replace("{id}", "{missing}")
+        5 => PRIVATE_PATHS.replace("\"path\"", "\"other\"")
+        6 => PRIVATE_PATHS.replace("{id}", "{id}/more-{id}")
+        _ => PRIVATE_PATHS.replace("getTwo", "2")
+    }
+    let source = private_source(raw) ?? return observe(i >= 2, true)
+    observe(i < 2 && source.contains("Client.get_one(") && source.contains("Client.get_one2(") == (i == 1), false)
+}
+
+priv fn private_refs(i: u64) -> Observation {
+    let target = ["#/components/schemas/A", "#/components/schemas/A/properties/value", "#/components/schemas/Missing",
+        "#/bad", "external.json", "#/cycle", "#/components/schemas/B"][i]
+    let spec = r##"{"openapi":"3.1","cycle":{"$ref":"#/cycle"},"components":{"schemas":{
+        "A":{"properties":{"value":{"type":"string"}}},"B":{"$ref":"TARGET"}}}}"##.replace("TARGET", target)
+    let source = private_source(spec) ?? return observe(i > 1, true)
+    observe(i < 2 && source.contains(if i == 0 { "struct B { pub value: A }" } else { "struct B { pub value: str }" }), false)
+}
+
+priv fn private_recursion(i: u64) -> Observation {
+    let ref = r##"{"$ref":"#/components/schemas/Node"}"##
+    let child = match i {
+        0 => "{\"items\":$ref}"
+        1 => "{\"additionalProperties\":$ref}"
+        2 => "{\"type\":\"string\"}"
+        3 => ref.clone()
+        _ => r##"{"$ref":"#/components/schemas/Link"}"##
+    }
+    let source = private_models("\"Node\":{\"properties\":{\"child\":$child}},\"Link\":$ref") ?? return .Violation
+    let expected = ["Vec<Node>", "Map<str, Node>", "str", "senketsu.clients.Boxed<Node>", "senketsu.clients.Boxed<Link>"][i]
+    observe(source.contains("pub child: Option<$expected>"), i >= 3)
+}
+
+priv fn private_compose(i: u64) -> Observation {
+    let right = [r#"{"properties":{"id":{"type":"string"}}}"#, r#"{"properties":{"name":{"type":"string"}}}"#,
+        r#"{"type":"number"}"#, r##"{"$ref":"#/components/schemas/A"}"##][i]
+    let base = r#""A":{"allOf":[{"required":["id"],"properties":{"id":{"type":"integer"}}},OTHER]}"#
+    let source = private_models(base.replace("OTHER", right)) ?? return .Violation
+    let expected = ["pub id: str,", "pub id: i32,", "pub value: std.json.Value", "pub value: std.json.Value"][i]
+    observe(source.contains(expected), i >= 2)
+}
+
+priv fn private_union(i: u64) -> Observation {
+    let inner = [r#"{"type":"string"}"#, r#"{"type":"string"},{"type":"null"}"#,
+        r#"{"type":"string"},{"type":"integer"}"#, r#"{"type":["string","boolean","null"]}"#][i % 4]
+    let keyword = if i < 4 { "oneOf" } else { "anyOf" }
+    let schema = "\"A\":{\"required\":[\"v\"],\"properties\":{\"v\":{\"$keyword\":[$inner]}}}"
+    let source = private_models(schema) ?? return .Violation
+    let expected = ["str,", "Option<str>", "std.json.Value,", "Option<std.json.Value>"][i % 4]
+    observe(source.contains("pub v: $expected"), i % 4 >= 2)
+}
+
+priv fn private_presence(i: u64) -> Observation {
+    let schema = [r#"{"type":"string"}"#, r#"{"type":"string","nullable":true}"#, r#"{"type":["string","null"]}"#][i % 3]
+    let required = i < 3
+    let list = if required { "[\"name\"]" } else { "[]" }
+    let source = private_models("\"A\":{\"required\":$list,\"properties\":{\"name\":$schema}}") ?? return .Violation
+    observe(source.contains("pub name: Option<str> = .None") == (i != 0) &&
+        source.contains("omit_empty") == !required && source.contains("pub name: str,") == (i == 0), !required)
+}
+
+priv fn private_symbols(i: u64) -> Observation {
+    let name = ["title", "if", "userId", "user-id", r"$id", "123"][i]
+    let input = r#""Client":{"properties":{"KEY":{"type":"string"},"user_id":{"type":"string"},
+        "state":{"enum":["read-only","READ_ONLY"]}}},"ClientState":{"type":"boolean"}"#
+    let source = private_models(input.replace("KEY", name)) ?? return .Violation
+    let field = ["title", "if_", "user_id2", "user_id2", "id", "n_123"][i]
+    observe(source.contains("pub struct Client2 ") && source.contains("pub $field:") &&
+        source.contains("ReadOnly2,") && source.contains("=> \"READ_ONLY\"") &&
+        source.contains("rename: \"$$$$id\"") == (i == 4), i != 0)
+}
+
+priv fn private_arguments(i: u64) -> Observation {
+    let param = ["query", "header", "cookie", "unknown"][i % 4]
+    let required = i >= 4
+    let input = r#"{"openapi":"3.1","paths":{"/{id}":{"parameters":[{"in":"path","name":"id","schema":{"type":"string"}}],
+        "post":{"operationId":"testCall","parameters":[{"in":"LOCATION","name":"filter","required":REQUIRED,
+        "schema":{"type":"array","items":{"type":"boolean"}}},{"in":"path","name":"id","schema":{"type":"integer"}}],
+        "requestBody":{"content":{"application/json":{"schema":{"type":"string"}}}}}}}}"#
+    let source = private_source(input.replace("LOCATION", param).replace("REQUIRED", "$required"))
+        ?? return observe(i % 4 == 3, true)
+    let used = i % 4 < 2
+    let signature = if used && required { "move id: i32, move filter: Vec<bool>, move body: str" } else { "move id: i32, move body: str" }
+    observe(i % 4 != 3 && source.contains(signature) && source.contains("TestCall.filter(") == (used && !required)
+        && source.contains("for item in") == (i % 4 == 0) && source.contains("request.header(\"filter\"") == (i % 4 == 1), !used)
+}
+
+priv fn private_media(i: u64) -> Observation {
+    let json = r#"{"content":{"application/x+json; v=2":{"schema":{"type":"boolean"}},"image/png":{}}}"#
+    let raw = r#"{"content":{"image/png":{},"image/webp":{}}}"#
+    let input = if i < 4 { json } else { raw }
+    let event = r#"{"content":{"application/json":{},"text/event-stream":{}}}"#
+    let responses = ["\"201\":$json,\"204\":{}", "\"default\":$raw", "\"200\":$event", "\"404\":$json"][i % 4]
+    let op = "{\"operationId\":\"send\",\"requestBody\":$input,\"responses\":{$responses}}"
+    let source = private_source("{\"openapi\":\"3.1\",\"paths\":{\"/\":{\"post\":$op}}}") ?? return .Violation
+    observe(source.contains("request.json(call.body)") == (i < 4) && source.contains("request.body(\"image/png\"") == (i >= 4)
+        && source.contains("json_answer<bool>") == (i % 4 == 0) && source.contains("call.binding, true)") == (i % 4 == 3)
+        && source.contains("-> Vec<u8> from {}") == (i % 4 == 1 || i % 4 == 2), i >= 4)
+}
+
+test "proof openapiclient-modules" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("openapiclient-modules", 6, private_modules)
+        assert_inputs("openapiclient-identity", 8, private_identity)
+        assert_inputs("openapiclient-refs", 7, private_refs)
+        assert_inputs("openapiclient-recursion", 5, private_recursion)
+        assert_inputs("openapiclient-compose", 4, private_compose)
+        assert_inputs("openapiclient-union", 8, private_union)
+        assert_inputs("openapiclient-presence", 6, private_presence)
+        assert_inputs("openapiclient-symbols", 6, private_symbols)
+        assert_inputs("openapiclient-arguments", 8, private_arguments)
+        assert_inputs("openapiclient-media", 8, private_media)
+    }
+}
+
+priv fn private_target(i: u64) -> Observation {
+    let input = ["a b", "é?~", "..", ".", "", "a/b", "a\\b", "abc", "abc"][i]
+    let path = "/p/"
+    let ok = i < 2 || i == 7
+    openapi_segment(mut path, input) ?? return observe(!ok, true)
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", "http://stock/svc")
+        let settings = OpenApiSettings.resolve(edge_book(), "shop", "stock") ?? return .Violation
+        let call = OpenApiRequest.new(settings, "stock", .Get, path) ?? return observe(!ok, true)
+        let query = if i < 7 { "a b+~*" } else { "q".repeat(8183 + i - 7) }
+        call.query("q", query) ?? return observe(!ok, true)
+        let target = call.req.url
+        let valid = if i == 7 { target.len() == 8192 }
+            else { target == (if i == 0 { "/p/a%20b?q=a+b%2B%7E*" } else { "/p/%C3%A9%3F~?q=a+b%2B%7E*" }) }
+        observe(ok && valid, false)
+    }
+}
+
+priv fn private_authority(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let base = "https://stock/svc"
+        std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", base)
+        let plan = edge_book()
+        if i >= 6 { plan.services[0].calls = [] }
+        let settings = OpenApiSettings.resolve(plan, "shop", "stock") ?? return observe(i >= 6, true)
+        let override = ["https://stock/svc", "https://stock/svc/v1/", "https://external/svc", "https://stock/svc-other",
+            "http://external/svc", "https://user:pass@stock/svc"][i % 6]
+        settings.base_url(override)
+        let peer = openapi_peer(settings, "stock") ?? return observe(i >= 3, true)
+        observe(i < 3 && peer.forward_fields == (i < 2) && !peer.origin.ends_with("/") &&
+            (try openapi_peer(settings, "alien")).is_err(), i == 2)
+    }
+}
+
+priv fn private_discovery(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        let settings = OpenApiSettings.declared("shop", "shop", "stock")
+        std.sys.Env.Test.set("SENKETSU_SERVICE", if i == 2 { "other" } else { "shop" })
+        std.sys.Env.Test.set("SENKETSU_APP", if i == 3 { "other" } else { "shop" })
+        std.sys.Env.Test.set("SENKETSU_SERVICE_INSTANCE_ID", "instance")
+        if i < 9 {
+            std.sys.Env.Test.set("SENKETSU_DISCOVERY", if i == 4 { "{}" } else { r#"{"stock":"http://stock/svc"}"# })
+        } else {
+            settings.base_url("http://mock/svc")
+            if i > 9 { std.sys.Env.Test.set("SENKETSU_TEST_SESSION", "1") }
+            if i == 11 { std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", "invalid") }
+        }
+        let plan = edge_book()
+        if i == 5 { plan.services[0].calls = [] }
+        if i == 6 { plan.app = "other" }
+        if i == 1 || i == 5 || i == 6 { std.sys.Env.Test.set("SENKETSU_CATALOG", std.json.encode(plan)) }
+        if i == 7 { std.sys.Env.Test.set("SENKETSU_CATALOG", "{") }
+        let peer = openapi_peer(settings, if i == 8 { "other" } else { "stock" }) ?? return observe(i >= 2 && i != 10, true)
+        if i == 10 { return observe(!peer.forward_fields && peer.origin == "http://mock/svc", true) }
+        observe(i < 2 && peer.forward_fields && peer.target == "stock" && peer.origin == "http://stock/svc", false)
+    }
+}
+
+priv fn private_headers(i: u64) -> Observation {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", "https://stock/svc")
+        let settings = OpenApiSettings.resolve(edge_book(), "shop", "stock") ?? return .Violation
+        settings.header("X-Test", "default")
+        settings.header("x-test", "call")
+        settings.timeout(if i % 2 == 0 { 72 } else { std.u64.MAX })
+        let call = OpenApiRequest.new(settings, "stock", .Get, "/") ?? return .Violation
+        if call.req.headers.get("X-Test") != .Some("call") { return .Violation }
+        let key = ["X-Test", "x-test", "HOST", "content-length", "Connection", "Trailer", "Transfer-Encoding",
+            "Upgrade", "bad name", "X-Test"][i]
+        call.header(key, if i == 9 { "invalid\n" } else { "typed" }) ?? return observe(i >= 2, true)
+        observe(i < 2 && call.req.headers.get_all("x-test") == ["typed"]
+            && call.req.timeout.total_ms == (if i == 0 { 72 } else { 5000 })
+            && call.req.max_response_bytes == 1048576, false)
+    }
+}
+
+priv fn private_redirect(i: u64) -> Observation {
+    let status = [301u16, 302u16, 303u16, 307u16, 308u16][i % 5]
+    let mode = i / 5
+    let destination = ["/svc/done", "https://other/done", "/svc-other", "/svc/done", "/svc/done", "http://other/done"][mode]
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", "https://stock/svc")
+        let settings = OpenApiSettings.resolve(edge_book(), "shop", "stock", if mode == 4 { .None } else { .Some(["https://other"]) })
+            ?? return .Violation
+        let call = OpenApiRequest.new(settings, "stock", .Post, "/start") ?? return .Violation
+        call.header("Authorization", "synthetic") ?? return .Violation
+        call.body("text/plain", b"payload") ?? return .Violation
+        call.req.url = service_url(call.peer, call.req.url) ?? return .Violation
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", destination) ?? return .Violation
+        let changed = advance_hop(call.peer, mut call.req, status, headers, if mode == 3 { 10 } else { 0 }, false)
+        let rewrite = mode < 2 && status <= 303
+        observe(changed == (mode < 2) && (call.req.method == .Get) == rewrite && call.req.body.is_empty() == rewrite &&
+            call.req.headers.contains("content-type") == !rewrite && call.req.headers.contains("authorization") == (mode != 1),
+            mode > 1)
+    }
+}
+
+priv fn private_metadata(i: u64) -> Observation {
+    let info = clients.ResponseInfo.new()
+    defer info.close()
+    let prior = info.bind()
+    let first = http.ClientHeaders.new()
+    first.set("x", "old") ?? return .Violation
+    prior.capture(201, first)
+    if info.status() != 201 || info.headers().get("x") != .Some("old") { return .Violation }
+    let current = info.bind()
+    if info.status() != 0 || !info.headers().is_empty() { return .Violation }
+    let headers = http.ClientHeaders.new()
+    headers.append("x", "a") ?? return .Violation
+    headers.append("x", "b") ?? return .Violation
+    if i % 2 == 1 { prior.capture(500, first) }
+    if i < 4 { current.capture(if i >= 2 { 404 } else { 200 }, headers) }
+    if i % 2 == 0 { prior.capture(502, first) }
+    let valid = if i >= 4 { info.status() == 0 && info.headers().is_empty() }
+        else { info.status() == (if i >= 2 { 404 } else { 200 }) && info.headers().get_all("x") == ["a", "b"] }
+    observe(valid && info.trailers().is_empty(), i >= 2)
+}
+
+priv fn private_status(i: u64) -> Observation {
+    let mode = i / 16
+    let status = [400u16, 401u16, 403u16, 404u16, 408u16, 504u16, 409u16, 429u16, 499u16, 500u16, 501u16, 502u16,
+        503u16, 418u16, 307u16, 422u16][i % 16]
+    let expected: [clients.Code; 16] = [.InvalidArgument, .Unauthenticated, .PermissionDenied, .NotFound,
+        .DeadlineExceeded, .DeadlineExceeded, .AlreadyExists, .ResourceExhausted, .Canceled, .Internal, .Unimplemented,
+        .Unavailable, .Unavailable, .Unknown, .Unknown, .Unknown]
+    let body = ["upstream", r#"{"code":"NOT_FOUND","message":"missing"}"#, r#"{"code":"new","message":"detail"}"#,
+        "", ""][mode]
+    let err = if mode == 4 { clients.error_answer(status, b"\xff") } else { clients.error_answer(status, body) }
+    let valid = match mode {
+        0 => err.message == "upstream"
+        1 => err.message == "missing"
+        2 => err.message == "detail"
+        3 => if status == 418 { err.message == "I'm a teapot" } else { err.message.is_empty() == (status == 499) }
+        _ => err.message == "�"
+    }
+    let code = if mode == 1 { clients.Code.NotFound } else { expected[i % 16] }
+    observe(valid && err.code == code && err.cause.is_none() && err.status ==
+        (if status >= 400 { status } else if mode == 1 { 404 } else { 500 }), mode != 1)
+}
+
+priv fn private_errors(i: u64) -> Observation {
+    let codes: [clients.Code; 5] = [.NotFound, .InvalidArgument, .PermissionDenied, .Unavailable, .Unknown]
+    let code = codes[i % 5]
+    let e = clients.CallError.new(code, "message")
+    if e.error().code != code || e.error().message != "message" { return .Violation }
+    let result: Result<u64, clients.CallError> = if i >= 5 { .Ok(42) } else { .Err(move e) }
+    let found = try clients.unless_not_found(move result)
+    let valid = if i >= 5 { found is .Ok(.Some(42)) }
+        else if i == 0 { found is .Ok(.None) }
+        else { found is .Err(err) && err.code == code && err.message == "message" }
+    observe(valid, i < 5)
+}
+
+priv fn private_codebook(i: u64) -> Observation {
+    let index = i % 16
+    let names = ["canceled", "unknown", "invalid_argument", "deadline_exceeded", "not_found", "already_exists",
+        "permission_denied", "resource_exhausted", "failed_precondition", "aborted", "out_of_range", "unimplemented",
+        "internal", "unavailable", "data_loss", "unauthenticated"]
+    let statuses: [u16; 16] = [499, 500, 400, 504, 404, 409, 403, 429, 400, 409, 400, 501, 500, 503, 500, 401]
+    let name = if i >= 16 { std.text.ascii_upper_str(names[index]) } else { names[index].clone() }
+    let body = "{\"code\":\"$name\",\"message\":\"\"}"
+    let err = clients.error_answer(if i < 16 { 307 } else { 409 }, body)
+    observe(err.message.is_empty() && err.code.name() == names[index] &&
+        err.status == (if i < 16 { statuses[index] } else { 409 }), i >= 16)
+}
+
+priv fn private_transport(i: u64) -> Observation {
+    let status = [0u16, 200u16, 503u16][i / 4]
+    let req = http.ClientRequest.get("http://svc/items?token=canary")
+    let kind: http.RequestError = match i % 4 {
+        0 => .Timeout { phase: .Total }, 1 => .Cancelled,
+        2 => .InvalidUrl { detail: "canary" }, _ => .Transport { detail: "canary" },
+    }
+    let err = openapi_failure(req, http.ClientError.Request { method: .Get, url: req.url.clone(), kind }, status)
+    let codes: [clients.Code; 4] = [.DeadlineExceeded, .Canceled, .InvalidArgument, .Unavailable]
+    let retained = status == 503 && (i % 4 == 0 || i % 4 == 3)
+    observe(err.code == codes[i % 4] && err.status == (if retained { 503 } else { 0 }) &&
+        !err.message.contains("canary") && err.cause.is_none() == (status == 503 && i % 4 == 3), i >= 4)
+}
+
+priv fn private_response(i: u64) -> Observation {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("SENKETSU_SERVICE_STOCK", "http://stock/svc")
+        let status = [200u16, 201u16, 204u16, 299u16, 400u16][i / 3]
+        let data = ["42", "", "broken"][i % 3]
+        http.ClientStubCtrl.on_get("/svc/read", status, data)
+        let ctx = Context.start(RequestInfo { method: "GET", service: "shop", pattern: "/" }) ?? return .Violation
+        let settings = OpenApiSettings.resolve(edge_book(), "shop", "stock") ?? return .Violation
+        let call = OpenApiRequest.new(settings, "stock", .Get, "/read") ?? return .Violation
+        let info = clients.ResponseInfo.new()
+        defer info.close()
+        let answer = try call.json_answer<Option<u64>>(mut ctx, .Some(info.bind()))
+        let valid = if status == 400 { answer is .Err(e) && e.status == 400 && e.code == .InvalidArgument }
+            else if i % 3 == 0 { answer is .Ok(.Some(42)) }
+            else if i % 3 == 1 { answer is .Ok(.None) }
+            else { answer is .Err(e) && e.status == 0 && e.code == .Internal }
+        observe(valid && info.status() == status && http.ClientStubCtrl.open_body_count() == 0 &&
+            ctx.trace.spans.len() == 2 && ctx.trace.spans[1].ok == (status < 400), i % 3 == 2 || status == 400)
+    }
+}
+
+test "proof openapiclient-target" {
+    provide { std.sys.SystemStdio } {
+        assert_inputs("openapiclient-target", 9, private_target)
+        assert_inputs("openapiclient-discovery", 12, private_discovery)
+        assert_inputs("openapiclient-authority", 12, private_authority)
+        assert_inputs("openapiclient-headers", 10, private_headers)
+        assert_inputs("openapiclient-redirect", 30, private_redirect)
+        assert_inputs("openapiclient-metadata", 6, private_metadata)
+        assert_inputs("openapiclient-status", 80, private_status)
+        assert_inputs("openapiclient-codebook", 32, private_codebook)
+        assert_inputs("openapiclient-errors", 10, private_errors)
+        assert_inputs("openapiclient-transport", 12, private_transport)
+        assert_inputs("openapiclient-response", 15, private_response)
+    }
+}
