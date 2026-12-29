@@ -36,11 +36,12 @@ results, including the distinction between server output and caller EOF.
 | postgres-options | sdk/database/postgres_transaction.blood:10 | Enforce read-only access and preserve requested isolation, mode and deferral independently. |
 | postgres-native-names | sdk/database/postgres_grant.blood:23 | Validate logical names before projecting writer, reader or primary keys. Native hyphens project to underscores only in keys. |
 | postgres-binding | sdk/database/postgres_grant.blood:31 | Require matching app, service, process, worker and precise database operation in managed processes. Reject incomplete, ambiguous, duplicate, malformed and colliding grants. |
-| postgres-mounted | sdk/database/postgres_grant.blood:71 | A mounted workload can narrow but never widen service permissions. |
+| postgres-mounted | sdk/database/postgres_grant.blood:66 | A mounted workload can narrow but never widen service permissions. |
+| postgres-group | sdk/database/postgres_grant.blood:70 | Legacy grouped processes require a matching hosted grant. An identified service cannot borrow another member's grant. |
 | postgres-rows | sdk/database/postgres_query.blood:12 | Expose each row before completion. Only valid completion and readiness publish the command count, never a failed, dropped or truncated stream. |
 | postgres-release | sdk/database/postgres_pool.blood:167 | An active stream holds one slot. Only a synchronized idle session with a successful reset is reusable; early drop, disconnection or failed reset retires the session. |
 | postgres-startup | sdk/database/postgres_wire.blood:170 | Require successful authentication before readiness and do not send or repeat application SQL after admission failure. |
 | postgres-cardinality | sdk/database/postgres_query.blood:100 | Preserve no-row, single-row, excess-row and PostgreSQL failure outcomes through both cardinality APIs. |
-| postgres-execution | sdk/database/postgres_query.blood:117 | Both execution methods discard result rows, returning the server count or the error without replay. |
+| postgres-execution | sdk/database/postgres_query.blood:122 | Both execution methods discard result rows, returning the server count or the error without replay. |
 | postgres-reader | sdk/database/postgres_pool.blood:124 | Require exactly one valid recovery flag and a primary when requested, or discard without dispatching application SQL. |
 | postgres-atomic | sdk/database/postgres_transaction.blood:52 | A failed, unfinished, abandoned or revoked transaction must not commit staged rows; only a completed and authorized commit can publish both writes. |
