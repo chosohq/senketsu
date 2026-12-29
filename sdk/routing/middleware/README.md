@@ -67,7 +67,7 @@ protected route itself, not on the presence of an optional credential.
 * Return ordered `Set`, `Add`, `Remove` edits, typed `RequestField.assign`
   or `unset` changes, attributes and a hook skip set in `Continue`.
   A failed decision commits none of them. Never put secrets in attributes.
-  Only unprotected server roots accept them: 32 keys, 128-byte printable
+  Only forwarded, unprotected server roots accept them: 32 keys, 128-byte printable
   names, 1,024-byte texts, finite floats, integers and booleans, no
   framework namespaces. `Telemetry.Redacted` also strips these attributes
   when installed closest to the handler. Trace, routing, framing, browser policy and private
@@ -80,8 +80,9 @@ protected route itself, not on the presence of an optional credential.
 * Body callbacks receive at most 16 KiB at a time from Blood's buffered
   `http.App` request and response, with `end` on the last chunk. This does
   not expose TCP frame boundaries. The service sees the committed headers,
-  original query and body, and rewritten path. Only middleware that passed
-  the request step sees the body and response. `on_response` runs in
+  original query and body, and rewritten path. Middleware that passed its
+  request step or has no request hook sees the body and response. A response-only
+  observer after a refusal still sees that refusal. `on_response` runs in
   reverse before final CORS and trace headers. Failed or late edit batches
   are dropped and logged, never retried and never substituted for a write.
 * After the gateway finalizes the reply, one worker calls every matched,

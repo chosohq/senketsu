@@ -258,13 +258,19 @@ priv struct MiddlewareWitness {
     dropped: u64 = 0,
     input: u64 = 0,
     output: u64 = 0,
+    observed: u64 = 0,
+    annotated: bool = false,
     valid: bool = true,
 }
 
 priv layer ModelMiddleware(action: u64, edit: u64, log: std.sync.Mutex<MiddlewareWitness>): gateway.Middleware {
     fn on_request(name: str, request: gateway.RequestView, mut ctx: Context) -> Result<gateway.Decision, gateway.HookError> {
         log.with { mut w => w.events.push(name) }
-        if name == "a" { return .Ok(.Continue(gateway.Continue { edits: [.Remove("X-Gate")] })) }
+        if name == "a" {
+            return .Ok(.Continue(gateway.Continue {
+                edits: [.Remove("X-Gate")], attributes: [gateway.Attribute { key: "forward-marker", value: .Bool(true) }],
+            }))
+        }
         if request.header("X-Gate").is_some() { return .Err(.Invalid) }
         match action {
             0 => .Ok(gateway.proceed())
@@ -304,8 +310,11 @@ priv layer ModelMiddleware(action: u64, edit: u64, log: std.sync.Mutex<Middlewar
     fn on_request_body(_name: str, _id: u64, chunk: [u8], _end: bool, _ctx: Context) {
         log.with { mut w => w.input += chunk.len() }
     }
-    fn on_response_body(_name: str, _id: u64, chunk: [u8], _end: bool, _ctx: Context) {
-        log.with { mut w => w.output += chunk.len() }
+    fn on_response_body(name: str, _id: u64, chunk: [u8], _end: bool, _ctx: Context) {
+        log.with { mut w =>
+            if name == "c" { w.observed += chunk.len() }
+            else { w.output += chunk.len() }
+        }
     }
     fn on_finish(name: str, _id: u64) { log.with { mut w => w.events.push("-$name") } }
 }
@@ -325,7 +334,9 @@ priv fn mw_invoke(chain: GatewayChain, log: std.sync.Mutex<MiddlewareWitness>, d
     needs { gateway.Middleware, Application, Telemetry, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     if drop { chain.jobs.close() }
     let response = provide { Gateway.Hosted(chain) } { http.call(.Post, "/users/7", "X-Gate: yes", "input") }
+    let annotated = Telemetry.recent().contains("forward-marker")
     log.with { mut w =>
+        w.annotated = annotated
         w.status = response.status
         w.body = edge_body(response)
         w.edits = response.header("X-Edit") ?? ""
@@ -342,13 +353,13 @@ priv fn mw_execute(i: u64, log: std.sync.Mutex<MiddlewareWitness>) -> bool needs
     a.hooks = gateway.Hooks.all()
     b.hooks = gateway.Hooks { request: true, response: true, complete: true }
     if i / 8 % 2 == 1 { b.on_error = .FailOpen }
-    let c = gateway.Registration { name: "c", hooks: gateway.Hooks { complete: true } }
+    let c = gateway.Registration { name: "c", hooks: gateway.Hooks { response: i >= 128, response_body: i >= 128, complete: true } }
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Telemetry.Local,
         ModelMiddleware(i % 8, i / 16 % 4, log), ModelTarget(log) } {
         let plan = middleware_fixture() ?? return false
         let chain = plan.middleware([move a, move b, move c], 1) ?? return false
         defer chain.release()
-        mw_invoke(chain, log, i >= 64)
+        mw_invoke(chain, log, i % 128 >= 64)
     }
     true
 }
@@ -366,27 +377,30 @@ priv fn mw_continuation(i: u64, w: MiddlewareWitness) -> Observation {
     let open = i / 8 % 2 == 1
     let forward = !respond && (open || i % 8 == 0 || i % 8 == 6)
     let expected: u16 = if forward { 201 } else if respond { 401 } else if i % 8 == 3 || i % 8 == 4 { 503 } else { 500 }
-    observe(w.valid && w.status == expected && w.target == (if forward { 1 } else { 0 })
-        && w.events.starts_with(if forward { "abT" } else { "abA" }), !forward)
+    observe(w.valid && w.status == expected && w.target == (if forward { 1 } else { 0 }) && w.annotated == forward
+        && w.events.starts_with(if forward { "abT" } else if i >= 128 { "abCA" } else { "abA" }), !forward)
 }
 
 priv fn mw_unwind(i: u64, w: MiddlewareWitness) -> Observation {
     let inner = w.target > 0 && i % 8 != 6
-    let expected = if inner && i / 16 % 4 == 0 { "ba" } else { "a" }
+    let prefix = if i >= 128 { "c" } else { "" }
+    let expected = if inner && i / 16 % 4 == 0 { "${prefix}ba" } else { "${prefix}a" }
     observe(w.valid && w.edits == expected && (w.target == 0 || (w.status == 201 && w.body == "written"))
         && w.events.contains("BA") == inner, inner && i / 16 % 4 > 0)
 }
 
 priv fn mw_completion(i: u64, w: MiddlewareWitness) -> Observation {
-    let drop = i >= 64
+    let drop = i % 128 >= 64
     let count: u64 = if i % 8 == 6 { 2 } else { 3 }
-    let order = if drop { "A-a-b" } else if count == 2 { "A+a+c-a-b-c" } else { "A+a+b+c-a-b-c" }
+    let order = if drop { if i >= 128 { "A-a-b-c" } else { "A-a-b" } }
+        else if count == 2 { "A+a+c-a-b-c" } else { "A+a+b+c-a-b-c" }
     observe(w.valid && w.events.ends_with(order) && w.completed + w.dropped == count
         && w.dropped == (if drop { count } else { 0 }), drop)
 }
 
-priv fn mw_body(_i: u64, w: MiddlewareWitness) -> Observation {
-    observe(w.valid && w.input == (if w.target == 1 { 5 } else { 0 }) && w.output == w.body.len(), w.target == 0)
+priv fn mw_body(i: u64, w: MiddlewareWitness) -> Observation {
+    observe(w.valid && w.input == (if w.target == 1 { 5 } else { 0 }) && w.output == w.body.len()
+        && w.observed == (if i >= 128 { w.body.len() } else { 0 }), w.target == 0)
 }
 
 priv struct MiddlewareMatrix {
@@ -413,7 +427,7 @@ impl SafetyRule<Option<u64>, u64> for MiddlewareMatrix {
 test "proof middleware-continuation" {
     provide { std.sys.SystemStdio, std.tasks.PoolTasks } {
         let cases: Vec<MiddlewareWitness> = []
-        for i in 0..128 { cases.push(mw_case(i)) }
+        for i in 0..256 { cases.push(mw_case(i)) }
         assert_rule<MiddlewareMatrix, Option<u64>, u64>("middleware-continuation", MiddlewareMatrix { cases: cases.clone(), check: mw_continuation })
         assert_rule<MiddlewareMatrix, Option<u64>, u64>("middleware-unwind", MiddlewareMatrix { cases: cases.clone(), check: mw_unwind })
         assert_rule<MiddlewareMatrix, Option<u64>, u64>("middleware-body", MiddlewareMatrix { cases: cases.clone(), check: mw_body })

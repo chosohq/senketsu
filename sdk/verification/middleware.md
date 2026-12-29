@@ -7,8 +7,9 @@ browser guards and fresh request roots.
 
 The decision models use the native compiler, validators, views and transitions.
 The execution matrix runs the actual chain on a routed POST for each of eight
-inner request outcomes, two policies, four response outcomes and open or
-closed queue. It checks calls, status, edits, bytes, completion and cleanup
+inner request outcomes, two policies, four response outcomes, open or closed
+queue, and with or without a later response-only observer. It checks calls,
+status, edits, forwarded attributes, bytes, completion and cleanup
 independently. The drain graph separately interleaves two arrivals, abandonment,
 enqueue, a single worker and shutdown with capacity one and two completion
 consumers per request (one previously called). Real pool cancellation,
@@ -38,8 +39,8 @@ or process trap is not a recoverable callback error.
 | middleware-context | sdk/routing/middleware/views.blood:20 | Set and clear typed fields in order and reject aggregate overflow without changing the committed snapshot. |
 | middleware-state | sdk/routing/middleware/api.blood:251 | Request IDs isolate insertions, replacements and removals. A removed value stays absent without affecting the other request. |
 | middleware-deadline | sdk/routing/edge.blood:99 | A fresh default or custom budget excludes the boundary and rejects monotonic regression. |
-| middleware-continuation | sdk/routing/middleware/chain.blood:56 | Only an accepted chain reaches the target, once. Fail-open does not override an intentional refusal; a failed edit never leaks. Closed overload and timeouts return 503 and other closed errors 500. |
-| middleware-unwind | sdk/routing/middleware/chain.blood:132 | Unwind only accepted, unskipped callbacks in reverse order. Drop bad or late response edits without replacing the result or replaying a write. |
-| middleware-body | sdk/routing/middleware/chain.blood:83 | Observe and count only forwarded request bytes, but include the response body for both service and short-circuit replies. |
-| middleware-completion | sdk/routing/middleware/completion.blood:123 | Each active completion receives final forwarded headers, status and rejection attribution even if its request hook was never reached; cleanup follows completion or immediate refusal of the job. |
+| middleware-continuation | sdk/routing/middleware/chain.blood:56 | Only an accepted chain reaches the target, once, and commits attributes. Fail-open does not override an intentional refusal; a failed edit never leaks. Closed overload and timeouts return 503 and other closed errors 500. |
+| middleware-unwind | sdk/routing/middleware/chain.blood:136 | Unwind unskipped callbacks in reverse for entries with a passed or absent request hook, even following an early reply. Drop bad or late edits without replacing the result or replaying a write. |
+| middleware-body | sdk/routing/middleware/chain.blood:87 | Observe and count only forwarded request bytes, but include the response body for both service and short-circuit replies, including for response-only observers. |
+| middleware-completion | sdk/routing/middleware/completion.blood:124 | Each active completion receives final forwarded headers, status and rejection attribution even if its request hook was never reached; cleanup follows completion or immediate refusal of the job. |
 | middleware-drain | sdk/routing/middleware/completion.blood:81 | Across shutdown, abandonment and a full queue, count dropped events individually, preserve pending batches, and finish only previously invoked or completed middleware. |
