@@ -1,0 +1,280 @@
+namespace acmecheck
+
+priv bundle Host = { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+
+priv const SITE: str = "orders.example.test"
+priv const EMAIL: str = "SENKETSU_ACME_EMAIL=ops@example.org"
+priv const PEBBLE: str = "ghcr.io/letsencrypt/pebble:v2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef"
+priv const OPENSSL: str = "alpine/openssl@sha256:f401ae0371b85a817461243aed367f9381e71189c284c8939d6f0addd97ab002"
+
+priv struct Fixture { root: str, dir: str, net: str }
+priv enum Trial { Restart, Periodic }
+
+priv fn require(ok: bool, reason: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io(.Invalid, reason) }
+}
+
+priv fn Fixture.run(f: Fixture, tool: str, args: Vec<str>, env: Vec<str> = []) -> std.sys.Output
+    needs { Host } fails { std.sys.IoError } {
+    let cmd = std.sys.command(tool)
+    cmd.cwd = f.dir.clone()
+    cmd.args = args.clone()
+    cmd.timeout_ns = 120_000_000_000
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let vars: Vec<str> = ["HOME=${f.dir}", "PATH=$path", "LC_ALL=C", "DOCKER_HOST=unix:///var/run/docker.sock"]
+    vars.append_cloned(env)
+    cmd.env = .Some(move vars)
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn Fixture.checked(f: Fixture, tool: str, args: Vec<str>, env: Vec<str> = []) -> str
+    needs { Host } fails { std.sys.IoError } {
+    let out = f.run(tool, args, env)?
+    if out.status is .Code { code: 0 } { return out.stdout.trim() }
+    fail std.sys.io(.Invalid, "$tool ${args[0]} failed: ${out.stderr.trim()}")
+}
+
+priv fn Fixture.docker(f: Fixture, args: Vec<str>) -> str needs { Host } fails { std.sys.IoError } {
+    f.checked("docker", args)?
+}
+
+priv fn Fixture.logs(f: Fixture, service: str) -> str needs { Host } fails { std.sys.IoError } {
+    let result = f.run("docker", ["logs", "${f.net}-$service"])?
+    require(result.status is .Code { code: 0 }, "missing $service log")?
+    "${result.stdout}\n${result.stderr}"
+}
+
+priv fn field(value: std.json.Value, path: str) -> std.json.Value fails { std.sys.IoError } {
+    let v = value.clone()
+    for name in path.split(".") {
+        v = v.get(name) ?? fail std.sys.io(.Invalid, "missing $path")
+    }
+    move v
+}
+
+priv fn only(value: std.json.Value) -> std.json.Value fails { std.sys.IoError } {
+    require(value.is_array() && value.len() == 1, "expected one policy with one issuer")?
+    value.at(0) ?? fail std.sys.io(.Invalid, "missing policy or issuer")
+}
+
+priv fn Fixture.adapt(f: Fixture, image: str, mode: str, domain: str, refusal: str = "") needs { Host } fails { std.sys.IoError } {
+    let result = f.run("docker", ["run", "--rm", "--network", "none", "--user", "65530:65530", "--read-only",
+        "--cap-drop", "ALL", "-v", "${f.root}/deploy/acme:/etc/caddy:ro", "-e", "SENKETSU_ACME_MODE=$mode",
+        "-e", "SENKETSU_DOMAIN=$domain", "-e", EMAIL, "-e", "SENKETSU_DIRECTORY=https://invalid.test",
+        "-e", "SENKETSU_RENEW_CHECK=2s", "--entrypoint", "sh", image.clone(), "/etc/caddy/start.sh", "adapt"])?
+    if !refusal.is_empty() {
+        require(result.status is .Code { code: 1 } && result.stderr.contains(refusal), "expected refusal: $refusal")?
+        return
+    }
+    require(result.status is .Code { code: 0 }, "cannot adapt $mode")?
+    let doc = std.json.Value.parse(result.stdout) ?? fail std.sys.io(.Invalid, "invalid Caddy JSON")
+    let automation = field(doc, "apps.tls.automation")?
+    let policy = only(field(automation, "policies")?)?
+    let issuer = only(field(policy, "issuers")?)?
+    let host = if mode == "production" { "acme-v02" } else { "acme-staging-v02" }
+    require(field(issuer, "ca")?.as_str() == .Some("https://$host.api.letsencrypt.org/directory")
+        && field(issuer, "challenges.tls-alpn.disabled")?.as_bool() == .Some(true)
+        && field(automation, "renew_interval")?.as_u64() == .Some(600_000_000_000), "incorrect $mode policy")?
+}
+
+priv fn Fixture.policy(f: Fixture) -> str needs { Host } fails { std.sys.IoError } {
+    let image = ""
+    for mode in ["staging", "production"] {
+        let text = f.checked("docker", ["compose", "--env-file", "/dev/null", "-p", f.net.clone(), "-f", "${f.root}/deploy/secure/compose.yaml",
+            "-f", "${f.root}/deploy/acme/compose.yaml", "config", "--format", "json"],
+            ["SENKETSU_NETWORK=${f.net}", "SENKETSU_PKI=${f.dir}", "SENKETSU_ACME_MODE=$mode", "SENKETSU_DOMAIN=$SITE", EMAIL])?
+        let doc = std.json.Value.parse(text) ?? fail std.sys.io(.Invalid, "invalid Compose JSON")
+        let current = field(doc, "services.acme.image")?.as_str() ?? fail std.sys.io(.Invalid, "missing Caddy image")
+        require(image.is_empty() || image == current, "different Caddy images")?
+        image = current.clone()
+        for volume in ["acme-data", "acme-config"] {
+            require(field(doc, "volumes.$volume.name")?.as_str() == .Some("${f.net}_${volume}-$mode"), "wrong $mode $volume")?
+        }
+        f.adapt(image, mode, SITE)?
+    }
+    f.adapt(image, "invalid", SITE, "Choose staging or production")?
+    f.adapt(image, "production", "bad name", "Invalid domain")?
+    move image
+}
+
+priv fn Fixture.identities(f: Fixture) needs { Host } fails { std.sys.IoError } {
+    for name in ["acme", "upstream", "issuer"] { std.sys.Fs.create_dir_mode("${f.dir}/$name", 0o711)? }
+    let _ = f.checked("openssl", ["req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-days", "1", "-subj", "/CN=fixture", "-keyout", "ca.key", "-out", "ca.crt",
+        "-addext", "basicConstraints=critical,CA:TRUE"])?
+    for (file, name) in [("acme/client", "gateway"), ("caller", "client"), ("upstream/server", "api.internal"), ("issuer/server", "pebble")] {
+        let _ = f.checked("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-subj", "/CN=$name", "-keyout", "$file.key", "-out", "request.csr"])?
+        std.sys.Fs.write_atomic("${f.dir}/extensions", "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:$name\n")?
+        let _ = f.checked("openssl", ["x509", "-req", "-days", "1", "-in", "request.csr", "-CA", "ca.crt",
+            "-CAkey", "ca.key", "-CAcreateserial", "-extfile", "extensions", "-out", "$file.crt"])?
+    }
+    let ca = std.sys.Fs.read("${f.dir}/ca.crt")?
+    for file in ["acme/callers.crt", "acme/edge-ca.crt", "upstream/ca.crt"] {
+        std.sys.Fs.write_atomic("${f.dir}/$file", ca)?
+    }
+    let _ = f.docker(["run", "--rm", "--network", "none", "-v", "${f.dir}/acme:/tls",
+        "--entrypoint", "chown", OPENSSL, "65530:65530", "/tls/client.key", "/tls/client.crt", "/tls/callers.crt", "/tls/edge-ca.crt"])?
+}
+
+priv fn Fixture.address(f: Fixture, service: str) -> str needs { Host } fails { std.sys.IoError } {
+    let raw = f.docker(["inspect", "--format", "{{json .NetworkSettings.Networks}}", "${f.net}-$service"])?
+    let networks = std.json.Value.parse(raw) ?? fail std.sys.io(.Invalid, "invalid network JSON")
+    let network = networks.get(f.net) ?? fail std.sys.io(.Invalid, "missing private network")
+    let ip = field(network, "IPAddress")?.as_str() ?? fail std.sys.io(.Invalid, "missing private address")
+    require(!ip.is_empty() && networks.len() == 1, "expected only the isolated bridge")?
+    ip.clone()
+}
+
+priv fn Fixture.start(f: Fixture, image: str, trial: Trial) needs { Host } fails { std.sys.IoError } {
+    let life = if trial is .Restart { "1200" } else { "48" }
+    let config = r#"{"pebble":{"listenAddress":"0.0.0.0:14000","managementListenAddress":"0.0.0.0:15000",
+        "certificate":"/issuer/server.crt","privateKey":"/issuer/server.key","httpPort":80,"tlsPort":443,
+        "keyAlgorithm":"ecdsa","profiles":{"default":{"description":"renewal test","validityPeriod":LIFE}}}}"#
+    std.sys.Fs.write_atomic("${f.dir}/issuer/pebble.json", config.replace("LIFE", life))?
+    let _ = f.docker(["run", "-d", "--network", f.net.clone(), "--name", "${f.net}-ca", "--network-alias", "pebble",
+        "-v", "${f.dir}/issuer:/issuer:ro", "-e", "PEBBLE_VA_NOSLEEP=1", "-e", "PEBBLE_WFE_NONCEREJECT=0",
+        PEBBLE, "-config", "/issuer/pebble.json", "-dnsserver", "127.0.0.11:53"])?
+    let _ = f.docker(["run", "-d", "--network", f.net.clone(), "--name", "${f.net}-edge", "--network-alias", "edge",
+        "-v", "${f.dir}/upstream:/tls:ro", OPENSSL, "s_server", "-accept", "8443", "-www", "-quiet",
+        "-cert", "/tls/server.crt", "-key", "/tls/server.key", "-CAfile", "/tls/ca.crt", "-Verify", "2", "-verify_return_error"])?
+    let ip = f.address("ca")?
+    let end = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        let root = f.run("curl", ["-qfsS", "--max-time", "10", "--noproxy", "*", "--cacert", "ca.crt",
+            "--resolve", "pebble:15000:$ip", "https://pebble:15000/roots/0", "-o", "root.crt"])?
+        if root.status is .Code { code: 0 } { break }
+        require(root.status is .Code { code: 7 } && std.sys.Clock.now() < end, "Pebble root: ${root.stderr.trim()}")?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let args: Vec<str> = ["run", "-d", "--network", f.net.clone(), "--name", "${f.net}-client", "--network-alias", SITE,
+        "--user", "65530:65530", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+        "-v", "${f.net}-certs:/data", "-v", "${f.dir}/acme:/run/tls:ro", "-v", "${f.root}/deploy/acme/Caddyfile:/etc/caddy/Caddyfile:ro",
+        "-e", "SSL_CERT_FILE=/run/tls/edge-ca.crt", "-e", "SENKETSU_DOMAIN=$SITE", "-e", EMAIL, "-e", "SENKETSU_DIRECTORY=https://pebble:14000/dir"]
+    if trial is .Periodic { args.append_cloned(["-e", "SENKETSU_RENEW_CHECK=2s"]) }
+    args.append_cloned([image.clone(), "caddy", "run", "--config", "/etc/caddy/Caddyfile"])
+    let _ = f.docker(args)?
+}
+
+priv fn Fixture.request(f: Fixture, ip: str, caller: bool) -> std.sys.Output needs { Host } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-qfsS", "--max-time", "5", "--noproxy", "*", "--http1.1", "--tlsv1.3",
+        "--resolve", "$SITE:443:$ip", "--cacert", "root.crt", "https://$SITE/", "-o", "/dev/null"]
+    if caller { args.append_cloned(["--cert", "caller.crt", "--key", "caller.key", "-w", "%{http_code}\n%{certs}"]) }
+    f.run("curl", args)?
+}
+
+priv fn Fixture.serial(f: Fixture, file: str) -> str needs { Host } fails { std.sys.IoError } {
+    let text = f.checked("openssl", ["x509", "-noout", "-serial", "-in", file.clone()])?
+    let parts = text.split("=")
+    require(parts.len() == 2 && parts[0] == "serial" && !parts[1].is_empty(), "no certificate serial")?
+    std.text.ascii_lower_str(parts[1])
+}
+
+priv fn Fixture.stored(f: Fixture) -> str needs { Host } fails { std.sys.IoError } {
+    let path = f.docker(["exec", "${f.net}-client", "find", "/data/caddy/certificates", "-name", "$SITE.crt"])?
+    require(path.starts_with("/data/caddy/certificates/") && !path.contains("\n"), "missing or ambiguous persisted leaf")?
+    let _ = f.docker(["cp", "${f.net}-client:$path", "stored.crt"])?
+    f.serial("stored.crt")?
+}
+
+priv fn Fixture.sample(f: Fixture, ip: str, phase: str, previous: str = "") -> str needs { Host } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + 90_000_000_000
+    while std.sys.Clock.now() < end {
+        let out = f.request(ip, true)?
+        if out.status is .Code { code: 0 } {
+            require(out.stdout.starts_with("200\n"), "$phase did not reach the authenticated edge")?
+            std.sys.Fs.write_atomic("${f.dir}/served.crt", out.stdout)?
+            let current = f.serial("served.crt")?
+            if current != previous {
+                std.sys.Stdio.write_out("$phase: serial=$current\n")?
+                return move current
+            }
+        } else if !previous.is_empty() || !(out.status is .Code { code: 7 }
+            || out.status is .Code { code: 35 } && out.stderr.contains("alert internal error")) {
+            fail std.sys.io(.Invalid, "$phase request: ${out.stderr.trim()}")
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    fail std.sys.io(.TimedOut, "$phase did not serve the required certificate within 90s; previous=$previous")
+}
+
+pub fn refused(code: u8, diagnostic: str) -> bool {
+    (code == 35 || code == 56) && diagnostic.contains("alert certificate required")
+}
+
+pub fn persisted(first: str, stored: str, served: str, paused: bool, issues: u64) -> bool {
+    !first.is_empty() && first == stored && first == served && paused && issues == 1
+}
+
+pub fn renewed(first: str, current: str, issued: str, events: str, same_process: bool) -> bool {
+    if !same_process || first.is_empty() || current.is_empty() || current == first { return false }
+    let after_issue = issued.split("Issued certificate serial $first for order ")
+    let after_renewal = events.split("\"msg\":\"certificate renewed successfully\"")
+    after_issue.len() == 2 && after_issue[1].contains("Issued certificate serial $current for order ")
+        && after_renewal.len() > 1 && after_renewal[1].contains("\"msg\":\"replaced certificate in cache\"")
+}
+
+priv fn Fixture.generation(f: Fixture) -> str needs { Host } fails { std.sys.IoError } {
+    f.docker(["inspect", "--format", "{{.State.StartedAt}}", "${f.net}-client"])?
+}
+
+priv fn Fixture.restart(f: Fixture, first: str) -> str needs { Host } fails { std.sys.IoError } {
+    let _ = f.docker(["pause", "${f.net}-ca"])?
+    let before = f.generation()?
+    let _ = f.docker(["restart", "${f.net}-client"])?
+    require(before != f.generation()?, "Caddy did not restart")?
+    let address = f.address("client")?
+    let served = f.sample(address, "restart with Pebble paused")?
+    let stored = f.stored()?
+    let paused = f.docker(["inspect", "--format", "{{.State.Paused}}", "${f.net}-ca"])?
+    let issues = f.logs("ca")?.split("Issued certificate serial ").len() - 1
+    require(persisted(first, stored, served, paused == "true", issues),
+        "persistence failed: first=$first stored=$stored served=$served paused=$paused issues=$issues")?
+    move address
+}
+
+priv fn Fixture.exercise(f: Fixture, image: str, trial: Trial) needs { Host } fails { std.sys.IoError } {
+    let _ = f.docker(["network", "create", "--internal", f.net.clone()])?
+    defer { let _ = f.docker(["network", "rm", f.net.clone()])? }
+    let _ = f.docker(["volume", "create", "${f.net}-certs"])?
+    defer { let _ = f.docker(["volume", "rm", "${f.net}-certs"])? }
+    let remove: Vec<str> = ["rm", "-fv", "${f.net}-client", "${f.net}-ca", "${f.net}-edge"]
+    {
+        errdefer { let _ = try f.docker(remove) }
+        f.start(image, trial)?
+    }
+    defer { let _ = f.docker(remove)? }
+    let address = f.address("client")?
+    let first = f.sample(address, if trial is .Restart { "initial" } else { "periodic initial" })?
+    require(f.logs("client")?.contains("\"challenge\":\"http-01\"")
+        && f.logs("ca")?.contains("Attempting to validate w/ HTTP: http://$SITE"), "missing HTTP-01 challenge")?
+    let denied = f.request(address, false)?
+    require(denied.status is .Code { code } && refused(code, denied.stderr),
+        "anonymous request did not receive the required TLS rejection: ${denied.stderr.trim()}")?
+    if trial is .Restart { address = f.restart(first)? }
+    let generation = f.generation()?
+    if trial is .Restart { let _ = f.docker(["unpause", "${f.net}-ca"])? }
+    let next = f.sample(address, if trial is .Restart { "renewed after restart" } else { "periodic renewal" }, first)?
+    require(renewed(first, next, f.logs("ca")?, f.logs("client")?, generation == f.generation()?),
+        "missing issuance, renewal or process continuity evidence")?
+}
+
+priv fn Fixture.check(f: Fixture) needs { Host } fails { std.sys.IoError } {
+    let image = f.policy()?
+    f.identities()?
+    f.exercise(image, .Restart)?
+    f.exercise(image, .Periodic)?
+    std.sys.Stdio.write_out("Verified HTTP-01, both mTLS hops, anonymous rejection, restart persistence and automatic renewal\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host } {
+        let net = "sk-acme-${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+        let dir = "/tmp/$net"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer std.sys.Fs.remove_tree(dir)?
+        let f = Fixture { root: std.sys.Fs.resolve(".")?, dir: dir.clone(), net }
+        f.check() catch { e => { std.sys.Stdio.eprintln("ACME check: ${e.path}"); return 1 } }
+        0
+    }
+}
